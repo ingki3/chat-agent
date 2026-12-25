@@ -29,6 +29,7 @@ import {
   scrubKnownDeep,
 } from "../secrets/known.js";
 import { finalHits } from "../secrets/serialized.js";
+import { showsKnown } from "./shown.js";
 
 /**
  * A version as read (round 26): its content scrubbed by kind — canonical JSON value by value, so it stays valid —
@@ -242,6 +243,23 @@ export class ArtifactStore {
       .where(and(eq(runs.id, scope.runId), eq(runs.conversationId, scope.conversationId)))
       .get();
     return r?.messageId ?? null;
+  }
+
+  /**
+   * Whether a document tool's call (scrubbed: `scrubKnownDeep`) carries a document that would show a known value (#423,
+   * `showsKnown`), by the kind it gives, or for an update the kind (it never changes) of the scope's own artifact —
+   * another's is not judged: not found, as before. Asked twice, neither relying on the other or on which comes first: by
+   * the tool, which then saves nothing, and by the run's record of the call, which then leaves its text out.
+   */
+  callShowsKnown(
+    scope: Pick<ArtifactScope, "userId" | "conversationId">,
+    call: { kind?: unknown; artifactId?: unknown; content?: unknown },
+  ): boolean {
+    // Longer than any version may be: the tool refuses it unread.
+    if (typeof call.content !== "string" || call.content.length > ARTIFACT_LIMITS.contentBytes) return false;
+    const a = typeof call.artifactId === "string" ? this.get(call.artifactId) : undefined;
+    const own = a?.conversationId === scope.conversationId && a.userId === scope.userId ? a.kind : undefined;
+    return showsKnown((call.kind as ArtifactKind | undefined) ?? own, call.content);
   }
 
   create(

@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import fs from "node:fs";
 import {
   DocumentRef,
   MessagePart,
@@ -11,6 +12,7 @@ import type { FileWriteLock } from "../backup/lock.js";
 import type { ConversationRow, ConversationStore } from "../conversations/store.js";
 import type { Db } from "../db/client.js";
 import type { FileRow, FileStore } from "../files/store.js";
+import { writeInputCopy } from "../python/service.js";
 import { isRedactedContent, scrubKnown } from "../secrets/known.js";
 import { storedOrReplaced } from "../secrets/serialized.js";
 import { snippetKey } from "../citations/store.js";
@@ -139,6 +141,12 @@ export type ForkDeps = {
   now?: () => number;
 };
 
+type ForkInput = {
+  read: () => { share: ShareRow; source: ForkSource } | null;
+  forkerId: string;
+  start: ForkStart | null;
+};
+
 /**
  * "이어서 대화하기" (#52, PRD FR-14.3·14.4, docs/decisions/sharing.md): copies a share's projection — `forkSource`, i.e.
  * `bundle(share, p)` and nothing else — into a new conversation of the forker (`kind = fork`, `forkedFrom` = the
@@ -148,9 +156,10 @@ export type ForkDeps = {
  * comes along. Each copied item is recorded in `fork_items` (original id → copy id): the provenance #54's delete
  * cascade relies on to leave fork copies alone.
  *
- * All of it is one transaction inside the file-write lock: the fork exists whole or not at all (a copy's bytes are
- * removed again when the transaction does not commit). Synchronous: no revoke can come between the projection read
- * by the caller and the copy.
+ * The files' bytes are copied first, to temporary files, off the event loop and outside the lock (#382): other requests
+ * and a backup go on meanwhile. Then all of it is one transaction inside the file-write lock: the fork exists whole or
+ * not at all (a copy's bytes are removed again when the transaction does not commit). That step reads the share again
+ * and is synchronous to its end: no revoke, edit or new secret can come between that read and what is stored.
  */
 export class ForkService {
   private readonly now: () => number;
@@ -161,13 +170,61 @@ export class ForkService {
 
   /**
    * `read` gives the share and its projection's fork source *now* — called inside the lock and the transaction, so
-   * a revoke while the fork waited for the lock is seen (null: refused, `ForkRefused`).
+   * a revoke while the files were copied or the fork waited for the lock is seen (null: refused, `ForkRefused`).
+   * Every round copies the files that read named and no round had tried (one sent meanwhile too); each file is tried
+   * once, so the rounds end. Only the bytes come from an earlier read — what is stored is the last one's.
    */
-  async fork(input: {
-    read: () => { share: ShareRow; source: ForkSource } | null;
-    forkerId: string;
-    start: ForkStart | null;
-  }): Promise<ConversationRow> {
+  async fork(input: ForkInput): Promise<ConversationRow> {
+    // Original file id → its checked temporary copy (undefined: it could not be read), and every file made here.
+    const copies = new Map<string, string | undefined>();
+    const temps: string[] = [];
+    try {
+      for (;;) {
+        const r = await this.commit(input, copies);
+        if (!Array.isArray(r)) return r;
+        for (const f of r) copies.set(f.id, await this.copyToTemp(f, temps));
+      }
+    } finally {
+      for (const t of temps)
+        try {
+          fs.rmSync(t, { force: true }); // the ones the fork took are gone already
+        } catch {
+          // left for the next start's sweep
+        }
+    }
+  }
+
+  /**
+   * A stored file's bytes in a temporary file, checked against its row; undefined when they cannot be read or are not
+   * what it says. `temps` gets the file only once it was made here: one that could not be opened is not this fork's to
+   * remove.
+   */
+  private async copyToTemp(f: FileRow, temps: string[]): Promise<string | undefined> {
+    const fd = this.deps.files.open(f);
+    if (fd === undefined) return undefined;
+    try {
+      const tmp = this.deps.files.tempFile();
+      try {
+        const same = await writeInputCopy(fd, tmp, f.bytes, f.sha256);
+        temps.push(tmp);
+        return same ? tmp : undefined;
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).syscall !== "open") temps.push(tmp);
+        throw e;
+      }
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
+
+  /**
+   * The whole fork, stored in one step from the share as it is now — or, nothing stored, its files not copied yet.
+   * Nothing in the lock's callback may wait: what it read is what it stores.
+   */
+  private async commit(
+    input: ForkInput,
+    copies: ReadonlyMap<string, string | undefined>,
+  ): Promise<ConversationRow | FileRow[]> {
     const { db, conversations, files, artifacts, sources } = this.deps;
     const { forkerId } = input;
     const made: FileRow[] = [];
@@ -178,6 +235,8 @@ export class ForkService {
           const now = input.read();
           if (!now) throw new ForkRefused();
           const { share, source } = now;
+          const missing = source.files.filter((f) => !copies.has(f.id));
+          if (missing.length) return missing;
           const b = source.bundle;
           const title =
             share.itemKind === "artifact"
@@ -202,8 +261,9 @@ export class ForkService {
           // Files first (the messages' parts name them), without a message until those exist.
           const webImages = new WebImageStore(db);
           for (const f of source.files) {
-            const copy = files.copyFrom(f, to);
-            if (!copy) continue;
+            const tmp = copies.get(f.id);
+            if (!tmp) continue;
+            const copy = files.addCopy(f, to, tmp);
             made.push(copy);
             ids.file.set(f.id, copy.id);
             // A web picture's copy keeps its mark, figure and source (#307 확정 4).
@@ -306,7 +366,14 @@ export class ForkService {
         throw e;
       }
     });
-    for (const f of made) this.deps.extract?.(f.id);
+    // Committed: the fork is made. A copy whose extraction cannot be queued has no extraction row, and the next start
+    // queues it (`FileExtracts.resume`).
+    for (const f of made)
+      try {
+        this.deps.extract?.(f.id);
+      } catch {
+        // queued at the next start
+      }
     return conv;
   }
 }

@@ -11,7 +11,7 @@ import {
   type ArtifactExportFormat,
   SHARE_REVOKE_NOTICE,
 } from "@agentlee/shared";
-import { ApiError, artifacts, errorText, files, ResponseReadError } from "../api.js";
+import { ApiError, artifacts, errorText, files, ResponseReadError, servedName } from "../api.js";
 import { ShareButton } from "../shares/ShareDialog.js";
 import { PublicLinkButton } from "../public-links/PublicLinkDialog.js";
 import { RichText } from "../chat/RichText.js";
@@ -83,21 +83,21 @@ function saveBlob(blob: Blob, name: string) {
   setTimeout(() => URL.revokeObjectURL(url), 10_000);
 }
 
-/** A file name from the title (characters file systems refuse are replaced). */
-const fileName = (title: string, ext: string) =>
-  // eslint-disable-next-line no-control-regex -- control characters are not allowed in a file name
-  `${title.replace(/[\\/:*?"<>|\0-\x1f\x7f]+/g, "_").slice(0, 100) || "artifact"}.${ext}`;
+/** An exported file and the name it is saved under: the server's (#292) — never one made from the title here. */
+type Exported = { blob: Blob; name: string };
 
 /**
  * Chart → PNG in the browser (#51): the chart's SVG (the server-drawn download, no script) is drawn on a canvas.
- * Nothing of the sandboxed frame is touched — the SVG is fetched again from the owner-only download.
+ * Nothing of the sandboxed frame is touched — the SVG is fetched again from the owner-only download, and the PNG
+ * takes its name with the extension changed.
  */
-export async function captureChartPng(id: string, version: number): Promise<Blob> {
+export async function captureChartPng(id: string, version: number): Promise<Exported> {
   const res = await fetch(artifactDownloadPath(id, version), {
     credentials: "same-origin",
     redirect: "manual",
   });
   if (!isFile(res, "image/svg+xml")) throw new Error(`download ${res.status}`);
+  const name = (servedName(res) ?? "artifact.svg").replace(/\.svg$/, ".png");
   const svg = await res.text();
   const box = /viewBox="0 0 (\d+(?:\.\d+)?) (\d+(?:\.\d+)?)"/.exec(svg);
   const w = Number(box?.[1] ?? 760);
@@ -120,9 +120,10 @@ export async function captureChartPng(id: string, version: number): Promise<Blob
     ctx.fillStyle = "#ffffff";
     ctx.fillRect(0, 0, canvas.width, canvas.height);
     ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-    return await new Promise<Blob>((resolve, reject) =>
+    const blob = await new Promise<Blob>((resolve, reject) =>
       canvas.toBlob((b) => (b ? resolve(b) : reject(new Error("no png"))), "image/png"),
     );
+    return { blob, name };
   } finally {
     URL.revokeObjectURL(url);
   }
@@ -142,13 +143,13 @@ function isFile(res: Response, type: string): boolean {
 }
 
 /** The server's isolated renderer (#51): the file, or an error with the server's code. */
-async function serverExport(id: string, version: number, format: ArtifactExportFormat): Promise<Blob> {
+async function serverExport(id: string, version: number, format: ArtifactExportFormat): Promise<Exported> {
   const res = await fetch(artifactExportPath(id, version, format), {
     credentials: "same-origin",
     redirect: "manual",
   });
   if (!isFile(res, EXPORT_TYPES[format])) throw new Error(`export ${res.status}`);
-  return res.blob();
+  return { blob: await res.blob(), name: servedName(res) ?? `artifact.${format}` };
 }
 
 export type ArtifactViewer = ReturnType<typeof useArtifactViewer>;
@@ -306,11 +307,11 @@ export function useArtifactViewer(id: string, control?: VersionControl) {
     setExporting(format);
     setExportError(undefined);
     try {
-      let blob: Blob | undefined;
+      let file: Exported | undefined;
       if (format === "png" && data.kind === "chart")
-        blob = await captureChartPng(data.id, version).catch(() => undefined);
-      blob ??= await serverExport(data.id, version, format);
-      saveBlob(blob, fileName(title, format));
+        file = await captureChartPng(data.id, version).catch(() => undefined);
+      file ??= await serverExport(data.id, version, format);
+      saveBlob(file.blob, file.name);
     } catch {
       setExportError(`${format.toUpperCase()} 파일을 만들지 못했어요. 잠시 뒤 다시 해 보세요.`);
     } finally {

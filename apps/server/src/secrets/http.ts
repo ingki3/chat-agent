@@ -19,7 +19,7 @@ const TEXTUAL = /json|^text\/|svg|xml|javascript|ecmascript|csv|markdown|x-www-f
  * Headers that can carry data reflected from a request or a stored value: `Location` and our own `x-*` ones.
  * Protocol and security headers (Content-Type, Content-Length, Cache-Control, CSP, CORP, Referrer-Policy, …,
  * Set-Cookie) are left as they are (round 27): scrubbing them changes what they mean, and they never carry
- * content. `Content-Disposition` is built from an already scrubbed title.
+ * content. `Content-Disposition`'s file name is checked where it is made (`attachment`, `referencesDisposition`).
  */
 const REFLECTING = (name: string) => name === "location" || name.startsWith("x-");
 

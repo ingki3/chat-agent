@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { SDKMessage } from "@anthropic-ai/claude-agent-sdk";
 import {
   CITATION_LIMITS,
@@ -19,6 +19,8 @@ import {
 import { SELFTEST_SKILL } from "@agentlee/mcp-tools/skills";
 import { buildApp, type BuildOptions } from "../src/app.js";
 import { loadConfig } from "../src/config.js";
+import { CitationStore } from "../src/citations/store.js";
+import { findSnippetAt } from "../src/citations/verify.js";
 import { createTestDb } from "../src/db/client.js";
 import {
   extractRunOptions,
@@ -3645,6 +3647,303 @@ describe("HWPX switch/default around a subList (review #120 5차): in its real p
     ]);
     expect(JSON.stringify(Object.values(reads))).not.toContain("UNREAD");
   }, 60_000); // several HWPX extractions and a re-extraction: slower than 5 s on CI runners
+});
+
+describe("#337: a file citation is checked with the passage that is stored", () => {
+  const TAIL = "fixture-tail-QwErTyUiOpAsDfGh";
+  const CUT = TAIL.slice(0, 22);
+  const WRAPPED = "fixture-wrap-alpha beta-gamma-delta";
+  const ENTITY = "fixture&entity&passage&value";
+  const WHOLE = "fixture-whole-ZxCvBnMaSdFgHj";
+  const register = (...values: string[]) => {
+    for (const v of values) {
+      knownSecrets.add(v);
+      closers.push(() => knownSecrets.remove(v));
+    }
+  };
+  type Row = {
+    n: number;
+    status: string;
+    snippet: string;
+    quote: string | null;
+    locator: string | null;
+    unit_hash: string | null;
+  };
+
+  /** The app with `files` sent in a message, and `file_cite` called as a runtime would while that run is held open. */
+  async function holding(
+    files: Record<string, string | Buffer>,
+    extra: Partial<BuildOptions> = {},
+    waitForText = true,
+  ) {
+    const rt = new FakeRuntime({
+      runTools: true,
+      script: (input, memory) =>
+        input.text === "/hold" ? [{ delayMs: 60_000 }, { text: "." }] : defaultScript(input, memory),
+    });
+    const runtimes = new RuntimeRegistry();
+    runtimes.register(rt);
+    const { app, db, f, upload } = await start(runtimes, extra);
+    const c = app.conversations!.create(f.users.owner.id);
+    const ids: Record<string, string> = {};
+    for (const [name, body] of Object.entries(files))
+      ids[name] = (await upload(f.cookies.owner, c.id, name, Buffer.from(body as string))).id;
+    if (waitForText) await app.fileExtracts!.idle();
+    const posted = await app.inject({
+      method: "POST",
+      url: `/api/conversations/${c.id}/messages`,
+      headers: { ...WRITE, cookie: f.cookies.owner, "content-type": "application/json" },
+      payload: { text: "/hold", fileIds: Object.values(ids) },
+    });
+    expect(posted.statusCode).toBe(201);
+    for (let i = 0; i < 500 && !rt.contexts.at(-1)?.mcp; i++) await new Promise((r) => setTimeout(r, 10));
+    const mcp = rt.contexts.at(-1)!.mcp!;
+    const cite = async (name: string, snippet: string) => {
+      const ans = await callOurTool(mcp.url, mcp.token, "file_cite", { fileId: ids[name], snippet });
+      const text = ans.content.map((x) => x.text ?? "").join("");
+      // Input the tool's own schema refuses is answered as plain text.
+      return (text.startsWith("{") ? JSON.parse(text) : { error: text }) as {
+        n?: number;
+        status?: string;
+        label?: string;
+        error?: string;
+      };
+    };
+    const rows = () =>
+      db.$client
+        .prepare("SELECT n, status, snippet, quote, locator, unit_hash FROM citations ORDER BY n")
+        .all() as Row[];
+    /** What the stored passage gives in the file's text now — the expected status (independent of the tools). */
+    const again = (name: string, snippet: string) =>
+      app.fileExtracts!.segments(ids[name]!).some((s) => findSnippetAt(s.text, snippet).found)
+        ? "verified"
+        : "snippet_not_found";
+    return { app, ids, cite, rows, again };
+  }
+
+  /** Passages the file has as sent and not as stored: the file, and the passage. */
+  const NOT_AS_STORED: Record<string, [string, string]> = {
+    "cut.txt": [`첫 줄\n설정에 적힌 앞부분은 ${CUT} 까지입니다.\n끝 줄\n`, `설정에 적힌 앞부분은 ${CUT}`],
+    "wrapped.txt": [
+      `첫 줄\n두 줄에 걸친 값은 ${WRAPPED.replace(" ", "\n")} 입니다.\n끝 줄\n`,
+      `두 줄에 걸친 값은 ${WRAPPED} 입니다.`,
+    ],
+    "entity.txt": [
+      `첫 줄\n참조로 적힌 값은 ${ENTITY.replaceAll("&", "&amp;")} 입니다.\n끝 줄\n`,
+      `참조로 적힌 값은 ${ENTITY} 입니다.`,
+    ],
+  };
+  const texts = Object.fromEntries(Object.entries(NOT_AS_STORED).map(([name, [text]]) => [name, text]));
+
+  async function expectNotAsStored(t: Awaited<ReturnType<typeof holding>>, name: string, sent: string) {
+    const answer = await t.cite(name, sent);
+    const row = t.rows().find((r) => r.n === answer.n)!;
+    expect([answer.status, row.status, t.again(name, row.snippet)], name).toEqual(
+      Array(3).fill("snippet_not_found"),
+    );
+    expect([answer.label, row.quote, row.locator, row.unit_hash], name).toEqual([
+      undefined,
+      null,
+      null,
+      null,
+    ]);
+    return row;
+  }
+
+  it.each(Object.entries(NOT_AS_STORED))(
+    "[C1] %s: a passage the file has as sent and not as stored is not verified",
+    async (name, [text, sent]) => {
+      register(TAIL, WRAPPED, ENTITY);
+      const t = await holding({ [name]: text });
+      expect(t.again(name, sent)).toBe("verified");
+      expect((await expectNotAsStored(t, name, sent)).snippet).toContain("[숨김]");
+    },
+  );
+
+  it("[C1] a lone surrogate is stored as U+FFFD: checked as that, so a file with U+FFFD there has the passage", async () => {
+    const stored = "깨진 글자 \uFFFD 하나가 든 문장입니다.";
+    const t = await holding({ "broken.txt": `첫 줄\n${stored}\n끝 줄\n` });
+    const answer = await t.cite("broken.txt", stored.replace("\uFFFD", "\uD83D"));
+    const [row] = t.rows();
+    expect(row!.snippet).toBe(stored);
+    expect([answer.status, row!.status, t.again("broken.txt", row!.snippet)]).toEqual(
+      Array(3).fill("verified"),
+    );
+  });
+
+  it("[C1] a known value with a lone surrogate: masked first, then written as U+FFFD — checked in that order", async () => {
+    const value = "합성-비밀-\uD83D-값-337-abcdef";
+    register(value);
+    const t = await holding({
+      "both.txt": `첫 줄\n접속에 쓰는 값은 ${value.replace("\uD83D", "\uFFFD")} 입니다.\n끝 줄\n`,
+    });
+    const answer = await t.cite("both.txt", `접속에 쓰는 값은 ${value} 입니다.`);
+    const [row] = t.rows();
+    expect(row!.snippet).toBe("접속에 쓰는 값은 [숨김] 입니다.");
+    expect([answer.status, row!.status]).toEqual(Array(2).fill(t.again("both.txt", row!.snippet)));
+  }, 20_000);
+
+  it("[C1] a passage with a whole known value is verified as stored — the value masked in the file and the passage", async () => {
+    register(WHOLE);
+    const t = await holding({ "whole.txt": `첫 줄\n접속에 쓰는 값은 ${WHOLE} 입니다.\n끝 줄\n` });
+    const answer = await t.cite("whole.txt", `접속에 쓰는 값은 ${WHOLE} 입니다.`);
+    const [row] = t.rows();
+    expect(row!.snippet).toBe("접속에 쓰는 값은 [숨김] 입니다.");
+    expect([answer.status, row!.status, t.again("whole.txt", row!.snippet)]).toEqual(
+      Array(3).fill("verified"),
+    );
+    expect([answer.label, row!.quote]).toEqual(["2번째 줄", "접속에 쓰는 값은 [숨김] 입니다."]);
+    expect(JSON.stringify([answer, t.rows()])).not.toContain(WHOLE);
+  }, 20_000);
+
+  it("[C2] a value registered while the file's text is waited for: the passage is masked, checked and stored with it", async () => {
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    closers.push(() => release());
+    const runner: ExtractRunner = async (...args) => {
+      await held;
+      return IN_PROCESS(...args);
+    };
+    const t = await holding(texts, { extract: { runner } }, false);
+    const settled = vi.spyOn(t.app.fileExtracts!, "settled");
+    const calls = Object.entries(NOT_AS_STORED).map(([name, [, sent]]) => expectNotAsStored(t, name, sent));
+    await vi.waitFor(() => expect(settled).toHaveBeenCalledTimes(calls.length), { timeout: 5_000 });
+    expect(t.rows()).toEqual([]);
+    register(TAIL, WRAPPED, ENTITY);
+    release();
+    for (const row of await Promise.all(calls)) expect(row.snippet).toContain("[숨김]");
+  }, 20_000);
+
+  it("[C2] nothing runs between the check and the stored row", async () => {
+    const t = await holding({ "plain.txt": "첫 줄\n보통 문장이 여기에 있습니다.\n" });
+    const order: string[] = [];
+    const segments = t.app.fileExtracts!.segments.bind(t.app.fileExtracts!);
+    vi.spyOn(t.app.fileExtracts!, "segments").mockImplementation((...args) => {
+      order.push("checked");
+      queueMicrotask(() => order.push("something else"));
+      return segments(...args);
+    });
+    const citeFile = CitationStore.prototype.citeFile;
+    const spy = vi.spyOn(CitationStore.prototype, "citeFile").mockImplementation(function (
+      this: CitationStore,
+      ...args
+    ) {
+      const r = citeFile.apply(this, args);
+      order.push("stored");
+      return r;
+    });
+    closers.push(() => spy.mockRestore());
+    expect((await t.cite("plain.txt", "보통 문장이 여기에 있습니다.")).status).toBe("verified");
+    expect(order).toEqual(["checked", "stored", "something else"]);
+  }, 20_000);
+
+  it("[C3] an ordinary passage and one holding the placeholder as shown: verified, the same quote and place, the same number again", async () => {
+    register(WHOLE);
+    const t = await holding({
+      "plain.txt": `첫 줄\n알림: 보통 문장이 여기에 있습니다.\n접속에 쓰는 값은 ${WHOLE} 입니다.\n`,
+    });
+    const passages: [string, number, number][] = [
+      ["보통 문장이 여기에 있습니다.", 2, 4],
+      ["접속에 쓰는 값은 [숨김] 입니다.", 3, 0],
+    ];
+    for (const [i, [sent, line, at]] of passages.entries()) {
+      const answer = await t.cite("plain.txt", sent);
+      expect(answer).toMatchObject({ n: i + 1, status: "verified", label: `${line}번째 줄` });
+      const row = t.rows()[i]!;
+      expect(row).toMatchObject({ n: i + 1, status: "verified", snippet: sent, quote: sent });
+      expect(JSON.parse(row.locator!)).toMatchObject({
+        kind: "line",
+        line,
+        charRange: [at, at + sent.length],
+      });
+      expect(await t.cite("plain.txt", sent)).toEqual(answer);
+    }
+    expect(t.rows()).toHaveLength(passages.length);
+  }, 20_000);
+
+  it("[C4] a value registered after the citation: only its text is masked, its status stays; the number written again is checked again", async () => {
+    const passages: Record<string, string> = {
+      whole: `접속에 쓰는 값은 ${WHOLE} 입니다.`,
+      cut: `설정에 적힌 앞부분은 ${CUT}`,
+    };
+    const { app, db, f, upload, send } = await start(
+      fake((input, memory) => {
+        const m = /^\/cite (\S+) (\S+)$/.exec(input.text);
+        if (m)
+          return [
+            { call: "file_cite", input: { fileId: m[1]!, snippet: passages[m[2]!]! } },
+            { text: "그 파일에는 그렇게 적혀 있어요[1]." },
+          ];
+        if (input.text === "/again") return [{ text: "다시 말하면 그렇게 적혀 있어요[1]." }];
+        return defaultScript(input, memory);
+      }),
+    );
+    const snippets = () => db.$client.prepare("SELECT status, snippet FROM citations ORDER BY rowid").all();
+    const conversations: string[] = [];
+    for (const key of Object.keys(passages)) {
+      const c = app.conversations!.create(f.users.owner.id);
+      conversations.push(c.id);
+      const body = Buffer.from(`첫 줄\n${passages[key]} 뒤의 글.\n끝 줄\n`);
+      const file = await upload(f.cookies.owner, c.id, `${key}.txt`, body);
+      await app.fileExtracts!.idle();
+      const first = await send(f.cookies.owner, c.id, `/cite ${file.id} ${key}`, undefined, [file.id]);
+      expect(first.note!.citations.map((x) => x.status)).toEqual(["verified"]);
+    }
+    register(TAIL, WHOLE);
+    await app.storedRescrub!.idle();
+    // A whole value is masked in the row; one that only begins at the passage's end is not the rescrub's to mask.
+    expect(snippets()).toEqual([
+      { status: "verified", snippet: "접속에 쓰는 값은 [숨김] 입니다." },
+      { status: "verified", snippet: passages.cut },
+    ]);
+    for (const id of conversations) {
+      const again = await send(f.cookies.owner, id, "/again");
+      expect(again.note!.citations.map((x) => [x.n, x.status])).toEqual([[1, "snippet_not_found"]]);
+    }
+  }, 20_000);
+
+  it("[C3] XLSX: whether an address is refused goes by the passage as sent, the status by the passage as stored", async () => {
+    register(TAIL, WHOLE);
+    const cut = `⟦B2⟧ 기호 뒤에 적힌 앞부분은 ${CUT}`;
+    const t = await holding({
+      "sheet.xlsx": xlsxOf([
+        ["시트", [[`${cut} 까지입니다`], ["⟦B2⟧ 기호 뒤에 쓰는 값은 [숨김] 입니다"], ["보통 칸의 글입니다"]]],
+      ]),
+    });
+    // The file has it as sent, not as stored: registered with its number, not verified (never refused).
+    expect(t.again("sheet.xlsx", cut)).toBe("verified");
+    expect((await expectNotAsStored(t, "sheet.xlsx", cut)).n).toBe(1);
+    // The file has it as it would be stored, not as sent: refused, no number taken.
+    const sent = `⟦B2⟧ 기호 뒤에 쓰는 값은 ${WHOLE} 입니다`;
+    expect(t.again("sheet.xlsx", sent.replace(WHOLE, "[숨김]"))).toBe("verified");
+    expect(await t.cite("sheet.xlsx", sent)).toEqual({ error: "cite_cell_address" });
+    expect(t.rows()).toHaveLength(1);
+    expect(await t.cite("sheet.xlsx", "보통 칸의 글입니다")).toMatchObject({ n: 2, status: "verified" });
+  }, 20_000);
+
+  it("[C3] the refusals and their order: too long, an address, too short, one answer's limit — none takes a number", async () => {
+    register(WHOLE);
+    const t = await holding({
+      "plain.txt": "첫 줄\n보통 문장이 여기에 있습니다.\n",
+      "sheet.xlsx": xlsxOf([["시트", [["보통 칸의 글입니다"]]]]),
+    });
+    const refused = async (name: string, snippet: string) => (await t.cite(name, snippet)).error;
+    expect(await refused("plain.txt", "가".repeat(CITATION_LIMITS.snippet + 1))).toContain("MCP error");
+    expect(await refused("plain.txt", "짧은 글")).toBe("cite_snippet_too_short");
+    // Counted as stored: the value masked, fewer than eight characters are left.
+    expect(await refused("plain.txt", `값 ${WHOLE}`)).toBe("cite_snippet_too_short");
+    expect(await refused("sheet.xlsx", "⟦B2⟧")).toBe("cite_cell_address");
+    expect(t.rows()).toEqual([]);
+    for (let n = 1; n <= CITATION_LIMITS.perRun; n++)
+      expect(await t.cite("plain.txt", `파일에 없는 문장 ${n}번입니다`)).toMatchObject({
+        n,
+        status: "snippet_not_found",
+      });
+    expect(await refused("plain.txt", "보통 문장이 여기에 있습니다.")).toBe("cite_limit");
+    expect(await refused("sheet.xlsx", "⟦A1⟧보통 칸의 글입니다")).toBe("cite_cell_address");
+    expect((await t.cite("plain.txt", "파일에 없는 문장 1번입니다")).n).toBe(1);
+    expect(t.rows()).toHaveLength(CITATION_LIMITS.perRun);
+  }, 20_000);
 });
 
 describe("#186: an attachment is cited with file_cite only; a follow-up's numbers are carried over and checked again", () => {

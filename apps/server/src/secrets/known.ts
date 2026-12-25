@@ -228,6 +228,11 @@ export class KnownSecrets {
     return [...this.originals].flatMap(([v, kind]) => (kind === "plain" ? [v] : []));
   }
 
+  /** Every registered value whole, however long and however registered (#423: found as it is, or not at all). */
+  wholes(): string[] {
+    return [...this.originals.keys()];
+  }
+
   /** Every registered value (for the skill and finance output scrubbers, which pull from here too). */
   list(): string[] {
     return [...this.values];

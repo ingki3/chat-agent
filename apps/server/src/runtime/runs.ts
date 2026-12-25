@@ -54,6 +54,7 @@ import {
 import type { UsageAttempt, UsagePurpose } from "../usage/store.js";
 import { logEvent, type EventLogger } from "../logging.js";
 import {
+  KNOWN_PLACEHOLDER,
   knownSecrets,
   scrubEventSequence,
   scrubKnown,
@@ -86,6 +87,7 @@ import { financeNote } from "../finance/checker.js";
 import { citationNote, ownsNumbers, type CitationCarry } from "../citations/checker.js";
 import { CitationStore } from "../citations/store.js";
 import { ArtifactStore } from "../artifacts/store.js";
+import { ARTIFACT_CREATE_TOOL, ARTIFACT_UPDATE_TOOL } from "@agentlee/mcp-tools/artifacts";
 import { FINANCE_CHART_TOOL } from "@agentlee/mcp-tools/finance";
 import { SummaryStore } from "../conversations/summaries.js";
 import { MEETING_NOTE_MAX } from "../meetings/live.js";
@@ -1222,6 +1224,14 @@ export class RunManager {
     return [];
   }
 
+  /** A tool call's input as recorded: a document that would show a known value (#423) leaves its text out. */
+  private withoutShown(run: RunRow, name: string, input: unknown): unknown {
+    const tool = name.replace(OUR_TOOL_PREFIX, "");
+    if (tool !== ARTIFACT_CREATE_TOOL.name && tool !== ARTIFACT_UPDATE_TOOL.name) return input;
+    if (!input || typeof input !== "object" || !this.artifacts.callShowsKnown(run, input)) return input;
+    return { ...input, content: KNOWN_PLACEHOLDER };
+  }
+
   /**
    * The reply's artifact cards (#28): one `artifact_ref` per artifact this run created or changed, naming the
    * newest version the run wrote. Taken from the stored versions (what our MCP tools wrote for this run's token),
@@ -2310,7 +2320,7 @@ export class RunManager {
         } else if (ev.type === "tool_start") {
           // Missing input/output become null: JSON would drop an undefined key and the stored part would no
           // longer match the schema. Known secrets, then secret-looking values, never leave the runtime (FR-3.4).
-          const input = redactSecrets(scrubKnownDeep(ev.input ?? null));
+          const input = redactSecrets(this.withoutShown(run, ev.name, scrubKnownDeep(ev.input ?? null)));
           live.tools.set(ev.callId, { name: ev.name, startedAt: this.now() });
           parts.push({ type: "tool_call", id: ev.callId, name: ev.name, input });
           this.emit(runId, { type: "tool_start", messageId, callId: ev.callId, name: ev.name, input });

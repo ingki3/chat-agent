@@ -80,7 +80,7 @@ import {
   FILE_SEARCH_TOOL,
   FILE_TOOLS,
 } from "@agentlee/mcp-tools/files";
-import { hasDisplayMarks, type FileTools } from "../files/text.js";
+import type { FileTools } from "../files/text.js";
 import { CiteRefused, type CitationStore } from "../citations/store.js";
 import { ArtifactError, type ArtifactBody, type ArtifactStore } from "../artifacts/store.js";
 import type { ServerToolInfo } from "@agentlee/mcp-tools";
@@ -95,7 +95,7 @@ import type { ErrorLog } from "../observability/errors.js";
 import type { SkillSwitches } from "./switches.js";
 import type { PythonRuntime } from "./python.js";
 import type { SourceStore } from "../web/sources.js";
-import { scrubKnown, scrubKnownDeep } from "../secrets/known.js";
+import { KNOWN_PLACEHOLDER, scrubKnown, scrubKnownDeep } from "../secrets/known.js";
 import { blockedResult, fixedText, toolResultFinal } from "../secrets/serialized.js";
 import {
   DUCKDUCKGO_HOSTS,
@@ -1682,6 +1682,8 @@ export class McpService {
     };
     try {
       if (tool.name === ARTIFACT_READ_TOOL.name) return artifactRead(store, scope, data);
+      if (store.callShowsKnown(scope, scrubKnownDeep(data)))
+        return { ok: false, code: "artifact_redacted", hint: ARTIFACT_SECRET_HINT };
       const { artifact, version } =
         tool.name === ARTIFACT_CREATE_TOOL.name
           ? store.create(scope, { ...data, kind: data.kind!, title: data.title })
@@ -1916,12 +1918,15 @@ export class McpService {
       return files.tools.search(scope, { query: d.query!, fileId: d.fileId, maxResults: d.maxResults });
     if (tool.name !== FILE_CITE_TOOL.name || !files.citations) return { ok: false, code: "file_not_allowed" };
     const file = files.tools.fileFor(scope, d.fileId!);
-    // Looked for before the citation is numbered (an extraction still running is waited for, bounded).
-    const found = file ? await files.tools.check(file, d.snippet!, d.page) : undefined;
+    // Looked for before the citation is numbered: an extraction still running is waited for (bounded), and only that.
+    if (file) await files.tools.ready(file);
+    // No `await` from here to the stored row (#337): the passage is checked as it is stored, so a secret registered in
+    // between would leave a status that is not the stored passage's.
+    const found = file ? files.tools.checkNow(file, d.snippet!, d.page) : undefined;
     // What the file tools draw for an XLSX file — a cell address `⟦B2⟧`, a ⟦ ⟧ of the file doubled (#329 C12) — is not
     // the file's text: a passage holding it that the file does not have as sent is refused and nothing is registered,
     // so the model cites the cell's own text. Every other passage is checked and stored as before.
-    if (file && found?.status === "snippet_not_found" && hasDisplayMarks(file, d.snippet!))
+    if (file && found && files.tools.citesAddress(file, d.snippet!, d.page, found))
       return { ok: false, code: "cite_cell_address" };
     try {
       const r = files.citations.citeFile(
@@ -2358,6 +2363,9 @@ export class McpService {
     await this.web?.close();
   }
 }
+
+/** What the model is told of a document not saved because it would show a known value (#423): never which one. */
+const ARTIFACT_SECRET_HINT = `Not saved: the document shows a secret value this server protects, written with character references or backslash escapes. Write ${KNOWN_PLACEHOLDER} in place of that value and call the tool again with the whole document. Do not write the value in any other form, and do not repeat it in your answer. If you cannot tell which value it is, tell the user why the document could not be saved.`;
 
 /**
  * `artifact_read` (#53, FR-3.5): one version of an artifact of the token's own conversation — the store checks that

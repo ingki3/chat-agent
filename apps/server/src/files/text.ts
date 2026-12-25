@@ -13,7 +13,7 @@ import {
 import type { ToolScope } from "@agentlee/mcp-tools";
 import { findSnippetAt } from "../citations/verify.js";
 import type { ConversationStore } from "../conversations/store.js";
-import { scrubKnown, scrubKnownDeep } from "../secrets/known.js";
+import { scrubKnown, scrubKnownDeep, wellFormed } from "../secrets/known.js";
 import { toFileExtract, type FileExtracts, type SegmentRow } from "./extract.js";
 import type { Mark } from "./scrub.js";
 import type { FileRow, FileStore } from "./store.js";
@@ -293,7 +293,7 @@ export const escapeMarks = (text: string): string =>
  * doubled — rather than the file's own text (#329 C12). `file_cite` refuses such a passage when the file does not have
  * it as sent (`cite_cell_address`): addresses find and name cells, a citation is the cell's own text.
  */
-export const hasDisplayMarks = (f: Pick<FileRow, "kind">, snippet: string): boolean =>
+const hasDisplayMarks = (f: Pick<FileRow, "kind">, snippet: string): boolean =>
   f.kind === "xlsx" && /⟦⟦|⟧⟧|⟦[A-Z]{1,3}[1-9][0-9]{0,6}⟧/.test(snippet);
 
 /**
@@ -448,7 +448,7 @@ export class FileTools {
   }
 
   /** Waits (bounded) for a pending extraction; the row as it is then. */
-  private async ready(f: FileRow) {
+  async ready(f: FileRow) {
     const row = await this.extracts.settled(f.id, this.waitMs);
     return toFileExtract(f, row);
   }
@@ -686,10 +686,31 @@ export class FileTools {
   /**
    * The citation check of one file (#48): the snippet against the file's extracted text with the same rules as
    * a web citation (`findSnippetAt`), the unit named by `page` first. A verified passage gets its exact locator —
-   * or none when its place was lost to a secret's removal (never a wrong one, review #107).
+   * or none when its place was lost to a secret's removal (never a wrong one, review #107). Waits for the text
+   * first (`ready`), then checks at once (`checkNow`).
    */
   async check(f: FileRow, snippet: string, page: number | undefined): Promise<CheckResult> {
-    return this.match(f, await this.ready(f), snippet, page);
+    await this.ready(f);
+    return this.checkNow(f, snippet, page);
+  }
+
+  /**
+   * `check` without the wait: the passage **as the citation row holds it** (#337 — masked with the secrets known now,
+   * then as SQLite writes it) against the file's text now, so a stored status is always the stored passage's own.
+   */
+  checkNow(f: FileRow, snippet: string, page: number | undefined): CheckResult {
+    return this.match(f, storedPassage(snippet), page);
+  }
+
+  /**
+   * Whether `file_cite` refuses the passage with `cite_cell_address`: it holds display marks (`hasDisplayMarks`) and
+   * the file does not have it **as sent** — looked for again only when it is not stored as sent (#337), else `found`
+   * (`checkNow`'s answer) tells.
+   */
+  citesAddress(f: FileRow, snippet: string, page: number | undefined, found: CheckResult): boolean {
+    if (!hasDisplayMarks(f, snippet)) return false;
+    const asSent = storedPassage(snippet) === snippet ? found : this.match(f, snippet, page);
+    return asSent.status === "snippet_not_found";
   }
 
   /**
@@ -732,10 +753,11 @@ export class FileTools {
   }
 
   /**
-   * `check`'s search of the extraction `extract` (its state as given: a pending one is `fetch_failed`): the first
-   * unit that has the passage, the unit named by `page` first.
+   * `check`'s search of the extraction as it is now (a pending one is `fetch_failed`): the first unit that has the
+   * passage, the unit named by `page` first.
    */
-  private match(f: FileRow, extract: FileExtract, snippet: string, page: number | undefined): CheckResult {
+  private match(f: FileRow, snippet: string, page: number | undefined): CheckResult {
+    const extract = toFileExtract(f, this.extracts.get(f.id));
     if (extract.status !== "ok" || !extract.segments)
       return { status: "fetch_failed", quote: null, locator: null, unitHash: null };
     const segs = this.extracts.segments(f.id);
@@ -750,6 +772,9 @@ export class FileTools {
     return { status: "snippet_not_found", quote: null, locator: null, unitHash: null };
   }
 }
+
+/** A passage as `CitationStore.citeFile` leaves it in `citations.snippet`: masked, a lone surrogate as U+FFFD. */
+const storedPassage = (snippet: string) => wellFormed(scrubKnown(snippet));
 
 /** What `check` finds: a verified passage's quote, place and its unit's hash (`unitHashOf`), or why not. */
 export type CheckResult = {
