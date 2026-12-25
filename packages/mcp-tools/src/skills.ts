@@ -92,7 +92,8 @@ export type SkillSpec = SkillInfo & {
    * A place search's output (#362, `map-places-skill`) as the server takes it — checked again, whatever the skill
    * printed: `places` (strings cleaned, coordinates finite and inside Korea or none, at least a name or an address, at
    * most `PLACE_LIMITS.perList`), `empty` (none found), or `error` (the skill's own failure as a fixed code — never a
-   * success). The host keeps the places for the answer's list and gives the model only what it may repeat.
+   * success). The host keeps the places as candidates for the answer's list and gives the model only what it may repeat;
+   * a call with `show` instead of a search chooses among them (#429) and never reaches the skill.
    */
   placeList?(output: unknown): PlaceListResult;
 };
@@ -100,8 +101,8 @@ export type SkillSpec = SkillInfo & {
 /** What `SkillSpec.placeList` makes of a place search's output (#362). */
 /**
  * A place search's output as the server takes it (#362): the checked places, none, a failure's code — or `masked`: a
- * mask (the registry's or the runner's own) sits where a coordinate was, so the list is shown only as the mask, the
- * same as storage does with a part whose shape a mask changed (C15).
+ * mask (the registry's or the runner's own) sits where a coordinate was, so none of its places can be shown (C15; #429:
+ * they are no candidates).
  */
 export type PlaceListResult =
   | { kind: "places"; places: CheckedPlace[] }
@@ -619,9 +620,10 @@ export const MAP_PLACES_HOST = "openapi.naver.com";
 
 /**
  * When and how to use the place search (#362, guideline rule G2 of docs/decisions/answer-components.md): when, how
- * many, whose values the screen shows, and what to say when it fails.
+ * many, whose values the screen shows, and what to say when it fails — and that a search only finds candidates: the
+ * places the answer recommends are chosen once, before it is written (#429).
  */
-export const MAP_PLACES_DESCRIPTION = `Find places in Korea with Naver Local Search: up to ${PLACE_LIMITS.perList} places with name, category and address. Use it when the user asks where something is or wants places to go (restaurants, cafés, stations, shops, sights); not for routes, distances or travel times. At most ${PLACE_LIMITS.perAnswer} searches per answer. The places are already shown to the user as a numbered list with map links and a map: do not write their coordinates or links, and do not list them again in full — refer to them by number or name. If the search fails or finds nothing, say so briefly.`;
+export const MAP_PLACES_DESCRIPTION = `Find places in Korea with Naver Local Search: up to ${PLACE_LIMITS.perList} places with name, category and address. Use it when the user asks where something is or wants places to go (restaurants, cafés, stations, shops, sights); not for routes, distances or travel times. At most ${PLACE_LIMITS.searches} searches per answer. A search (query) only finds candidates: the user does not see them. When you are done searching and before you write the answer, call this tool once more with only show — the ids of the places you recommend, in the order the answer will mention them (all that fit when the list itself is the answer), at most ${PLACE_LIMITS.perList}. Only those places are shown, as one numbered list with map links and a map, and they cannot be changed afterwards: do not write their coordinates or links, and do not list them again in full — refer to them by number or name. If you recommend a place the searches did not find, say in the answer that it is not on the map. If the search fails or finds nothing, say so briefly.`;
 
 /**
  * The skill's own failures (its `error`) as the codes the model and the log get (#362 plan review). A map, not an
@@ -667,7 +669,7 @@ export function placeListOf(output: unknown): PlaceListResult {
       return name || address || roadAddress ? [{ x, name, address, roadAddress }] : [];
     })
     .slice(0, PLACE_LIMITS.perList);
-  // A coordinate the runner masked (a number that was a secret's text) in a shown place: the whole list is the mask —
+  // A coordinate the runner masked (a number that was a secret's text) in a shown place: none of the places is used —
   // as storage does with a part a mask would change the shape of (C15).
   const maskedAt = (v: unknown) => typeof v === "string" && hasMask(v);
   if (shown.some(({ x }) => maskedAt(x.lat) || maskedAt(x.lng))) return { kind: "masked" };
@@ -702,8 +704,16 @@ export const MAP_PLACES_SKILL: SkillSpec = {
     // invalid-arguments error (#362 C9). No length before folding: the MCP request's own size limit bounds it.
     query: z
       .string()
+      .optional()
       .describe(
-        `What and where, in the user's words (e.g. 서울역 근처 카페). 1–${PLACE_LIMITS.query} characters.`,
+        `To search: what and where, in the user's words (e.g. 서울역 근처 카페). 1–${PLACE_LIMITS.query} characters. Not together with show.`,
+      ),
+    // Any strings here too: which ids are a candidate's is the host's to say (`PlaceLists.choose`, #429).
+    show: z
+      .array(z.string())
+      .optional()
+      .describe(
+        `To show places: 1–${PLACE_LIMITS.perList} ids from this answer's searches, in the order to show them. Once per answer, without query.`,
       ),
     count: z
       .number()
@@ -739,7 +749,8 @@ export const MAP_PLACES_SKILL: SkillSpec = {
   // 1 = the skill's own failure, still one JSON document ({ ok: false, error }): `placeList` makes it a failure code.
   okExitCodes: [0, 1],
   timeoutMs: 30_000,
-  maxCallsPerRun: PLACE_LIMITS.perAnswer,
+  // Its searches: showing places runs nothing and is not counted (#429).
+  maxCallsPerRun: PLACE_LIMITS.searches,
   placeList: placeListOf,
 };
 

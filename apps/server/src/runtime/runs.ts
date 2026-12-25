@@ -61,7 +61,7 @@ import {
   scrubParts,
   StreamScrubber,
 } from "../secrets/known.js";
-import { replacementPart, SECRET_BLOCKED, storedJson } from "../secrets/serialized.js";
+import { SECRET_BLOCKED, storedJson } from "../secrets/serialized.js";
 import {
   isPlaceList,
   isPlaceSlot,
@@ -442,7 +442,7 @@ export type RunManagerOptions = {
     messageId: string,
   ) => { id: string; name: string; figure?: FileFigure | undefined }[];
   /**
-   * The place lists a run's place searches recorded (#362, the MCP service's `placeLists`): each becomes a `table` part
+   * The place list a run chose (#362, #429, the MCP service's `placeLists`): it becomes a `table` part
    * of the answer once (`take`), at the tool's end or when the answer ends; a run's lists go when it ends.
    */
   placeLists?: Pick<PlaceLists, "take" | "release">;
@@ -1228,7 +1228,7 @@ export class RunManager {
   }
 
   /**
-   * The place lists of the reply (#362): each list a place search of this run recorded becomes a `table` part (its
+   * The place list of the reply (#362): the places this run chose among its searches' (#429) become a `table` part (its
    * rows the places, its `map` field their pins and links) — handed out once by the record (`take`), so the tool's end
    * and the answer's end never add it twice. Never breaks a reply.
    */
@@ -1244,7 +1244,7 @@ export class RunManager {
     const live = this.live.get(row.id);
     const ours = live?.parts === parts ? live : undefined;
     for (const l of lists) {
-      const part = "masked" in l ? replacementPart() : placeTablePart(l.places, l.asOf);
+      const part = placeTablePart(l.places, l.asOf);
       parts.push(part);
       added.add(parts.length - 1);
       if (!ours) continue;
@@ -1265,7 +1265,7 @@ export class RunManager {
    * streamed. At each save (`flush`), a list added (`syncPlaceLists`), a value registered (`watchPlaces`) and its end
    * (`settle`):
    * 1. the answer as it is, its lists (③) as last committed — a list hidden stays hidden while it runs; at its `end`,
-   *    as made (`placeRaw`): only then can one come back. A slot masked when made (④ only) is the `[숨김]` part.
+   *    as made (`placeRaw`): only then can one come back.
    * 2. the judgement and storage to their common fixed point (`placesStored`) — computed, nothing written yet;
    * 3. written as it is (`writeStoredParts`): what is stored is what every reader's judgement gives;
    * 4. then streamed: each slot (④) whose part is not what it was last streamed as, and each one just `added` — the
@@ -2253,7 +2253,7 @@ export class RunManager {
           // An artifact tool has written by now: its card shows while the reply goes on (#28).
           this.syncArtifactRefs(run, parts);
           this.syncFinanceTables(run, parts);
-          // A place search has recorded its list by now (#362): the list shows while the reply goes on.
+          // The places chosen (#429) are recorded by now: their list shows while the reply goes on (#362).
           this.syncPlaceLists(run, parts);
           flush(true);
         } else if (ev.type === "usage") {

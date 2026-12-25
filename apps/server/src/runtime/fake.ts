@@ -76,7 +76,11 @@ import {
  *                     `@@pause@@` is not sent but waits 1.5 s there (a diagram half-streamed, #182); a line
  *                     `@@tool@@` is a 1.5 s tool call there (the answer's text in two parts, #265)
  *   /secrettool       a tool call whose input and output carry secret-looking fields (#14)
- *   /places <words>   a real call of our place search (#362; the scripted scenes of fake-places.ts in this mode)
+ *   /places <words>   real calls of our place search (#362; the scripted scenes of fake-places.ts in this mode): the
+ *                     search, then every place it found shown (#429; none found or a failure: no second call)
+ *   /places-pick <words>   two searches (the words, then "다른 동네"), then the second's first place and the first's
+ *                     second one shown, in that order (#429)
+ *   /places-only <words>   the search alone: no place chosen, so none shown (#429)
  *   /cite <scenario>   real calls of our web and citation tools on the fixture pages (`fake-citations.ts`:
  *                     conflict, insufficient, partial, advice, reuse, image, shapes …) and the scenario's answer with `[n]`
  *                     markers: the run manager's citation check then adds its note (#25); `shapes` adds three pictures
@@ -148,6 +152,8 @@ export type FakeStep =
    * `"$<i>.<path>"` are values of the i-th call's output of this turn (fake-citations.ts `resolveRefs`).
    */
   | { call: string; input: Record<string, unknown> }
+  /** #429: every place of the last call's output shown — a real call of the place search with their ids; none: no call. */
+  | { showPlaces: "all" }
   | { usage: UsageReport }
   | { notice: string }
   | { limit: string; resetsAt?: number; retryAfterMs?: number; modelFamily?: string }
@@ -180,6 +186,9 @@ function connectionTestSteps(text: string): FakeStep[] {
     { usage: { inputTokens: 40, outputTokens: 1, costUsd: 0.0002 } },
   ];
 }
+
+/** Our place search (#362), as the runtime calls it. */
+const PLACE_SEARCH = "skill_map-places-skill";
 
 /** `/artifact …` and `/artifact-update …` (see the header comment), or undefined for any other text. */
 function artifactSteps(t: string): FakeStep[] | undefined {
@@ -251,6 +260,10 @@ const parseOr = (text: string): unknown => {
     return { error: text }; // the MCP SDK's own input validation answers in words
   }
 };
+
+/** The ids of a place search's candidates (#429). */
+const foundIds = (output: unknown): string[] =>
+  ((output as { places?: { id: string }[] } | undefined)?.places ?? []).map((p) => p.id);
 
 /** One `tools/call` to our MCP server (stateless JSON-RPC over HTTP), as a runtime would make it. */
 async function callOurTool(
@@ -674,13 +687,20 @@ export const defaultScript: FakeScript = (input, memory) => {
   }
   // A place search (#362): a real call of our MCP server's place search with the run's token — in the FakeRuntime mode
   // the scripted one (fake-places.ts: the scene by the words, e.g. "좌표 없는 장소", "실패 429").
-  const places = /^\/places\s+([\s\S]+)$/.exec(t);
-  if (places)
+  const places = /^\/places(-pick|-only)?\s+([\s\S]+)$/.exec(t);
+  if (places) {
+    const search = (query: string): FakeStep => ({ call: PLACE_SEARCH, input: { query } });
     return [
       { text: "장소를 찾아볼게요. " },
-      { call: "skill_map-places-skill", input: { query: places[1]!.trim() } },
+      search(places[2]!.trim()),
+      ...(places[1] === "-pick"
+        ? [search("다른 동네"), { call: PLACE_SEARCH, input: { show: ["$1.places.0.id", "$0.places.1.id"] } }]
+        : places[1] === "-only"
+          ? []
+          : [{ showPlaces: "all" } as const]),
       { text: "찾은 장소를 정리했어요." },
     ];
+  }
   const image = /^\/image\s+([\s\S]+)$/.exec(t);
   if (image)
     return [
@@ -1084,13 +1104,18 @@ export class FakeRuntime implements RuntimeAdapter {
                 output: step.output,
                 ...(step.isError ? { isError: true } : {}),
               };
-            } else if ("call" in step) {
+            } else if ("call" in step || "showPlaces" in step) {
+              const call = "call" in step ? step.call : PLACE_SEARCH;
+              const input =
+                "call" in step
+                  ? (resolveRefs(step.input, (i) =>
+                      i === "refs" ? state.refs : outputs[Number(i)],
+                    ) as Record<string, unknown>)
+                  : { show: foundIds(outputs.at(-1)) };
+              if ("showPlaces" in step && !(input.show as string[]).length) continue;
               const callId = `call-${++seq}`;
-              const input = resolveRefs(step.input, (i) =>
-                i === "refs" ? state.refs : outputs[Number(i)],
-              ) as Record<string, unknown>;
-              yield { type: "tool_start", callId, name: `${OUR_TOOL_PREFIX}${step.call}`, input };
-              const r = await callOurTool(state.mcp, step.call, input);
+              yield { type: "tool_start", callId, name: `${OUR_TOOL_PREFIX}${call}`, input };
+              const r = await callOurTool(state.mcp, call, input);
               outputs.push(r.output);
               if (ctrl.signal.aborted) return;
               yield { type: "tool_end", callId, output: r.output, ...(r.isError ? { isError: true } : {}) };

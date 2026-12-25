@@ -3,8 +3,8 @@ import { REDACTED, SKILL_REDACTED } from "./redact.js";
 import { localParts } from "./zoned-time.js";
 
 /**
- * Places in an answer (#362; docs/decisions/answer-components.md, entry `map`). A place search's results as the server
- * checked them are shown as a numbered list — name, category, address and a Google Maps link per place — with, where
+ * Places in an answer (#362; docs/decisions/answer-components.md, entry `map`). The places the answer recommends — chosen
+ * among its searches' results as the server checked them (#429) — are shown as a numbered list — name, category, address and a Google Maps link per place — with, where
  * coordinates are known, numbered pins on a Naver map drawn in an isolated frame (`/map-frame`). The message keeps
  * them as a `table` part with the optional `map` field: a build without the field drops it and shows the table.
  *
@@ -15,8 +15,10 @@ import { localParts } from "./zoned-time.js";
 export const PLACE_LIMITS = {
   /** Places of one list (the provider's limit too). */
   perList: 5,
-  /** Lists of one answer: the skill's calls per run (`maxCallsPerRun`). */
-  perAnswer: 3,
+  /** Lists of one answer: the places it recommends, chosen once (#429). */
+  perAnswer: 1,
+  /** Searches of one answer: the skill's calls per run (`maxCallsPerRun`). */
+  searches: 6,
   /** The search words, after the spaces are folded. */
   query: 100,
   name: 100,

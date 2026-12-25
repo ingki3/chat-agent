@@ -4,9 +4,9 @@ import { chromium, expect, test, type Browser, type Frame, type Locator, type Pa
 import { MOM, csrf, newConversation, newMember, sendMessage as send, signIn, useAccount } from "./helpers.js";
 
 /**
- * 답변의 장소 목록과 지도 (#362): "/places <words>" goes through the FakeRuntime to our real place search tool, whose
- * scripted scenes (apps/server/src/runtime/fake-places.ts — synthetic places, no network) the server checks and
- * attaches to the answer; the map frame loads the scripted stand-in of Naver's map script from this server
+ * 답변의 장소 목록과 지도 (#362, #429): "/places <words>" goes through the FakeRuntime to our real place search tool —
+ * the search, then the choice of every place it found — whose scripted scenes
+ * (apps/server/src/runtime/fake-places.ts — synthetic places, no network) the server checks and attaches to the answer; the map frame loads the scripted stand-in of Naver's map script from this server
  * (FAKE_MAP_SDK=1, playwright.config.ts) — never Naver. Desktop and mobile unless a test says otherwise.
  */
 
@@ -234,6 +234,34 @@ test("C1: a place list — numbered rows, the server's Google Maps links, the so
   await expect(list.getByTestId("place-map-frame")).toHaveAttribute("title", "지도: 장소 2곳");
   expect(await pins(frame)).toEqual(["1", "2"]);
   await expect(page.getByTestId("place-map-frame")).toHaveCount(1);
+  expect(requests.loads()).toEqual({ maps: 1, frames: 1, scripts: 1 });
+});
+
+test("#429 C1: two searches, places chosen from both — one list and one map, the chosen ones only, numbered in their order", async ({
+  page,
+  baseURL,
+}) => {
+  const requests = record(page, baseURL!);
+  await openNew(page, baseURL!);
+  await answer(page, "/places-pick 서울역 근처 카페");
+  const list = page.getByTestId("place-list");
+  await expect(list).toHaveCount(1);
+  const rows = list.getByTestId("place-row");
+  await expect(rows).toHaveCount(2);
+  await expect(rows.locator(".place-name")).toHaveText(["합성 다른 동네 찻집", "합성 서점"]);
+  const frame = await drawnMap(list);
+  expect(await pins(frame)).toEqual(["1", "2"]);
+  // Room on every side for a pin at the edge (C8: the real map is looked at by hand).
+  await expect(frame.getByTestId("fake-map")).toHaveAttribute("data-fit-margin", "48,48,48,48");
+  await expect(page.getByTestId("place-map-frame")).toHaveCount(1);
+  // The places not chosen are in neither.
+  for (const name of ["합성 카페 역앞점", "합성 빵집", "합성 다른 동네 분식"])
+    await expect(list).not.toContainText(name);
+  // Searched and nothing chosen (C2): the words alone — still one list and one map on the page.
+  const plain = await answer(page, "/places-only 서울역 근처 카페");
+  await expect(plain).toContainText("찾은 장소를 정리했어요.");
+  await expect(plain.getByTestId("place-list")).toHaveCount(0);
+  await expect(list).toHaveCount(1);
   expect(requests.loads()).toEqual({ maps: 1, frames: 1, scripts: 1 });
 });
 

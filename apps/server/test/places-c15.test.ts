@@ -12,7 +12,7 @@ import {
   type MessagePart,
   type Run,
 } from "@agentlee/shared";
-import { SELFTEST_SKILL } from "@agentlee/mcp-tools/skills";
+import { placeListOf, SELFTEST_SKILL } from "@agentlee/mcp-tools/skills";
 import { buildApp } from "../src/app.js";
 import { loadConfig } from "../src/config.js";
 import { judgePlaceLists, newPlaceScan, placesStored } from "../src/conversations/place-lists.js";
@@ -41,6 +41,10 @@ import { createFamily } from "./helpers/permission-matrix.js";
  * — gets the same part, at every step of a run: a value registered before it, while it runs, before and after the
  * background rescrub, at its end and across a restart. FakeRuntime with the scripted place search (fake-places.ts);
  * every value is synthetic.
+ *
+ * The list is put at the search's own end here (`start`'s runner records it for the run), as before #429: this file is
+ * about the judgement of a list, wherever it stands. The way there — the search, then the choice — is
+ * places-runs.test.ts's.
  */
 
 type App = Awaited<ReturnType<typeof buildApp>>;
@@ -101,11 +105,9 @@ const later: SkillRunner = async () => ({
     ],
   },
 });
-/** A coordinate as the real runner hands it when it masked it: the list a masked record (`PLACES_HIDDEN`, ④ only). */
-const MASKED_COORDINATE = REDACTED;
 const LIST_END = `9688000"}]}}`;
 
-async function start(o: { run?: SkillRunner; rescrubDelayMs?: number } = {}): Promise<T> {
+async function start(o: { rescrubDelayMs?: number } = {}): Promise<T> {
   const places = fixturePlacesSkill();
   const db = createTestDb();
   const runtimes = new RuntimeRegistry();
@@ -118,7 +120,16 @@ async function start(o: { run?: SkillRunner; rescrubDelayMs?: number } = {}): Pr
     rescrub: { delayMs: o.rescrubDelayMs ?? 600_000 },
     mcp: {
       skills: [SELFTEST_SKILL, places.skill],
-      fixtureSkills: { names: new Set([places.skill.name]), run: o.run ?? later },
+      fixtureSkills: {
+        names: new Set([places.skill.name]),
+        run: async (skill, input, scope) => {
+          const r = await later(skill, input, scope);
+          const found = r.ok ? placeListOf(r.output) : undefined;
+          if (found?.kind !== "places") throw new Error("no places");
+          app.mcp!.placeLists.record(scope.runId, { asOf: "2026-12-19 10:00 KST", places: found.places });
+          return r;
+        },
+      },
     },
   });
   closers.push(() => app.close());
@@ -938,82 +949,15 @@ describe("C15 v4–v5 (#362): the one judgement while the answer runs", () => {
     );
   });
 
-  it("C15 v5: a run whose only list was masked when made still sends it once on its own", async () => {
-    const t = await start({
-      run: async () => ({
-        ok: true,
-        output: {
-          ok: true,
-          places: [
-            {
-              name: "합성 가게",
-              category: "카페",
-              address: "주소 1",
-              roadAddress: "",
-              lat: 37.55,
-              lng: MASKED_COORDINATE,
-            },
-          ],
-        },
-      }),
-    });
-    const g1 = gateName("1");
-    const r = await begin(t, [
-      { text: "장소를 찾아볼게요. " },
-      PLACES,
-      { text: "뒤 글" },
-      { gate: g1 },
-      { text: " 끝" },
-    ]);
-    await parked(r);
-    expect(await agree(r)).toEqual(HIDDEN);
-    await next(r, g1);
-    await ended(t, r.run.id);
-    expect(await agree(r)).toEqual(HIDDEN);
-    const message = publicParts(
-      t.app.conversations!.messageById(r.run.assistantMessageId)!.parts as MessagePart[],
-    );
-    // The words after it are a part of their own.
-    expect(message[4]).toEqual({ type: "text", text: "뒤 글 끝" });
-    const sent = r.sse.frames.map((f) => f.data).filter((e) => isUpdate(e, 3));
-    expect(sent).toHaveLength(1);
-    const replay = await replayed(t, r.run.id);
-    expect(replay.filter((e) => isUpdate(e, 3)).map((e) => (e as { part: MessagePart }).part)).toEqual([
-      HIDDEN,
-    ]);
-  }, 20_000);
-
   it.each([
     { what: "(가) a list hidden while it ran", hidden: true },
     { what: "(나) an open list", hidden: false },
-    { what: "(다) a list masked when made", hidden: true, masked: true },
   ])(
     "C15 v5: a restart judges what was stored — $what",
-    async ({ hidden, masked }) => {
-      const t = await start(
-        masked
-          ? {
-              run: async () => ({
-                ok: true,
-                output: {
-                  ok: true,
-                  places: [
-                    {
-                      name: "합성 가게",
-                      category: "카페",
-                      address: "주소 1",
-                      roadAddress: "",
-                      lat: 37.55,
-                      lng: MASKED_COORDINATE,
-                    },
-                  ],
-                },
-              }),
-            }
-          : {},
-      );
+    async ({ hidden }) => {
+      const t = await start();
       // (가): hidden while it was last, then text after it (the answer as it ends would bring it back — it never ends).
-      if (hidden && !masked) register(`${LIST_END}]`);
+      if (hidden) register(`${LIST_END}]`);
       const [g1, g2] = [gateName("1"), gateName("2")];
       const r = await begin(t, [
         { text: "장소를 찾아볼게요. " },
