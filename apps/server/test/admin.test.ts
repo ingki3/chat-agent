@@ -651,7 +651,7 @@ describe("tunnel status: cloudflared's loopback metrics server only (#35)", () =
       "http://localhost:20241",
       "http://10.0.0.5:20241",
       "http://192.168.0.1:20241",
-      "http://chat.2prostream.com:20241",
+      "http://chat.example.com:20241",
       "https://127.0.0.1:20241",
       "http://127.0.0.1",
       "http://127.0.0.1:20241/ready",

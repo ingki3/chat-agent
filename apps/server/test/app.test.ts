@@ -8,6 +8,7 @@ import { HealthResponse } from "@agentlee/shared";
 import { APP_CSP, buildApp, isApiPath } from "../src/app.js";
 import { loadConfig, REPO_ROOT } from "../src/config.js";
 import { MERMAID_FRAME_CSP, MERMAID_FRAME_HTML } from "../src/mermaid-frame.js";
+import { PRODUCTION_SETTINGS } from "./setup/production-settings.js";
 
 const apps: { close: () => Promise<unknown> }[] = [];
 afterEach(async () => {
@@ -77,7 +78,7 @@ describe("server", () => {
   });
 
   it("sends the app CSP in production", async () => {
-    const app = await buildApp(loadConfig({ NODE_ENV: "production" }), {
+    const app = await buildApp(loadConfig({ NODE_ENV: "production", ...PRODUCTION_SETTINGS }), {
       webDist: fakeWebDist(),
       logger: false,
     });
@@ -87,7 +88,7 @@ describe("server", () => {
   });
 
   it("serves the diagram frame (#182) with its own sandboxing, no-network CSP — two policies, the app CSP untouched", async () => {
-    const app = await buildApp(loadConfig({ NODE_ENV: "production" }), {
+    const app = await buildApp(loadConfig({ NODE_ENV: "production", ...PRODUCTION_SETTINGS }), {
       webDist: fakeWebDist(),
       logger: false,
     });

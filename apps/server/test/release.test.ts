@@ -19,6 +19,7 @@ import {
 } from "../src/release/ops.js";
 import { acquireDataLock } from "../src/storage/data-lock.js";
 import { ensureLayout } from "../src/storage/paths.js";
+import { PRODUCTION_SETTINGS } from "./setup/production-settings.js";
 
 /** The installed-release helpers of scripts/release.sh (#143): config summary, pre-deploy backup, data move. */
 
@@ -68,7 +69,12 @@ describe("releaseSummary", () => {
     fs.mkdirSync(release, { recursive: true });
     fs.writeFileSync(path.join(root, "env"), "", { mode: 0o600 });
     fs.symlinkSync(path.join(root, "env"), path.join(release, ".env"));
-    const full = { NODE_ENV: "production", MASTER_KEY_PATH: path.join(root, "key", "master.key"), ...env };
+    const full = {
+      NODE_ENV: "production",
+      ...PRODUCTION_SETTINGS,
+      MASTER_KEY_PATH: path.join(root, "key", "master.key"),
+      ...env,
+    };
     return () => releaseSummary(loadConfig(full, release), { repoRoot: release, env: full });
   };
 
@@ -103,7 +109,12 @@ describe("releaseSummary", () => {
     const root = tmp();
     const release = path.join(root, "releases", "r");
     fs.mkdirSync(release, { recursive: true });
-    const env = { NODE_ENV: "production", DATA_DIR: path.join(root, "d"), BACKUP_DIR: path.join(root, "b") };
+    const env = {
+      NODE_ENV: "production",
+      ...PRODUCTION_SETTINGS,
+      DATA_DIR: path.join(root, "d"),
+      BACKUP_DIR: path.join(root, "b"),
+    };
     expect(() => releaseSummary(loadConfig(env, release), { repoRoot: release, env })).toThrow(
       /\.env not found/,
     );

@@ -2,7 +2,7 @@ import { micromark } from "micromark";
 import { gfm, gfmHtml } from "micromark-extension-gfm";
 import { math, mathHtml } from "micromark-extension-math";
 import { describe, expect, it } from "vitest";
-import { parseVisualBlock, type MessagePart } from "@agentlee/shared";
+import { GFM_OPTIONS, parseVisualBlock, type MessagePart } from "@agentlee/shared";
 import { missingUnits } from "../src/citations/checker.js";
 import { markdownHtml } from "../src/artifacts/markdown.js";
 import { serveVersion } from "../src/artifacts/serve.js";
@@ -26,7 +26,7 @@ const plain = (md: string) =>
   micromark(md, {
     allowDangerousHtml: false,
     allowDangerousProtocol: false,
-    extensions: [gfm(), math()],
+    extensions: [gfm(GFM_OPTIONS), math()],
     htmlExtensions: [
       gfmHtml(),
       mathHtml({ output: "mathml", throwOnError: false, trust: false, strict: "ignore" }),

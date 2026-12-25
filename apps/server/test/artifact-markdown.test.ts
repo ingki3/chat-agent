@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { MARKDOWN_STYLE, markdownHtml } from "../src/artifacts/markdown.js";
 import { artifactCsp, serveVersion } from "../src/artifacts/serve.js";
 import { exportDocument } from "../src/artifacts/export.js";
+import { TILDE_CASES } from "./fixtures/tilde-ranges.js";
 
 /** Markdown artifacts rendered by the server (#172): the served original and the PDF export. */
 describe("markdown artifact pages", () => {
@@ -105,5 +106,13 @@ describe("markdown artifact pages", () => {
     expect(rest).not.toContain("keep-all");
     expect(rest).not.toContain("break-word;");
     expect(rest).toContain("overflow-wrap:anywhere}");
+  });
+});
+
+describe("one `~` is a range, two strike through (#438)", () => {
+  it.each(TILDE_CASES)("%s", (_, md, html, struck) => {
+    const page = markdownHtml(md);
+    expect(page).toContain(html);
+    expect(page.match(/<del>/g) ?? []).toHaveLength(struck);
   });
 });

@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import { expect, test, type APIRequestContext } from "@playwright/test";
+import { PRODUCTION_SETTINGS } from "../apps/server/test/setup/production-settings.js";
 import { MOM, csrf, newConversation, useAccount } from "./helpers.js";
 
 /**
@@ -63,7 +64,7 @@ test("owner makes a link in the dialog; a logged-out visitor opens it; its scrip
   await dialog.getByTestId("public-link-create").click();
   const shown = new URL(await dialog.getByTestId("public-link-url").inputValue());
   // The address to share is the public host over https (PUBLIC_HOST), even though it was made on 127.0.0.1.
-  expect(shown.origin).toBe("https://chat.2prostream.com");
+  expect(shown.origin).toBe(`https://${PRODUCTION_SETTINGS.PUBLIC_HOST}`);
   expect(shown.pathname).toMatch(/^\/artifact\/[A-Za-z0-9_-]{43}$/);
   // This test server is reached on its loopback address: the same path here.
   const url = shown.pathname;

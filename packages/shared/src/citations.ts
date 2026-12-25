@@ -287,6 +287,12 @@ function isDisclaimer(t: string): boolean {
 }
 
 /**
+ * GFM options of every markdown parse (#438): the chat screen, the citation check, the server's pages and the link
+ * reader's grammar (`markdown-links.ts`). Only `~~two~~` strike text through; one `~` is a range (`7~18시`), as written.
+ */
+export const GFM_OPTIONS = { singleTilde: false } as const;
+
+/**
  * One markdown block as the chat screen's renderer parses it (#202, review 2차): the same parser family as
  * react-markdown with remark-gfm and remark-math (mdast-util-from-markdown + the GFM and math extensions, the same
  * locked versions) — so tables, lists, quotes, code, math and raw HTML are the blocks the user sees, with their
@@ -295,7 +301,7 @@ function isDisclaimer(t: string): boolean {
  */
 const parseBlock = (text: string) => {
   const tree = fromMarkdown(text, {
-    extensions: [gfm(), math()],
+    extensions: [gfm(GFM_OPTIONS), math()],
     mdastExtensions: [gfmFromMarkdown(), mathFromMarkdown()],
   });
   keepSourcePositions(tree, text);

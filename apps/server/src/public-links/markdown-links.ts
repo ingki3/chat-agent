@@ -2172,7 +2172,8 @@ function inlines(
       let j = i;
       while (s[j] === c) j++;
       const len = j - i;
-      if (c === "~" && len > 2) {
+      // Only two `~` are a delimiter, as the renderer reads them (`GFM_OPTIONS`, #438).
+      if (c === "~" && len !== 2) {
         text(s.slice(i, j));
         i = j;
         continue;
@@ -2320,9 +2321,8 @@ function inlines(
 /**
  * The delimiters of one span resolved as micromark resolves them: one kind first (`first`), then the other inside each
  * element that made and outside them. Emphasis (`*`, `_`): CommonMark's algorithm with its bottoms (each closer looks
- * back to the nearest opener, the rule of three; linear). Strikethrough (`~`): a closer with the nearest opener of its
- * length, the openers between no longer available (linear). A run used to close or to open is a boundary of the page's
- * elements; what is left of it is text.
+ * back to the nearest opener, the rule of three; linear). Strikethrough (`~~`): a closer with the nearest opener left
+ * (linear). A run used to close or to open is a boundary of the page's elements; what is left of it is text.
  */
 function resolveGroup(toks: Tok[], group: readonly number[], first: "*" | "~"): void {
   if (!group.length) return;
@@ -2356,27 +2356,20 @@ function resolveGroup(toks: Tok[], group: readonly number[], first: "*" | "~"): 
   resolveGroup(toks, top, first === "~" ? "*" : "~");
 }
 
-/** GFM strikethrough over `list` (all `~` runs of one span): the pairs made (opener, closer). */
+/** GFM strikethrough over `list` (all `~~` runs of one span): the pairs made (opener, closer). */
 function strikethrough(toks: Tok[], list: readonly number[]): [number, number][] {
   const pairs: [number, number][] = [];
-  const stacks: Record<number, number[]> = { 1: [], 2: [] };
+  const openers: number[] = [];
   for (const k of list) {
     const d = toks[k] as Delim;
-    if (d.close) {
-      const same = stacks[d.n]!;
-      const o = same.pop();
-      if (o !== undefined) {
-        const other = stacks[d.n === 1 ? 2 : 1]!;
-        while (other.length && other.at(-1)! > o) other.pop();
-        (toks[o] as Delim).n = 0;
-        (toks[o] as Delim).opened = true;
-        d.n = 0;
-        d.closed = true;
-        pairs.push([o, k]);
-        continue;
-      }
-    }
-    if (d.open) stacks[d.n]!.push(k);
+    const o = d.close ? openers.pop() : undefined;
+    if (o !== undefined) {
+      (toks[o] as Delim).n = 0;
+      (toks[o] as Delim).opened = true;
+      d.n = 0;
+      d.closed = true;
+      pairs.push([o, k]);
+    } else if (d.open) openers.push(k);
   }
   return pairs;
 }

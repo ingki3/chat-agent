@@ -48,7 +48,7 @@ export function isPrivateName(host: string): boolean {
 }
 
 /** One LDH label (letters, digits, hyphens inside). */
-const LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+export const LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 
 /**
  * The allow-list as a predicate on a parsed CONNECT host (lower case, `parseTarget`). Exact entries match exactly. A

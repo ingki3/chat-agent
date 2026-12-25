@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest";
 import { splitBlocks } from "../src/chat/blocks.js";
 import Markdown, { MarkdownBlock, safeUrl } from "../src/chat/Markdown.js";
 import { citationUnits, uncitedUnits } from "@agentlee/shared";
+import { TILDE_CASES } from "../../server/test/fixtures/tilde-ranges.js";
 
 const render = (text: string) => renderToStaticMarkup(createElement(Markdown, { text }));
 
@@ -479,5 +480,13 @@ describe("numbered lists' marker width (#261)", () => {
     expect(markerDigits(100, 2)).toBe(3);
     expect(markerDigits(2025, 2)).toBe(4);
     expect(markerDigits(3, 1)).toBe(1);
+  });
+});
+
+describe("one `~` is a range, two strike through (#438)", () => {
+  it.each(TILDE_CASES)("%s", (_, md, html, struck) => {
+    const page = render(md);
+    expect(page).toContain(html);
+    expect(page.match(/<del>/g) ?? []).toHaveLength(struck);
   });
 });

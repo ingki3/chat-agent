@@ -70,6 +70,7 @@ pnpm build && pnpm start
 ```
 
 - 개발 모드(`pnpm dev`)는 키가 없으면 자동으로 만든다. 운영 모드(`pnpm start`)는 키가 없으면 시작하지 않는다.
+- 운영 모드는 `PUBLIC_HOST`(공개 주소)와 `ADMIN_EMAIL`(관리자 이메일)도 있어야 시작한다(#401). 없거나, 빈 값이거나, 문서용 예시 도메인(`example.com`·`example.net`·`example.org`와 그 아래, `.example`)이면 설정 이름만 알리고 거절한다. 시험용 서버라면 시험용 도메인으로 적는다: `PUBLIC_HOST=chat.app.test`, `ADMIN_EMAIL=admin@app.test`. 개발 모드는 없어도 예시 값으로 돈다.
 - 키 파일 권한이 600이 아니면(그룹·다른 사용자에게 읽기 권한이 있으면) 시작하지 않는다.
 
 ## 3. 마스터 키 관리
@@ -240,9 +241,11 @@ rm ~/.agentlee/probe-headers.txt
 
 ### 9.3 가동률 측정 (목표 99%)
 
-판정 규칙(PRD NFR 가용성): 7일 동안 5분 간격 체크. **성공 = 외부 주소 `https://chat.example.com/api/health`가 10초 안에 200**(그리고 응답이 Agent Lee 헬스 JSON — Access 로그인 페이지는 실패). 실패는 같은 순간의 로컬 체크(`http://127.0.0.1:3000/api/health`)로 나눈다: 로컬도 실패 → **앱**, 로컬 성공·외부 실패 → **터널**(Cloudflare·cloudflared·집 회선). 체크는 직전 체크 시작 뒤 5분마다 돌므로, 두 기록 사이 간격이 5분 + 허용 지연 1분을 넘으면 그 사이 예정 체크가 빠진 것이다 — **기록 없음**(Mac·측정기 정지, 정전)으로 실패에 넣는다. 몇 초 흔들림이나 늦은 시작은 누락이 아니다. 2분 30초 안에 연달아 기록된 체크(재시작 때 바로 한 번 더 도는 것)는 한 번으로 치고, 나쁜 쪽 결과를 쓴다. 이후 일정은 나중 체크부터 다시 5분씩 센다(launchd는 마지막 실행 기준으로 간격을 잰다). **계획 정지** 구간(FileVault 잠금 해제 대기, 계획된 재시작)은 분모에서 빼고 따로 표시한다.
+판정 규칙(PRD NFR 가용성): 7일 동안 5분 간격 체크. **성공 = 외부 주소 `https://<PUBLIC_HOST>/api/health`가 10초 안에 200**(그리고 응답이 Agent Lee 헬스 JSON — Access 로그인 페이지는 실패). 실패는 같은 순간의 로컬 체크(`http://127.0.0.1:3000/api/health`)로 나눈다: 로컬도 실패 → **앱**, 로컬 성공·외부 실패 → **터널**(Cloudflare·cloudflared·집 회선). 체크는 직전 체크 시작 뒤 5분마다 돌므로, 두 기록 사이 간격이 5분 + 허용 지연 1분을 넘으면 그 사이 예정 체크가 빠진 것이다 — **기록 없음**(Mac·측정기 정지, 정전)으로 실패에 넣는다. 몇 초 흔들림이나 늦은 시작은 누락이 아니다. 2분 30초 안에 연달아 기록된 체크(재시작 때 바로 한 번 더 도는 것)는 한 번으로 치고, 나쁜 쪽 결과를 쓴다. 이후 일정은 나중 체크부터 다시 5분씩 센다(launchd는 마지막 실행 기준으로 간격을 잰다). **계획 정지** 구간(FileVault 잠금 해제 대기, 계획된 재시작)은 분모에서 빼고 따로 표시한다.
 
 측정기는 집 Mac에서 도는 LaunchDaemon(`com.agentlee.uptime`, 5분마다)이다. 외부 체크는 인터넷으로 나가 Cloudflare 엣지 → Access → 터널 → 앱을 거쳐 돌아오므로 가족이 밖에서 쓰는 경로 전체를 잰다. Mac이 꺼지면 기록이 없으므로 그 시간은 "기록 없음"으로 실패 처리된다.
+
+**외부 주소는 서버와 같은 설정에서만 온다(#401).** 측정기는 돌 때마다 자기 배포본의 `.env`에서 `PUBLIC_HOST`를 읽는다. 명령에서 주소를 직접 줄 수 없고(`--external`은 오류), 셸의 환경 변수도 보지 않는다. 값이 없거나, 빈 값·예시 도메인·시험용 `.test`·잘못된 모양(빈 마디, 하이픈으로 시작하거나 끝나는 마디, 64자 이상인 마디, 잘못된 국제화 도메인 표기나 `1.2.3`처럼 표준 URL 규칙에 맞지 않거나 다른 주소로 바뀌어 읽히는 주소)이면 요청도 기록도 하지 않고 종료 코드 2로 끝난다(`uptime.err.log`에 설정 이름만 남는다). 서버는 `.test` 주소로도 시작하고 마디의 모양은 보지 않지만, 측정기는 거절한다. 안쪽 요청의 주소를 바꾸는 `--local`은 이 컴퓨터의 주소(`127.x.x.x`, `[::1]`, `localhost`)만 받고, 다른 주소면 똑같이 요청 전에 끝난다. 토큰은 외부 요청에만 싣고, 그 주소가 내부 주소로 풀리면 연결하지 않으며(`blocked`), 리다이렉트는 따라가지 않는다(`redirect`). 배포본을 바꾸는 보통의 업데이트에서는 측정 데몬을 다시 설치하지 않아도 된다.
 
 **Access를 켠 뒤(7절)에만 시작한다.** 임시 접속 코드 단계에서는 외부 체크가 코드 화면에 막혀 의미가 없다.
 
@@ -265,6 +268,16 @@ rm ~/.agentlee/probe-headers.txt
    pnpm -s uptime planned add 2026-11-20T03:10:00+09:00 2026-11-20T03:40:00+09:00 --note filevault --file $F   # 나중에 표시
    ```
 7. 판정: `pnpm -s uptime report --file /Library/Logs/agentlee/uptime.jsonl`(최근 7일, `--json`이면 상세). 출력: 가동률·분모(예정 체크 약 2016 − 계획 정지 − 외부 미측정)·성공/앱/터널/기록 없음 수·`합격`/`불합격`/`판정 불가`. 종료 코드 0 = 합격, 1 = 불합격, 3 = 판정 불가(7일 미만 기록, 또는 토큰 없이 외부 경로를 못 잰 체크가 있음). 결과를 4절과 #46에 남긴다.
+
+**공개 주소(`PUBLIC_HOST`)를 바꿀 때** — 서버는 시작할 때, 측정기는 돌 때마다 설정을 읽는다. 그 사이에 토큰이 새 주소로 먼저 나가지 않게 측정을 멈추고 바꾼다. 터널과 Access(7절)에 새 주소를 먼저 준비한다. 명령은 `~/.chat-agent/current`에서 실행하고, `F`는 위 6번의 기록 파일이다.
+1. `pnpm -s uptime planned start --note host --file $F`
+2. `pnpm -s launchd uninstall-uptime`
+3. **정말 멈췄는지 확인한다.** 제거 명령은 멈추지 못해도 성공으로 끝난다. `launchctl print system/com.agentlee.uptime`이 서비스를 찾지 못한다고 해야 하고, 5분 넘게 기다려도 `$F`에 새 줄이 없어야 한다. **데몬이 남아 있으면 주소를 바꾸지 않고 여기서 멈춘다.**
+4. `~/.chat-agent/shared/.env`의 `PUBLIC_HOST`를 고치고(지금 폴더의 `.env`는 이 파일을 가리키는 링크다) `pnpm -s release restart`
+5. 밖에서(집 Wi-Fi가 아닌 곳) 새 주소로 앱이 열리는지 본다. 열리지 않으면 이전 값으로 돌리고 다시 시작한다.
+6. `pnpm -s launchd install-uptime` → `pnpm -s uptime planned end --file $F` → 다음 기록의 `external.ok`가 `true`인지 본다.
+
+**주소를 바꾼 뒤 #401 이전 배포본으로 되돌릴 때** — 그 배포본의 측정기는 설정을 읽지 않고 그 버전에 정해진 주소를 쓴다. 되돌리기 전에 위 1~3번을 하고, 그 주소가 지금 주소와 같을 때만 측정 데몬을 다시 설치한다. 다르면 새 배포본으로 돌아올 때까지 측정을 멈춰 둔다.
 
 ## 10. 가족 이메일 추가
 
@@ -989,7 +1002,7 @@ pnpm skills:install                                        # 6) 스킬 다시 �
 1. 오프라인 사본에서 키를 새 파일로 만든다: 예 `mkdir -m 700 /tmp/keytest && pbpaste > /tmp/keytest/master.key && chmod 600 /tmp/keytest/master.key`.
 2. `pnpm -s restore check <최근 id> --key /tmp/keytest/master.key` → `ok`.
 3. `pnpm -s restore apply <id> --key /tmp/keytest/master.key --target /tmp/agentlee-rehearsal`.
-4. 그 폴더로 서버를 다른 포트에서 띄운다: `DATA_DIR=/tmp/agentlee-rehearsal MASTER_KEY_PATH=/tmp/keytest/master.key BACKUP_DIR=/tmp/agentlee-rehearsal-backups PORT=3001 pnpm start`. 로그인 → 대화·첨부·아티팩트가 보이는지, 설정 → 내 런타임 연결에서 "테스트"가 `사용 가능`인지 확인.
+4. 그 폴더로 서버를 다른 포트에서 띄운다: `DATA_DIR=/tmp/agentlee-rehearsal MASTER_KEY_PATH=/tmp/keytest/master.key BACKUP_DIR=/tmp/agentlee-rehearsal-backups PORT=3001 PUBLIC_HOST=chat.app.test ADMIN_EMAIL=admin@app.test pnpm start`(뒤의 두 값은 시험용 — 운영 모드에 필요하다, 2절). 로그인 → 대화·첨부·아티팩트가 보이는지, 설정 → 내 런타임 연결에서 "테스트"가 `사용 가능`인지 확인.
 5. 서버를 끄고 `/tmp/agentlee-rehearsal*`·`/tmp/keytest`를 지운다.
 - 자동 시험이 같은 절차를 돈다(`apps/server/test/backup.test.ts` "rehearsal"): 별도 폴더·되살린 키로 복원 → 로그인·대화·첨부·아티팩트·암호화된 연결(연결 테스트 통과, 런타임이 받은 키가 원래 키와 같음). 다른 키면 서버가 시작을 거부하고, 복원은 `wrong_key`로 멈춘다.
 
@@ -1571,7 +1584,7 @@ PRD FR-14.1~14.3·14.4·14.7, FR-6.3, 수용 기준 6, #3 부분 공유 결정. 
 
 ### 33.1 무엇을 하나
 - 대화(예약 결과 대화 포함)나 아티팩트를 **가족 전체** 또는 **고른 가족 계정**에게 읽기 전용으로 공유한다. 가족 밖 공개 링크는 없다.
-- **live**: 원래 대화에 새 메시지가 쌓이면 공유본에도 보인다.
+- **live**: 원래 대화에 새 메시지가 쌓이면 공유본에도 보인다. 포크한 대화의 사본 버전은 보이는 메시지가 번호로 가리킬 때만 보인다(#439, 한계는 §36.4). 이미 켜 둔 공유에도 다음 조회부터 적용된다.
 - **snapshot**("이 메시지까지"): 경계 메시지까지의 메시지와 그 메시지들이 가져온 파일·아티팩트 버전·인용 출처만 공유할 때 고정한다. 그 뒤에 생기거나 바뀐 것은 403이다.
 - 공유받은 사람에게는 `reasoning` 파트와 도구 원본 결과가 어디로도 가지 않는다. 메시지, run 이벤트 SSE, 공유 화면, 검색 모두 같다. 도구 이름·입력은 보인다.
 - 주인 계정을 비활성화하면 그 사람의 공유는 아무에게도 닿지 않는다(403, 열린 스트림 종료). 해제된 것은 아니므로 계정을 다시 활성화하면 돌아온다. 지금은 앱에 다시 활성화하는 기능이 없고, DB에서 `users.active = 1`로 바꾼다.
@@ -1625,7 +1638,7 @@ PRD FR-14.1~14.3·14.4·14.7, FR-6.3, 수용 기준 6, #3 부분 공유 결정. 
 - `pnpm vitest run apps/server/test/shares.test.ts`. 다음을 확인한다.
   - snapshot 403: 경계 뒤 메시지; 공유 전에 경계 뒤 메시지로 올린 파일, 만든 v2, 인용한 출처; 되돌리기 사본; 공유 후 업로드·새 버전·수정본.
   - 같은 데이터로 조회·raw·다운로드·내보내기·검색·`bundle`(포크·내보내기 입력)이 투영과 같은지.
-  - live의 새 메시지, reasoning·원본 결과 제외(API와 SSE).
+  - live의 새 메시지, reasoning·원본 결과 제외(API와 SSE). 포크 사본은 번호로 가리키는 것만, 되돌리기로 만든 버전은 아티팩트가 보일 때만(#439).
   - 해제·대상 변경 직후 모든 URL 403과 열린 SSE 종료.
   - 이메일 거부, 쓰기·run·MCP 거부, 아티팩트 공유.
 - `apps/server/test/permissions.test.ts`: 권한 행렬. 모든 리소스 경로에 "shared"(live 공유 대상) 열이 있고, 새 공유 경로 9개의 행이 있다.
@@ -1824,7 +1837,7 @@ PRD FR-2.4, FR-8.8, FR-14.3~14.6. 투영·경로 규칙은 §33과 `docs/decisio
 - 네 표의 글 칸은 id·고정 값뿐이다(`secrets/columns.ts`).
 
 ### 36.4 알려진 한계
-- 포크를 다시 공유하면 사본 아티팩트는 투영에 들지 않는다. 투영 규칙(§33)은 run이 쓴 버전만 메시지와 잇는데, 사본에는 run이 없다. 덜 보이는 쪽(실패 시 닫힘)이다.
+- 포크를 다시 공유하면 사본 아티팩트는 포크에서 이어 쓴 답이 새 버전을 만들어야 보인다. 투영 규칙(§33)은 run이 쓴 버전으로 아티팩트가 보이는지 정하는데, 사본에는 run이 없다. 그때도 live에서는 보이는 카드·표·차트가 번호로 가리키는 사본만 보인다(#439). 그래서 원래 대화에서 되돌리기로 만든 버전의 사본, 답 하나가 여러 번 고친 중간 사본, 아티팩트 공유를 포크한 대화의 첫 사본(카드에 번호가 없음)은 보이지 않는다. 덜 보이는 쪽(실패 시 닫힘)이다.
 - 포크는 동기 복사라 큰 파일이 많으면 그동안 서버가 바쁘다(가족 규모 기준으로 둠). 대화 하나의 파일 수 한도(`FILE_LIMITS.perConversation`)는 원래 대화와 같다.
 - `/a/:id`를 공유받은 사람이 직접 열었을 때는 포크 버튼이 없다(공유 id를 모른다). 공유 화면에서 포크한다.
 
@@ -2199,7 +2212,7 @@ pnpm -s release install --ref <브랜치|태그|커밋 40자|refs/…>   # 이�
 3. `releases/<UTC 날짜>-<sha>/`에 `git archive`를 풀고 `.release-info`(sha·ref·시각·직전 배포본)를 적는다.
 4. `pnpm install --frozen-lockfile --prefer-offline`(lock 그대로, 저장소에 있는 패키지 먼저) → `pnpm build`. 빌드 결과(`apps/server/dist`, `apps/web/dist/index.html`, 릴리스 도구)가 있는지 확인.
 5. `.env` 링크(`../../shared/.env`)를 만든다.
-6. **운영 설정 사전 검사** — LaunchDaemon 설치의 검사(`launchd-helper.mjs check`: 설정 로드 + 마스터 키 존재·32바이트·600·링크 아님·안전한 부모)를 데몬과 같은 환경(`env -i`, `NODE_ENV=production`, 서비스 계정)으로 새 배포본에서 돌리고, 이어 `DATA_DIR`·`BACKUP_DIR`이 `shared/.env`에 **절대 경로로** 있고 `releases/` 밖인지 본다(`dist/cli/release.js config`).
+6. **운영 설정 사전 검사** — LaunchDaemon 설치의 검사(`launchd-helper.mjs check`: 설정 로드(`PUBLIC_HOST`·`ADMIN_EMAIL`이 없거나 예시 값이면 거절, #401) + 마스터 키 존재·32바이트·600·링크 아님·안전한 부모)를 데몬과 같은 환경(`env -i`, `NODE_ENV=production`, 서비스 계정)으로 새 배포본에서 돌리고, 이어 `DATA_DIR`·`BACKUP_DIR`이 `shared/.env`에 **절대 경로로** 있고 `releases/` 밖인지 본다(`dist/cli/release.js config`).
 7. DB가 없으면 시작하지 않는다(`--no-start`로 설치만, 또는 `--fresh`로 빈 DB에서 시작) — 이전(43.4절)을 빼먹고 빈 데이터로 뜨는 것을 막는다.
 8. **배포 직전 백업 + 무결성** — 서버가 도는 중에도 안전하다: 운영 DB를 **읽기 전용**으로 열어 `VACUUM INTO`(한 읽기 트랜잭션 = 한 시점)로 먼저 비공개 스냅샷을 만들고, **그 스냅샷에서** 복사할 파일 목록(`FILE_REFERENCES`)과 뺄 폴더(삭제 작업)를 읽어 파일 저장소를 복사한 21절 형식의 백업을 — 운영 DB에서 읽으면 그 사이 서버가 지운 첨부가 빠진 채 통과할 수 있다(스냅샷이 가리키는 파일이 없으면 실패) — `BACKUP_DIR` 안 비공개 임시 폴더에서 만든 뒤 이름을 바꿔 넣는다. 이어 `pnpm -s restore check`와 같은 검사(키·해시·`integrity_check`·스키마·모든 암호문 복호화)를 **새 배포본의 마이그레이션 목록**으로 한다 — DB가 새 배포본보다 새 스키마면(`schema_newer`, 옛 커밋을 설치하려는 경우) 멈춘다. id를 `.release-info`의 `predeploy_backup=`에 적는다. 배포 직전 백업은 `BACKUP_DIR`마다 한 번에 하나만 돈다(`BACKUP_DIR/.predeploy.lock.db` 커널 잠금 — 두 배포 루트가 `BACKUP_DIR`을 같이 써도, 도구를 직접 불러도). 잠금을 잡은 뒤에만 죽은 실행이 남긴 `.predeploy-*`를 지우고, 이미 돌고 있으면 `backup_running`으로 거부한다. 서버의 매일 백업(`.tmp-*`)과는 겹치지 않는다.
 9. 새 배포본에 직전 배포본에 없던 마이그레이션(drizzle `_journal.json`의 태그)이 있으면 알린다 — 서버가 시작할 때 적용된다.
@@ -2218,6 +2231,7 @@ pnpm -s release rollback --to <배포본>
 pnpm -s release prune [--keep 3]        # current + 최신 정상 배포본 (keep-1)개만 남김, 실패·미완성은 지움
 pnpm -s release restart | stop          # 스크립트가 띄운 서버 (LaunchDaemon이면 stop 대신 launchctl bootout)
 ```
+- 공개 주소를 바꾼 뒤 #401 이전 배포본으로 되돌릴 때는 측정 데몬을 먼저 멈춘다(9.3절 끝).
 - 되돌림은 코드만 바꾼다. **떠나는 배포본이 마이그레이션을 더했으면** 경고한다(자동 복귀가 실패해도 찍는다): DB는 이미 새 스키마일 수 있고(옛 코드도 대개 뜨지만 보장하지 않는다), 대상 배포본의 스키마로 데이터를 돌리려면 배포 직전 백업을 복원해야 한다 — 그 뒤에 쓴 내용은 잃는다.
 - **어느 백업인가**: 떠나는 배포본에서 `previous`를 따라가 대상 바로 다음에 설치된 배포본의 배포 직전 백업(대상이 돌던 때의 데이터)이다. A→B→C(B·C 모두 마이그레이션)에서 C→A로 가면 C의 백업은 B 스키마라 A가 `schema_newer`로 거부하므로 B의 백업을 고른다. 고른 백업은 **대상 배포본의 코드로** `restore check`와 같은 검사(`release.js check-backup`)를 통과해야 제안된다. 못 찾거나 통과하지 않으면 그렇다고 쓰고 `restore list`·`check`로 대상이 돌던 때의 백업을 고르라고 안내한다. 경고가 찍는 명령:
   ```bash
@@ -2237,7 +2251,7 @@ pnpm -s release restart | stop          # 스크립트가 띄운 서버 (LaunchD
    mkdir -p -m 700 ~/.chat-agent/shared
    mv <serve worktree>/.env ~/.chat-agent/shared/.env && chmod 600 ~/.chat-agent/shared/.env
    ```
-   편집기로 `DATA_DIR=/Users/<계정>/.chat-agent/data`, `BACKUP_DIR=/Users/<계정>/.chat-agent/backups`(둘 다 절대 경로)로 바꾸고, 개발용 값(`FAKE_RUNTIME` 등)이 있으면 지운다. `NODE_ENV`는 스크립트·데몬이 `production`으로 준다. Access 값(`CF_ACCESS_TEAM_DOMAIN`·`CF_ACCESS_AUD`)은 그대로 두고, `TEMP_GATE_CODE`는 없어야 한다(Access를 켜면서 지움, 7.1절).
+   편집기로 `DATA_DIR=/Users/<계정>/.chat-agent/data`, `BACKUP_DIR=/Users/<계정>/.chat-agent/backups`(둘 다 절대 경로)로 바꾸고, 개발용 값(`FAKE_RUNTIME` 등)이 있으면 지운다. `PUBLIC_HOST`(공개 주소)와 `ADMIN_EMAIL`(관리자 이메일)을 실제 값으로 적는다 — 없거나 예시 값이면 설치·재시작·서버 시작이 모두 거절된다(#401). 오타는 거절되지 않으니 밖에서 앱을 열어 확인한다. `NODE_ENV`는 스크립트·데몬이 `production`으로 준다. Access 값(`CF_ACCESS_TEAM_DOMAIN`·`CF_ACCESS_AUD`)은 그대로 두고, `TEMP_GATE_CODE`는 없어야 한다(Access를 켜면서 지움, 7.1절).
 3. **설치만** (DB가 아직 없으므로): 개발 체크아웃(최신 `main`)에서 `pnpm -s release install --no-start`. 사전 검사(설정·키)가 여기서 통과해야 한다.
 4. **데이터 복사**: `pnpm -s release migrate-data --from /Users/<계정>/Dev/chat-agent/data`
    - 서버가 멈춰 있어야 한다(두 폴더의 데이터 잠금을 복사 내내 잡는다 — 서버·복원이 잡고 있으면 `server_running`). LaunchDaemon은 plist가 있어도 `launchctl print`로 **등록돼 있을 때만** 거부한다(`bootout` 뒤에는 진행 — 최종 판단은 데이터 잠금). `agentlee.db`(와 `-wal`·`-shm`·`-journal`)가 심볼릭 링크면 거부한다(복사본을 쓰기로 열 때 원본을 바꾸지 않게). 대상(`DATA_DIR`)이 비어 있지 않으면 거부, 옆에 끊긴 복원 일지가 있으면 거부.

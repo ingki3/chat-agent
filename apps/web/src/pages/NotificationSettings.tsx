@@ -13,6 +13,7 @@ import {
   browserState,
   disablePush,
   enablePush,
+  installAddress,
   PUSH_DEVICES_KEY as DEVICES_KEY,
   PushSetupError,
   syncPush,
@@ -198,8 +199,8 @@ export function NotificationSettings() {
       )}
       {(state === "off" || state === "on") && (
         <div className="notice info small">
-          📱 iPhone: Safari에서 chat.2prostream.com 열기 → 공유 버튼 → “홈 화면에 추가” → 추가된 앱을 열고
-          알림 허용 (iOS 16.4 이상). Android: Chrome에서 바로 허용하면 돼요.
+          📱 iPhone: Safari에서 {installAddress(window.location)} 열기 → 공유 버튼 → “홈 화면에 추가” → 추가된
+          앱을 열고 알림 허용 (iOS 16.4 이상). Android: Chrome에서 바로 허용하면 돼요.
         </div>
       )}
       <QuietHours />

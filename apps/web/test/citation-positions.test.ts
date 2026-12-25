@@ -1,7 +1,7 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import { citationMarkers, citationUnits, type MessagePart } from "@agentlee/shared";
+import { citationMarkers, citationUnits, shownPieces, type MessagePart } from "@agentlee/shared";
 import Markdown from "../src/chat/Markdown.js";
 import { citationNote, missingUnits } from "../../server/src/citations/checker.js";
 import { CHAT_CITATION_CORPUS } from "../../server/test/fixtures/chat-citation-corpus.js";
@@ -103,5 +103,29 @@ describe("#370: a chat answer whose block begins with a raw U+FEFF, on the scree
       expect(r.html, text).not.toContain("cite-missing");
       expect(r.html, text).not.toContain(BOM);
     }
+  });
+});
+
+describe("#438: citations beside ranges written with one `~`", () => {
+  const chip = (n: number) => `<sup data-chip="${n}"></sup>`;
+  it.each([
+    ["a paragraph", "평일 7~18시[1], 토 11~19시[2].", `평일 7~18시${chip(1)}, 토 11~19시${chip(2)}.`],
+    ["a list's item", "- 약 10~20개, 30~40명이에요[1].", `<li>약 10~20개, 30~40명이에요${chip(1)}.</li>`],
+    ["a table's cell", "| 시간 |\n|---|\n| 7~9시, 11~19시[1] |", `<td>7~9시, 11~19시${chip(1)}</td>`],
+    [
+      "beside struck text",
+      "7~18시[1] ~~지움[2]~~ 11~19시[3].",
+      `7~18시${chip(1)} <del>지움${chip(2)}</del> 11~19시${chip(3)}.`,
+    ],
+  ])("%s: each chip where it is written, nothing struck through by a range", (_, text, html) => {
+    expect(screen(text)).toContain(html);
+    expect(screen(text)).not.toContain("cite-missing");
+  });
+
+  it("the citation check reads the ranges as text: one piece, the marker at its place", () => {
+    const text = "평일 7~18시, 토 11~19시[1].";
+    const units = citationUnits(text);
+    expect(citationMarkers(text, units).map((m) => [m.start, m.n])).toEqual([[text.indexOf("[1]"), 1]]);
+    expect(shownPieces(text).map((p) => p.value)).toEqual([text]);
   });
 });
