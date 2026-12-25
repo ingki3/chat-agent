@@ -4,11 +4,12 @@
 //
 //   node scripts/ci/timing.mjs tests <vitest|playwright> <results.json>
 //     Every test of one shard with its time, slowest first, into that job's log.
-//   node scripts/ci/timing.mjs summary <jobs.json> <results dir>
+//   node scripts/ci/timing.mjs summary <jobs.json> <results dir> [<attempt.json>]
 //     The run summary: every job's time against its budget (7:00 a job, 10:00 the run), the tests over 20 s, and the
 //     test counts. Writes Markdown to $GITHUB_STEP_SUMMARY (stdout without it); warns (::warning) only when a budget is
 //     exceeded. Environment: RUN_ATTEMPT (this attempt), SELF_JOB (this job's name, left out), GITHUB_WORKSPACE (paths
-//     are shown relative to it).
+//     are shown relative to it). attempt.json is this attempt's record (run_attempt, run_started_at): in a re-run it
+//     tells the jobs that ran now from those kept from an earlier attempt (#394).
 //
 // Shown: job names, results, times, run ids, test names and their files — nothing from the environment (S1).
 import fs from "node:fs";
@@ -210,24 +211,35 @@ function listResults(dir) {
   return found;
 }
 
+/** When this attempt started — only from its own record; anything else tells nothing. */
+function attemptStart(record, attempt) {
+  if (record?.run_attempt !== attempt || typeof record.run_started_at !== "string") return undefined;
+  const ms = Date.parse(record.run_started_at);
+  return Number.isNaN(ms) ? undefined : ms;
+}
+
 /** `summary`: Markdown for the run summary, and the warnings (budgets only). */
-export function summary(jobsDoc, resultsDir, env = process.env) {
+export function summary(jobsDoc, resultsDir, env = process.env, attemptDoc) {
   const attempt = Number(env.RUN_ATTEMPT || 1);
   const self = env.SELF_JOB || "summary";
   const jobs = (jobsDoc?.jobs ?? []).filter((j) => j.name !== self);
+  // A re-run of the failed jobs lists the jobs it kept too, under this attempt's number (#394): one that started before
+  // the attempt did is kept from an earlier attempt. Without that start they cannot be told apart, so no run time.
+  const since = attempt > 1 ? attemptStart(attemptDoc, attempt) : undefined;
   const warnings = [];
   const md = ["## CI 시간 (원칙 T5 — 작업 7:00, 실행 10:00)", ""];
   if (!jobs.length) md.push("작업 시간을 읽지 못했어요.", "");
   else {
     md.push("| 작업 | 결과 | 시간 | 7:00 넘음 |", "|---|---|---:|---|");
+    const mine = []; // this attempt's finished jobs: the run time and the runner sum
     for (const j of jobs) {
       const done = j.started_at && j.completed_at && j.conclusion !== "skipped";
       const s = done ? seconds(j.started_at, j.completed_at) : undefined;
       let label = RESULT_LABEL[j.conclusion] ?? (j.status === "completed" ? String(j.conclusion) : "진행 중");
-      // A job kept from an earlier attempt (a re-run of the failed jobs) is shown, but warned about only once — in its
-      // own attempt's summary.
-      const earlier = !!j.run_attempt && j.run_attempt !== attempt;
-      if (earlier) label += ` (${j.run_attempt}번째 시도)`;
+      // A job kept from an earlier attempt is shown, but warned about only once — in its own attempt's summary.
+      const earlier = since !== undefined && Date.parse(j.started_at) < since;
+      if (earlier) label += " (앞 시도)";
+      if (done && !earlier) mine.push(j);
       const over = s !== undefined && s > JOB_BUDGET_S;
       if (over && !earlier)
         warnings.push(`::warning title=CI 시간 예산::${j.name} ${clock(s)} — 작업 예산 7:00을 넘었어요`);
@@ -237,14 +249,12 @@ export function summary(jobsDoc, resultsDir, env = process.env) {
         `| ${name} | ${label} | ${s === undefined ? "—" : clock(s)} | ${over ? (earlier ? "넘음(앞 시도)" : "넘음") : ""} |`,
       );
     }
-    const mine = jobs.filter(
-      (j) =>
-        (j.run_attempt ?? attempt) === attempt &&
-        j.started_at &&
-        j.completed_at &&
-        j.conclusion !== "skipped",
-    );
-    if (mine.length) {
+    if (attempt > 1 && since === undefined)
+      md.push(
+        "",
+        `실행 시간: 판정하지 못했어요 — ${attempt}번째 시도의 시작 시각을 읽지 못해 앞 시도에서 넘어온 작업을 가를 수 없어요`,
+      );
+    else if (mine.length) {
       const start = Math.min(...mine.map((j) => Date.parse(j.started_at)));
       const end = Math.max(...mine.map((j) => Date.parse(j.completed_at)));
       const run = (end - start) / 1000;
@@ -324,20 +334,20 @@ export function summary(jobsDoc, resultsDir, env = process.env) {
 }
 
 function main() {
-  const [cmd, a, b] = process.argv.slice(2);
+  const [cmd, a, b, c] = process.argv.slice(2);
   if (cmd === "tests" && (a === "vitest" || a === "playwright") && b) {
     for (const line of testsReport(a, b)) console.log(line);
     return;
   }
   if (cmd === "summary" && a && b) {
-    const { markdown, warnings } = summary(readJson(a), b);
+    const { markdown, warnings } = summary(readJson(a), b, process.env, c ? readJson(c) : undefined);
     if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${markdown}\n`);
     else console.log(markdown);
     for (const w of warnings) console.log(w);
     return;
   }
   console.error(
-    "usage: timing.mjs tests <vitest|playwright> <results.json> | summary <jobs.json> <results dir>",
+    "usage: timing.mjs tests <vitest|playwright> <results.json> | summary <jobs.json> <results dir> [<attempt.json>]",
   );
   process.exit(2);
 }
