@@ -1603,6 +1603,124 @@ describe("indicators on the price line and the candles (#402)", () => {
       }
   });
 
+  /** AAPL's (and any other symbol's) artifacts when AAPL's history also has a row dated on each of `extra` (#369). */
+  const built = async (input: ChartInput, extra: readonly string[]) => {
+    const fixture = fixtureFinanceWorker(() => SATURDAY);
+    let added = 0;
+    const svc = new FinanceService(
+      async (job, proxy) => {
+        const r = (await fixture(job, proxy)) as unknown as { responses: { body: string }[] };
+        job.steps.forEach((step, k) => {
+          if (!step.url.includes("/chart/AAPL")) return;
+          const body = JSON.parse(r.responses[k]!.body) as {
+            chart: {
+              result: { timestamp: number[]; indicators: { quote: Record<string, number[]>[] } }[];
+            };
+          };
+          const c = body.chart.result[0]!;
+          for (const day of extra) {
+            const t = Date.parse(`${day}T09:30:00-05:00`) / 1000;
+            const at = c.timestamp.findIndex((x) => x > t);
+            if (at < 1) continue; // before this answer's first day
+            c.timestamp.splice(at, 0, t);
+            for (const col of Object.values(c.indicators.quote[0]!)) col.splice(at, 0, 1);
+            added++;
+          }
+          r.responses[k]!.body = JSON.stringify(body);
+        });
+        return r as never;
+      },
+      async () => ({ url: "http://127.0.0.1:9", port: 9 }),
+      { now: () => SATURDAY },
+    );
+    const r = await fetchDataset(input, run(svc), () => true, SATURDAY);
+    if (!r.ok) throw new Error(r.code);
+    return { b: buildFinanceArtifacts(r.data), added };
+  };
+
+  it("#369 (C2): a weekend row among the days shown or before them changes nothing — the chart of the same days without it", async () => {
+    // 2026-11-07 is shown; 2026-08-08 is before the first day of one month, in the RSI's own history.
+    const days = ["2026-08-08", "2026-11-07"];
+    for (const [input, added] of [
+      [{ symbols: ["AAPL"], range: "1mo", ...RSI }, 3],
+      [{ symbols: ["AAPL"], range: "1mo", chart: "candle" }, 1],
+      [{ symbols: ["AAPL", "005930"], range: "1mo" }, 1],
+    ] as [ChartInput, number][]) {
+      const mixed = await built(input, days);
+      expect(mixed.added, JSON.stringify(input)).toBe(added);
+      expect(mixed.b).toEqual((await built(input, [])).b);
+    }
+    // Korea: a Sunday-dated row in the days shown, a Saturday-dated one in the pages before them.
+    const row = (localTradedAt: string) => ({ ...krAll[0]!, localTradedAt, closePrice: "1" });
+    const clean = await krFrom((all) => paged(all))({ range: "1mo", ...RSI });
+    const kr = await krFrom((all) => {
+      const add = (rows: NaverRow[], day: string) => {
+        const at = rows.findIndex((x) => x.localTradedAt < day);
+        return [...rows.slice(0, at), row(day), ...rows.slice(at)];
+      };
+      return paged(add(add(all, "2026-08-08"), "2026-11-08"));
+    })({ range: "1mo", ...RSI });
+    expect(kr).toEqual(clean);
+  });
+
+  it("#369 (C2), #402: weekend rows among the days shown and before them change no moving average, on the line or the candles", async () => {
+    const days = ["2026-08-08", "2026-11-07"];
+    for (const chart of ["line", "candle"] as const) {
+      const input: ChartInput = { symbols: ["AAPL"], range: "1mo", chart, indicators: FOUR };
+      const mixed = await built(input, days);
+      expect(mixed.added).toBe(3); // the day shown in both answers, the earlier one in the longer history
+      const clean = await built(input, []);
+      expect(mixed.b).toEqual(clean.b);
+      // Every day shown has all four, so the 200 days before it are really in use.
+      for (const id of FOUR)
+        expect(column(clean.b, LABEL[id]!).every((v) => typeof v === "number")).toBe(true);
+    }
+  });
+
+  it("#369 (C2): in a comparison only that symbol's value of the day is left out — the other keeps the date", async () => {
+    // Hangeul Day (2026-10-09): closed in Korea, a trading day in the US.
+    const DAY = "2026-10-09";
+    const fixture = fixtureFinanceWorker(() => SATURDAY);
+    const svc = new FinanceService(
+      async (job, proxy) => {
+        const r = (await fixture(job, proxy)) as unknown as { responses: { body: string }[] };
+        job.steps.forEach((step, k) => {
+          if (!/\/price\?/.test(step.url)) return;
+          const rows = JSON.parse(r.responses[k]!.body) as { localTradedAt: string }[];
+          const at = rows.findIndex((x) => x.localTradedAt < DAY);
+          if (at > 0) rows.splice(at, 0, { ...rows[at]!, localTradedAt: DAY });
+          r.responses[k]!.body = JSON.stringify(rows);
+        });
+        return r as never;
+      },
+      async () => ({ url: "http://127.0.0.1:9", port: 9 }),
+      { now: () => SATURDAY },
+    );
+    const history = await svc.run(
+      FINANCE_TOOLS.find((t) => t.name === "kr_history")!,
+      {
+        code: "005930",
+        days: 60,
+      },
+    );
+    if (!history.ok) throw new Error(history.code);
+    expect((history.output as unknown as { rows: { date: string }[] }).rows.map((x) => x.date)).toContain(
+      DAY,
+    );
+    const r = await fetchDataset(
+      { symbols: ["AAPL", "005930"], range: "3mo" },
+      run(svc),
+      () => true,
+      SATURDAY,
+    );
+    if (!r.ok) throw new Error(r.code);
+    const spec = buildFinanceArtifacts(r.data).chart.spec;
+    const at = spec.labels.indexOf(DAY);
+    expect(at).toBeGreaterThan(0);
+    expect(typeof spec.series.find((s) => s.name === "AAPL")!.values[at]).toBe("number");
+    expect(spec.series.find((s) => s.name === "005930")!.values[at]).toBeNull();
+  });
+
   it("C3: a first page one row short does not end the Korean history; the days shown stay the public ones", async () => {
     const clean = await krFrom((all) => paged(all))({ range: "1mo", ...RSI });
     const ask = krFrom((all) => paged(all, 59));

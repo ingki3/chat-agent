@@ -585,6 +585,12 @@ describe("four indicators on every surface (#402 C6, C7, C14)", { timeout: 20_00
       change = (p, n) => (n === 4 ? bad(p) : p); // only the last one, after full pages
       expect(await stored()).toEqual([code, 0, 0]);
     }
+    // #369 (C2): only a weekend's row — a history, but nothing to draw.
+    change = (p, n) => {
+      const [row] = JSON.parse(p.body) as object[];
+      return { ...p, body: JSON.stringify(n === 1 ? [{ ...row, localTradedAt: "2026-11-07" }] : []) };
+    };
+    expect(await stored()).toEqual(["finance_not_found", 0, 0]);
     change = (p, n) => cut(p, n === 1 ? 30 : 0); // a short history, then empty pages
     expect(await stored()).toEqual(["ok", 2, 1]);
   });

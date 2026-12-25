@@ -55,7 +55,7 @@ const NUMBERS =
   "Every number comes with source, asOf (time with offset), delayed and kind (close = 종가, intraday = 장중): quote them with the number, e.g. '네이버 증권 · 2026-11-13 15:30 KST 종가'.";
 /** Stocks and indices (#310): when a session's value is its close. Not the exchange rate's rule (`FX_DAYS`). */
 const MARKET_DAYS =
-  "Stocks and indices: on weekends and market holidays the values are the latest trading day's — its close when a trade at or after the close confirms it, otherwise its last intraday value (delayed); say which. '조회 기준' in a label: that time is when it was asked, not a trade's time.";
+  "Stocks and indices: on weekends and market holidays the values are the latest trading day's — its close when a trade at or after the close confirms it, otherwise its last intraday value (delayed); say which. '조회 기준' in a label: that time is when it was asked, not a trade's time. A value whose asOf is null is not a confirmed close, even with kind close: do not call it one.";
 /** The exchange rate (#324): its own week, and its labels in KST. */
 const FX_DAYS =
   "The rate trades around the clock on weekdays; while its market is shut (Friday 17:00 to Sunday 17:00 New York time) its last value is the close. Its labels show Korean time (KST); a close keeps its FX day's date, e.g. 'Yahoo Finance · 2026-11-25 종가 (11-26 07:00 KST)'.";

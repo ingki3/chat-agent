@@ -46,7 +46,12 @@ import type { FileRow, FileStore } from "./store.js";
  * (`EXTRACTOR_VERSION`) extracts every file again.
  */
 
-/** Bumped whenever the worker's output changes: rows of an older version are extracted again. */
+/**
+ * Bumped whenever the worker's output changes: rows of an older version are extracted again. One exception (#334, the
+ * user's decision): the `_xHHHH_` notation of Excel cells is read since without a bump — it would read every file
+ * again, pictures and scans included. An older workbook keeps its text until it is uploaded again, copied by a fork or
+ * extracted again anyway (`reextractCut`).
+ */
 export const EXTRACTOR_VERSION = "extract-11";
 const MAX_ATTEMPTS = 3;
 

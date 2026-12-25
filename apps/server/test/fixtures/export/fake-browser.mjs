@@ -28,6 +28,8 @@ const send = (raw) => output.write(raw + "\0");
 const json = (v) => send(JSON.stringify(v));
 let buf = "";
 let first = true;
+// `echo` (#292): asks for the document as the real shell does, and gives back what it was handed as the PDF or PNG.
+let doc = "";
 input.on("data", (d) => {
   buf += d.toString("utf8");
   let i;
@@ -66,9 +68,26 @@ function handle(m) {
     case "Page.navigate":
       if (mode === "close-before-navigate") process.exit(0);
       json({ id: m.id, result: { frameId: "f" } });
+      if (mode === "echo")
+        return json({
+          method: "Fetch.requestPaused",
+          sessionId: "s1",
+          params: { requestId: "r1", request: { url: m.params.url }, resourceType: "Document" },
+        });
       return json({ method: "Page.loadEventFired", sessionId: "s1", params: { timestamp: 1 } });
+    case "Fetch.fulfillRequest":
+      doc = m.params.body;
+      json({ id: m.id, result: {} });
+      return json({ method: "Page.loadEventFired", sessionId: "s1", params: { timestamp: 1 } });
+    case "Page.getLayoutMetrics":
+      return json({ id: m.id, result: { cssContentSize: { width: 800, height: 100 } } });
+    case "Page.captureScreenshot":
+      return json({ id: m.id, result: { data: doc } });
     case "Page.printToPDF":
-      return json({ id: m.id, result: { data: Buffer.from("%PDF-fake").toString("base64") } });
+      return json({
+        id: m.id,
+        result: { data: mode === "echo" ? doc : Buffer.from("%PDF-fake").toString("base64") },
+      });
     case "Browser.close":
       json({ id: m.id, result: {} });
       // `ok-130`: a good render, then an exit code ≥ 126 of the browser's own (not a watchdog failure).

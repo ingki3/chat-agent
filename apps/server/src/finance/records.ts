@@ -9,6 +9,7 @@ import { isInvestmentTool } from "../instructions/assemble.js";
 import {
   closeInstant,
   FX_TIME_ZONE,
+  isClosedDay,
   isOpen,
   isoLocal,
   latestTradingDay,
@@ -138,8 +139,8 @@ export function marketStamp(o: {
 
 /**
  * The close of a given trading day (a history row, a finished week or month) — or the live stamp when that day is
- * today's open session. A daily history row goes through `historyRowStamp` (#310), which leaves to this every row but
- * the latest trading day's.
+ * today's open session. A daily history row goes through `historyRowStamp` (#310), which leaves to this the past
+ * trading days' rows.
  */
 export function dayStamp(o: {
   market: "KRX" | "US";
@@ -175,8 +176,9 @@ export function dayStamp(o: {
  * source's last trade (`trade.t`), with `marketStamp`, so the same trade gets the same label in the quote and in the
  * history (the close only when that trade is at or after the session's close). When there is no trade time, or it
  * belongs to another trading day, the row is not confirmed: it is stamped with the time the tool asked, labelled
- * "조회 기준" — never written as if that were a trade's time. Every other row keeps `dayStamp` (a past day's close;
- * a row dated after the latest trading day as before).
+ * "조회 기준" — never written as if that were a trade's time. Every other row is its day's close (`dayStamp`) only
+ * when that day has one (`isClosedDay`, as #363's previous close): a row dated on a weekend or a holiday, or on a day
+ * whose session is not over (today before the open), has no as-of (flagged, #379) — its prices stay.
  */
 export function historyRowStamp(o: {
   market: "KRX" | "US";
@@ -187,7 +189,9 @@ export function historyRowStamp(o: {
   trade?: { t: number | undefined; delayMinutes?: number | undefined } | undefined;
 }): Stamp {
   if (o.day !== latestTradingDay(o.market, o.now))
-    return dayStamp({ market: o.market, day: o.day, now: o.now, source: o.source });
+    return isClosedDay(o.market, o.day, o.now)
+      ? dayStamp({ market: o.market, day: o.day, now: o.now, source: o.source })
+      : marketStamp({ market: o.market, t: undefined, now: o.now, source: o.source });
   const t = o.trade?.t;
   if (t !== undefined && Number.isFinite(t) && sessionDayOf(o.market, t) === o.day)
     return marketStamp({
