@@ -21,8 +21,10 @@ import {
  * answered by something in front of the server) is sent again — at once when the browser says it is online again,
  * else every 5 s — from where the server is (a piece it already has is taken again by its bytes, a finish asked again
  * answers with the file). A refusal of the server is not sent again — 410 and 507 are said by their status as it comes
- * (`api.ts`), and any other whose body was lost on the way is asked for again by the same request. An hour without any
- * piece taken since its turn came, and the server dropped it too (Q3 A): looked at right before every request.
+ * (`api.ts`), and any other whose body was lost on the way is asked for again by the same request. The server drops an
+ * upload an hour after the last piece it took (Q3 A). Until its start is known to be taken, the page ends it by the same
+ * hour; from then on the server says so, and the page only ends one it cannot reach for `doubtMs`. Both are looked at
+ * right before every request.
  */
 export type BigEntry = {
   uploadId: string;
@@ -42,8 +44,19 @@ export type BigEntry = {
   fromNewChat: boolean;
 };
 
-/** The waits (#376): a piece's request, a start's or finish's, between tries, and the server's keep time. */
-export const BIG_TIMING = { pieceMs: 120_000, callMs: 60_000, retryMs: 5000, keepMs: 60 * 60_000 };
+/**
+ * The waits (#376): a piece's request, a start's or finish's, between tries, and the server's keep time (`keepMs`).
+ * `doubtMs`: how long after the last answer the server may still hold a started upload. A piece whose answer was lost
+ * may have been taken until `keepMs` after that answer, and is kept for `keepMs` from then; sent again it is not kept
+ * longer, and no other piece goes before its answer — so twice, never more.
+ */
+export const BIG_TIMING = {
+  pieceMs: 120_000,
+  callMs: 60_000,
+  retryMs: 5000,
+  keepMs: 60 * 60_000,
+  doubtMs: 2 * 60 * 60_000,
+};
 
 /** What the uploads use of the page (tests give their own). */
 export type BigDeps = {
@@ -89,7 +102,9 @@ type Job = BigEntry & {
   /** Its conversation, asked for as it is added (the new chat makes it on the first file, as for every upload). */
   where: Promise<string>;
   abort?: AbortController | undefined;
+  /** The server's, from its start's answer: known once the start is known to be taken. */
   boot?: string | undefined;
+  /** When its turn came, then when the page last heard that the start or a piece was taken. */
   lastTaken: number;
   stopped: boolean;
 };
@@ -946,8 +961,8 @@ export class BigUploads {
   /**
    * One request, sent again after every break until it is answered (or the upload stops, or its keep time is over).
    * Cut (its deadline, offline, ✕), it is over at once — whether the request itself stops or not (review 4).
-   * `once`: sent one more time after the keep time — a finish, whose file may be stored already (its answer lost); if
-   * not, the server refuses it as expired.
+   * `once`: sent one more time after its time — a finish, whose file may be stored already (its answer lost) and has no
+   * time of its own; if not, the server refuses it as expired.
    */
   private async again<T>(
     job: Job,
@@ -958,9 +973,10 @@ export class BigUploads {
     const { now, timing } = this.deps;
     for (;;) {
       if (job.stopped || this.closed) throw new Stopped();
-      // Nothing taken for the server's keep time: it dropped the upload too (Q3 A). Here, so that every way to a
-      // request — the wait's end, `online` — passes it.
-      if (now() - job.lastTaken > timing.keepMs) {
+      // Past the time the server can have it (Q3 A). Once started, an hour without an answer does not say so: the
+      // server may have taken the piece whose answer was lost, and is asked. Here, so that every way to a request — the
+      // wait's end, `online` — passes it.
+      if (now() - job.lastTaken > (job.boot === undefined ? timing.keepMs : timing.doubtMs)) {
         if (!once) throw new ApiError(410, "upload_expired");
         once = false;
       }
