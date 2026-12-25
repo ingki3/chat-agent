@@ -243,9 +243,9 @@ type Drawing = {
   footer?: readonly string[];
 };
 
-/** Up to two volume ticks from 0 (만·억 when exact, #265's axis rule), as `[value, label]`. */
-function volumeTicks(max: number): [number, string][] {
-  const t = niceTicks(0, max, 2, true);
+/** Round ticks from `min` to `max` with 0 among them (만·억 when exact, #265's axis rule), as `[value, label]`. */
+function zeroTicks(min: number, max: number, count: number): [number, string][] {
+  const t = niceTicks(min, max, count, true);
   const labels = axisLabels(t);
   return t.ticks.map((v, i) => [v, labels[i]!] as [number, string]);
 }
@@ -288,9 +288,55 @@ const hoverBands = (tips: readonly string[], x: (i: number) => number, band: num
       : [],
   );
 
+type MacdPane = Extract<ChartPane, { kind: "macd" }>;
+/** How MACD's values look (#402): its line, the dashed signal line, and bars in neither colour of the candles. */
+const MACD_STYLE: Record<MacdPane["series"][number]["style"], { colour: string; dash: string }> = {
+  solid: { colour: COLOURS[0]!, dash: "" },
+  dash: { colour: COLOURS[1]!, dash: ' stroke-dasharray="5 3"' },
+  bar: { colour: "#888", dash: "" },
+};
+
 /**
- * One panel (#402: RSI) from `top` down, `CHART_PANE_HEIGHT` tall: its own 0–100 axis with the 30 and 70 guides, one
- * line per series, and the days' hover bands (the same text as over the price).
+ * The inside of MACD's panel: bars from the zero line up or down, that line over them, then the two lines — and the
+ * three names at the right of the panel's own.
+ */
+function drawMacd(
+  p: MacdPane,
+  x: (i: number) => number,
+  y: (v: number) => string,
+  o: { left: number; right: number; top: number; band: number },
+): string[] {
+  const bw = Math.max(Math.min(o.band * 0.7, 14), 1);
+  const zero = `<line class="zero" x1="${o.left}" x2="${o.right}" y1="${y(0)}" y2="${y(0)}" stroke="currentColor" stroke-opacity=".6" stroke-width="1"/>`;
+  const bars = p.series.flatMap((s) =>
+    s.style === "bar"
+      ? s.values.flatMap((v, i) => {
+          if (v === null) return [];
+          const [from, to] = [Number(y(Math.max(v, 0))), Number(y(Math.min(v, 0)))];
+          return `<rect class="macd-bar" x="${(x(i) - bw / 2).toFixed(2)}" y="${from}" width="${bw.toFixed(2)}" height="${(to - from).toFixed(2)}" fill="${MACD_STYLE.bar.colour}"/>`;
+        })
+      : [],
+  );
+  const lines = p.series.flatMap((s) =>
+    s.style === "bar" ? [] : indicatorLine(s.values, x, y, { cls: "macd", width: 2, ...MACD_STYLE[s.style] }),
+  );
+  const legend = p.series.flatMap((s, i) => {
+    const { colour, dash } = MACD_STYLE[s.style];
+    const at = o.right - (p.series.length - i) * 72;
+    return [
+      s.style === "bar"
+        ? `<rect class="key" x="${at + 12}" y="${o.top + 2}" width="12" height="12" fill="${colour}"/>`
+        : `<line class="key" x1="${at}" x2="${at + 24}" y1="${o.top + 8}" y2="${o.top + 8}" stroke="${colour}" stroke-width="2"${dash}/>`,
+      `<text x="${at + 28}" y="${o.top + 12}" font-size="12">${escapeHtml(s.name)}</text>`,
+    ];
+  });
+  return [...bars, zero, ...lines, ...legend];
+}
+
+/**
+ * One panel (#402) from `top` down, `CHART_PANE_HEIGHT` tall: RSI on its own 0–100 axis with the 30 and 70 guides, one
+ * line per series; MACD on an axis of its own values and 0. Then the days' hover bands (the same text as over the
+ * price).
  */
 function drawPane(
   p: ChartPane,
@@ -302,20 +348,35 @@ function drawPane(
 ): string[] {
   const y0 = top + 20;
   const ph = CHART_PANE_HEIGHT - 40;
-  const y = (v: number) => (y0 + ph - (v / 100) * ph).toFixed(2);
+  const values = p.series.flatMap((s) => s.values).filter((v): v is number => v !== null);
+  const ticks: [number, string][] =
+    p.kind === "rsi"
+      ? [0, 30, 70, 100].map((v) => [v, String(v)])
+      : zeroTicks(Math.min(0, ...values), Math.max(0, ...values), 3);
+  const [lo, hi] = [ticks[0]![0], ticks.at(-1)![0]];
+  const y = (v: number) => (y0 + ph - ((v - lo) / (hi - lo)) * ph).toFixed(2);
   const band = pw / tips.length;
   const x = (i: number) => left + band * (i + 0.5);
-  const parts = [`<text x="${left}" y="${top + 12}" font-size="12">${escapeHtml(p.label)}</text>`];
-  for (const v of [0, 30, 70, 100])
+  const name = p.kind === "macd" ? `${p.label} · ${p.unit}` : p.label;
+  const parts = [`<text x="${left}" y="${top + 12}" font-size="12">${escapeHtml(name)}</text>`];
+  for (const [v, text] of ticks) {
+    const guide = p.kind === "rsi" && v % 100 !== 0;
     parts.push(
-      `<line${v % 100 ? ' class="guide" stroke-dasharray="4 3"' : ""} x1="${left}" x2="${left + pw}" y1="${y(v)}" y2="${y(v)}" stroke="${v % 100 ? "#888" : "#8884"}" stroke-width="1"/>`,
-      `<text x="${left - 6}" y="${Number(y(v)) + 4}" text-anchor="end" font-size="11">${v}</text>`,
+      `<line${guide ? ' class="guide" stroke-dasharray="4 3"' : ""} x1="${left}" x2="${left + pw}" y1="${y(v)}" y2="${y(v)}" stroke="${guide ? "#888" : "#8884"}" stroke-width="1"/>`,
+      `<text x="${left - 6}" y="${Number(y(v)) + 4}" text-anchor="end" font-size="11">${escapeHtml(text)}</text>`,
     );
-  p.series.forEach((s, si) =>
-    parts.push(
-      ...indicatorLine(s.values, x, y, { cls: "rsi", colour: COLOURS[(si + 4) % COLOURS.length]!, width: 2 }),
-    ),
-  );
+  }
+  if (p.kind === "macd") parts.push(...drawMacd(p, x, y, { left, right: left + pw, top, band }));
+  else
+    p.series.forEach((s, si) =>
+      parts.push(
+        ...indicatorLine(s.values, x, y, {
+          cls: "rsi",
+          colour: COLOURS[(si + 4) % COLOURS.length]!,
+          width: 2,
+        }),
+      ),
+    );
   parts.push(...hoverBands(tips, x, band, y0, ph));
   return [`<g class="pane${mark}">${parts.join("")}</g>`];
 }
@@ -383,7 +444,7 @@ function drawSvg(d: Drawing): string {
       ? fmt(v)
       : v.toLocaleString("en-US", { maximumFractionDigits: digits, minimumFractionDigits: 0 });
   // The volume panel: its own ticks from 0, under the candles.
-  const vTicks = volumes.length ? volumeTicks(Math.max(...volumes)) : [];
+  const vTicks = volumes.length ? zeroTicks(0, Math.max(...volumes), 2) : [];
   const vMax = vTicks.at(-1)?.[0] || 1;
   const vBase = m.top + ph;
   const vy = (v: number) => vBase - (v / vMax) * volH;
@@ -515,12 +576,23 @@ function drawSvg(d: Drawing): string {
       const v = o.values[i] ?? null;
       if (v !== null) lines.push(`${o.name}: ${tip.format(v)}${unit}${stamp}`);
     }
-    for (const p of panes)
+    for (const p of panes) {
+      if (p.kind === "macd") {
+        // Its values in one line, the as-of once.
+        const said = p.series.flatMap((s) => {
+          const v = s.values[i] ?? null;
+          return v === null ? [] : [`${s.name} ${tip.format(v)}`];
+        });
+        const asOf = p.series[0]?.asOf?.[i];
+        if (said.length) lines.push(`${p.label}: ${said.join(" · ")} ${p.unit}${asOf ? ` · ${asOf}` : ""}`);
+        continue;
+      }
       for (const s of p.series) {
         const v = s.values[i] ?? null;
         if (v !== null)
           lines.push(`${s.name} ${p.label}: ${tip.format(v)}${s.asOf?.[i] ? ` · ${s.asOf[i]}` : ""}`);
       }
+    }
     return lines.length ? escapeHtml([l, ...lines].join("\n")) : "";
   });
   parts.push(...hoverBands(tips, x, band, m.top, ph));
@@ -658,14 +730,17 @@ export function chartPage(title: string, spec: FinanceChartSpec): string {
       })),
       // The indicators (#402): the same window — the lines over the price in this basis, the panels the same in every.
       overlays: set.overlays?.map((o) => ({ ...o, values: o.values.slice(start) })),
-      panes: spec.panes?.map((p) => ({
-        ...p,
-        series: p.series.map((s) => ({
-          ...s,
-          values: s.values.slice(start),
-          ...(s.asOf ? { asOf: s.asOf.slice(start) } : {}),
-        })),
-      })),
+      panes: spec.panes?.map(
+        (p) =>
+          ({
+            ...p,
+            series: p.series.map((s) => ({
+              ...s,
+              values: s.values.slice(start),
+              ...(s.asOf ? { asOf: s.asOf.slice(start) } : {}),
+            })),
+          }) as ChartPane,
+      ),
       marks: indicators.length ? indicators : undefined,
     });
   };

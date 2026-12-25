@@ -15,7 +15,7 @@ import type { SkillResult } from "@agentlee/mcp-tools";
 import { z } from "zod";
 import { localDate } from "./calendar.js";
 import { round, val, type Stamp } from "./records.js";
-import { HISTORY_ROWS, rsi, sma, type FinanceCode } from "./providers.js";
+import { HISTORY_ROWS, macd, MACD_ROWS, rsi, sma, type FinanceCode } from "./providers.js";
 
 /**
  * Finance table and chart from one data set (#31, PRD FR-7.5·7.6, 수용 기준 4). `finance_chart` fetches the prices
@@ -406,40 +406,48 @@ function shownRsi(closes: readonly number[]): number | null {
   return round(rsi(closes.slice(0, n)), 2);
 }
 
+type MacdSeries = Extract<ChartPane, { kind: "macd" }>["series"][number];
 /** One value a day of an indicator: a table column, a line of the drawing and a value of the summary. */
 type IndicatorLine = {
   /** Its name in the summary (as `us_technicals` calls it). */
   key: string;
-  /** Its table column, legend and tooltip. */
+  /** Its table column. */
   label: string;
   /** The value of every day of `closes` (oldest first), null where there are too few before it. */
   values: (closes: number[]) => (number | null)[];
-  /** The look of a line over the price: its own, whatever else is drawn. */
-  style?: ChartOverlay["style"];
 };
 /**
  * An indicator (#402 C21): adding one is one entry here — and a new way to draw when it needs one. `place`: over the
- * price (in the price's unit and basis) or in a panel under it.
+ * price (in the price's unit and basis) or in a panel under it. However many values a day it has (`lines`), it is one
+ * thing on the chart: one panel or look over the price, one button, one name in the notes.
  */
 type Indicator = {
   id: string;
+  /** Its own name: legend, tooltip, button and notes. */
+  label: string;
   /** Its name in the chart's title, and how it is computed (the note under the chart). */
   name: string;
   method: string;
-  place: "price" | "rsi";
-  lines: IndicatorLine[];
-};
+} & (
+  | { place: "price"; style: ChartOverlay["style"]; lines: [IndicatorLine] }
+  | { place: "rsi"; lines: [IndicatorLine] }
+  /** `part`: what the panel calls the value beside its label. */
+  | { place: "macd"; lines: (IndicatorLine & { part: string; style: MacdSeries["style"] })[] }
+);
 const daily = (last: (closes: number[]) => number | null) => (closes: number[]) =>
   closes.map((_, i) => last(closes.slice(0, i + 1)));
 const movingAverage = (n: number, style: ChartOverlay["style"]): Indicator => ({
   id: `sma${n}`,
+  label: `${n}일 이동평균`,
   name: "이동평균",
   method: "단순 평균, 소수점 아래 4자리",
   place: "price",
-  lines: [
-    { key: `sma${n}`, label: `${n}일 이동평균`, values: daily((closes) => round(sma(closes, n))), style },
-  ],
+  style,
+  lines: [{ key: `sma${n}`, label: `${n}일 이동평균`, values: daily((closes) => round(sma(closes, n))) }],
 });
+/** One of MACD's three values: from the first close on when there are `MACD_ROWS`, else none (`us_technicals`' rule). */
+const macdOf = (of: keyof ReturnType<typeof macd>) => (closes: number[]) =>
+  closes.length < MACD_ROWS ? closes.map(() => null) : macd(closes)[of].map((v) => round(v));
 /** In the order they are drawn, whatever order they are asked in. */
 const INDICATORS: readonly Indicator[] = [
   movingAverage(20, "solid"),
@@ -447,31 +455,43 @@ const INDICATORS: readonly Indicator[] = [
   movingAverage(200, "dot"),
   {
     id: "rsi14",
+    label: "RSI(14)",
     name: "RSI",
     method: "와일더 방식, 소수점 아래 2자리",
     place: "rsi",
     lines: [{ key: "rsi14", label: "RSI(14)", values: daily(shownRsi) }],
   },
+  {
+    id: "macd",
+    label: "MACD(12, 26, 9)",
+    name: "MACD",
+    method: "EMA는 첫 종가부터, 소수점 아래 4자리",
+    place: "macd",
+    lines: [
+      { key: "macd", label: "MACD", part: "선", style: "solid", values: macdOf("line") },
+      { key: "macdSignal", label: "MACD 신호선", part: "신호선", style: "dash", values: macdOf("signal") },
+      { key: "macdHistogram", label: "MACD 막대", part: "막대", style: "bar", values: macdOf("histogram") },
+    ],
+  },
 ];
 
-/** An indicator's line with its value of each day shown, in the symbol's own currency. */
-type DayLine = IndicatorLine &
-  Pick<Indicator, "name" | "method" | "place"> & { byDate: Map<string, number | null> };
+/** An indicator with its values of each day shown, one per line, in the symbol's own currency. */
+type DayIndicator = Indicator & { byDate: Map<string, (number | null)[]> };
+/** The value of line `i` on a day (null: too few closes before it, or no row that day). */
+const valueOn = (x: DayIndicator, date: string, i = 0) => x.byDate.get(date)?.[i] ?? null;
 
 /**
  * The asked indicators of one symbol, for each day shown (#402): over the closes up to that day — the rows before the
  * first one shown, then one row per date (the one the price line draws), each at the close its table row has.
  */
-function indicatorLines(d: SymbolData, asked: readonly string[] = []): DayLine[] {
+function dayIndicators(d: SymbolData, asked: readonly string[] = []): DayIndicator[] {
   const shown = new Map(d.rows.map((r) => [r.date, r.close]));
   const earlier = (d.earlier ?? []).map((r) => r.close);
   const closes = [...earlier, ...shown.values()];
-  return INDICATORS.filter((x) => asked.includes(x.id)).flatMap(({ name, method, place, lines }) =>
-    lines.map((l) => {
-      const values = l.values(closes).slice(earlier.length);
-      return { ...l, name, method, place, byDate: new Map([...shown.keys()].map((k, i) => [k, values[i]!])) };
-    }),
-  );
+  return INDICATORS.filter((x) => asked.includes(x.id)).map((x) => {
+    const values = x.lines.map((l) => l.values(closes).slice(earlier.length));
+    return { ...x, byDate: new Map([...shown.keys()].map((k, i) => [k, values.map((v) => v[i]!)])) };
+  });
 }
 
 export type BuiltArtifacts = {
@@ -506,8 +526,8 @@ function buildPrices(
   const span = RANGE_LABEL[ds.range];
   // Indicators by day (#402): asked for one symbol's price line or candles only (`fetchDataset`).
   const one = ds.symbols[0]!;
-  const lines = indicatorLines(one, ds.indicators);
-  const indicatorNames = [...new Set(lines.map((l) => l.name))];
+  const indicators = dayIndicators(one, ds.indicators);
+  const indicatorNames = [...new Set(indicators.map((x) => x.name))];
   const what =
     ds.kind === "compare"
       ? "수익률 비교"
@@ -539,10 +559,11 @@ function buildPrices(
   // An indicator's column, and for one in the price's unit another in each basis it is converted to (#402): the same
   // conversion as the day's close.
   const converted = (["KRW", "USD"] as const).filter((c) => fx && c !== one.currency);
-  const inBasis = (l: DayLine, c: Computed | undefined, b: string) =>
-    c && convert(l.byDate.get(c.date) ?? null, one.currency, b as Currency, c.fx?.close);
-  for (const l of lines)
-    columns.push(l.label, ...(l.place === "price" ? converted.map((b) => `${l.label}(${b})`) : []));
+  const inBasis = (x: DayIndicator, c: Computed | undefined, b: string) =>
+    c && convert(valueOn(x, c.date), one.currency, b as Currency, c.fx?.close);
+  for (const x of indicators)
+    for (const l of x.lines)
+      columns.push(l.label, ...(x.place === "price" ? converted.map((b) => `${l.label}(${b})`) : []));
   columns.push("출처", "기준 시각");
   const rows: TableData["rows"] = [];
   const all = computed
@@ -575,10 +596,10 @@ function buildPrices(
         c.ret.USD ?? null,
         c.fx?.meta.label ?? null,
       );
-    for (const l of lines)
+    for (const x of indicators)
       cells.push(
-        l.byDate.get(c.date) ?? null,
-        ...(l.place === "price" ? converted.map((b) => inBasis(l, c, b) ?? null) : []),
+        ...x.lines.map((_, i) => valueOn(x, c.date, i)),
+        ...(x.place === "price" ? converted.map((b) => inBasis(x, c, b) ?? null) : []),
       );
     cells.push(r.meta.source, whenOf(r.meta));
     rows.push(cells);
@@ -618,10 +639,10 @@ function buildPrices(
   /** The lines over the price in one basis (#402): cells of the table; one without any value is not drawn. */
   const overlaysFor = (basis: string | undefined): { overlays?: ChartOverlay[] } => {
     const byDate = new Map(computed[0]!.rows.map((c) => [c.date, c]));
-    const overlays = lines.flatMap((l): ChartOverlay[] => {
-      if (l.place !== "price") return [];
-      const values = labels.map((d) => inBasis(l, byDate.get(d), basis ?? one.currency) ?? null);
-      return values.some((v) => v !== null) ? [{ name: l.label, style: l.style!, values }] : [];
+    const overlays = indicators.flatMap((x): ChartOverlay[] => {
+      if (x.place !== "price") return [];
+      const values = labels.map((d) => inBasis(x, byDate.get(d), basis ?? one.currency) ?? null);
+      return values.some((v) => v !== null) ? [{ name: x.label, style: x.style, values }] : [];
     });
     return overlays.length ? { overlays } : {};
   };
@@ -654,35 +675,46 @@ function buildPrices(
     seriesFor(first).some((x) => x.ohlc?.some((q, i) => q === null && x.values[i] !== null))
   )
     notes.push("시가·고가·저가가 없는 날은 캔들 없이 종가만 있어요(툴팁에 표시).");
-  // How the indicators drawn were computed (#402), and each that has days without a value.
-  const blanks = (l: DayLine) => labels.filter((d) => (l.byDate.get(d) ?? null) === null).length;
-  const drawn = lines.filter((l) => blanks(l) < labels.length);
+  // How the indicators drawn were computed (#402), and each that has days without a value (all of its values then).
+  const blanks = (x: DayIndicator) => labels.filter((d) => valueOn(x, d) === null).length;
+  const drawn = indicators.filter((x) => blanks(x) < labels.length);
   if (drawn.length) {
-    const methods = new Map(drawn.map((l) => [l.name, l.method]));
+    const methods = new Map(drawn.map((x) => [x.name, x.method]));
     const how =
       methods.size === 1 ? drawn[0]!.method : [...methods].map(([name, m]) => `${name}: ${m}`).join("; ");
     notes.push(
-      `${drawn.map((l) => l.label).join("·")}: 서버가 일봉 종가로 계산(${how}) — 계산에 쓴 이력 ${(one.earlier?.[0] ?? one.rows[0]!).date}부터.`,
+      `${drawn.map((x) => x.label).join("·")}: 서버가 일봉 종가로 계산(${how}) — 계산에 쓴 이력 ${(one.earlier?.[0] ?? one.rows[0]!).date}부터.`,
     );
   }
-  for (const l of lines) {
-    const blank = blanks(l);
+  for (const x of indicators) {
+    const blank = blanks(x);
     // 을 after a final consonant, 를 otherwise ("이동평균을", "RSI(14)를").
-    const last = l.label.charCodeAt(l.label.length - 1) - 0xac00;
+    const last = x.label.charCodeAt(x.label.length - 1) - 0xac00;
     const object = last >= 0 && last % 28 ? "을" : "를";
     if (blank)
       notes.push(
-        `${l.label}${object} 계산할 이력이 모자라요.${drawn.includes(l) ? ` 앞쪽 ${blank}거래일은 빈칸이에요.` : ""}`,
+        `${x.label}${object} 계산할 이력이 모자라요.${drawn.includes(x) ? ` 앞쪽 ${blank}거래일은 빈칸이에요.` : ""}`,
       );
   }
   // The panels (#402): the table's column over the same labels, whatever the basis.
   const asOf = seriesFor(first)[0]!.asOf;
-  const panes = drawn.flatMap((l): ChartPane[] => {
-    if (l.place === "price") return [];
-    const values = labels.map((d) => l.byDate.get(d) ?? null);
-    return [
-      { kind: l.place, label: l.label, series: [{ name: one.symbol, values, ...(asOf ? { asOf } : {}) }] },
-    ];
+  const panes = drawn.flatMap((x): ChartPane[] => {
+    const { label, place } = x;
+    const line = (i: number) => ({
+      values: labels.map((d) => valueOn(x, d, i)),
+      ...(asOf ? { asOf } : {}),
+    });
+    if (place === "rsi") return [{ kind: place, label, series: [{ name: one.symbol, ...line(0) }] }];
+    if (place === "macd")
+      return [
+        {
+          kind: place,
+          label,
+          unit: one.currency,
+          series: x.lines.map((l, i) => ({ name: l.part, style: l.style, ...line(i) })),
+        },
+      ];
+    return [];
   });
   const spec: FinanceChartSpec = {
     type: ds.kind === "candle" ? "candle" : "line",
@@ -723,14 +755,16 @@ function buildPrices(
         : {}),
       // Computed here, as `us_technicals` marks its own (#402).
       ...Object.fromEntries(
-        lines.map((l) => [
-          l.key,
-          val(
-            l.byDate.get(z.date),
-            { ...st, source: `${st.source} (Agent Lee 계산)`, kind: "computed" },
-            l.place === "price" ? s.currency : undefined,
-          ),
-        ]),
+        indicators.flatMap((x) =>
+          x.lines.map((l, i) => [
+            l.key,
+            val(
+              valueOn(x, z.date, i),
+              { ...st, source: `${st.source} (Agent Lee 계산)`, kind: "computed" },
+              x.place === "rsi" ? undefined : s.currency,
+            ),
+          ]),
+        ),
       ),
     };
   });

@@ -17,6 +17,7 @@ import {
   HardLinkError,
   runIsolated,
   SandboxUnavailableError,
+  spawnIsolated,
 } from "../src/isolation/sandbox.js";
 import { McpTokens } from "../src/isolation/tokens.js";
 import {
@@ -401,6 +402,38 @@ describe.skipIf(!darwin)("process sandbox (macOS sandbox-exec)", () => {
       probe: () => Promise.reject(new Error("ps failed")),
     });
     expect(r.killed).toBe("monitor");
+  });
+
+  it("a long-lived process is still stopped over its memory limit after an error event (#294)", async () => {
+    let rss = 1;
+    const child = spawnIsolated({
+      command: "/bin/sleep",
+      args: ["30"],
+      cwd: t.son,
+      env: {},
+      read: [],
+      write: [],
+      maxRssBytes: 1024 * 1024,
+      // The measurement is injected: no memory is really used.
+      probe: () => Promise.resolve([{ pid: child.pid!, rss }]),
+    });
+    const exit = new Promise<NodeJS.Signals | null>((resolve) =>
+      child.on("exit", (_code, signal) => resolve(signal)),
+    );
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      child.emit("error", new Error("kill EPERM"));
+      rss = 2048;
+      const late = new Promise<"still running">((resolve) => {
+        timer = setTimeout(() => resolve("still running"), 3000);
+      });
+      expect(await Promise.race([exit, late])).toBe("SIGKILL");
+      expect(child.isolationKill).toBe("memory");
+    } finally {
+      clearTimeout(timer);
+      child.kill("SIGKILL");
+      await exit;
+    }
   });
 
   it("escapes paths in the profile", () => {

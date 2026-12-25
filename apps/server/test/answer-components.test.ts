@@ -146,20 +146,21 @@ describe("the earlier components' instructions are unchanged (#367 C8, #362 C17)
     );
   });
 
-  it("finance.md: the chart lines (the finance chart; #402 added its indicators, adding to the last chart, and what cannot be drawn yet) — as at finance@10", () => {
+  it("finance.md: the chart lines (the finance chart; #402 added its indicators, adding to the last chart, and what cannot be drawn yet) — as at finance@12", () => {
     const t = read("apps/server/instructions/finance.md");
-    // finance@11 (#369) changed the `kind` line only.
-    expect(versionOf(t)).toBe("11");
+    // finance@11 (#369) changed the `kind` line only; finance@12 (#402) added MACD to these.
+    expect(versionOf(t)).toBe("12");
     const lines = [
       lineStarting(t, "- 주식·ETF의 기간·추세"),
-      lineStarting(t, "- 이동평균이나 RSI를 차트로"),
+      lineStarting(t, "- 이동평균, RSI, MACD를 차트로"),
       lineStarting(t, "- 지표를 더해 달라고"),
       lineStarting(t, "- 다른 기간의 이동평균"),
+      lineStarting(t, "- 차트 없이 지표의 값만"),
       lineStarting(t, "- `finance_chart`의 가격 선"),
     ];
     // #306's second line is as it was.
-    expect(sha(lines[4]!)).toBe("11b4a08fb0d6d88b92e02d675fb4ff712bb15164a389023366128821d89dad3c");
-    expect(sha(lines.join("\n"))).toBe("44750850fe01de8c231658bfe984ffb27ba86282098d40ff583dacc6d1757d90");
+    expect(sha(lines[5]!)).toBe("11b4a08fb0d6d88b92e02d675fb4ff712bb15164a389023366128821d89dad3c");
+    expect(sha(lines.join("\n"))).toBe("2a15e7fd08ec883eae44ca91715a19584b5b70ec56195231ef6717dd2bd1e81a");
   });
 
   it("pictures.md: the whole file, its front matter too (answer pictures) — pictures@1", () => {

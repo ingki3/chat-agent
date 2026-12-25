@@ -691,6 +691,16 @@ function emaSeries(xs: number[], n: number): number[] {
   xs.forEach((x, idx) => out.push(idx === 0 ? x : x * k + out[idx - 1]! * (1 - k)));
   return out;
 }
+/** MACD(12, 26, 9) after each close, not rounded; the averages start at the first one — also the chart's (#402). */
+export function macd(xs: number[]): { line: number[]; signal: number[]; histogram: number[] } {
+  const e12 = emaSeries(xs, 12);
+  const e26 = emaSeries(xs, 26);
+  const line = xs.map((_, k) => e12[k]! - e26[k]!);
+  const signal = emaSeries(line, 9);
+  return { line, signal, histogram: line.map((v, k) => v - signal[k]!) };
+}
+/** Closes MACD is given for: fewer have none (`us_technicals` gives nothing at all then). */
+export const MACD_ROWS = 30;
 /** Wilder's RSI — also the chart's panel, day by day (#402). */
 export function rsi(xs: number[], n = 14): number | null {
   if (xs.length <= n) return null;
@@ -718,13 +728,10 @@ const usTechnicals: ToolImpl = {
     const c = chartOf(rounds[0]?.[0]);
     if (!c.ok) return fail(c.code);
     const closes = c.c.quote.close.map(num).filter((x): x is number => x !== null);
-    if (closes.length < 30) return fail("finance_not_found");
+    if (closes.length < MACD_ROWS) return fail("finance_not_found");
     const quote = chartTradeStamp(c.c, ctx);
     const computed: Stamp = { ...quote, source: `${YAHOO} (Agent Lee 계산)`, kind: "computed" };
-    const e12 = emaSeries(closes, 12);
-    const e26 = emaSeries(closes, 26);
-    const macdLine = closes.map((_, k) => e12[k]! - e26[k]!);
-    const signal = emaSeries(macdLine, 9);
+    const { line, signal, histogram } = macd(closes);
     const unit = txt(c.c.meta.currency, 6) ?? "USD";
     return {
       ok: true,
@@ -736,9 +743,9 @@ const usTechnicals: ToolImpl = {
         sma50: val(round(sma(closes, 50)), computed, unit),
         sma200: val(round(sma(closes, 200)), computed, unit),
         rsi14: val(round(rsi(closes), 2), computed),
-        macd: val(round(macdLine.at(-1) ?? null), computed),
+        macd: val(round(line.at(-1) ?? null), computed),
         macdSignal: val(round(signal.at(-1) ?? null), computed),
-        macdHistogram: val(round((macdLine.at(-1) ?? 0) - (signal.at(-1) ?? 0)), computed),
+        macdHistogram: val(round(histogram.at(-1) ?? null), computed),
         bars: closes.length,
         tradingDay: quote.tradingDay ?? null,
       },
