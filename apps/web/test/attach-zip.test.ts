@@ -81,7 +81,8 @@ const now: {
 };
 
 function Composer({ existing }: { existing: readonly UploadedFile[] }) {
-  const a = useAttachments(conversation, existing);
+  // The conversation's composer, as the page gives it (#376 U3 review 2: its conversation is the one it counts).
+  const a = useAttachments(conversation, existing, undefined, undefined, { conversationId: "B" });
   useDropTarget(({ files: picked, folders }) => a.add(picked, folders));
   useLayoutEffect(() => {
     now.items = a.items;

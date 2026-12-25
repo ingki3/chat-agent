@@ -41,10 +41,13 @@ import {
 import {
   AttachButton,
   AttachmentChips,
+  kindName,
   useAttachments,
   ZipNotes,
   type Attachment,
 } from "../chat/Attachments.js";
+import { FileLists, useBigUploads, type ChatSlot } from "../chat/big-upload.js";
+import { NewChatTarget } from "../chat/new-chat-target.js";
 import { ChipChoice, differs, noticeText, takeFallbackNotice, withoutNotice } from "../chat/chip.js";
 import { CopyButton } from "../chat/CopyButton.js";
 import { useDropTarget } from "../chat/FileDrop.js";
@@ -65,7 +68,7 @@ import { ThreadFollow, useStickToBottom } from "../chat/scroll.js";
 import { useFirstDisplay } from "../chat/first-display.js";
 import { useRunStream, type LiveReply } from "../chat/stream.js";
 import { takeAfter, type AfterRun } from "../chat/after-run.js";
-import { sendEntry, settleFromList } from "../chat/send.js";
+import { markFilesSent, messageIdOf, sendEntry, settleFromList } from "../chat/send.js";
 import {
   OFFLINE_TEXT,
   PreSendError,
@@ -110,6 +113,12 @@ const linkKeyOf = (id: string, hash: string) => `${id}${hash}`;
 const USABLE_KEY = ["runtimes", "usable"] as const;
 const useUsableRuntimes = () => useQuery({ queryKey: USABLE_KEY, queryFn: settingsApi.usableRuntimes });
 const NO_FILES: readonly UploadedFile[] = [];
+/** A new chat's first send stopped (#376 review 3, spec ⑥): what it would go to changed while it was checked. */
+export const TARGET_CHANGED_TEXT = "그사이 대화가 바뀌었어요. 확인하고 다시 보내 주세요.";
+/** …or what the composer holds changed while it was checked. */
+export const TARGET_EDITED_TEXT = "확인하는 동안 입력이 바뀌어 보내지 않았어요. 다시 보내 주세요.";
+/** Enter while a new chat's target is read: nothing is sent yet. */
+export const TARGET_READING_TEXT = "이어 쓸 대화를 확인하는 중이에요. 확인되면 보낼 수 있어요.";
 const time = new Intl.DateTimeFormat("ko-KR", { hour: "numeric", minute: "2-digit" });
 const dotClass = (r: string | null) => (r === "codex" ? "codex" : r === "claude-code" ? "claude" : "none");
 
@@ -466,6 +475,9 @@ export function ChatPage() {
     async (text: string, fileIds: string[]) => {
       setResearchAsked(true);
       const r = await research.start(id, text, fileIds);
+      // Its files went with the question (#376 U3): sent in the account's list — an older read never brings them back.
+      const asked = messageIdOf(r.message);
+      if (asked) markFilesSent(qc, id, fileIds, asked);
       const card = Message.safeParse(r.assistant);
       const due = card.success ? card.data.id : null;
       if (due) cardDue.current = due;
@@ -488,8 +500,13 @@ export function ChatPage() {
     cardDue.current = null;
     toBottom();
   });
-  // How many files the conversation already has (the 20-per-conversation limit counts sent ones too).
-  const fileList = useQuery({ queryKey: ["files", id], queryFn: () => filesApi.list(id) });
+  // How many files the conversation already has (the 20-per-conversation limit counts sent ones too) — the account's
+  // read (#376 U3 I3-4: numbered with every other read and change of it; the newest list is what lands).
+  const big = useBigUploads();
+  const fileList = useQuery({
+    queryKey: ["files", id],
+    queryFn: ({ signal }) => (big ? big.lists.read(id, signal, filesApi.list) : filesApi.list(id, signal)),
+  });
   const conversationId = useCallback(async () => id, [id]);
   // Stable callbacks: messages are memoised and must not re-render on every streamed frame.
   const edit = useCallback(
@@ -820,7 +837,8 @@ export function ChatPage() {
           />
         }
         conversation={conversationId}
-        existingFiles={fileList.data ?? NO_FILES}
+        existingFiles={fileList.data}
+        bigConversation={id}
         research={
           conv.data?.owned === true
             ? {
@@ -874,6 +892,49 @@ const SystemMessage = memo(function SystemMessage({ m }: { m: Message }) {
  * defaults after the FR-12.6 fallback, by the server); changing it here is sent along when the conversation is made.
  * Nothing usable at all: a screen saying so instead of a composer that cannot work.
  */
+/**
+ * The new chat's slot the account holds (#376 U3 I3-1): its target and the conversation it is making — under way from
+ * a file's decision through that conversation's making (one run: a screen back meanwhile joins it, never a second).
+ */
+type NewChatSlot = ChatSlot & {
+  candidate: string | undefined;
+  target: NewChatTarget;
+  created: Promise<{ id: string; with: ChatSettings | null }> | null;
+  creating: boolean;
+  /** Files (and sends) between their decision and the conversation they are made in. */
+  making: number;
+  /** The conversation made, once answered (while it is the one kept): its list is the composer's. */
+  made: string | undefined;
+  changed: Set<() => void>;
+};
+
+const slotChanged = (s: NewChatSlot) => {
+  for (const fn of [...s.changed]) fn();
+};
+
+/** The conversation being made is this one from now on. */
+function keepCreated(s: NewChatSlot, p: NonNullable<NewChatSlot["created"]>): void {
+  s.created = p;
+  s.made = undefined;
+  slotChanged(s);
+  p.then(
+    (c) => {
+      if (s.created !== p) return;
+      s.made = c.id;
+      slotChanged(s);
+    },
+    () => {},
+  );
+}
+
+/** …no longer (failed, or deleted): the next file or send makes another. `p`: only if it is still that one. */
+function dropCreated(s: NewChatSlot, p?: NewChatSlot["created"]): void {
+  if (p !== undefined && s.created !== p) return;
+  s.created = null;
+  s.made = undefined;
+  slotChanged(s);
+}
+
 export function NewChatPage() {
   const navigate = useNavigate();
   const qc = useQueryClient();
@@ -903,38 +964,136 @@ export function NewChatPage() {
    * Made on the first file (uploads need a conversation) or on send, whichever comes first — once, with the chip's
    * choice at that moment. A failed create is not kept: the next file or send tries again (review #102 4차).
    */
-  const created = useRef<Promise<{ id: string; with: ChatSettings | null }> | null>(null);
   const outbox = useOutbox();
-  const make = useCallback(async () => {
-    // The one made here deleted since (its menu here — even with nothing sent to it yet): another one is made, never
-    // a move to (or a send into) the deleted one (r14).
-    const before = created.current;
-    if (before) {
-      const was = await before.catch(() => null);
-      // Failed: as before (its error to this caller; the next file or send tries again). Still there: that one.
-      if (!was || !outbox.isDeleted(was.id)) return before;
-      if (created.current === before) created.current = null;
-    }
-    if (!created.current) {
-      const p = (async () => {
-        const settled = await choice.settled();
-        // Signed out (another account) while the chip's choice was on its way: nothing is made for it; the sign-in
-        // being checked again: waits for it (#308).
-        if (!(await outbox.ready())) throw new Error("signed out");
-        const c: Conversation = await conversations.create(asRequest(settled), outbox.account);
-        qc.setQueryData(["conversation", c.id], c);
-        // Listed at once (#308): a message refused before it moves there is found there (with its files).
-        void qc.invalidateQueries({ queryKey: CONVERSATIONS_KEY });
-        return { id: c.id, with: settled };
-      })();
-      p.catch(() => {
-        if (created.current === p) created.current = null;
-      });
-      created.current = p;
-    }
-    return created.current;
-  }, [choice, qc, outbox]);
-  const conversation = useCallback(async () => (await make()).id, [make]);
+  const big = useBigUploads();
+  // A new chat's big upload whose file is under way or unsent (#376 plan v2 P8 — the account's uploads keep its
+  // conversation while one is left): this screen may go on with that conversation. One owner decides the pair — the
+  // conversation and what of it this composer shows and sends — from one fresh read (review 3, `NewChatTarget`): its
+  // uploads under way are shown at once; nothing is sent while it reads. Where files go is decided once, by a fresh
+  // read before the first of them — picked ones wait for it (big ones in the account's uploads), their places counted
+  // on it — and goes to this screen's own conversation if it changed. The first send reads again right before it is
+  // queued, every time until one is (review 4), and stops (its text kept) if the pair changed, never going elsewhere.
+  // The account holds it (#376 U3 I3-1): a screen back while its decision or its conversation's making is under way
+  // goes on with the same — once both are over and no screen is open, the next screen starts afresh.
+  const [slot] = useState(() => {
+    const make = (): NewChatSlot => {
+      const id = big?.newChatConversation();
+      const candidate = id !== undefined && !outbox.isDeleted(id) ? id : undefined;
+      const s: NewChatSlot = {
+        screens: 0,
+        released: false,
+        candidate,
+        created: null,
+        creating: false,
+        making: 0,
+        made: undefined,
+        changed: new Set(),
+        busy: () => s.target.busy || s.creating || s.making > 0,
+        target: new NewChatTarget(big ? candidate : undefined, {
+          // The account's lists (#376 U3 I3-4): its reads numbered with every other, answering with the newest list —
+          // the one written to the cache, the one decided on.
+          lists: big?.lists ?? new FileLists({ read: filesApi.list }),
+          readHasMessages: async (id, signal) =>
+            (await conversations.messages(id, undefined, signal)).items.length > 0,
+          uploads: big ?? { newChatUploads: () => new Set(), list: () => [], forgetNewChat: () => {} },
+          outgoing: () => outbox.snapshot(),
+          held: () => outbox.heldFiles(),
+          isDeleted: (id) => outbox.isDeleted(id),
+          closed: () => outbox.closed,
+          idle: () => big?.settleChat(s),
+        }),
+      };
+      return s;
+    };
+    return big ? big.chatSlot(make) : make();
+  });
+  const { candidate, target } = slot;
+  const targetState = useSyncExternalStore(target.subscribe, target.snapshot);
+  const made = useSyncExternalStore(
+    useCallback(
+      (fn: () => void) => {
+        slot.changed.add(fn);
+        return () => slot.changed.delete(fn);
+      },
+      [slot],
+    ),
+    () => slot.made,
+  );
+  useEffect(() => {
+    big?.openChat(slot);
+    target.open();
+    return () => {
+      target.close();
+      big?.closeChat(slot);
+    };
+  }, [big, slot, target]);
+  // The conversation whose files the composer shows and counts (#376 U3): the one it goes on with, or the one made
+  // here once it is — the account's list of it (its reads numbered with every other; the newest one lands).
+  const listId =
+    targetState.kind === "goesOn"
+      ? targetState.conversationId
+      : targetState.kind === "own"
+        ? made
+        : undefined;
+  const listed = useQuery({
+    queryKey: ["files", listId],
+    queryFn: ({ signal }) =>
+      big ? big.lists.read(listId!, signal, filesApi.list) : filesApi.list(listId!, signal),
+    enabled: listId !== undefined,
+  });
+  const make = useCallback(
+    async (signal?: AbortSignal): Promise<{ id: string; with: ChatSettings | null }> => {
+      // From its decision through its conversation's making, one run (#376 U3): the slot is kept meanwhile — a screen
+      // back joins it, never a second decision or a second conversation.
+      slot.making++;
+      try {
+        // Going on with a new chat's conversation of a big upload (#376, reviews 3 and 4): where this screen's files
+        // and its first send go is its target's — decided by a fresh read before the first file (a file has no id yet:
+        // nothing goes astray), the first send checked by its own read right before it was queued. Never kept here:
+        // this screen's own conversation is the only one made and kept below.
+        if (candidate !== undefined && (await target.forFiles(signal)).goesOn && !outbox.isDeleted(candidate))
+          return { id: candidate, with: null };
+        // The one made here deleted since (its menu here — even with nothing sent to it yet): another one is made,
+        // never a move to (or a send into) the deleted one (r14).
+        const before = slot.created;
+        if (before) {
+          const was = await before.catch(() => null);
+          // Failed: as before (its error to this caller; the next file or send tries again). Still there: that one.
+          if (!was || !outbox.isDeleted(was.id)) return before;
+          dropCreated(slot, before);
+        }
+        if (!slot.created) {
+          const p = (async () => {
+            const settled = await choice.settled();
+            // Signed out (another account) while the chip's choice was on its way: nothing is made for it; the
+            // sign-in being checked again: waits for it (#308).
+            if (!(await outbox.ready())) throw new Error("signed out");
+            const c: Conversation = await conversations.create(asRequest(settled), outbox.account);
+            qc.setQueryData(["conversation", c.id], c);
+            // Listed at once (#308): a message refused before it moves there is found there (with its files).
+            void qc.invalidateQueries({ queryKey: CONVERSATIONS_KEY });
+            return { id: c.id, with: settled };
+          })();
+          p.catch(() => dropCreated(slot, p));
+          // Its making under way keeps the account's slot for a screen back meanwhile (#376 U3).
+          slot.creating = true;
+          void p
+            .catch(() => null)
+            .finally(() => {
+              slot.creating = false;
+              big?.settleChat(slot);
+            });
+          keepCreated(slot, p);
+        }
+        return slot.created!;
+      } finally {
+        slot.making--;
+        big?.settleChat(slot);
+      }
+    },
+    [big, candidate, choice, qc, outbox, slot, target],
+  );
+  const conversation = useCallback(async (signal?: AbortSignal) => (await make(signal)).id, [make]);
   // #308: Enter shows the first message here at once (this screen instance's entries: `draft`) while its
   // conversation is made (and its settings changed). As soon as the conversation exists the message belongs to it
   // (`attach`): it is sent the way every message of a conversation is (chat/send.ts `sendEntry`), and this screen —
@@ -965,6 +1124,8 @@ export function NewChatPage() {
     if (!(await outbox.ready())) throw new Error("signed out");
   };
   const go = async (key: string) => {
+    // A first message queued: this new chat is the account's no longer — the next one starts afresh (#376 U3).
+    big?.releaseChat(slot);
     let id: string;
     try {
       // Waits for a preview still on its way; a failed one stops the send (its error shows under the composer).
@@ -988,7 +1149,9 @@ export function NewChatPage() {
       if (outbox.closed) return;
       // Its conversation was deleted meanwhile (the server says so): the next send makes a new one.
       const gone = isGone(err);
-      if (gone) created.current = null;
+      if (gone) dropCreated(slot);
+      // Nothing of it reached the server: the next send of a new chat going on is checked again (#376 review 4).
+      target.sendRefused();
       // Nothing was sent: back to the composer — here; with this screen gone, in its conversation (its files are
       // there), or on the next new-chat screen when it has none.
       outbox.fail(key, "refused", errorText(err), errorCode(err), gone);
@@ -1000,11 +1163,14 @@ export function NewChatPage() {
     // comes back (the tray: 입력창으로), never a move to a deleted address; the next send makes a new one (r13).
     // Possibly stored already (uncertain): it keeps its key and stays so (복사·버리기).
     if (now.gone) {
-      created.current = null;
+      dropCreated(slot);
+      target.sendRefused();
       outbox.fail(key, "refused", "", null, true);
       return;
     }
     outbox.attach(key, id);
+    // Sent to it: the next new chat starts a conversation of its own (#376).
+    big?.forgetNewChat(id);
     void qc.invalidateQueries({ queryKey: CONVERSATIONS_KEY });
     // Only the screen that sent it, still on view, and still where it was (a link clicked meanwhile wins).
     if (alive.current && window.location.pathname === "/")
@@ -1014,16 +1180,18 @@ export function NewChatPage() {
   // A conversation made here and found deleted: the next send makes a new one.
   const goneTarget = outgoing.find((e) => e.gone)?.target ?? null;
   useEffect(() => {
-    if (!goneTarget || !created.current) return;
-    const p = created.current;
+    if (!goneTarget || !slot.created) return;
+    const p = slot.created;
     void p.then((c) => {
-      if (c.id === goneTarget && created.current === p) created.current = null;
+      if (c.id === goneTarget) dropCreated(slot, p);
     });
-  }, [goneTarget]);
+  }, [goneTarget, slot]);
   /** 🔬 깊이 조사 as the first question (#211): the same conversation creation and chip choice as a send. */
   const startResearch = async (text: string, fileIds: string[]) => {
     // Before its request (the chip choice, the conversation, its settings): nothing was asked — a `PreSendError`, so a
     // message it took is refused as it was, never "maybe asked" (r12).
+    // A first question asked: this new chat is the account's no longer (#376 U3).
+    big?.releaseChat(slot);
     let id: string;
     try {
       const chosen = await choice.settled();
@@ -1033,9 +1201,22 @@ export function NewChatPage() {
       if (change)
         qc.setQueryData(["conversation", id], await conversations.changeSettings(id, change, outbox.account));
     } catch (e) {
+      // Nothing was asked: the next question (or send) of a new chat going on is checked again (#376 review 4).
+      target.sendRefused();
       throw new PreSendError(e);
     }
-    await research.start(id, text, fileIds);
+    try {
+      const r = await research.start(id, text, fileIds);
+      // Its files went with the question (#376 U3): sent in the account's list — an older read never brings them back.
+      const asked = messageIdOf(r.message);
+      if (asked) markFilesSent(qc, id, fileIds, asked);
+    } catch (e) {
+      // Refused: nothing of it was written — checked again as well.
+      if (firstOutcome(e) === "refused") target.sendRefused();
+      throw e;
+    }
+    // Something went to it: the next new chat starts a conversation of its own (#376).
+    big?.forgetNewChat(id);
     await qc.invalidateQueries({ queryKey: CONVERSATIONS_KEY });
     navigate(`/c/${id}`);
   };
@@ -1109,7 +1290,27 @@ export function NewChatPage() {
         autoFocus
         chip={<RuntimeChip settings={shown} options={usable.data} onChange={change} />}
         conversation={conversation}
-        existingFiles={NO_FILES}
+        existingFiles={
+          targetState.kind === "reading"
+            ? undefined
+            : listId === undefined
+              ? NO_FILES
+              : (listed.data ??
+                big?.lists.latest(listId) ??
+                (targetState.kind === "own" ? NO_FILES : undefined))
+        }
+        bigConversation={targetState.kind === "own" ? made : candidate}
+        target={
+          targetState.kind === "own"
+            ? undefined
+            : {
+                reading: targetState.kind === "reading",
+                check: (fileIds, shown) => target.forSend(fileIds, shown),
+                sent: () => target.sent(),
+                undecided: () => target.unsettled,
+              }
+        }
+        fromNewChat
         research={{
           start: startResearch,
           // Claude conversations only (#211 decision 3): the chip's choice decides.
@@ -1249,12 +1450,27 @@ const UserMessage = memo(function UserMessage({
 
 const noEdit = async () => {};
 
+/** Files of a send said beside the composer (#376 U3 review 3): what they are, and their ids — never their names. */
+type FileNote = { what: string; ids: readonly (string | undefined)[] };
+const fileNote = (what: string, chips: readonly Attachment[]): FileNote => ({
+  what,
+  ids: chips.map((a) => a.file?.id),
+});
+
+/** No account (a screen alone): nothing to hear of. */
+const noLists = () => () => {};
+const noVersion = () => 0;
+
 /**
  * #308: a message on its way, after the list — the text as typed (this tab only) and the server's file names, then the
  * server's own message once the send is answered (secrets masked as stored). No answer either way: said so, with
- * "다시 보내기" (the same send: the server writes it once).
+ * "다시 보내기" (the same send: the server writes it once). Each file by its id, as the account names it now — a name
+ * masked since (a newer list, the first send's check) is the one shown, never the one it was attached with; not known
+ * there, by its kind (#376 U3 review 3).
  */
 function PendingMessage({ e, canRetry, onRetry }: { e: Outgoing; canRetry: boolean; onRetry: () => void }) {
+  const lists = useBigUploads()?.lists;
+  useSyncExternalStore(lists?.subscribe ?? noLists, lists?.version ?? noVersion, lists?.version ?? noVersion);
   if (e.confirmed)
     return <UserMessage m={e.confirmed} canEdit={false} onEdit={noEdit} pending="sent" sendTag={e.tag} />;
   return (
@@ -1270,7 +1486,7 @@ function PendingMessage({ e, canRetry, onRetry }: { e: Outgoing; canRetry: boole
         <div className="files row">
           {e.attachments.map((a) => (
             <span key={a.key} className="chip small fileref" data-testid="pending-file">
-              📎 {a.file?.name ?? a.name}
+              📎 {(a.file && lists?.nameOf(a.file.id)) ?? kindName(a.file?.kind)}
             </span>
           ))}
         </div>
@@ -1436,16 +1652,43 @@ function Composer(props: {
   /** The runtime chip (#19). */
   chip: ReactNode;
   /** The conversation files are uploaded to (#22). */
-  conversation: () => Promise<string>;
-  /** The conversation's files on the server (unsent ones are shown as chips). */
-  existingFiles: readonly UploadedFile[];
+  conversation: (signal?: AbortSignal) => Promise<string>;
+  /**
+   * The conversation's files on the server (unsent ones are shown as chips); undefined while they are not read yet —
+   * picked files are counted on a read of their own meanwhile (#376 reviews 3 and 4).
+   */
+  existingFiles: readonly UploadedFile[] | undefined;
+  /** Its conversation when known: its big uploads (#376) come back here as chips when it mounts again. */
+  bigConversation?: string | undefined;
+  /** The new-chat screen's composer: its big uploads are picked up again by the next new-chat screen. */
+  fromNewChat?: boolean;
   /**
    * 🔬 깊이 조사 (#211): the composer's text (and files) as a research question. `disabled`: the reason it cannot be
    * used here (a Codex conversation) — shown on the button. Absent: no button (a shared reader, the new-chat screen).
    */
   research?: { start: (text: string, fileIds: string[]) => Promise<unknown>; disabled?: string } | undefined;
+  /**
+   * The new chat's target while it may go on with a conversation (#376 reviews 3 and 4, `NewChatTarget`): nothing is
+   * sent while it is `reading` (or its chips are not in yet); the first send — or 🔬 question — waits for `check` right
+   * before it is queued: "go", or nothing is sent (`drop`: chips whose files are no longer unsent there), its text
+   * kept; queued, it says so (`sent` — not before: an edit meanwhile leaves the next one to be checked again).
+   * `undecided`: where files go is not decided yet — files picked wait for it (`conversation`, the decision every file
+   * of the new chat waits for), their places counted on a fresh read there.
+   */
+  target?:
+    | {
+        reading: boolean;
+        check: (
+          fileIds: readonly string[],
+          shown: readonly string[],
+        ) => Promise<"go" | { drop: readonly string[] }>;
+        sent: () => void;
+        undecided: () => boolean;
+      }
+    | undefined;
 }) {
   const outbox = useOutbox();
+  const big = useBigUploads();
   const out = props.outgoing;
   // What the new chat's screen held when it moved here (#308): this conversation's composer starts with it.
   const [text, setText] = useState(() => props.initial?.text ?? "");
@@ -1497,10 +1740,34 @@ function Composer(props: {
   const [holding, setHolding] = useState(false);
   /** The legacy send's guard (an Enter and a click in the same instant send once). */
   const inFlight = useRef(false);
-  const [error, setError] = useState<string | null>(null);
+  /**
+   * What is said beside the composer: its words, then the files of a send that are not put back (#376 U3 review 3) —
+   * kept by their ids and what they are (`what`), each named when it is drawn (`namedNote`), never by a name kept here.
+   */
+  const [error, setSaid] = useState<{ text: string; files: readonly FileNote[] } | null>(null);
+  const setError = (text: string | null, files: readonly FileNote[] = []) =>
+    setSaid(text || files.length ? { text: text ?? "", files } : null);
   const held = useCallback(() => outbox.heldFiles(), [outbox]);
+  /**
+   * Files of a send that are not put back, named when drawn (#376 U3 reviews 2 and 3, S4): each by its id, as the
+   * account names it now — the list just read, or one read after it (masked since) — never by the name it was sent
+   * with; none known, it is counted, not named. The composer is drawn again on every change of the account's lists.
+   */
+  const namedNote = ({ what, ids }: FileNote) => {
+    const names = ids.flatMap((id) => {
+      const n = id === undefined ? undefined : big?.lists.nameOf(id);
+      return n === undefined ? [] : [n];
+    });
+    const rest = ids.length - names.length;
+    if (!names.length) return ` (${what} ${rest}개)`;
+    return ` (${what}: ${names.join(", ")}${rest ? ` 외 ${rest}개` : ""})`;
+  };
   const [initialChips] = useState(() => props.initial?.chips);
-  const attach = useAttachments(props.conversation, props.existingFiles, held, initialChips);
+  const attach = useAttachments(props.conversation, props.existingFiles, held, initialChips, {
+    conversationId: props.bigConversation,
+    fromNewChat: props.fromNewChat ?? false,
+    undecided: props.target?.undecided,
+  });
   const { onDraft } = props;
   const restoredHere = useSyncExternalStore(outbox.subscribe, outbox.snapshot)
     .flatMap((e) => (e.restoredTo === composerId ? [e.key] : []))
@@ -1573,7 +1840,61 @@ function Composer(props: {
    * Sends exactly `q` — the text and files of this Enter, or of the queued one (#141). #308: decided here, at once:
    * the message goes into the outbox (shown in the thread), and only its text and its chips leave the composer.
    */
+  /** The new chat's first send waits for its target's check (#376 review 3): this many at a time — one. */
+  const checkingRef = useRef(false);
+  const [checking, setChecking] = useState(false);
+  /** Enter pressed while the new chat's target is read: said beside the composer until it is known. */
+  const [targetHint, setTargetHint] = useState(false);
+  const textRef = useRef(text);
+  const attachRef = useRef(attach);
+  useEffect(() => {
+    textRef.current = text;
+    attachRef.current = attach;
+  });
+  const composerNow = () =>
+    `${textRef.current}\u0000${attachRef.current.ready.join(",")}\u0000${attachRef.current.items
+      .map((x) => `${x.key}:${x.status}`)
+      .join(",")}`;
+  /**
+   * Sent only once the new chat's target says so (#376 review 3): its pair read again right before anything is queued
+   * — changed: nothing is sent, its text stays (chips of files no longer unsent there go); the composer changed
+   * meanwhile (text, files, uploads — `deferred-send`'s rule): nothing is sent either; the screen gone meanwhile:
+   * nothing was stored, nothing is sent (spec ⑦).
+   */
+  const gated = async (fileIds: readonly string[], then: (sent: () => void) => void | Promise<void>) => {
+    const gate = props.target;
+    if (!gate || checkingRef.current) return;
+    checkingRef.current = true;
+    setChecking(true);
+    setError(null);
+    const before = composerNow();
+    try {
+      const shown = attachRef.current.items.flatMap((x) =>
+        x.status === "done" && x.file ? [x.file.id] : [],
+      );
+      const verdict = await gate.check(fileIds, shown);
+      if (!alive.current) return;
+      if (verdict !== "go") {
+        attachRef.current.drop(verdict.drop);
+        setError(TARGET_CHANGED_TEXT);
+        return;
+      }
+      if (composerNow() !== before) {
+        setError(TARGET_EDITED_TEXT);
+        return;
+      }
+      await then(gate.sent);
+    } finally {
+      checkingRef.current = false;
+      if (alive.current) setChecking(false);
+    }
+  };
   const deliver = (q: Queued) => {
+    if (props.target) return void gated(q.fileIds, (sent) => deliverNow(q, sent));
+    deliverNow(q);
+  };
+  /** `sent`: told once the message is queued (the new chat's first one: its pair fixed from then on). */
+  const deliverNow = (q: Queued, sent?: () => void) => {
     if (inFlight.current) return;
     // (Its notice beside the composer says why, with 복사·버리기.)
     if (isMaybeAsked(q.text, q.fileIds)) return;
@@ -1608,6 +1929,7 @@ function Composer(props: {
       took,
     );
     if (!kept) return setError(FULL_TEXT);
+    sent?.();
     setError(null);
     setText("");
     attach.sent(fileIds);
@@ -1653,28 +1975,32 @@ function Composer(props: {
     restoring.current = e.key;
     try {
       let chips = e.attachments;
-      let note = e.error ?? "";
+      const note = e.error ?? "";
+      const notes: FileNote[] = [];
       // Files fit only where they were uploaded: this composer's own send, or the conversation this composer is for.
       // Elsewhere (another screen, a deleted conversation) they are named, never attached here.
       const filesFit =
         !e.gone && (e.composer === composerId || (!!out && out.draft === null && out.target === e.target));
       if (chips.length && !filesFit) {
-        note += ` (다시 붙일 수 없는 파일: ${chips.map((a) => a.name).join(", ")})`;
+        notes.push(fileNote("다시 붙일 수 없는 파일", chips));
         chips = [];
       }
       // Refused for its files: only those still unsent here come back; the others are named. The files could not be
       // looked at: nothing is decided — kept as it is, "입력창으로" looks again.
       if (e.code === "invalid_attachment" && e.target && chips.length) {
-        const list = await filesApi.list(e.target).catch(() => null);
+        // The account's read (#376 U3 I3-4): the newest list — the names as it has them now.
+        const list = await (
+          big ? big.lists.read(e.target, undefined, filesApi.list) : filesApi.list(e.target)
+        ).catch(() => null);
         if (!list) {
           outbox.patch(e.key, { error: CHECK_FILES_TEXT });
           return false;
         }
-        const unsent = new Set(list.flatMap((f) => (f.messageId === null ? [f.id] : [])));
+        const unsent = new Map(list.flatMap((f) => (f.messageId === null ? [[f.id, f] as const] : [])));
         const kept = chips.filter((a) => !!a.file && unsent.has(a.file.id));
         const lost = chips.filter((a) => !kept.includes(a));
-        if (lost.length) note += ` (빠진 파일: ${lost.map((a) => a.name).join(", ")})`;
-        chips = kept;
+        if (lost.length) notes.push(fileNote("빠진 파일", lost));
+        chips = kept.map((a) => ({ ...a, file: unsent.get(a.file!.id)! }));
       }
       // Something typed or attached meanwhile (the file look-up took a while): offered by "입력창으로" instead.
       if (!eligibleNow() || !restorable(outbox.get(e.key))) return false;
@@ -1684,7 +2010,7 @@ function Composer(props: {
       setDeferred(IDLE);
       setText(e.input);
       attach.restore(chips);
-      setError(note || null);
+      setError(note || null, notes);
       return true;
     } finally {
       restoring.current = null;
@@ -1716,6 +2042,15 @@ function Composer(props: {
   const startResearch = async () => {
     if (!props.research || !text.trim()) return;
     if (isMaybeAsked(text, attach.ready)) return;
+    // The new chat's first question: its target checked first, as a send's (#376 review 3).
+    if (props.target) {
+      if (props.target.reading || !attach.settled()) return setTargetHint(true);
+      return void gated([...attach.ready], (sent) => startResearchNow(sent));
+    }
+    await startResearchNow();
+  };
+  const startResearchNow = async (sent?: () => void) => {
+    if (!props.research || !text.trim()) return;
     setWaiting(true);
     setError(null);
     const fileIds = [...attach.ready];
@@ -1725,6 +2060,7 @@ function Composer(props: {
     // What was put back into it goes with the question: taken (put into no composer) until it is answered.
     const took = outbox.restoredIn(composerId);
     outbox.researching(took);
+    sent?.();
     try {
       await props.research.start(text.trim(), fileIds);
       setText((cur) => (cur === asked ? "" : cur));
@@ -1744,6 +2080,10 @@ function Composer(props: {
   const submit = () => {
     // A send without the outbox on its way: nothing else goes (nor is queued) until it is answered.
     if (!out && inFlight.current) return;
+    // The new chat's target is being read (or checked), or its chips are not in yet: nothing is sent — the text stays
+    // (#376 review 3, spec ⑥).
+    if (checkingRef.current) return;
+    if (props.target && (props.target.reading || !attach.settled())) return setTargetHint(true);
     const step = enter(deferred, {
       text,
       fileIds: attach.ready,
@@ -1829,7 +2169,7 @@ function Composer(props: {
           <AttachButton onPick={addFiles} />
           {error && (
             <span className="error small" role="alert">
-              {error}
+              {error.text + error.files.map(namedNote).join("")}
             </span>
           )}
           {deferred.queued && (
@@ -1910,6 +2250,11 @@ function Composer(props: {
               파일을 다 올린 뒤에 보낼 수 있어요.
             </span>
           )}
+          {targetHint && !!props.target && (props.target.reading || checking) && (
+            <span className="muted small" role="status" data-testid="target-hint">
+              {TARGET_READING_TEXT}
+            </span>
+          )}
           <span className="grow" />
           {props.chip}
           {props.research && !stop && (
@@ -1918,7 +2263,12 @@ function Composer(props: {
               className="small research-start"
               data-testid="research-start"
               disabled={
-                !!props.research.disabled || !text.trim() || sending || props.busy || attach.uploading
+                !!props.research.disabled ||
+                !text.trim() ||
+                sending ||
+                checking ||
+                props.busy ||
+                attach.uploading
               }
               title={
                 props.research.disabled ??
@@ -1939,7 +2289,7 @@ function Composer(props: {
             <button
               type="button"
               className="primary"
-              disabled={!text.trim() || sending || props.busy || attach.uploading}
+              disabled={!text.trim() || sending || checking || props.busy || attach.uploading}
               title={attach.uploading ? "파일을 다 올린 뒤에 보낼 수 있어요" : undefined}
               onClick={submit}
             >

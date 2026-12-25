@@ -1,11 +1,15 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
+import type { FileHandle } from "node:fs/promises";
 import type { Readable } from "node:stream";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import {
+  BIG_UPLOAD_ERRORS,
+  BigUploadStart,
   FILE_ERRORS,
   FILE_LIMITS,
   FILE_NAME_HEADER,
+  PIECE_SHA_HEADER,
   UPLOAD_ID_HEADER,
   ZIP_ERRORS,
   fileKindOf,
@@ -38,6 +42,7 @@ import {
   UploadIdTakenError,
   type FileStore,
 } from "./store.js";
+import type { BigOutcome, BigUploads } from "./big-upload.js";
 import type { ZipIntake, ZipOutcome } from "./zip.js";
 
 /** Resource kind of one uploaded file: its uploader, and shared viewers whose projection holds it (#29). */
@@ -45,8 +50,17 @@ export const FILE_KIND = "file";
 /** Resource kind of a conversation's file list: the owner's full list; a shared viewer's projected one (#29). */
 export const CONVERSATION_FILES_KIND = "conversation-files";
 
-/** Outcome codes of an upload, logged as `fileCode` (observability/policy.ts keeps the same list). */
-export const FILE_CODES = ["file_ok", "file_aborted", "invalid_request", ...FILE_ERRORS] as const;
+/**
+ * Outcome codes of an upload, logged as `fileCode` — a big upload's own too (#376) — (observability/policy.ts keeps the
+ * same list).
+ */
+export const FILE_CODES = [
+  "file_ok",
+  "file_aborted",
+  "invalid_request",
+  ...FILE_ERRORS,
+  ...BIG_UPLOAD_ERRORS,
+] as const;
 /** Outcome codes of a zip (#372), logged as `zipCode` (observability/policy.ts keeps the same list). */
 export const ZIP_CODES = [
   "zip_ok",
@@ -134,67 +148,108 @@ const ZIP_STATUS: Record<ZipError, number> = {
   zip_unavailable: 503,
 };
 
-type ReceiveResult = { bytes: number; sha256: string } | "too_large" | "aborted";
+export type ReceiveResult = { bytes: number; sha256: string } | "too_large" | "aborted";
 
 /**
- * Streams the request body into `dest` (created new, owner-only), counting and hashing as it goes — never more
- * than `max` bytes are written and the body is never held in memory. Over `max`: stops reading at once
- * ("too_large"); the caller answers and closes the connection, so the rest is never received.
+ * Where a body's bytes go while `readBody` reads it (#376 review 3). `write` stores one chunk — the reader holds the
+ * body until it is done; `end` makes it durable once the body is all in; `close` lets go of what it holds when the body
+ * stops early or fails. At most `keep` bytes are handed to it: past that the body is still counted and hashed (its
+ * size and hash answer for it), up to the reader's `max`.
  */
-export function receive(src: Readable, dest: string, max: number): Promise<ReceiveResult> {
+export type BodySink = {
+  keep: number;
+  write: (chunk: Buffer) => Promise<void>;
+  end: () => Promise<void>;
+  close: () => Promise<void>;
+  /** Fails by itself (its file could not be made): the read ends at once (review 4 — not when more of the body comes). */
+  failed?: Promise<Error>;
+};
+
+/**
+ * The uploads' one body reader (#22; a zip's, #372; a big upload's pieces, #376): counts and hashes the body as it
+ * comes — never holding it in memory — and hands at most `sink.keep` bytes to `sink` (no sink: only counted and hashed,
+ * a piece sent again). Over `max`: stops reading at once ("too_large"); the caller answers and closes the connection,
+ * so the rest is never received. `signal` (a big upload ended): stops the same way ("aborted") — the connection stays
+ * to carry the answer. Settles only once the sink is done with every write and has let go: a caller removing the file
+ * never races a write.
+ */
+export function readBody(
+  src: Readable,
+  max: number,
+  sink: BodySink | null,
+  signal?: AbortSignal,
+): Promise<ReceiveResult> {
   return new Promise((resolve, reject) => {
-    const out = fs.createWriteStream(dest, { flags: "wx", mode: 0o600 });
     const hash = crypto.createHash("sha256");
     let bytes = 0;
+    let kept = 0;
     let settled = false;
-    const stop = (r: ReceiveResult | Error) => {
-      if (settled) return;
-      settled = true;
+    let failed: Error | undefined;
+    /** The sink's writes, one after the other. */
+    let writes: Promise<void> = Promise.resolve();
+    const detach = () => {
+      signal?.removeEventListener("abort", onAbort);
       src.off("data", onData);
       src.off("end", onEnd);
       src.off("error", onAbort);
       src.off("aborted", onAbort);
       src.off("close", onClose);
-      if (typeof r === "object" && !(r instanceof Error)) return resolve(r);
+    };
+    const settle = (r: ReceiveResult | Error) => {
+      if (settled) return;
+      settled = true;
+      detach();
       if (typeof r === "string") src.pause();
-      // Settled only once the file is closed: the caller removes it, and nothing may be written after that.
-      if (out.closed) return r instanceof Error ? reject(r) : resolve(r);
-      out.once("close", () => (r instanceof Error ? reject(r) : resolve(r)));
-      out.destroy();
+      void (async () => {
+        await writes;
+        let out: ReceiveResult | Error = failed ?? r;
+        if (typeof out === "object" && !(out instanceof Error)) {
+          try {
+            await sink?.end();
+          } catch (e) {
+            out = e as Error;
+          }
+        }
+        if (typeof out === "string" || out instanceof Error) await sink?.close().catch(() => {});
+        if (out instanceof Error) reject(out);
+        else resolve(out);
+      })();
     };
     const onData = (chunk: Buffer) => {
       bytes += chunk.length;
-      // The limit is checked before the chunk is written: the file never holds more than `max` bytes.
-      if (bytes > max) return stop("too_large");
+      // The limit is checked before anything of the chunk is stored: never more than `max` bytes are read.
+      if (bytes > max) return settle("too_large");
       hash.update(chunk);
-      if (!out.write(chunk)) {
-        src.pause();
-        out.once("drain", () => src.resume());
-      }
+      if (!sink || kept >= sink.keep) return;
+      const part = kept + chunk.length <= sink.keep ? chunk : chunk.subarray(0, sink.keep - kept);
+      kept += part.length;
+      src.pause();
+      writes = writes
+        .then(() => sink.write(part))
+        .then(
+          () => {
+            if (!settled) src.resume();
+          },
+          (e: unknown) => {
+            failed ??= e as Error;
+            settle(e as Error);
+          },
+        );
     };
     const onEnd = () => {
-      src.off("data", onData);
-      out.end(() => {
-        try {
-          // Durable before it is renamed into the store and a row points at it. The descriptor is closed whatever
-          // fsync says (review #102: an ENOSPC left it open, holding the space of the removed temp file).
-          const fd = fs.openSync(dest, "r");
-          try {
-            fs.fsyncSync(fd);
-          } finally {
-            fs.closeSync(fd);
-          }
-        } catch (e) {
-          return stop(e as Error);
-        }
-        stop({ bytes, sha256: hash.digest("hex") });
-      });
+      void writes.then(() => settle({ bytes, sha256: hash.digest("hex") }));
     };
-    const onAbort = () => stop("aborted");
+    const onAbort = () => settle("aborted");
     const onClose = () => {
-      if (!src.readableEnded) stop("aborted");
+      if (!src.readableEnded) settle("aborted");
     };
-    out.on("error", (e) => stop(e));
+    // Gone before it was read (the client left while the request waited its turn): its events have passed.
+    if (signal?.aborted || (src.destroyed && !src.readableEnded)) return settle("aborted");
+    void sink?.failed?.then((e) => {
+      failed ??= e;
+      settle(e);
+    });
+    signal?.addEventListener("abort", onAbort, { once: true });
     src.on("data", onData);
     src.on("end", onEnd);
     src.on("error", onAbort);
@@ -202,6 +257,90 @@ export function receive(src: Readable, dest: string, max: number): Promise<Recei
     src.on("close", onClose);
     src.resume();
   });
+}
+
+/** A body into `dest`, a new owner-only temporary file, made durable once it is all in (a one-request upload, a zip). */
+function newFileSink(dest: string): BodySink {
+  const out = fs.createWriteStream(dest, { flags: "wx", mode: 0o600 });
+  let error: Error | undefined;
+  out.on("error", (e) => (error ??= e));
+  return {
+    keep: Number.POSITIVE_INFINITY,
+    failed: new Promise<Error>((res) => out.once("error", res)),
+    write: (chunk) =>
+      new Promise((res, rej) => {
+        if (error) return rej(error);
+        out.write(chunk, (e) => (e ? rej(e) : res()));
+      }),
+    end: () =>
+      new Promise((res, rej) => {
+        const done = () => {
+          if (error) return rej(error);
+          try {
+            // Durable before it is renamed into the store and a row points at it. The descriptor is closed whatever
+            // fsync says (review #102: an ENOSPC left it open, holding the space of the removed temp file).
+            const fd = fs.openSync(dest, "r");
+            try {
+              fs.fsyncSync(fd);
+            } finally {
+              fs.closeSync(fd);
+            }
+            res();
+          } catch (e) {
+            rej(e as Error);
+          }
+        };
+        if (out.closed) return done();
+        out.once("close", done);
+        out.end();
+      }),
+    close: () =>
+      new Promise((res) => {
+        if (out.closed) return res();
+        out.once("close", () => res());
+        out.destroy();
+      }),
+  };
+}
+
+/**
+ * Streams the request body into `dest` (created new, owner-only) — `readBody` with a new file as its sink: never more
+ * than `max` bytes are written ("too_large" past them) and the body is never held in memory.
+ */
+export function receive(
+  src: Readable,
+  dest: string,
+  max: number,
+  signal?: AbortSignal,
+): Promise<ReceiveResult> {
+  return readBody(src, max, newFileSink(dest), signal);
+}
+
+/** One write of `length` bytes of `buf` from `offset` at `position`: the bytes it wrote (it may write fewer). */
+export type WriteAt = (
+  fh: FileHandle,
+  buf: Buffer,
+  offset: number,
+  length: number,
+  position: number,
+) => Promise<number>;
+
+const writeOnce: WriteAt = async (fh, buf, offset, length, position) =>
+  (await fh.write(buf, offset, length, position)).bytesWritten;
+
+/** Every byte of `buf` written at `at` (#376 review 1): a write may write fewer than asked; one that writes none fails. */
+export async function writeAll(
+  fh: FileHandle,
+  buf: Buffer,
+  at: number,
+  writeAt: WriteAt = writeOnce,
+): Promise<void> {
+  let done = 0;
+  while (done < buf.length) {
+    const n = await writeAt(fh, buf, done, buf.length - done, at + done);
+    if (!(n > 0)) throw new Error("a write made no progress");
+    done += n;
+  }
 }
 
 /** A body an upload route took in (#22; a zip's too, #372): who sent it where, and the temporary file it is in. */
@@ -212,10 +351,64 @@ type Received = { userId: string; conversationId: string; uploadId: string; name
 type Refusal = FileError | "invalid_request";
 
 /**
- * A store's refusal as both upload routes answer it (#22, #372); "not_found" for a conversation that went while the
- * body came in, undefined for an error neither route answers.
+ * The upload id's claim — the first thing every upload does with its id (#22; a zip, #372; a big upload's start,
+ * #376 — one rule for all three, D1; review 2 of #376):
+ * - "not_yours": a malformed id, or one another upload is being received with right now (a file, a zip or a big
+ *   upload — `FileStore.reserveUpload`). Nothing of that other upload is touched: least of all its cancel's record,
+ *   which belongs to it.
+ * - `{ refused }`: `gate` (run with the id held, before its cancel's record is looked at — a big upload's memory of
+ *   ends being full, review 3) refused it; the claim is given back.
+ * - "upload_cancelled": the id is now this upload's, and a cancel of it is on record — resolved by this, the upload it
+ *   was for (the claim is already given back).
+ * - "claimed": the id is this upload's until it is given back (`FileStore.releaseUpload`) when the upload ends.
+ * Whatever throws once the id is held gives it back (review 3: a failed read of the cancel's record left it held).
  */
-function storeRefusal(e: unknown): Refusal | "not_found" | undefined {
+export function claimUpload<R extends string = never>(
+  store: FileStore,
+  userId: string,
+  uploadId: string,
+  gate?: () => R | undefined,
+): "not_yours" | "upload_cancelled" | "claimed" | { refused: R } {
+  if (!UPLOAD_ID.test(uploadId) || !store.reserveUpload(userId, uploadId)) return "not_yours";
+  let held = true;
+  try {
+    const refused = gate?.();
+    if (refused !== undefined) return { refused };
+    if (store.takeCancel(userId, uploadId)) return "upload_cancelled";
+    held = false;
+    return "claimed";
+  } finally {
+    if (held) store.releaseUpload(userId, uploadId);
+  }
+}
+
+/**
+ * The checks an upload makes before its body, once its id is claimed (#22; a zip's, #372; a big upload's start,
+ * #376 — one set, D1): the format the route takes, the declared size against `max`, a free place (the store checks it
+ * again). Undefined when it may come in.
+ */
+export function uploadChecks(
+  store: FileStore,
+  i: {
+    conversationId: string;
+    name: string;
+    declared: number | undefined;
+    accepts: (name: string) => boolean;
+    max: number;
+  },
+): Refusal | undefined {
+  if (!i.accepts(i.name)) return "file_type_unsupported";
+  if (i.declared !== undefined && Number.isFinite(i.declared) && i.declared > i.max) return "file_too_large";
+  // Early answer for the common case; the store checks again (concurrent uploads).
+  if (store.placesTaken(i.conversationId) >= FILE_LIMITS.perConversation) return "too_many_files";
+  return undefined;
+}
+
+/**
+ * A store's refusal as the upload routes answer it (#22, #372, #376); "not_found" for a conversation that went while
+ * the body came in, undefined for an error none of them answers.
+ */
+export function storeRefusal(e: unknown): Refusal | "not_found" | undefined {
   if (e instanceof FileLimitError) return "too_many_files";
   if (e instanceof UploadCancelledError) return "upload_cancelled";
   // The same upload id twice — as a file or as a zip (#372 review 1): a client error.
@@ -263,6 +456,7 @@ export function registerFileRoutes(
   store: FileStore,
   extracts?: FileExtracts,
   zips?: ZipIntake,
+  bigs?: BigUploads,
 ): void {
   app.resources.register(FILE_KIND, (id) => {
     const f = store.get(id);
@@ -297,6 +491,14 @@ export function registerFileRoutes(
     return reply.send({ error });
   };
 
+  /** A big upload's answer (#376): its body, or `{ error, …extra }` with the refusal's status. */
+  const bigAnswer = <T>(reply: FastifyReply, r: BigOutcome<T>, send: (body: T) => unknown, close = false) => {
+    reply.code(r.status).header("Cache-Control", "no-store");
+    if (r.ok) return reply.send(send(r.body));
+    if (close) reply.header("Connection", "close");
+    return reply.send({ error: r.error, ...r.extra });
+  };
+
   app.get<{ Params: { id: string } }>(
     "/api/conversations/:id/files",
     { config: { resource: { kind: CONVERSATION_FILES_KIND, action: "read" } } },
@@ -315,10 +517,11 @@ export function registerFileRoutes(
 
   /**
    * What every upload goes through before its own checks (#22; a zip too — one intake, #372 review 1): the body's
-   * type, the name (`accepts`: the format the route takes), the upload id, a cancel already on record, the declared
-   * length, a free place (a zip: one at least — its files are counted once it is open); then the body, streamed into a
-   * temporary file (50 MB at most, not empty). `taken` checks and keeps what came, and answers; the temporary file
-   * goes afterwards whatever happened. Refusals go through `refuse` — each route logs its own event.
+   * type, the name, the upload id's claim (`claimUpload` — given back when this request ends, however it ends), then
+   * the format the route takes (`accepts`), the declared length and a free place (a zip: one at least — its files are
+   * counted once it is open); then the body, streamed into a temporary file (50 MB at most, not empty). `taken` checks
+   * and keeps what came, and answers; the temporary file goes afterwards whatever happened. Refusals go through
+   * `refuse` — each route logs its own event.
    */
   const intake = async (
     req: FastifyRequest<{ Params: { id: string } }>,
@@ -339,20 +542,25 @@ export function registerFileRoutes(
     const name = decodeName(req.headers[FILE_NAME_HEADER]);
     if (!name) return o.refuse("invalid_request", true);
     const uploadId = String(req.headers[UPLOAD_ID_HEADER] ?? "");
-    if (!UPLOAD_ID.test(uploadId)) return o.refuse("invalid_request", true);
-    // Cancelled before it was even sent: nothing is read, and the cancel is resolved.
-    if (store.takeCancel(userId, uploadId)) return o.refuse("upload_cancelled", true);
-    if (!o.accepts(name)) return o.refuse("file_type_unsupported", true);
-    const declared = Number(req.headers["content-length"] ?? NaN);
-    if (Number.isFinite(declared) && declared > FILE_LIMITS.bytes) return o.refuse("file_too_large", true);
-    // Early answer for the common case; the store checks again (concurrent uploads).
-    if (store.placesTaken(conversationId) >= FILE_LIMITS.perConversation)
-      return o.refuse("too_many_files", true);
-    const body = req.body as Readable | undefined;
-    if (!body || typeof body.on !== "function") return o.refuse("file_empty", false);
-
-    const tmp = store.tempFile();
+    // One upload id, one upload at a time (#376): another upload being received with it refuses this one — before
+    // anything of that upload (its cancel's record) is looked at.
+    const claim = claimUpload(store, userId, uploadId);
+    if (claim === "not_yours") return o.refuse("invalid_request", true);
+    if (claim === "upload_cancelled") return o.refuse("upload_cancelled", true);
+    let tmp: string | undefined;
     try {
+      const refusal = uploadChecks(store, {
+        conversationId,
+        name,
+        declared: Number(req.headers["content-length"] ?? NaN),
+        accepts: o.accepts,
+        max: FILE_LIMITS.bytes,
+      });
+      if (refusal) return o.refuse(refusal, true);
+      const body = req.body as Readable | undefined;
+      if (!body || typeof body.on !== "function") return o.refuse("file_empty", false);
+      // Inside: whatever fails from here on, the claim is given back below (#376 review 2).
+      tmp = store.tempFile();
       const got = await receive(body, tmp, FILE_LIMITS.bytes);
       if (got === "too_large") return o.refuse("file_too_large", true);
       // The client went away mid-body: nobody reads this answer, but the request is finished properly.
@@ -360,7 +568,12 @@ export function registerFileRoutes(
       if (got.bytes === 0) return o.refuse("file_empty", false);
       return await o.taken({ userId, conversationId, uploadId, name, tmp, ...got });
     } finally {
-      fs.rmSync(tmp, { force: true });
+      // The claim is given back even when its temporary file cannot be removed (review 3).
+      try {
+        if (tmp) fs.rmSync(tmp, { force: true });
+      } finally {
+        store.releaseUpload(userId, uploadId);
+      }
     }
   };
 
@@ -475,7 +688,74 @@ export function registerFileRoutes(
         });
       },
     );
+
+    // A big upload's piece (#376): `seq` from 1, the raw bytes as the body (`FILE_LIMITS.pieceBytes` at most) and their
+    // SHA-256 in `X-Piece-Sha256` — read with the uploads' one reader (`receive`) by `BigUploads.piece`.
+    scope.put<{ Params: { id: string; uploadId: string; seq: string } }>(
+      "/api/conversations/:id/uploads/:uploadId/pieces/:seq",
+      { config: { resource: { kind: "conversation", action: "write" } } },
+      async (req, reply) => {
+        const type = String(req.headers["content-type"] ?? "")
+          .split(";")[0]!
+          .trim()
+          .toLowerCase();
+        const sha = String(req.headers[PIECE_SHA_HEADER] ?? "").toLowerCase();
+        const seq = /^\d{1,6}$/.test(req.params.seq) ? Number(req.params.seq) : NaN;
+        const raw = req.headers["content-length"];
+        const declared = raw === undefined ? undefined : /^\d{1,12}$/.test(String(raw)) ? Number(raw) : NaN;
+        const body = req.body as Readable | undefined;
+        if (
+          !bigs ||
+          type !== "application/octet-stream" ||
+          !UPLOAD_ID.test(req.params.uploadId) ||
+          Number.isNaN(seq) ||
+          !/^[0-9a-f]{64}$/.test(sha) ||
+          Number.isNaN(declared) ||
+          !body ||
+          typeof body.on !== "function"
+        )
+          return fail(reply, "invalid_request", true);
+        const r = await bigs.piece({
+          userId: req.ctx.user!.id,
+          conversationId: req.params.id,
+          uploadId: req.params.uploadId,
+          seq,
+          declared,
+          sha,
+          body,
+        });
+        // The client went away mid-piece: nobody reads this answer (the piece is sent again; nothing changed).
+        if (r === "aborted") return fail(reply, "invalid_request", true);
+        return bigAnswer(reply, r, (b) => b, true);
+      },
+    );
   });
+
+  // A big upload (#376): its start — `{ uploadId, name, bytes }` (201 its state; the same start again 200) — and its
+  // finish (201 the file; asked again after it was stored, 200). Both JSON; the pieces are in the upload scope above.
+  app.post<{ Params: { id: string } }>(
+    "/api/conversations/:id/uploads",
+    { config: { resource: { kind: "conversation", action: "write" } } },
+    async (req, reply) => {
+      const body = BigUploadStart.safeParse(req.body ?? {});
+      if (!bigs || !body.success) return fail(reply, "invalid_request");
+      const r = bigs.start({ userId: req.ctx.user!.id, conversationId: req.params.id, ...body.data });
+      return bigAnswer(reply, r, (b) => b);
+    },
+  );
+  app.post<{ Params: { id: string; uploadId: string } }>(
+    "/api/conversations/:id/uploads/:uploadId/finish",
+    { config: { resource: { kind: "conversation", action: "write" } } },
+    async (req, reply) => {
+      if (!bigs || !UPLOAD_ID.test(req.params.uploadId)) return fail(reply, "invalid_request");
+      const r = await bigs.finish({
+        userId: req.ctx.user!.id,
+        conversationId: req.params.id,
+        uploadId: req.params.uploadId,
+      });
+      return bigAnswer(reply, r, (b) => toUploadedFile(b.row));
+    },
+  );
 
   const read = { resource: { kind: FILE_KIND, action: "read" as const } };
   /**
@@ -659,6 +939,9 @@ export function registerFileRoutes(
     { config: { noResource: "the caller's own upload id, looked up among the caller's files only" } },
     async (req, reply) => {
       if (!UPLOAD_ID.test(req.params.uploadId)) return fail(reply, "invalid_request");
+      // A big upload under way (#376): it stops and its pieces go at once — before the file-write lock below, which a
+      // backup may hold for a while. A finish of it waiting for that lock is settled by the record made below.
+      bigs?.cancel(req.ctx.user!.id, req.params.uploadId);
       const r = await store.cancelUpload(req.ctx.user!.id, req.params.uploadId);
       if (r === "attached") return fail(reply, "file_attached");
       if (r === "too_many") return fail(reply, "too_many_cancels");

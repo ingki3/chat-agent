@@ -1,0 +1,1572 @@
+import { createElement as h } from "react";
+import { MemoryRouter, Route, Routes } from "react-router";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import type { UploadedFile } from "@agentlee/shared";
+import { ChatPage, NewChatPage } from "../src/pages/ChatPage.js";
+import { Outbox, OutboxContext } from "../src/chat/outbox.js";
+import { BigUploads, BigUploadsContext } from "../src/chat/big-upload.js";
+import { ChipChoice } from "../src/chat/chip.js";
+import { ApiError, conversations, files, research, settings, TOO_MANY_FILES_TEXT } from "../src/api.js";
+import { markFilesSent } from "../src/chat/send.js";
+import { FakeElement, stage } from "./helpers/fake-page.js";
+
+// #376 review 4: the new-chat screen as it is wired — the real `NewChatPage`, `Outbox`, `BigUploads` and
+// `QueryClient`, the API answered by fakes. The reviewer's reproductions, each asserting what must happen (they
+// failed on 20f3e57), with their controls.
+
+vi.mock("../src/Shell.js", () => ({ TopBar: () => null }));
+vi.mock("../src/Sidebar.js", () => ({ CONVERSATIONS_KEY: ["convs"], ConvMenu: () => null }));
+vi.mock("../src/chat/RuntimeChip.js", () => ({ RuntimeChip: () => null }));
+vi.mock("../src/meeting/Meeting.js", () => ({ MeetingStart: () => null, MeetingPanel: () => null }));
+// The conversation page's thread machinery (only `ChatPage` uses it): no stream, no scrolling, the list shown at once.
+vi.mock("../src/chat/stream.js", async (orig) => ({
+  ...(await orig<object>()),
+  useRunStream: () => ({ live: null, reconnect: () => {} }),
+}));
+vi.mock("../src/chat/scroll.js", async (orig) => ({
+  ...(await orig<object>()),
+  useStickToBottom: () => ({
+    scroller: { current: null },
+    content: { current: null },
+    away: false,
+    toBottom: () => {},
+    release: () => {},
+  }),
+}));
+vi.mock("../src/chat/first-display.js", async (orig) => ({
+  ...(await orig<object>()),
+  useFirstDisplay: () => true,
+}));
+vi.mock("../src/citations/ResearchToggle.js", () => ({ ResearchToggle: () => null }));
+vi.mock("../src/citations/ReferencesExport.js", () => ({ ReferencesButton: () => null }));
+
+/** The new chat's big file, done and unsent in its conversation CA. */
+const FA = {
+  id: "FA",
+  conversationId: "CA",
+  uploadId: "UA",
+  name: "a.m4a",
+  bytes: 60 * 1024 * 1024,
+  messageId: null,
+  kind: "m4a",
+  mediaType: "audio/mp4",
+  createdAt: 1,
+} as UploadedFile;
+const wait = (ms = 10) => new Promise((r) => setTimeout(r, ms));
+const twenty = () =>
+  Array.from({ length: 20 }, (_, i) =>
+    i ? { ...FA, id: `x${i}`, uploadId: `u${i}` } : FA,
+  ) as UploadedFile[];
+const bigFile = (name = "more.m4a") => {
+  const f = new File(["a"], name);
+  Object.defineProperty(f, "size", { value: 120 * 1024 * 1024 });
+  return f;
+};
+
+type Node = FakeElement & { kids: Node[]; attrs: Map<string, string> };
+let page: ReturnType<typeof stage> | undefined;
+const opened: BigUploads[] = [];
+afterEach(() => {
+  page?.unmount();
+  page = undefined;
+  for (const b of opened.splice(0)) b.close();
+  vi.restoreAllMocks();
+});
+
+/** The screen, its conversation CA (one unsent file of the new chat's upload UA), the API's fakes. */
+async function scene(o: { strict?: boolean; first?: Promise<UploadedFile[]>; chat?: string } = {}) {
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: 1, staleTime: 5000 } } });
+  const outbox = new Outbox("account");
+  // The account's uploads keep the account's lists in its cache (#376 U3): given as the page gives them.
+  const deps = { window: undefined, cache: qc };
+  const b = new BigUploads("account", deps);
+  opened.push(b);
+  (b as unknown as { track(c: string, u: string): void }).track("CA", "UA");
+  const db = { list: [FA] as UploadedFile[], used: false };
+  vi.spyOn(settings, "defaults").mockResolvedValue({} as never);
+  vi.spyOn(settings, "usableRuntimes").mockResolvedValue([] as never);
+  vi.spyOn(files, "extract").mockResolvedValue({ status: "ok", code: null } as never);
+  const list = vi.spyOn(files, "list").mockImplementation(async () => db.list);
+  if (o.first) list.mockImplementationOnce(() => o.first!);
+  const messages = vi
+    .spyOn(conversations, "messages")
+    .mockImplementation(async () => ({ items: db.used ? [{}] : [], nextBefore: null }) as never);
+  const sent = vi.spyOn(conversations, "send").mockImplementation(() => new Promise(() => {}));
+  const uploaded = vi
+    .spyOn(files, "upload")
+    .mockImplementation(
+      async (id: string, _file: File, uploadId: string) =>
+        ({ ...FA, id: "FB", conversationId: id, uploadId, name: "b.txt", kind: "txt" }) as UploadedFile,
+    );
+  vi.spyOn(conversations, "create").mockResolvedValue({ id: "CB" } as never);
+  // The conversation page (`chat`): its conversation, this account's, no run.
+  vi.spyOn(conversations, "get").mockImplementation(
+    async (id: string) => ({ id, owned: true, title: "대화", runtime: "claude-code" }) as never,
+  );
+  vi.spyOn(conversations, "activeRun").mockResolvedValue(null as never);
+  Object.defineProperty(navigator, "onLine", { value: true, configurable: true });
+  (FakeElement.prototype as unknown as { focus: () => void }).focus = () => {};
+  let show = true;
+  page = stage(
+    () =>
+      !show
+        ? null
+        : h(
+            MemoryRouter,
+            o.chat ? { initialEntries: [`/c/${o.chat}`] } : null,
+            h(
+              QueryClientProvider,
+              { client: qc },
+              h(
+                OutboxContext.Provider,
+                { value: outbox },
+                h(
+                  BigUploadsContext.Provider,
+                  { value: b },
+                  o.chat
+                    ? h(Routes, null, h(Route, { path: "/c/:id", element: h(ChatPage) }))
+                    : h(NewChatPage),
+                ),
+              ),
+            ),
+          ),
+    o.strict ?? false,
+  );
+  const doc = page.win.document as unknown as { createTextNode: (s: string) => unknown };
+  doc.createTextNode = (s: string) =>
+    Object.assign(new FakeElement("span", page!.win.document as never), { nodeType: 3, nodeValue: s });
+  Object.assign(page.win, { location: { pathname: "/other" } });
+  const tick = async () => {
+    for (let i = 0; i < 3; i++) {
+      await page!.caughtUp();
+      await wait();
+    }
+  };
+  const all = (n: Node): Node[] => [n, ...n.kids.flatMap(all)];
+  const props = (tag: string) => {
+    const el = all(page!.box as unknown as Node).find((x) => x.nodeName === tag)!;
+    return (el as unknown as Record<string, Record<string, (...a: unknown[]) => void> & { value?: string }>)[
+      Object.keys(el).find((k) => k.startsWith("__reactProps"))!
+    ]!;
+  };
+  const edit = async (value: string) => {
+    props("TEXTAREA").onChange!({ target: { value } });
+    await tick();
+  };
+  const pick = async (file: File = new File(["x"], "b.txt")) => {
+    props("INPUT").onChange!({ target: { files: [file] } });
+    await tick();
+  };
+  const enter = async () => {
+    props("TEXTAREA").onKeyDown!({ key: "Enter", nativeEvent: {}, preventDefault() {} });
+    await tick();
+  };
+  const chips = () =>
+    all(page!.box as unknown as Node).filter((x) => x.attrs.get("data-testid") === "attachment");
+  /** 🔬 깊이 조사. */
+  const ask = async () => {
+    const button = all(page!.box as unknown as Node).find(
+      (x) => x.attrs.get("data-testid") === "research-start",
+    )!;
+    const key = Object.keys(button).find((k) => k.startsWith("__reactProps"))!;
+    (button as unknown as Record<string, { onClick: () => void }>)[key]!.onClick();
+    await tick();
+  };
+  /** ✕ on the last chip. */
+  const removeLast = async () => {
+    const button = all(chips().at(-1)!).find((x) => x.nodeName === "BUTTON")!;
+    const key = Object.keys(button).find((k) => k.startsWith("__reactProps"))!;
+    (button as unknown as Record<string, { onClick: () => void }>)[key]!.onClick();
+    await tick();
+  };
+  const route = async (on: boolean) => {
+    show = on;
+    await tick();
+  };
+  await tick();
+  return {
+    qc,
+    db,
+    list,
+    messages,
+    sent,
+    uploaded,
+    edit,
+    pick,
+    enter,
+    tick,
+    props,
+    chips,
+    removeLast,
+    ask,
+    route,
+    outbox,
+    b,
+  };
+}
+const sentTo = (sent: { mock: { calls: unknown[][] } }) => sent.mock.calls.map((c) => [c[0], c[3]]);
+const held = <T>() => {
+  let resolve!: (v: T) => void;
+  let reject!: (e: unknown) => void;
+  const promise = new Promise<T>((r, j) => ((resolve = r), (reject = j)));
+  return { promise, resolve, reject };
+};
+
+describe("the first send: the target and its files checked when it is actually sent (#376 review 4)", () => {
+  it("control: restored, Enter — sent with its file", async () => {
+    const t = await scene();
+    expect(t.chips()).toHaveLength(1);
+    await t.edit("hello");
+    await t.enter();
+    expect(sentTo(t.sent)).toEqual([["CA", ["FA"]]]);
+  });
+
+  it("a second file attached (the target fixed for files), then the first one removed elsewhere: Enter sends no removed id — it stops, then the next Enter sends the one left", async () => {
+    const t = await scene();
+    await t.pick();
+    expect(t.chips()).toHaveLength(2);
+    t.db.list = [(await t.uploaded.mock.results[0]!.value) as UploadedFile];
+    await t.edit("hello");
+    await t.enter();
+    expect(t.sent).not.toHaveBeenCalled();
+    expect(t.props("TEXTAREA").value).toBe("hello");
+    await t.enter();
+    expect(sentTo(t.sent)).toEqual([["CA", ["FB"]]]);
+  });
+
+  it("a second file attached, then a text sent to that conversation from another tab: Enter never sends into it — it stops; the next Enter goes to a conversation of its own, with no file of that one", async () => {
+    const t = await scene();
+    await t.pick();
+    t.db.list = [FA, (await t.uploaded.mock.results[0]!.value) as UploadedFile];
+    t.db.used = true;
+    await t.edit("hello");
+    await t.enter();
+    expect(t.sent).not.toHaveBeenCalled();
+    expect(t.chips()).toHaveLength(0);
+    await t.enter();
+    expect(sentTo(t.sent)).toEqual([["CB", []]]);
+  });
+
+  it("files picked while the first send is checked, on their way there when the check finds a text from another tab: their chips go with the screen's turn to its own conversation (their uploads go on there) — the next Enter sends none of them", async () => {
+    const t = await scene();
+    await t.pick(new File(["x"], "first.txt"));
+    const first = (await t.uploaded.mock.results[0]!.value) as UploadedFile;
+    const read = held<UploadedFile[]>();
+    t.list.mockImplementationOnce(() => read.promise);
+    // Another tab writes there; this screen's check of its first send is on its way.
+    t.db.used = true;
+    await t.edit("hello");
+    await t.enter();
+    const upload = held<UploadedFile>();
+    t.uploaded.mockImplementationOnce(() => upload.promise);
+    await t.pick(new File(["y"], "second.txt"));
+    await t.pick(bigFile());
+    expect(t.uploaded.mock.calls.map((c) => c[0])).toEqual(["CA", "CA"]);
+    expect(t.b.list().map((e) => e.conversationId)).toEqual(["CA"]);
+    read.resolve([FA, first]);
+    await t.tick();
+    expect(t.chips()).toHaveLength(0);
+    upload.resolve({ ...FA, id: "FC", uploadId: "UC", name: "c.txt", kind: "txt" } as UploadedFile);
+    await t.tick();
+    expect(t.chips()).toHaveLength(0);
+    await t.enter();
+    expect(sentTo(t.sent)).toEqual([["CB", []]]);
+  });
+
+  it("the text edited while the first send was checked (it stopped), then the file removed elsewhere: the next Enter is checked again — nothing removed is sent", async () => {
+    const t = await scene();
+    await t.edit("first");
+    const read = held<UploadedFile[]>();
+    t.list.mockImplementationOnce(() => read.promise);
+    await t.enter();
+    await t.edit("edited");
+    read.resolve([FA]);
+    await t.tick();
+    expect(t.sent).not.toHaveBeenCalled();
+    t.db.list = [];
+    await t.enter();
+    expect(t.sent).not.toHaveBeenCalled();
+    expect(t.props("TEXTAREA").value).toBe("edited");
+  });
+
+  it("control: the file removed elsewhere with nothing else attached — the first send stops, the text stays", async () => {
+    const t = await scene();
+    await t.edit("hello");
+    t.db.list = [];
+    await t.enter();
+    expect(t.sent).not.toHaveBeenCalled();
+    expect(t.props("TEXTAREA").value).toBe("hello");
+    expect(t.chips()).toHaveLength(0);
+  });
+});
+
+describe("files picked while the target or its list is not known (#376 review 4)", () => {
+  it("a big file picked while the list is read survives leaving the screen: the account's uploads hold it from the pick, and it is back on return", async () => {
+    const first = held<UploadedFile[]>();
+    const t = await scene({ first: first.promise });
+    await t.pick(bigFile());
+    expect(t.b.list()).toHaveLength(1);
+    await t.route(false);
+    first.resolve([FA]);
+    await wait();
+    await t.route(true);
+    expect(t.b.list()).toHaveLength(1);
+    expect(t.chips().length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("…and ✕ on it meanwhile: nothing more of it is sent — the account's uploads let it go, it is cancelled on the server", async () => {
+    const first = held<UploadedFile[]>();
+    const t = await scene({ first: first.promise });
+    const cancel = vi.spyOn(files, "cancelUpload").mockResolvedValue(undefined as never);
+    await t.pick(bigFile());
+    expect(t.b.list()).toHaveLength(1);
+    await t.removeLast();
+    expect(t.b.list()).toHaveLength(0);
+    expect(cancel).toHaveBeenCalledTimes(1);
+    first.resolve([FA]);
+    await t.tick();
+    expect(t.chips()).toHaveLength(1);
+  });
+
+  it("another file picked while the list is read, the screen left meanwhile: uploaded all the same — where its own read decides", async () => {
+    const first = held<UploadedFile[]>();
+    const t = await scene({ first: first.promise });
+    const read = held<UploadedFile[]>();
+    t.list.mockImplementationOnce(() => read.promise);
+    await t.pick();
+    expect(t.uploaded).not.toHaveBeenCalled();
+    await t.route(false);
+    read.resolve([FA]);
+    first.resolve([FA]);
+    await t.tick();
+    expect(t.uploaded.mock.calls.map((c) => c[0])).toEqual(["CA"]);
+  });
+
+  it("the restored conversation filled up to 20 since (1 when restored): a file then is counted on what it has now — no POST, the places' words", async () => {
+    const t = await scene();
+    t.db.list = twenty();
+    await t.pick();
+    expect(t.uploaded).not.toHaveBeenCalled();
+    const last = t.chips().at(-1)!;
+    expect([last.attrs.get("data-status"), last.attrs.get("title")]).toEqual(["failed", TOO_MANY_FILES_TEXT]);
+  });
+
+  it("the restored conversation full (20) and free since (another tab sent there — this screen's own conversation now): a big file is not refused on the old list — it is checked first and goes", async () => {
+    const t = await scene();
+    await t.route(false);
+    t.db.list = twenty();
+    await t.route(true);
+    expect(t.chips()).toHaveLength(20);
+    const reads = t.list.mock.calls.length;
+    t.db.list = [];
+    t.db.used = true;
+    await t.pick(bigFile());
+    expect(t.list.mock.calls.length).toBeGreaterThan(reads);
+    expect(t.b.list()).toHaveLength(1);
+  });
+
+  it("left while its first file's target is read (another tab wrote there): the file goes to this screen's own conversation all the same, never by the old answer", async () => {
+    const t = await scene();
+    const read = held<UploadedFile[]>();
+    t.list.mockImplementationOnce(() => read.promise);
+    t.db.used = true;
+    await t.pick();
+    expect(t.uploaded).not.toHaveBeenCalled();
+    await t.route(false);
+    read.resolve([FA]);
+    await t.tick();
+    expect(t.uploaded.mock.calls.map((c) => c[0])).toEqual(["CB"]);
+  });
+
+  it("control: on the screen the same — its own conversation", async () => {
+    const t = await scene();
+    const read = held<UploadedFile[]>();
+    t.list.mockImplementationOnce(() => read.promise);
+    t.db.used = true;
+    await t.pick();
+    read.resolve([FA]);
+    await t.tick();
+    expect(t.uploaded.mock.calls.map((c) => c[0])).toEqual(["CB"]);
+  });
+});
+
+describe("the first 🔬 question (#376 review 4)", () => {
+  it("its answer lost (it may be asked there — a message there now): the next send goes to the same conversation, never elsewhere", async () => {
+    const t = await scene();
+    const asked = vi.spyOn(research, "start").mockImplementation(async () => {
+      t.db.used = true;
+      throw new TypeError("Failed to fetch");
+    });
+    await t.edit("조사해 줘");
+    await t.ask();
+    expect(asked.mock.calls.map((c) => c[0])).toEqual(["CA"]);
+    await t.edit("그다음 질문");
+    await t.enter();
+    expect(t.sent.mock.calls.map((c) => c[0])).toEqual(["CA"]);
+  });
+});
+
+describe("reads, lifetimes and a refused first send (#376 review 4, P2)", () => {
+  it("a page read of the list started after the check's read and answered first: the check's older answer does not overwrite it", async () => {
+    const t = await scene();
+    const read = held<UploadedFile[]>();
+    t.list.mockImplementationOnce(() => read.promise);
+    await t.edit("hello");
+    await t.enter();
+    t.db.list = [FA, { ...FA, id: "FC", uploadId: "UC" }];
+    const key = ["files", "CA"];
+    await t.qc.invalidateQueries({ queryKey: key });
+    await t.tick();
+    expect(t.qc.getQueryData(key)).toHaveLength(2);
+    read.resolve([FA]);
+    await t.tick();
+    expect(t.qc.getQueryData(key)).toHaveLength(2);
+  });
+
+  it("left while the first send's read fails: it is not read again (nothing was stored to send)", async () => {
+    const t = await scene();
+    const read = held<UploadedFile[]>();
+    t.list.mockImplementationOnce(() => read.promise);
+    await t.edit("hello");
+    await t.enter();
+    const before = t.list.mock.calls.length;
+    await t.route(false);
+    read.reject(new TypeError("network"));
+    await wait(2200);
+    expect(t.list.mock.calls.length).toBe(before);
+    expect(t.sent).not.toHaveBeenCalled();
+  });
+
+  it("StrictMode (mounted, cleaned up, mounted again): its chip is restored and Enter sends", async () => {
+    const t = await scene({ strict: true });
+    expect(t.chips()).toHaveLength(1);
+    await t.edit("hello");
+    await t.enter();
+    expect(sentTo(t.sent)).toEqual([["CA", ["FA"]]]);
+  });
+
+  it("a first send refused before its request (the chip's preview), the screen left and opened again: the next message is not blocked for ever", async () => {
+    const t = await scene();
+    vi.spyOn(ChipChoice.prototype, "settled").mockRejectedValueOnce(new ApiError(400, "invalid_request"));
+    await t.edit("first");
+    await t.enter();
+    await t.tick();
+    expect(t.outbox.snapshot()[0]!.state).toBe("refused");
+    await t.route(false);
+    await t.route(true);
+    await t.edit("second");
+    await t.enter();
+    expect(t.sent).toHaveBeenCalledTimes(1);
+    expect(t.sent.mock.calls[0]![0]).toBe("CA");
+  });
+
+  it("refused at the preview, then its file removed elsewhere: the next Enter is checked again — nothing removed is sent", async () => {
+    const t = await scene();
+    vi.spyOn(ChipChoice.prototype, "settled").mockRejectedValueOnce(new ApiError(400, "invalid_request"));
+    await t.edit("first");
+    await t.enter();
+    await t.tick();
+    expect(t.chips()).toHaveLength(1);
+    t.db.list = [];
+    await t.enter();
+    expect(t.sent).not.toHaveBeenCalled();
+    expect(t.props("TEXTAREA").value).toBe("first");
+  });
+
+  it("control: refused at the preview, sent again at once without leaving — with its file", async () => {
+    const t = await scene();
+    vi.spyOn(ChipChoice.prototype, "settled").mockRejectedValueOnce(new ApiError(400, "invalid_request"));
+    await t.edit("first");
+    await t.enter();
+    await t.tick();
+    expect(t.chips()).toHaveLength(1);
+    await t.enter();
+    expect(sentTo(t.sent)).toEqual([["CA", ["FA"]]]);
+  });
+});
+
+// ---- #376 U3 (screen state, units-7): the account holds the new chat's decision and its lists ----
+
+const exe = () => new File(["x"], "x.exe");
+const cacheOf = (t: { qc: QueryClient }, id = "CA") =>
+  (t.qc.getQueryData(["files", id]) as UploadedFile[] | undefined) ?? [];
+
+describe("U3 — the new chat's decision belongs to the account (I3-1·I3-2)", () => {
+  it("U3 ① left before its files' target was decided, then back: the big file is on its chip at once, Enter sends nothing meanwhile — one decision read", async () => {
+    const t = await scene();
+    vi.spyOn(files, "startBig").mockImplementation(() => new Promise(() => {}));
+    const decide = held<UploadedFile[]>();
+    t.list.mockImplementationOnce(() => decide.promise);
+    await t.pick(bigFile());
+    expect(t.b.list()).toHaveLength(1);
+    const reads = t.list.mock.calls.length;
+    await t.route(false);
+    await t.route(true);
+    expect(t.chips().some((c) => c.attrs.get("data-status") === "uploading")).toBe(true);
+    await t.edit("hello");
+    await t.enter();
+    expect(t.sent).not.toHaveBeenCalled();
+    expect(t.list.mock.calls.length).toBe(reads);
+    decide.resolve([FA]);
+    await t.tick();
+    expect(t.b.list()[0]!.conversationId).toBe("CA");
+  });
+
+  it("U3 ① left before the conversation it makes was answered, then back: Enter waits for that same one — one create", async () => {
+    const t = await scene();
+    const made = held<{ id: string }>();
+    const create = vi.spyOn(conversations, "create").mockImplementation(() => made.promise as never);
+    // Another tab wrote there: this screen's own conversation, being made for its first file.
+    t.db.used = true;
+    await t.pick();
+    expect(create).toHaveBeenCalledTimes(1);
+    await t.route(false);
+    await t.route(true);
+    await t.edit("hello");
+    await t.enter();
+    made.resolve({ id: "CB" });
+    await t.tick();
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(t.sent.mock.calls.map((c) => c[0])).toEqual(["CB"]);
+  });
+
+  it("U3 ② the target's read stalled: ✕ on the big file waiting for it — the next file (another conversation) starts, and that read is cut", async () => {
+    const t = await scene();
+    vi.spyOn(files, "cancelUpload").mockResolvedValue(undefined as never);
+    const start = vi.spyOn(files, "startBig").mockImplementation(() => new Promise(() => {}));
+    const decide = held<UploadedFile[]>();
+    let cut: AbortSignal | undefined;
+    t.list.mockImplementationOnce((_id: string, signal?: AbortSignal) => ((cut = signal), decide.promise));
+    await t.pick(bigFile());
+    await t.removeLast();
+    t.b.add({ uploadId: "next", file: bigFile(), conversation: async () => "CZ", fromNewChat: false });
+    await t.tick();
+    expect(start.mock.calls.map((c) => c[0])).toEqual(["CZ"]);
+    expect(cut?.aborted).toBe(true);
+    const ca = () => t.list.mock.calls.filter((c) => c[0] === "CA").length;
+    const before = ca();
+    await wait(60);
+    expect(ca()).toBe(before);
+  });
+
+  it("U3 ② control: another file still waits for that read — it is not cut, and that file goes there", async () => {
+    const t = await scene();
+    vi.spyOn(files, "cancelUpload").mockResolvedValue(undefined as never);
+    vi.spyOn(files, "startBig").mockImplementation(() => new Promise(() => {}));
+    const decide = held<UploadedFile[]>();
+    let cut: AbortSignal | undefined;
+    t.list.mockImplementationOnce((_id: string, signal?: AbortSignal) => ((cut = signal), decide.promise));
+    await t.pick();
+    await t.pick(bigFile());
+    await t.removeLast();
+    expect(cut?.aborted ?? false).toBe(false);
+    decide.resolve([FA]);
+    await t.tick();
+    expect(t.uploaded.mock.calls.map((c) => c[0])).toEqual(["CA"]);
+  });
+
+  it("U3 ③ only a file that cannot go picked: nothing is read, nothing decided — another tab then writes there: a text goes to this screen's own conversation", async () => {
+    const t = await scene();
+    const before = [t.list.mock.calls.length, t.messages.mock.calls.length];
+    await t.pick(exe());
+    expect([t.list.mock.calls.length, t.messages.mock.calls.length]).toEqual(before);
+    t.db.used = true;
+    await t.pick();
+    expect(t.uploaded.mock.calls.map((c) => c[0])).toEqual(["CB"]);
+  });
+
+  it("U3 ⑫ decided, then every new-chat screen left; another tab sends there meanwhile; back: decided again — the next text goes to this screen's own conversation", async () => {
+    const t = await scene();
+    await t.pick();
+    expect(t.uploaded.mock.calls.map((c) => c[0])).toEqual(["CA"]);
+    await t.route(false);
+    t.db.used = true;
+    const reads = t.list.mock.calls.length;
+    await t.route(true);
+    expect(t.list.mock.calls.length).toBeGreaterThan(reads);
+    await t.pick(new File(["y"], "c.txt"));
+    expect(t.uploaded.mock.calls.map((c) => c[0])).toEqual(["CA", "CB"]);
+  });
+});
+
+describe("U3 — the new chat's slot is let go once nothing of it is under way (I3-1)", () => {
+  it("U3 ⑫ a conversation made for its first file, the screen left after it was made, then back: the next text makes a new one (the old one is not this screen's)", async () => {
+    const t = await scene();
+    const create = vi
+      .spyOn(conversations, "create")
+      .mockResolvedValueOnce({ id: "CB" } as never)
+      .mockResolvedValueOnce({ id: "CC" } as never);
+    t.db.used = true;
+    await t.pick();
+    expect(t.uploaded.mock.calls.map((c) => c[0])).toEqual(["CB"]);
+    await t.route(false);
+    await t.route(true);
+    await t.edit("hello");
+    await t.enter();
+    expect(create).toHaveBeenCalledTimes(2);
+    expect(t.sent.mock.calls.map((c) => c[0])).toEqual(["CC"]);
+  });
+});
+
+describe("U3 — one list of the conversation, its newest (I3-3·I3-4)", () => {
+  it("U3 ④ the conversation's 20 unsent files on chips, one removed elsewhere: a text goes — counted on the list as it is now (19), not on the chips", async () => {
+    const t = await scene();
+    await t.route(false);
+    t.db.list = twenty();
+    await t.route(true);
+    expect(t.chips()).toHaveLength(20);
+    t.db.list = twenty().filter((f) => f.id !== "x5");
+    await t.pick();
+    expect(t.uploaded.mock.calls.map((c) => c[0])).toEqual(["CA"]);
+  });
+
+  it("U3 ⑦ the first send's read answered after a newer page read that shows its file removed: nothing removed is sent", async () => {
+    const t = await scene();
+    const read = held<UploadedFile[]>();
+    t.list.mockImplementationOnce(() => read.promise);
+    await t.edit("hello");
+    await t.enter();
+    t.db.list = [];
+    await t.qc.invalidateQueries({ queryKey: ["files", "CA"] });
+    await t.tick();
+    read.resolve([FA]);
+    await t.tick();
+    expect(t.sent).not.toHaveBeenCalled();
+    expect(t.props("TEXTAREA").value).toBe("hello");
+  });
+
+  it("U3 ⑪ the first send's read answered after a newer page read that shows its file sent from another tab: it is not sent again", async () => {
+    const t = await scene();
+    const read = held<UploadedFile[]>();
+    t.list.mockImplementationOnce(() => read.promise);
+    await t.edit("hello");
+    await t.enter();
+    t.db.list = [{ ...FA, messageId: "m-other" }];
+    await t.qc.invalidateQueries({ queryKey: ["files", "CA"] });
+    await t.tick();
+    read.resolve([FA]);
+    await t.tick();
+    expect(t.sent).not.toHaveBeenCalled();
+  });
+
+  it("U3 ⑧ left while its first file's target is read, the conversation full (20) by then: counted on that read — refused, never uploaded", async () => {
+    const t = await scene();
+    const read = held<UploadedFile[]>();
+    t.list.mockImplementationOnce(() => read.promise);
+    await t.pick();
+    await t.route(false);
+    read.resolve(twenty());
+    await t.tick();
+    expect(t.uploaded).not.toHaveBeenCalled();
+  });
+
+  it("U3 ⑮ a send's confirmation (its file sent) while an older read is on its way: that read brings nothing back — no second send, the list keeps it sent", async () => {
+    const t = await scene();
+    const read = held<UploadedFile[]>();
+    t.list.mockImplementationOnce(() => read.promise);
+    await t.edit("hello");
+    await t.enter();
+    // Sent (this account's other send of it): the server has it so, and the confirmation comes.
+    t.db.list = [{ ...FA, messageId: "M1" }];
+    markFilesSent(t.qc, "CA", ["FA"], "M1");
+    read.resolve([FA]);
+    await t.tick();
+    expect(t.sent).not.toHaveBeenCalled();
+    expect(cacheOf(t).find((f) => f.id === "FA")?.messageId).toBe("M1");
+  });
+
+  it("U3 ⑮ a 🔬 first question answered: its file is sent in the list — a list read from before it, answered after, does not bring it back unsent", async () => {
+    const t = await scene();
+    vi.spyOn(research, "start").mockImplementation(async () => {
+      t.db.list = [{ ...FA, messageId: "MQ" }];
+      return { job: {}, message: { id: "MQ" }, assistant: {} };
+    });
+    const read = held<UploadedFile[]>();
+    t.list.mockImplementationOnce(() => read.promise);
+    void t.qc.invalidateQueries({ queryKey: ["files", "CA"] });
+    await t.tick();
+    await t.edit("조사해 줘");
+    await t.ask();
+    expect(research.start).toHaveBeenCalledTimes(1);
+    read.resolve([FA]);
+    await t.tick();
+    expect(cacheOf(t).find((f) => f.id === "FA")?.messageId).toBe("MQ");
+  });
+});
+
+describe("U3 ⑮ a conversation's own 🔬 question (not a new chat's)", () => {
+  it("U3 ⑮ a 🔬 question answered on the conversation's page: its file is sent in the list — a list read from before it, answered after, does not bring it back unsent", async () => {
+    const t = await scene({ chat: "CA" });
+    vi.spyOn(research, "start").mockImplementation(async () => {
+      t.db.list = [{ ...FA, messageId: "MQ" }];
+      return { job: {}, message: { id: "MQ" }, assistant: {} } as never;
+    });
+    expect(t.chips().map((c) => c.attrs.get("title"))).toEqual(["a.m4a"]);
+    const read = held<UploadedFile[]>();
+    // The page's read again after the answer is still on its way (it never comes here): the older one lands first.
+    t.list.mockImplementationOnce(() => read.promise).mockImplementationOnce(() => new Promise(() => {}));
+    void t.qc.invalidateQueries({ queryKey: ["files", "CA"] });
+    await t.tick();
+    await t.edit("조사해 줘");
+    await t.ask();
+    expect(research.start).toHaveBeenCalledTimes(1);
+    read.resolve([FA]);
+    await t.tick();
+    expect(cacheOf(t).find((f) => f.id === "FA")?.messageId).toBe("MQ");
+  });
+});
+
+// #376 U3 review (r10): the reviewer's reproductions — the account's list and the decision's lifetime are the one
+// owner of what a new chat's screen decides (they failed on 605ccfb).
+describe("U3 review — the new chat decides on the account's newest list, from its decision through its making", () => {
+  it("U3r P1-3 a newer list (the last file removed there) lands while the decision waits for the messages: the file goes to this screen's own conversation", async () => {
+    const t = await scene();
+    const slow = held<never>();
+    t.messages.mockImplementationOnce(() => slow.promise);
+    await t.pick();
+    t.db.list = [];
+    await t.qc.invalidateQueries({ queryKey: ["files", "CA"] });
+    await t.tick();
+    expect(cacheOf(t)).toEqual([]);
+    slow.resolve({ items: [] } as never);
+    await t.tick();
+    expect(t.uploaded.mock.calls.map((c) => c[0])).toEqual(["CB"]);
+  });
+  it("U3r P1-4 the last ✕ while the decision waits for the messages: that decision is cut — the next file decides afresh (a message there now: its own conversation)", async () => {
+    const t = await scene();
+    vi.spyOn(files, "cancelUpload").mockResolvedValue(undefined);
+    const slow = held<never>();
+    t.messages.mockImplementationOnce(() => slow.promise);
+    await t.pick(bigFile());
+    await t.removeLast();
+    t.db.used = true;
+    await t.pick();
+    slow.resolve({ items: [] } as never);
+    await t.tick();
+    expect(t.uploaded.mock.calls.map((c) => c[0])).toEqual(["CB"]);
+  });
+  it("U3r P1-5 decided (its own) while every screen is away, its conversation being made: a screen back joins it — one create", async () => {
+    const t = await scene();
+    const slow = held<never>(),
+      made = held<never>();
+    const create = vi.mocked(conversations.create).mockImplementation(() => made.promise);
+    vi.spyOn(files, "startBig").mockImplementation(() => new Promise(() => {}));
+    t.messages.mockImplementationOnce(() => slow.promise);
+    await t.pick(bigFile());
+    await t.route(false);
+    t.db.used = true;
+    slow.resolve({ items: [{}] } as never);
+    await t.tick();
+    expect(create).toHaveBeenCalledTimes(1);
+    await t.route(true);
+    await t.pick();
+    made.resolve({ id: "CB" } as never);
+    await t.tick();
+    expect(create).toHaveBeenCalledTimes(1);
+  });
+  it("U3r P1-1 (S4) the conversation made here, its list read again with the name masked since: the chip and the cache show the masked name", async () => {
+    const t = await scene();
+    t.db.used = true;
+    await t.pick();
+    const uid = t.uploaded.mock.calls[0]![2];
+    t.db.list = [
+      {
+        ...FA,
+        id: "FB",
+        uploadId: uid,
+        conversationId: "CB",
+        name: "masked.txt",
+        kind: "txt",
+        bytes: 1,
+      },
+    ];
+    vi.spyOn(files, "startBig").mockImplementation(() => new Promise(() => {}));
+    await t.pick(bigFile());
+    expect(cacheOf(t, "CB")[0]?.name).toBe("masked.txt");
+    expect(t.chips()[0]?.attrs.get("title")).toBe("masked.txt");
+  });
+  it("U3r P1-2 the conversation made here holds 20 by its list: the next text is refused — no POST", async () => {
+    const t = await scene();
+    t.db.used = true;
+    await t.pick();
+    const uid = t.uploaded.mock.calls[0]![2];
+    t.db.list = twenty().map((f, i) => ({
+      ...f,
+      conversationId: "CB",
+      ...(i ? {} : { id: "FB", uploadId: uid, kind: "txt", name: "b.txt", bytes: 1 }),
+    })) as UploadedFile[];
+    vi.spyOn(files, "startBig").mockImplementation(() => new Promise(() => {}));
+    await t.pick(bigFile());
+    expect(cacheOf(t, "CB")).toHaveLength(20);
+    await t.pick();
+    expect(t.uploaded).toHaveBeenCalledTimes(1);
+  });
+  it("U3r P1-2 back while the conversation its first file makes is answered (its slot joined): once made, this screen counts on that conversation's list — 20 there: refused, no POST", async () => {
+    const t = await scene();
+    t.db.used = true;
+    const made = held<never>();
+    const create = vi.mocked(conversations.create).mockImplementation(() => made.promise);
+    await t.pick();
+    expect(create).toHaveBeenCalledTimes(1);
+    await t.route(false);
+    await t.route(true);
+    // 19 there once made (#376 U3 review 2: the first text waits for the conversation itself, then is counted on its
+    // list — the 20th place is its own); the server's list has it then: the next one finds 20.
+    const nineteen = twenty()
+      .slice(0, 19)
+      .map((f) => ({ ...f, conversationId: "CB" }));
+    t.db.list = nineteen;
+    made.resolve({ id: "CB" } as never);
+    await t.tick();
+    t.db.list = [...nineteen, (await t.uploaded.mock.results[0]!.value) as UploadedFile];
+    await t.qc.invalidateQueries({ queryKey: ["files", "CB"] });
+    await t.tick();
+    await t.pick();
+    expect([create.mock.calls.length, t.uploaded.mock.calls.map((c) => c[0])]).toEqual([1, ["CB"]]);
+  });
+
+  it("U3r P1-7 a text's file sent from another tab, the list saying so before its upload's answer: no chip for it — the list keeps it sent", async () => {
+    const t = await scene();
+    const slow = held<never>();
+    t.uploaded.mockImplementationOnce(() => slow.promise);
+    await t.pick();
+    const u = t.uploaded.mock.calls[0]![2];
+    const f = {
+      ...FA,
+      id: "FB",
+      uploadId: u,
+      kind: "txt",
+      bytes: 1,
+      name: "b.txt",
+    } as UploadedFile;
+    t.db.list = [FA, { ...f, messageId: "M" }];
+    await t.qc.invalidateQueries({ queryKey: ["files", "CA"] });
+    await t.tick();
+    slow.resolve(f as never);
+    await t.tick();
+    expect(cacheOf(t).find((r) => r.id === "FB")?.messageId).toBe("M");
+    expect(t.chips().map((c) => c.attrs.get("title"))).toEqual(["a.m4a"]);
+  });
+  it("U3r P1-6 ✕ before its file id is known, its cancel done, then a list read from before answers with it: it is not in the list", async () => {
+    const t = await scene();
+    vi.spyOn(files, "cancelUpload").mockResolvedValue(undefined);
+    const slow = held<never>(),
+      read = held<UploadedFile[]>();
+    t.uploaded.mockImplementationOnce(() => slow.promise);
+    await t.pick();
+    const u = t.uploaded.mock.calls[0]![2];
+    t.list.mockImplementationOnce(() => read.promise);
+    const p = t.qc.invalidateQueries({ queryKey: ["files", "CA"] });
+    await t.tick();
+    await t.removeLast();
+    expect(t.b.lists.isCancelled(u)).toBe(true);
+    read.resolve([FA, { ...FA, id: "FB", uploadId: u, kind: "txt", bytes: 1, name: "b.txt" }]);
+    await p;
+    await t.tick();
+    expect(cacheOf(t).map((f) => f.id)).toEqual(["FA"]);
+  });
+  it("U3r P2-1 back while the decision is read, then its last ✕ cuts it: the screen reads for itself — Enter sends", async () => {
+    const first = held<UploadedFile[]>();
+    const t = await scene({ first: first.promise });
+    vi.spyOn(files, "cancelUpload").mockResolvedValue(undefined);
+    t.list.mockImplementationOnce(
+      (_id, signal) =>
+        new Promise((_, reject) => signal?.addEventListener("abort", () => reject(new Error("cut")))),
+    );
+    await t.pick(bigFile());
+    await t.route(false);
+    await t.route(true);
+    await t.removeLast();
+    first.resolve([FA]);
+    await t.tick();
+    await t.edit("hello");
+    await t.enter();
+    expect(sentTo(t.sent)).toEqual([["CA", ["FA"]]]);
+  });
+
+  it("U3r P1-1 (S4) a big file's finish answered with the old name after the list of the conversation made here masked it: the masked name stays", async () => {
+    const t = await scene();
+    t.db.used = true;
+    t.db.list = [];
+    const finish = held<UploadedFile>();
+    const start = vi.spyOn(files, "startBig").mockImplementation(async () => ({
+      boot: "1",
+      pieceBytes: 8 * 1024 * 1024,
+      pieces: 15,
+      received: 0,
+    }));
+    vi.spyOn(files, "putPiece").mockImplementation(async (_c, _u, i) => ({
+      received: i * 8 * 1024 * 1024,
+    }));
+    vi.spyOn(files, "finishBig")
+      .mockImplementationOnce(() => finish.promise)
+      .mockImplementation(() => new Promise(() => {}));
+    await t.pick(bigFile());
+    expect(files.finishBig).toHaveBeenCalledTimes(1);
+    const file = {
+      ...FA,
+      id: "FB",
+      uploadId: start.mock.calls[0]![1].uploadId,
+      conversationId: "CB",
+      name: "before.m4a",
+      bytes: 120 * 1024 * 1024,
+    };
+    t.db.list = [{ ...file, name: "masked.m4a" }];
+    await t.pick(bigFile());
+    expect(cacheOf(t, "CB")[0]?.name).toBe("masked.m4a");
+    finish.resolve(file);
+    await t.tick();
+    expect(cacheOf(t, "CB")[0]?.name).toBe("masked.m4a");
+    expect(t.chips()[0]?.attrs.get("title")).toBe("masked.m4a");
+  });
+});
+describe("U3 review 2 — one decision, one target, one name (decision A)", () => {
+  it("U3r2 P1-3 a text alone picked, every screen away before its decision (its own), back while its conversation is made: one create", async () => {
+    const t = await scene();
+    const slow = held<never>(),
+      made = held<never>();
+    const create = vi.mocked(conversations.create).mockImplementation(() => made.promise);
+    t.messages.mockImplementationOnce(() => slow.promise);
+    await t.pick();
+    await t.route(false);
+    t.db.used = true;
+    slow.resolve({ items: [{}] } as never);
+    await t.tick();
+    expect(create).toHaveBeenCalledTimes(1);
+    await t.route(true);
+    await t.pick();
+    made.resolve({ id: "CB" } as never);
+    await t.tick();
+    expect(create).toHaveBeenCalledTimes(1);
+  });
+  it("U3r2 P2-3 the first send's check turns the screen to its own conversation: the next text is counted there, not on the old one's 20", async () => {
+    const t = await scene();
+    await t.pick();
+    const fb = (await t.uploaded.mock.results[0]!.value) as UploadedFile;
+    t.db.list = [
+      FA,
+      fb,
+      ...twenty()
+        .slice(2)
+        .map((x) => ({ ...x, messageId: "M" })),
+    ];
+    t.db.used = true;
+    await t.edit("hello");
+    await t.enter();
+    expect(t.sent).not.toHaveBeenCalled();
+    expect(t.chips()).toHaveLength(0);
+    t.db.list = [];
+    await t.pick();
+    expect(t.uploaded.mock.calls.map((c) => c[0])).toEqual(["CA", "CB"]);
+  });
+  it("U3r2 P2-2 19 there and a text of this new chat under way, away and back: the next text is refused — no second POST", async () => {
+    const t = await scene();
+    t.db.list = twenty().slice(0, 19);
+    t.uploaded.mockImplementation(() => new Promise(() => {}));
+    await t.pick();
+    expect(t.uploaded).toHaveBeenCalledTimes(1);
+    await t.route(false);
+    await t.route(true);
+    expect(t.chips()).toHaveLength(19);
+    await t.pick();
+    expect(t.uploaded).toHaveBeenCalledTimes(1);
+  });
+  it("U3r2 P1-1 (S4) a name masked again, then its file gone from the list: the chip never shows the old name", async () => {
+    const { KnownSecrets } = await import("../../server/src/secrets/known.js");
+    const { scrubName } = await import("../../server/src/files/store.js");
+    const { syntheticSecret } = await import("../../server/test/helpers/stored-name.js");
+    const s = syntheticSecret();
+    const registry = new KnownSecrets();
+    const raw = s + ".m4a";
+    const row = { ...FA, name: scrubName(raw, { registry }) };
+    const t = await scene({ chat: "CA", first: Promise.resolve([row]) });
+    const shown = () => t.chips().some((x) => x.attrs.get("title")?.includes(s));
+    expect(shown()).toBe(true);
+    registry.add(s);
+    t.db.list = [{ ...row, name: scrubName(raw, { registry }) }];
+    await t.qc.invalidateQueries({ queryKey: ["files", "CA"] });
+    await t.tick();
+    expect(shown()).toBe(false);
+    t.db.list = [];
+    await t.qc.invalidateQueries({ queryKey: ["files", "CA"] });
+    await t.tick();
+    expect(shown()).toBe(false);
+  });
+  it("U3r2 P1-4 a big file decided (its own) while every screen is away, back while its conversation is made: the old one is not read again, none of its chips", async () => {
+    const t = await scene();
+    const slow = held<never>(),
+      made = held<never>();
+    vi.mocked(conversations.create).mockImplementation(() => made.promise);
+    vi.spyOn(files, "startBig").mockImplementation(() => new Promise(() => {}));
+    t.messages.mockImplementationOnce(() => slow.promise);
+    await t.pick(bigFile());
+    await t.route(false);
+    t.db.used = true;
+    slow.resolve({ items: [{}] } as never);
+    await t.tick();
+    const n = t.messages.mock.calls.length;
+    t.messages.mockImplementationOnce(() => new Promise(() => {}));
+    await t.route(true);
+    const count = t.messages.mock.calls.length - n;
+    const titles = t.chips().map((c) => c.attrs.get("title"));
+    made.resolve({ id: "CB" } as never);
+    await t.tick();
+    expect([titles.includes("a.m4a"), count]).toEqual([false, 0]);
+  });
+  it("U3r2 P1-2 (S4) a send refused for its files after the name was masked again: the missing file is never named by the old name", async () => {
+    const { KnownSecrets } = await import("../../server/src/secrets/known.js");
+    const { scrubName } = await import("../../server/src/files/store.js");
+    const { syntheticSecret } = await import("../../server/test/helpers/stored-name.js");
+    const s = syntheticSecret();
+    const registry = new KnownSecrets();
+    const raw = s + ".m4a";
+    const row = { ...FA, name: scrubName(raw, { registry }) };
+    const t = await scene({ chat: "CA", first: Promise.resolve([row]) });
+    expect(t.chips().length).toBe(1);
+    const send = held<never>();
+    t.sent.mockImplementation(() => send.promise);
+    await t.edit("hello");
+    await t.enter();
+    expect(t.sent).toHaveBeenCalledTimes(1);
+    registry.add(s);
+    t.db.list = [{ ...row, messageId: "M", name: scrubName(raw, { registry }) }];
+    send.reject(new ApiError(400, "invalid_attachment"));
+    await t.tick();
+    const nodes = (n: Node): Node[] => [n, ...n.kids.flatMap(nodes)];
+    const alerts = nodes(page!.box as unknown as Node).filter((x) => x.attrs.get("role") === "alert");
+    expect(alerts.some((x) => x.textContent.includes("빠진 파일"))).toBe(true);
+    expect(alerts.some((x) => x.textContent.includes(s))).toBe(false);
+  });
+  it("U3r2 P2-4 turned to its own conversation, a read of the old one from before lands late: none of its files comes back, none is sent", async () => {
+    const t = await scene();
+    await t.pick();
+    const fb = (await t.uploaded.mock.results[0]!.value) as UploadedFile;
+    t.db.list = [FA, fb];
+    const gate = held<never>();
+    t.messages.mockImplementationOnce(() => gate.promise);
+    await t.edit("hello");
+    await t.enter();
+    const read = held<UploadedFile[]>();
+    t.list.mockImplementationOnce(() => read.promise);
+    vi.spyOn(files, "startBig").mockImplementation(() => new Promise(() => {}));
+    await t.pick(bigFile());
+    expect(t.b.list()[0]?.conversationId).toBe("CA");
+    gate.resolve({ items: [{}] } as never);
+    await t.tick();
+    expect(t.sent).not.toHaveBeenCalled();
+    expect(t.chips()).toHaveLength(0);
+    read.resolve([FA, fb, { ...FA, id: "f-other", uploadId: "u-other", name: "other.m4a" }]);
+    await t.tick();
+    t.db.list = [];
+    await t.enter();
+    expect(sentTo(t.sent)).toEqual([["CB", []]]);
+  });
+});
+
+// #376 U3 review 3. Only synthetic values are checked, always by boolean.
+async function reviewName(ext = ".m4a") {
+  const { KnownSecrets } = await import("../../server/src/secrets/known.js");
+  const { scrubName } = await import("../../server/src/files/store.js");
+  const { syntheticSecret } = await import("../../server/test/helpers/stored-name.js");
+  const registry = new KnownSecrets();
+  const s = syntheticSecret();
+  const raw = s + ext;
+  const before = scrubName(raw, { registry });
+  expect(before.includes(s)).toBe(true);
+  return {
+    s,
+    before,
+    mask: () => {
+      registry.add(s);
+      const name = scrubName(raw, { registry });
+      expect(name.includes(s)).toBe(false);
+      return name;
+    },
+  };
+}
+function reviewNodes(n: Node): Node[] {
+  return [n, ...n.kids.flatMap(reviewNodes)];
+}
+const reviewShown = (test: string, secret: string) =>
+  reviewNodes(page!.box as unknown as Node)
+    .filter((n) => n.attrs.get("data-testid") === test || n.attrs.get("role") === test)
+    .some((n) =>
+      reviewNodes(n).some((k) =>
+        [k.textContent, (k as unknown as { nodeValue?: string }).nodeValue].some((x) => x?.includes(secret)),
+      ),
+    );
+it("review3 pending follows masked list", async () => {
+  const n = await reviewName();
+  const row = { ...FA, name: n.before };
+  const t = await scene({ chat: "CA", first: Promise.resolve([row]) });
+  await t.edit("hello");
+  await t.enter();
+  expect(t.sent).toHaveBeenCalledTimes(1);
+  expect(reviewShown("pending-file", n.s)).toBe(true);
+  t.db.list = [{ ...row, name: n.mask() }];
+  await t.qc.invalidateQueries({ queryKey: ["files", "CA"] });
+  await t.tick();
+  expect(t.b.lists.nameOf("FA")?.includes(n.s)).toBe(false);
+  expect(reviewShown("pending-file", n.s)).toBe(false);
+});
+it("review3 missing alert follows masked list", async () => {
+  const n = await reviewName();
+  const row = { ...FA, name: n.before };
+  const t = await scene({ chat: "CA", first: Promise.resolve([row]) });
+  const send = held<never>();
+  t.sent.mockImplementation(() => send.promise);
+  await t.edit("hello");
+  await t.enter();
+  t.db.list = [{ ...row, messageId: "M" }];
+  send.reject(new ApiError(400, "invalid_attachment"));
+  await t.tick();
+  expect(reviewShown("alert", n.s)).toBe(true);
+  t.db.list = [{ ...row, messageId: "M", name: n.mask() }];
+  await t.qc.invalidateQueries({ queryKey: ["files", "CA"] });
+  await t.tick();
+  expect(t.b.lists.nameOf("FA")?.includes(n.s)).toBe(false);
+  expect(reviewShown("alert", n.s)).toBe(false);
+});
+it("review3 masked then missing then old upload reply", async () => {
+  const n = await reviewName(".txt");
+  const t = await scene({ chat: "CA" });
+  const up = held<UploadedFile>();
+  t.uploaded.mockImplementation(() => up.promise);
+  await t.pick();
+  const f = {
+    ...FA,
+    id: "FB",
+    kind: "txt" as const,
+    bytes: 1,
+    uploadId: t.uploaded.mock.calls[0]![2],
+    name: n.before,
+  };
+  t.db.list = [FA, { ...f, name: n.mask() }];
+  await t.qc.invalidateQueries({ queryKey: ["files", "CA"] });
+  await t.tick();
+  t.db.list = [FA];
+  await t.qc.invalidateQueries({ queryKey: ["files", "CA"] });
+  await t.tick();
+  const next = held<UploadedFile[]>();
+  t.list.mockImplementationOnce(() => next.promise);
+  up.resolve(f);
+  await t.tick();
+  // The answer's name (its request started before the lists that named it masked) proves nothing by time (#376 U3
+  // review 6): by its kind until the list read again (held here) settles it.
+  expect(t.b.lists.nameOf("FB")).toBeUndefined();
+  expect([
+    t.chips().some((c) => c.attrs.get("title")?.includes(n.s)),
+    t.b.lists.latest("CA")?.some((x) => x.name.includes(n.s)),
+  ]).toEqual([false, false]);
+});
+it("review3 back with twenty on first read", async () => {
+  const t = await scene();
+  t.db.used = true;
+  const made = held<never>();
+  const create = vi.mocked(conversations.create).mockImplementation(() => made.promise);
+  await t.pick();
+  await t.route(false);
+  await t.route(true);
+  t.db.list = twenty().map((f) => ({ ...f, conversationId: "CB" }));
+  made.resolve({ id: "CB" } as never);
+  await t.tick();
+  await t.pick();
+  expect([create.mock.calls.length, t.uploaded.mock.calls.length]).toEqual([1, 0]);
+});
+// Hold one of the list reads. The first is for the decision, then the text and the big upload each read.
+for (const delay of [0, 1, 2])
+  it("review3 mixed TXT first new chat delayed read " + delay, async () => {
+    const t = await scene();
+    t.db.list = twenty().slice(0, 19);
+    const start = vi.spyOn(files, "startBig").mockImplementation(() => new Promise(() => {}));
+    t.uploaded.mockImplementation(() => new Promise(() => {}));
+    const hold = held<UploadedFile[]>();
+    let calls = 0;
+    t.list.mockImplementation(async () => (++calls === delay + 1 ? hold.promise : t.db.list));
+    t.props("INPUT").onChange!({ target: { files: [new File(["x"], "b.txt"), bigFile()] } });
+    await t.tick();
+    hold.resolve(t.db.list);
+    await t.tick();
+    expect([t.uploaded.mock.calls.length, start.mock.calls.length]).toEqual([1, 0]);
+  });
+it("review3 newest name lands after the empty list", async () => {
+  const n = await reviewName();
+  const row = { ...FA, name: n.before };
+  const t = await scene({ chat: "CA", first: Promise.resolve([row]) });
+  const slow = held<UploadedFile[]>();
+  const masked = { ...row, name: n.mask() };
+  const read = t.b.lists.read("CA", undefined, () => slow.promise);
+  t.db.list = [];
+  await t.qc.invalidateQueries({ queryKey: ["files", "CA"] });
+  await t.tick();
+  slow.resolve([masked]);
+  await read;
+  await t.tick();
+  expect(t.b.lists.nameOf("FA")?.includes(n.s)).toBe(false);
+  expect(t.chips().some((c) => c.attrs.get("title")?.includes(n.s))).toBe(false);
+});
+it("review3 new chat fresh check masks before send", async () => {
+  const n = await reviewName();
+  const row = { ...FA, name: n.before };
+  const t = await scene({ first: Promise.resolve([row]) });
+  expect(t.chips().some((c) => c.attrs.get("title")?.includes(n.s))).toBe(true);
+  await t.edit("hello");
+  t.db.list = [{ ...row, name: n.mask() }];
+  const block = held<never>();
+  vi.spyOn(ChipChoice.prototype, "settled").mockImplementation(() => block.promise);
+  await t.enter();
+  expect(t.b.lists.nameOf("FA")?.includes(n.s)).toBe(false);
+  expect(
+    reviewNodes(page!.box as unknown as Node).some((n) => n.attrs.get("data-testid") === "pending-file"),
+  ).toBe(true);
+  expect(reviewShown("pending-file", n.s)).toBe(false);
+});
+
+// #376 U3 review 4. A user's file chip after the answer, before and after the message list catches up.
+// Keep the real FileRef. The response and list are snapshots made before the name was masked.
+for (const phase of ["confirmed", "listed"])
+  it("review4 user file after send: " + phase, async () => {
+    const n = await reviewName();
+    const row = { ...FA, name: n.before };
+    const t = await scene({ chat: "CA", first: Promise.resolve([row]) });
+    const msg = {
+      id: "M",
+      conversationId: "CA",
+      role: "user",
+      seq: 1,
+      revision: 0,
+      replaces: null,
+      createdAt: 1,
+      runtime: null,
+      model: null,
+      effort: null,
+      status: "complete",
+      parts: [
+        { type: "text", text: "hello" },
+        { type: "file_ref", fileId: "FA", name: row.name },
+      ],
+    };
+    const answer = held<never>();
+    t.sent.mockImplementation(() => answer.promise);
+    await t.edit("hello");
+    await t.enter();
+    expect(t.sent).toHaveBeenCalledTimes(1);
+    const read = held<never>();
+    t.messages.mockImplementation(() => read.promise);
+    const current = held<UploadedFile[]>();
+    t.list.mockImplementation(() => current.promise);
+    answer.resolve({
+      message: msg,
+      revision: 0,
+      assistant: { ...msg, id: "MA", role: "assistant", seq: 2, parts: [], status: "pending" },
+      run: {
+        id: "R",
+        endedAt: null,
+        conversationId: "CA",
+        assistantMessageId: "MA",
+        status: "running",
+        errorCode: null,
+        runtime: "claude-code",
+        model: "fake",
+        effort: null,
+        connectionId: null,
+        createdAt: 1,
+      },
+    } as never);
+    await t.tick();
+    if (phase === "listed") {
+      read.resolve({ items: [msg], nextBefore: null } as never);
+      await t.tick();
+    }
+    expect(t.outbox.snapshot().some((e) => e.confirmed?.id === "M")).toBe(phase === "confirmed");
+    expect(reviewShown("file-ref", n.s)).toBe(true);
+    const masked = n.mask();
+    current.resolve([{ ...row, messageId: "M", name: masked }]);
+    await t.tick();
+    expect(t.b.lists.nameOf("FA") === masked).toBe(true);
+    const label = reviewNodes(page!.box as unknown as Node).some((node) =>
+      node.attrs.get("aria-label")?.includes(n.s),
+    );
+    expect([reviewShown("file-ref", n.s), label]).toEqual([false, false]);
+  });
+
+it("review4 masked finish retry after a list from before registration", { timeout: 10000 }, async () => {
+  const n = await reviewName();
+  const t = await scene({ chat: "CA" });
+  const start = vi.spyOn(files, "startBig").mockResolvedValue({
+    boot: "1",
+    pieceBytes: 8 * 1024 * 1024,
+    pieces: 15,
+    received: 0,
+  });
+  vi.spyOn(files, "putPiece").mockImplementation(async (_c, _u, i) => ({
+    received: i * 8 * 1024 * 1024,
+  }));
+  const first = held<UploadedFile>();
+  const retry = held<UploadedFile>();
+  const finish = vi
+    .spyOn(files, "finishBig")
+    .mockImplementationOnce(() => first.promise)
+    .mockImplementation(() => retry.promise);
+  await t.pick(bigFile(n.before));
+  expect(finish).toHaveBeenCalledTimes(1);
+  const row = {
+    ...FA,
+    id: "FB",
+    name: n.before,
+    bytes: 120 * 1024 * 1024,
+    uploadId: start.mock.calls[0]![1].uploadId,
+  };
+  t.db.list = [FA, row];
+  await t.qc.invalidateQueries({ queryKey: ["files", "CA"] });
+  await t.tick();
+  expect(t.b.lists.nameOf("FB") === n.before).toBe(true);
+  first.reject(new TypeError("failed to fetch"));
+  const masked = { ...row, name: n.mask() };
+  const next = held<UploadedFile[]>();
+  t.list.mockImplementation(() => next.promise);
+  await vi.waitFor(() => expect(finish.mock.calls.length).toBe(2), { timeout: 7000 });
+  retry.resolve(masked);
+  await t.tick();
+  expect(t.chips().filter((c) => c.attrs.get("data-status") === "done")).toHaveLength(2);
+  const visible = () => [
+    reviewShown("attachment", n.s),
+    t.chips().some((c) => c.attrs.get("title")?.includes(n.s)),
+    cacheOf(t, "CA").some((f) => f.name.includes(n.s)),
+  ];
+  const afterFinish = visible();
+  next.resolve([FA, masked]);
+  await t.tick();
+  expect(visible()).toEqual([false, false, false]);
+  expect(afterFinish).toEqual([false, false, false]);
+});
+
+// #376 U3 review 5. Adjacent registered values are one range for the server.
+// Only synthetic values, and only boolean assertions about their presence.
+for (const order of ["joining", "pending list", "reordered reads"]) {
+  it("review5 chip, title and query cache after " + order, async () => {
+    const { KnownSecrets } = await import("../../server/src/secrets/known.js");
+    const { scrubName } = await import("../../server/src/files/store.js");
+    const { syntheticSecret } = await import("../../server/test/helpers/stored-name.js");
+    const registry = new KnownSecrets();
+    const left = syntheticSecret(),
+      s = syntheticSecret(),
+      right = order === "joining" ? syntheticSecret() : "";
+    const raw = left + s + right + ".m4a";
+    const row = () => ({ ...FA, name: scrubName(raw, { registry }) });
+    registry.add(left);
+    if (right) registry.add(right);
+    const before = row();
+    expect(before.name.includes(s)).toBe(true);
+    const t = await scene({
+      chat: "CA",
+      first: Promise.resolve([order === "joining" ? before : { ...FA, name: raw }]),
+    });
+    const shown = () => [
+      reviewShown("attachment", s),
+      t.chips().some((c) => c.attrs.get("title")?.includes(s)),
+      cacheOf(t).some((f) => f.name.includes(s)),
+    ];
+    expect(shown()).toEqual([true, true, true]);
+    const heldList = held<UploadedFile[]>();
+    const earlier = order === "joining" ? undefined : t.b.lists.read("CA", undefined, () => heldList.promise);
+    if (order === "reordered reads") await t.b.lists.read("CA", undefined, async () => [before]);
+    registry.add(s);
+    const after = row();
+    expect(after.name.includes(s)).toBe(false);
+    if (order === "joining") {
+      t.db.list = [after];
+      await t.qc.invalidateQueries({ queryKey: ["files", "CA"] });
+    } else {
+      if (order === "pending list") {
+        t.b.lists.saved([after]);
+        await t.tick();
+        expect(shown()).toEqual([false, false, false]);
+      }
+      heldList.resolve([order === "pending list" ? before : after]);
+      await earlier;
+    }
+    await t.tick();
+    expect(t.chips()).toHaveLength(1);
+    expect(shown()).toEqual([false, false, false]);
+  });
+}
+
+// #376 U3 review 6. The chain in #297 ㉯, with the server's range merging.
+// The same stored row is read twice before the background rewrite reaches it.
+async function review6Names(suffix = "") {
+  const { KnownSecrets, KNOWN_PLACEHOLDER: r } = await import("../../server/src/secrets/known.js");
+  const { scrubName } = await import("../../server/src/files/store.js");
+  const { syntheticSecret } = await import("../../server/test/helpers/stored-name.js");
+  const registry = new KnownSecrets();
+  const a = syntheticSecret();
+  const raw = "Kc" + a + "Rd" + suffix + ".m4a";
+  const row = () => ({ ...FA, name: scrubName(raw, { registry }) });
+  const initial = row();
+  registry.add(a);
+  registry.add("Kc" + r + "Rd");
+  const first = row();
+  registry.add(a + "Rd" + suffix);
+  const second = row();
+  expect([first.name === r + suffix + ".m4a", second.name === "Kc" + r + ".m4a"]).toEqual([true, true]);
+  return { initial, first, second };
+}
+it("review6 a chain followed by a merged range does not make the first label newer", async () => {
+  // `masksFurther` is gone (decision A): two names whose time proves nothing — overlapping, or one of a time not
+  // known — in either order, never the first by what it says; the list is read again.
+  const { hearName, shownName } = await import("../src/chat/big-upload.js");
+  const { first, second } = await review6Names();
+  for (const [a, b] of [
+    [first.name, second.name],
+    [second.name, first.name],
+  ])
+    for (const from of [2, 0]) {
+      const got = hearName(hearName(undefined, { name: a!, from: 1, to: 4 }).state, {
+        name: b!,
+        from,
+        to: 3,
+      });
+      expect([shownName(got.state) === first.name, got.recheck]).toEqual([false, true]);
+    }
+});
+for (const reverse of [false, true])
+  it("review6 overlapping lists must not pick the earlier label, reverse=" + reverse, async () => {
+    const { initial, first, second } = await review6Names();
+    const t = await scene({ chat: "CA", first: Promise.resolve([initial]) });
+    const lists = t.b.lists;
+    const read = (file: UploadedFile) => {
+      const gate = held<UploadedFile[]>();
+      const p = lists.read("CA", undefined, () => gate.promise);
+      return async () => {
+        gate.resolve([file]);
+        await p;
+        await t.tick();
+      };
+    };
+    const old = read(first),
+      current = read(second);
+    await (reverse ? current : old)();
+    await (reverse ? old : current)();
+    expect(t.chips()).toHaveLength(1);
+    const shown = (name: string) => [
+      lists.nameOf("FA") === name,
+      t.chips().some((c) => c.attrs.get("title") === name),
+      cacheOf(t).some((f) => f.name === name),
+    ];
+    expect.soft(shown(first.name)).toEqual([false, false, false]);
+    await lists.read("CA", undefined, async () => [second]);
+    await t.tick();
+    expect(shown(second.name)).toEqual([true, true, true]);
+  });
+it("review6 a delayed message must not replace a later list with the earlier label", async () => {
+  const { first, second } = await review6Names();
+  const t = await scene({ chat: "CA", first: Promise.resolve([second]) });
+  const l = t.b.lists;
+  expect.soft(l.nameWith("FA", first.name) === first.name).toBe(false);
+  l.heardIn("FA", first.name);
+  expect(l.nameOf("FA") === first.name).toBe(false);
+});
+it("review6 an old duplicate after the list that resolved a conflict", async () => {
+  const { initial, first, second } = await review6Names("-1");
+  const t = await scene({ chat: "CA", first: Promise.resolve([initial]) });
+  const l = t.b.lists;
+  const old = held<UploadedFile[]>(),
+    current = held<UploadedFile[]>();
+  const p = l.read("CA", undefined, () => old.promise);
+  const q = l.read("CA", undefined, () => current.promise);
+  await l.read("CA", undefined, async () => [first]);
+  // Decision A: the conflict asks for the list again (held here, to see the kind meanwhile).
+  const again = held<UploadedFile[]>();
+  t.list.mockImplementationOnce(() => again.promise);
+  current.resolve([second]);
+  await q;
+  await t.tick();
+  expect(l.nameOf("FA")).toBeUndefined();
+  again.resolve([second]);
+  await t.tick();
+  t.db.list = [second];
+  await l.read("CA", undefined, async () => [second]);
+  await t.tick();
+  const check = () => [
+    reviewShown("attachment", "Kc"),
+    t.chips().some((c) => c.attrs.get("title") === second.name),
+    cacheOf(t).some((f) => f.name === second.name),
+  ];
+  expect(check()).toEqual([true, true, true]);
+  old.resolve([first]);
+  await p;
+  await t.tick();
+  expect(check()).toEqual([true, true, true]);
+});
+
+for (const gap of [1, 2, 3]) {
+  it("review7 a first-seen candidate arrives as the recheck finishes, gap=" + gap, async () => {
+    const { initial, first, second } = await review6Names("-1");
+    const t = await scene({ chat: "CA", first: Promise.resolve([initial]) });
+    const l = t.b.lists;
+    const old = held<UploadedFile[]>(),
+      current = held<UploadedFile[]>(),
+      query = held<UploadedFile[]>();
+    const p = l.read("CA", undefined, () => old.promise);
+    const q = l.read("CA", undefined, () => current.promise);
+    await l.read("CA", undefined, async () => [initial]);
+    const n = t.list.mock.calls.length;
+    t.db.list = [second];
+    t.list.mockImplementationOnce(() => query.promise);
+    current.resolve([second]);
+    await q;
+    await t.tick();
+    expect([t.list.mock.calls.length - n, l.nameOf("FA")]).toEqual([1, undefined]);
+    query.resolve([second]);
+    for (let i = 0; i < gap; i++) await Promise.resolve();
+    old.resolve([first]);
+    await p;
+    await t.tick();
+    expect([
+      t.list.mock.calls.length - n,
+      l.nameOf("FA") === second.name,
+      t.chips().some((ch) => ch.attrs.get("title") === second.name),
+      cacheOf(t).some((f) => f.name === second.name),
+      reviewShown("attachment", "M4A 파일"),
+    ]).toEqual([2, true, true, true, false]);
+  });
+}
+
+it("review7 a recheck in flight cannot repopulate a closed account", async () => {
+  const { first, second } = await review6Names();
+  const t = await scene({ chat: "CA", first: Promise.resolve([first]) });
+  const l = t.b.lists;
+  const gate = held<UploadedFile[]>();
+  const count = t.list.mock.calls.length;
+  t.list.mockImplementationOnce(() => gate.promise);
+  l.heardIn("FA", second.name, "CA");
+  await t.tick();
+  expect(t.list.mock.calls.length - count).toBe(1);
+  await t.route(false);
+  t.b.close();
+  t.qc.clear();
+  gate.resolve([second]);
+  await t.tick();
+  expect([!!l.latest("CA"), !!l.nameOf("FA"), cacheOf(t).length]).toEqual([false, false, 0]);
+});
+
+it("review7 two conflicts in one list before the recheck starts require only one read", async () => {
+  const { first, second } = await review6Names();
+  const pair = (row: UploadedFile) => [row, { ...row, id: "FB", uploadId: "UB" }];
+  const t = await scene({ chat: "CA", first: Promise.resolve(pair(first)) });
+  const l = t.b.lists;
+  const gate = held<UploadedFile[]>();
+  const p = l.read("CA", undefined, () => gate.promise);
+  await l.read("CA", undefined, async () => pair(first));
+  const count = t.list.mock.calls.length;
+  t.db.list = pair(second);
+  gate.resolve(pair(second));
+  await p;
+  await t.tick();
+  expect([
+    t.list.mock.calls.length - count,
+    l.nameOf("FA") === second.name,
+    l.nameOf("FB") === second.name,
+  ]).toEqual([1, true, true]);
+});

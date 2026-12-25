@@ -4,6 +4,7 @@ import { ApiError, conversations } from "../api.js";
 import { markReplyStartedHere, markStartedHere } from "../artifacts/ArtifactCard.js";
 import { CONVERSATIONS_KEY } from "../Sidebar.js";
 import { rereadQuery } from "./reread.js";
+import { listsOf } from "./big-upload.js";
 import { dispatchSend, followsAnswer, rowOf, type Outbox, type SendRef } from "./outbox.js";
 
 /**
@@ -12,7 +13,11 @@ import { dispatchSend, followsAnswer, rowOf, type Outbox, type SendRef } from ".
  * still there. What only a screen does (scrolling) stays with the screen.
  */
 
-/** The files a written message took: no longer unsent in the cached list (never offered again as chips). */
+/**
+ * The files a written message took: no longer unsent in the cached list (never offered again as chips). The account's
+ * lists (#376 U3 I3-4): a change of the conversation's list, numbered — a read started before it never brings them
+ * back unsent; the list is read again (a read started now is newer).
+ */
 export function markFilesSent(
   qc: QueryClient,
   conversationId: string,
@@ -20,8 +25,14 @@ export function markFilesSent(
   messageId: string,
 ) {
   if (!fileIds.length) return;
-  const went = new Set(fileIds);
   const key = ["files", conversationId];
+  const lists = listsOf(qc);
+  if (lists) {
+    lists.sent(conversationId, fileIds, messageId);
+    void qc.invalidateQueries({ queryKey: key });
+    return;
+  }
+  const went = new Set(fileIds);
   const mark = () =>
     qc.setQueryData<UploadedFile[]>(key, (list) =>
       list?.map((f) => (went.has(f.id) && f.messageId === null ? { ...f, messageId } : f)),
@@ -33,6 +44,12 @@ export function markFilesSent(
     void qc.invalidateQueries({ queryKey: key });
   });
 }
+
+/** The user message a 🔬 question's answer names (its id), if it says one. */
+export const messageIdOf = (m: unknown): string | undefined => {
+  const id = (m as { id?: unknown } | null | undefined)?.id;
+  return typeof id === "string" ? id : undefined;
+};
 
 /**
  * The answer written with a user message (the same transaction): the same revision, after it, replacing nothing —
