@@ -1,7 +1,14 @@
-import { describe, expect, it } from "vitest";
-import type { ChatSettings, Schedule } from "@agentlee/shared";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { ChatSettings, RuntimeOption, Schedule } from "@agentlee/shared";
+import { ApiError, ResponseReadError, schedules } from "../src/api.js";
 import { ChipChoice } from "../src/chat/chip.js";
-import { saveSchedule, skillRows, type FormValues } from "../src/schedules/form.js";
+import {
+  runtimeNote,
+  saveErrorText,
+  saveSchedule,
+  skillRows,
+  type FormValues,
+} from "../src/schedules/form.js";
 import { cardNotice, changedProposal, type CardEvent, type CardNotice } from "../src/schedules/format.js";
 
 /** Review #108: a save waits for the chip's choice; the skill rows keep a revoked skill visible to remove it. */
@@ -98,6 +105,134 @@ describe("saveSchedule waits for the chip's choice (review #108)", () => {
     const t = setup();
     await saveSchedule(values, undefined, t.choice, t.api);
     expect(t.sent).toEqual([{ kind: "create", body: values }]);
+  });
+});
+
+const CODEX: ChatSettings = { runtime: "codex", model: "fake-codex", effort: "high", useShared: true };
+
+describe("a runtime picked before anything was known (#326)", () => {
+  it("asked with no base; the save carries the four values the server confirmed", async () => {
+    const asked: unknown[] = [];
+    const choice = new ChipChoice<ChatSettings>(
+      async (base, change) => (asked.push({ base, change }), CODEX),
+    );
+    const t = setup();
+    await choice.change(null, { runtime: "codex" });
+    await saveSchedule(values, undefined, choice, t.api);
+    expect(asked).toEqual([{ base: null, change: { runtime: "codex" } }]);
+    expect(t.sent).toEqual([
+      {
+        kind: "create",
+        body: { ...values, runtime: "codex", model: "fake-codex", effort: "high", useShared: true },
+      },
+    ]);
+  });
+});
+
+describe("the line next to the chip (#326 C2)", () => {
+  const NOW = 1_000;
+  const option = (limited: boolean): RuntimeOption => ({
+    runtime: "codex",
+    needsConnection: true,
+    models: [{ id: "m", label: "M", efforts: [] }] as unknown as RuntimeOption["models"],
+    connections: [
+      { scope: "personal", limits: limited ? [{ scope: "all", until: NOW + 1 }] : [] },
+    ] as unknown as RuntimeOption["connections"],
+  });
+  const free = [option(false)];
+  const q = { shown: false, options: free, optionsFailed: false, at: NOW, start: "none" } as const;
+  const ADMIN = "쓸 수 있는 런타임이 없어요 — 관리자에게 문의하세요.";
+  const LIST = "런타임 목록을 불러오지 못했어요 — 화면을 새로 고쳐 주세요.";
+
+  it("nothing to start on, but something to pick", () => {
+    expect(runtimeNote(q)).toBe("기본값을 지금 쓸 수 없어요 — 런타임을 골라 주세요.");
+  });
+  it("the defaults could not be read", () => {
+    expect(runtimeNote({ ...q, start: "failed" })).toBe("기본값을 불러오지 못했어요 — 런타임을 골라 주세요.");
+  });
+  it("nothing to pick: an empty list, or every runtime at its limit", () => {
+    for (const start of ["none", "failed"] as const) {
+      expect(runtimeNote({ ...q, start, options: [] })).toBe(ADMIN);
+      expect(runtimeNote({ ...q, start, options: [option(true)] })).toBe(ADMIN);
+      expect(runtimeNote({ ...q, start, options: [option(true), option(false)] })).not.toBe(ADMIN);
+    }
+  });
+  it("the list could not be read: said with or without a choice", () => {
+    for (const shown of [true, false])
+      expect(runtimeNote({ ...q, shown, options: undefined, optionsFailed: true })).toBe(LIST);
+    // A later read failing leaves the list we have.
+    expect(runtimeNote({ ...q, shown: true, optionsFailed: true })).toBeNull();
+  });
+  it("a choice shown, or still reading: nothing", () => {
+    for (const start of ["none", "failed", "loading"] as const)
+      expect(runtimeNote({ ...q, start, shown: true })).toBeNull();
+    expect(runtimeNote({ ...q, start: "loading" })).toBeNull();
+    expect(runtimeNote({ ...q, options: undefined })).toBeNull();
+  });
+});
+
+describe("what a save that failed says (#326 C2·C6)", () => {
+  const UNSURE =
+    "예약이 만들어졌는지 확인하지 못했어요. 연결이 돌아오면 화면을 새로 고쳐 예약 목록을 확인해 주세요.";
+  const untouched = { settled: async () => null };
+  const failing = (e: unknown) => {
+    let calls = 0;
+    const send = async (): Promise<Schedule> => {
+      calls++;
+      throw e;
+    };
+    return { create: send, update: send, calls: () => calls };
+  };
+  const failure = (p: Promise<unknown>) =>
+    p.then(
+      () => {
+        throw new Error("saved");
+      },
+      (e: unknown) => e,
+    );
+
+  it("no answer to a create: not known whether it was made; asked once", async () => {
+    const api = failing(new TypeError("Failed to fetch"));
+    const e = await failure(saveSchedule(values, undefined, untouched, api));
+    expect(saveErrorText(e, null)).toBe(UNSURE);
+    expect(api.calls()).toBe(1);
+  });
+  it("no answer before the create (the chip's preview): an ordinary connection failure, nothing sent", async () => {
+    const api = failing(new Error("not reached"));
+    const choice = { settled: () => Promise.reject(new TypeError("Failed to fetch")) };
+    const e = await failure(saveSchedule(values, undefined, choice, api));
+    expect(saveErrorText(e, null)).toBe("서버에 연결하지 못했어요.");
+    expect(api.calls()).toBe(0);
+  });
+  it("no answer to an edit, a refusal, an answer that cannot be read: as before", async () => {
+    const lost = failing(new TypeError("Failed to fetch"));
+    const edit = await failure(saveSchedule({ ...values, name: "새 이름" }, schedule, untouched, lost));
+    expect(saveErrorText(edit, null)).toBe("서버에 연결하지 못했어요.");
+    for (const [e, text] of [
+      [new ApiError(400, "invalid_date"), "없는 날짜예요."],
+      [new ResponseReadError("schema", "match"), "서버 응답의 형식이 예상과 달라요."],
+    ] as const)
+      expect(
+        saveErrorText(await failure(saveSchedule(values, undefined, untouched, failing(e))), "안내"),
+      ).toBe(text);
+  });
+  it("nothing to start on (409): the chip's own line, not the administrator's one", () => {
+    const e = new ApiError(409, "no_usable_runtime");
+    const note = "기본값을 지금 쓸 수 없어요 — 런타임을 골라 주세요.";
+    expect(saveErrorText(e, note)).toBe(note);
+    expect(saveErrorText(e, null)).toBe("쓸 수 있는 런타임이 없어요 — 관리자에게 문의하세요.");
+  });
+});
+
+describe("the account a new schedule is made for (#326 C4)", () => {
+  afterEach(() => void vi.unstubAllGlobals());
+  it("goes with the create request", async () => {
+    const fetched = vi.fn<typeof fetch>(async () => Response.json(schedule, { status: 201 }));
+    vi.stubGlobal("fetch", fetched);
+    await schedules.create(values, "user-a");
+    expect(fetched).toHaveBeenCalledTimes(1);
+    expect(fetched.mock.calls[0]![0]).toBe("/api/schedules");
+    expect(new Headers(fetched.mock.calls[0]![1]?.headers).get("x-agentlee-account")).toBe("user-a");
   });
 });
 

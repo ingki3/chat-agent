@@ -900,6 +900,35 @@ describe("a usage limit is an FR-12.6 fallback condition (reviews #101 1·2)", (
     ]);
   });
 
+  it("own connection at its limit, the shared one free: no start, but a schedule is made on the one picked (#326)", async () => {
+    const t = await start();
+    const own = t.connect("claude-code", "owner");
+    t.connect("claude-code", null);
+    const now = Date.now();
+    t.app.connections!.store.recordLimit(own.id, "all", now + 60_000, now);
+    const d = DefaultsResponse.parse((await t.owner.get("/api/settings/defaults")).json());
+    expect(d.start).toBeNull();
+    // The chip's way: asked with nothing known, then the schedule made with exactly what the server confirmed.
+    const preview = await t.owner.post("/api/settings/preview", {
+      base: null,
+      change: { runtime: "claude-code", useShared: true },
+    });
+    expect(preview.statusCode).toBe(200);
+    const s = ChatSettings.parse(preview.json());
+    expect(s).toMatchObject({ runtime: "claude-code", useShared: true });
+    const body = { name: "브리핑", prompt: "요약해줘", timing: { type: "daily", time: "08:00" } };
+    const untouched = await t.owner.post("/api/schedules", body);
+    expect([untouched.statusCode, untouched.json().error]).toEqual([409, "no_usable_runtime"]);
+    const made = await t.owner.post("/api/schedules", {
+      ...body,
+      runtime: s.runtime,
+      model: s.model,
+      ...(s.effort ? { effort: s.effort } : {}),
+      useShared: s.useShared,
+    });
+    expect([made.statusCode, made.json().settings]).toEqual([201, s]);
+  });
+
   it("an Opus-only window leaves Sonnet usable; a Sonnet success does not end it", async () => {
     const t = await start({ script });
     const sub = subscription(t);

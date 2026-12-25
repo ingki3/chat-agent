@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  ACCOUNT_HEADER,
   ConfirmScheduleProposalResponse,
   CSRF_HEADER,
   Schedule,
@@ -47,7 +48,13 @@ async function start() {
   closers.push(() => app.close());
   await app.ready();
   const f = await createFamily(app);
-  const req = (who: Who, method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE", url: string, body?: object) =>
+  const req = (
+    who: Who,
+    method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE",
+    url: string,
+    body?: object,
+    headers: Record<string, string> = {},
+  ) =>
     app.inject({
       method,
       url,
@@ -55,6 +62,7 @@ async function start() {
         host: "localhost:3000",
         cookie: f.cookies[who],
         ...(method === "GET" ? {} : { origin: "http://localhost:3000", [CSRF_HEADER]: "1" }),
+        ...headers,
       },
       ...(method === "GET" ? {} : { payload: body ?? {} }),
     });
@@ -114,6 +122,18 @@ describe("schedule screen API (#55)", () => {
     expect(ok.settings).toMatchObject({ model: "fake-small", effort: null });
     const effort = await t.req("owner", "PATCH", `/api/schedules/${s.id}`, { effort: "high" });
     expect([effort.statusCode, effort.json()]).toEqual([403, { error: "effort_not_allowed" }]);
+  });
+
+  it("decided for another account (this browser's session changed): 409, a schedule for neither (#326)", async () => {
+    const t = await start();
+    const { owner, stranger } = t.f.users;
+    const made = (id: string) => t.app.schedules!.store.listFor(id);
+    const refused = await t.req("stranger", "POST", "/api/schedules", create, { [ACCOUNT_HEADER]: owner.id });
+    expect([refused.statusCode, refused.json().error]).toEqual([409, "account_mismatch"]);
+    expect([made(owner.id), made(stranger.id)]).toEqual([[], []]);
+    // Its own account's: made.
+    const ok = await t.req("owner", "POST", "/api/schedules", create, { [ACCOUNT_HEADER]: owner.id });
+    expect([ok.statusCode, made(owner.id).length, made(stranger.id).length]).toEqual([201, 1, 0]);
   });
 
   it("edit: every field, the next run moves with the timing, skills and timing are checked, text is scrubbed", async () => {
