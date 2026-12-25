@@ -1136,8 +1136,8 @@ PRD FR-4.1·4.2·4.6. 방식과 근거는 `docs/decisions/isolation.md` "파일 
 - **런타임에게 첨부 알리기(#149)**: 사용자 메시지의 첨부(`file_ref`)는 이번 턴 입력과 대화 기록(새 세션의 `<earlier_conversation>`) 모두에서 글 뒤에 한 줄씩 `[첨부 파일: <이름> (file:<파일 id>)]`로 런타임에 간다 — 두 런타임 같은 꼴(`runtime/context.ts` `attachmentLines`). 이어 쓰는 세션은 새 세션 시작 맥락의 파일 목록을 받지 못하므로 이 줄이 없으면 "내용 요약해줘."가 앞 답을 요약했다. 이름은 데이터로만: 줄바꿈·제어·서식 문자는 공백, `[` `]` `<` `>`는 비슷한 전각 문자로 바꾸고, 120자에서 자르고, 알려진 비밀은 가린다. id는 서버 id 꼴일 때만 넣는다(파일 도구의 `fileId`). 답변이 만든 파일 칩(#49)은 첨부가 아니라 넣지 않는다. 맥락 토큰 추정(요약 판단)에도 들어간다 — 보낼 때(`begin`)는 아직 메시지가 없어 글만 세고, 실행이 진짜 입력으로 다시 판단한다. 공통 지침(`common@4`): 첨부가 있으면 대상을 말하지 않은 요청은 그 파일에 대한 것으로 보고 파일 도구로 먼저 읽는다. 시험: `context.test.ts`·`context-replay.test.ts`(두 런타임 녹화 재생, 이어 쓰는 세션 입력에 표시).
 
 ### 24.3 내려주기
-- `GET /api/files/:id/content` — 올린 사람만(관리자도 403, 로그인 전 401, 권한 행렬). 항상 `Content-Disposition: attachment`(ASCII 대체 이름 + RFC 5987 `filename*`, 아티팩트 내려받기와 같은 이름 정리와 비밀 검사 — `?inline=1`도 같다, 18.4절 #292), `X-Content-Type-Options: nosniff`, `Content-Security-Policy: sandbox; default-src 'none'; …`, `Cache-Control: no-store`, `Cross-Origin-Resource-Policy: same-origin`. MIME은 서버가 판별한 형식의 것이다(브라우저가 보낸 값은 쓰지 않음).
-- `?inline=1`은 PNG·JPG만 화면에 보이게 한다. 그 밖은 붙여도 내려받기다. SVG·HTML·XML은 받는 형식이 아니고, 위장한 것도 판별이 대부분 거르지만, 거르지 못한 것이 있어도 인라인으로 나가지 않는다.
+- `GET /api/files/:id/content` — 올린 사람만(관리자도 403, 로그인 전 401, 권한 행렬). 기본은 `Content-Disposition: attachment`, 화면 안 보기는 `inline`이고, 이름은 둘이 같다(ASCII 대체 이름 + RFC 5987 `filename*`, 아티팩트 내려받기와 같은 이름 정리와 비밀 검사 — 18.4절 #292), `X-Content-Type-Options: nosniff`, `Content-Security-Policy: sandbox; default-src 'none'; …`, `Cache-Control: no-store`, `Cross-Origin-Resource-Policy: same-origin`. MIME은 서버가 판별한 형식의 것이다(브라우저가 보낸 값은 쓰지 않음).
+- `?inline=1`은 이미지(PNG·JPG·WebP), 음성(M4A·MP3·WAV), 앱이 만들어 확인한 MP4만 화면에서 보거나 재생하게 한다(`INLINE_KINDS`, `isVerifiedVideo`). 올린 영상과 그 밖의 형식은 붙여도 내려받기다. SVG·HTML·XML은 받는 형식이 아니고, 위장한 것도 판별이 대부분 거르지만, 거르지 못한 것이 있어도 인라인으로 나가지 않는다.
 - 저장소 파일이나 그 위의 사용자·대화 폴더가 링크로 바뀌었거나 크기가 행과 다르면 404(링크를 따라가지 않는다).
 
 ### 24.4 로그와 확인
