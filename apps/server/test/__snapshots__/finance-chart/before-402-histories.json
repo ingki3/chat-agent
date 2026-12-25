@@ -1,0 +1,170 @@
+{
+ "us_history {\"symbol\":\"AAPL\",\"range\":\"2y\"}": {
+  "keys": [
+   "tool",
+   "market",
+   "symbol",
+   "currency",
+   "interval",
+   "rows",
+   "truncated",
+   "sources",
+   "warnings",
+   "disclaimer"
+  ],
+  "rows": 260,
+  "truncated": true,
+  "first": {
+   "date": "2026-11-13",
+   "open": 379.55,
+   "high": 379.75,
+   "low": 374.81,
+   "close": 375.99,
+   "volume": 8516202,
+   "source": "Yahoo Finance",
+   "asOf": "2026-11-13T16:00:00-05:00",
+   "timeZone": "America/New_York",
+   "delayed": false,
+   "kind": "close"
+  },
+  "last": {
+   "date": "2025-11-03",
+   "open": 254.74,
+   "high": 258.04,
+   "low": 254.21,
+   "close": 256.06,
+   "volume": 14043224,
+   "source": "Yahoo Finance",
+   "asOf": "2025-11-03T16:00:00-05:00",
+   "timeZone": "America/New_York",
+   "delayed": false,
+   "kind": "close"
+  },
+  "sha256": "e9e25e10f0f755a69d033f69fc09fb2169e41bf0c1bc31e09f43ed9bcccafea1"
+ },
+ "us_history {\"symbol\":\"AAPL\",\"range\":\"1y\"}": {
+  "keys": [
+   "tool",
+   "market",
+   "symbol",
+   "currency",
+   "interval",
+   "rows",
+   "sources",
+   "warnings",
+   "disclaimer"
+  ],
+  "rows": 251,
+  "truncated": null,
+  "first": {
+   "date": "2026-11-13",
+   "open": 379.55,
+   "high": 379.75,
+   "low": 374.81,
+   "close": 375.99,
+   "volume": 8516202,
+   "source": "Yahoo Finance",
+   "asOf": "2026-11-13T16:00:00-05:00",
+   "timeZone": "America/New_York",
+   "delayed": false,
+   "kind": "close"
+  },
+  "last": {
+   "date": "2025-11-14",
+   "open": 255.23,
+   "high": 258.37,
+   "low": 253.67,
+   "close": 256.54,
+   "volume": 8663399,
+   "source": "Yahoo Finance",
+   "asOf": "2025-11-14T16:00:00-05:00",
+   "timeZone": "America/New_York",
+   "delayed": false,
+   "kind": "close"
+  },
+  "sha256": "540b3e9bee9423a26580a8be065125fe1f2053d56c007a56cb75744855b7edb0"
+ },
+ "fx_usdkrw {\"range\":\"1y\"}": {
+  "keys": [
+   "tool",
+   "pair",
+   "rate",
+   "previous",
+   "change",
+   "changePercent",
+   "use",
+   "rows",
+   "sources",
+   "warnings"
+  ],
+  "rows": 260,
+  "truncated": null,
+  "first": {
+   "date": "2026-11-13",
+   "close": 1411.76,
+   "source": "Yahoo Finance",
+   "asOf": "2026-11-13T17:00:00-05:00",
+   "timeZone": "America/New_York",
+   "delayed": false,
+   "kind": "close",
+   "market": "FX"
+  },
+  "last": {
+   "date": "2025-11-17",
+   "close": 1387.8,
+   "source": "Yahoo Finance",
+   "asOf": "2025-11-17T17:00:00-05:00",
+   "timeZone": "America/New_York",
+   "delayed": false,
+   "kind": "close",
+   "market": "FX"
+  },
+  "sha256": "161b50641ae7349393071844bb8b96de27db128f01dc398ea7a7b9698d89f840"
+ },
+ "kr_history {\"code\":\"005930\",\"days\":260}": {
+  "keys": [
+   "tool",
+   "market",
+   "code",
+   "currency",
+   "unit",
+   "rows",
+   "sources",
+   "warnings",
+   "disclaimer"
+  ],
+  "rows": 260,
+  "truncated": null,
+  "first": {
+   "date": "2026-11-13",
+   "open": 144600,
+   "high": 146500,
+   "low": 144400,
+   "close": 146000,
+   "change": 1000,
+   "changePercent": 0.69,
+   "volume": 8482130,
+   "source": "네이버 증권",
+   "asOf": "2026-11-13T15:30:00+09:00",
+   "timeZone": "Asia/Seoul",
+   "delayed": false,
+   "kind": "close"
+  },
+  "last": {
+   "date": "2025-10-24",
+   "open": 89200,
+   "high": 89200,
+   "low": 87300,
+   "close": 87800,
+   "change": -1300,
+   "changePercent": -1.46,
+   "volume": 5411008,
+   "source": "네이버 증권",
+   "asOf": "2025-10-24T15:30:00+09:00",
+   "timeZone": "Asia/Seoul",
+   "delayed": false,
+   "kind": "close"
+  },
+  "sha256": "ec4851c5a0bf52e9d45bbd13c318b4fa487f4fcb20ad31d0981dd6e7ea060683"
+ }
+}

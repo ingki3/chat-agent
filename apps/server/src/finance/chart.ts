@@ -5,6 +5,7 @@ import {
   type ChartSeries,
   type ChartSpec,
   type ChartView,
+  type FinanceChartSpec,
   type TableData,
   type StockMarket,
 } from "@agentlee/shared";
@@ -12,7 +13,7 @@ import type { SkillResult } from "@agentlee/mcp-tools";
 import { z } from "zod";
 import { localDate } from "./calendar.js";
 import { round, val, type Stamp } from "./records.js";
-import type { FinanceCode } from "./providers.js";
+import { HISTORY_ROWS, rsi, type FinanceCode } from "./providers.js";
 
 /**
  * Finance table and chart from one data set (#31, PRD FR-7.5·7.6, 수용 기준 4). `finance_chart` fetches the prices
@@ -37,6 +38,8 @@ export type ChartInput = {
   currency?: Currency;
   metric?: Metric;
   period?: "annual" | "quarterly";
+  /** Indicators under the price line of one symbol (#402): only `INDICATORS`, anything else is refused. */
+  indicators?: string[];
   title?: string;
 };
 
@@ -57,7 +60,14 @@ export type PriceRow = {
   volume?: number | null;
   meta: Meta;
 };
-export type SymbolData = { symbol: string; market: StockMarket; currency: string; rows: PriceRow[] };
+export type SymbolData = {
+  symbol: string;
+  market: StockMarket;
+  currency: string;
+  rows: PriceRow[];
+  /** RSI(14) is asked for (#402): the rows before `rows` it is computed with, oldest first — never shown. */
+  earlier?: PriceRow[];
+};
 export type FxRow = { date: string; close: number; meta: Meta };
 export type FinancialRow = { period: string; value: number | null; meta: Meta };
 export type FinancialData = { symbol: string; currency: string; rows: FinancialRow[] };
@@ -83,6 +93,15 @@ const RANGE_MONTHS: Record<Range, number> = { "1mo": 1, "3mo": 3, "6mo": 6, "1y"
 const RANGE_LABEL: Record<Range, string> = { "1mo": "1개월", "3mo": "3개월", "6mo": "6개월", "1y": "1년" };
 /** Trading days asked of Naver per range (a few more than the range has; the cut-off trims them). */
 const KR_DAYS: Record<Range, number> = { "1mo": 25, "3mo": 70, "6mo": 135, "1y": 260 };
+/** The indicators a price line may carry (#402). */
+const INDICATORS: ReadonlySet<string> = new Set(["rsi14"]);
+/** Rows before the first one shown that every indicator is computed with (#402: the longest window, SMA 200). */
+const EARLIER_ROWS = 200;
+/** The US range that has them, and the most rows it may bring (`us_history` itself stops at 260). */
+const US_LONGER: Record<Range, string> = { "1mo": "1y", "3mo": "2y", "6mo": "2y", "1y": "2y" };
+const US_LONGER_ROWS = 520;
+/** Closes the first RSI(14) needs: 14 changes. */
+const RSI_ROWS = 15;
 const METRIC_LABEL: Record<Metric, string> = {
   revenue: "매출",
   operatingIncome: "영업이익",
@@ -140,6 +159,15 @@ export function priceRows(out: unknown, start: string): PriceRow[] {
     .sort((a, b) => a.date.localeCompare(b.date));
 }
 
+/**
+ * The rows an indicator is computed with before the first one shown (#402): valid rows (`priceRows`) of an earlier
+ * day, one per date (the one the price line draws), the last `EARLIER_ROWS` of them.
+ */
+function earlierRows(raw: Record<string, unknown>[], firstShown: string): PriceRow[] {
+  const rows = priceRows({ rows: raw }, "").filter((r) => r.date < firstShown);
+  return [...new Map(rows.map((r) => [r.date, r])).values()].slice(-EARLIER_ROWS);
+}
+
 export type ToolRun = (tool: string, input: Record<string, unknown>) => Promise<SkillResult>;
 
 /**
@@ -159,6 +187,13 @@ export async function fetchDataset(
   const skillOf = (m: StockMarket) => (m === "KR" ? "kr-stock-skill" : "us-stock-skill");
   if (markets.some((m) => !allows(skillOf(m!)))) return fail("finance_not_allowed");
   const kind: ChartKind = input.chart ?? (symbols.length > 1 ? "compare" : "line");
+  // Indicators (#402): the price line of one symbol only, and only the known ones — before any provider request.
+  const indicators = !!input.indicators?.length;
+  if (
+    indicators &&
+    (kind !== "line" || symbols.length !== 1 || !input.indicators!.every((x) => INDICATORS.has(x)))
+  )
+    return fail("finance_bad_input");
   const get = async (tool: string, args: Record<string, unknown>) => {
     const r = await run(tool, args);
     return r.ok ? { ok: true as const, out: r.output } : { ok: false as const, code: r.code as FinanceCode };
@@ -196,17 +231,49 @@ export async function fetchDataset(
     const market = markets[i]!;
     const r =
       market === "KR"
-        ? await get("kr_history", { code: symbol, days: KR_DAYS[range] })
-        : await get("us_history", { symbol, range, interval: "1d" });
+        ? await get("kr_history", {
+            code: symbol,
+            days: KR_DAYS[range],
+            ...(indicators ? { historyRows: EARLIER_ROWS } : {}),
+          })
+        : await get("us_history", {
+            symbol,
+            range,
+            interval: "1d",
+            // The same request and rows; the symbol and currency as the source gave them, for the check below.
+            ...(indicators ? { historyRows: HISTORY_ROWS } : {}),
+          });
     if (!r.ok) return fail(r.code);
     const rows = priceRows(r.out, start);
     if (!rows.length) return fail("finance_not_found");
     const c = (r.out as { currency?: unknown }).currency;
+    let earlier: PriceRow[] | undefined;
+    if (indicators && market === "KR")
+      earlier = earlierRows(
+        [...rowsOf(r.out), ...rowsOf({ rows: (r.out as { earlier?: unknown }).earlier })],
+        rows[0]!.date,
+      );
+    else if (indicators) {
+      // The US history shown stays the request it always was; the rows before it come from a second, longer one.
+      const more = await get("us_history", {
+        symbol,
+        range: US_LONGER[range],
+        interval: "1d",
+        historyRows: US_LONGER_ROWS,
+      });
+      if (!more.ok) return fail(more.code);
+      // Both must say whose prices they are, and the same: one that does not say is not joined either.
+      const [a, b] = [r.out, more.out] as Record<string, unknown>[];
+      if (["symbol", "currency"].some((k) => typeof a![k] !== "string" || a![k] !== b![k]))
+        return fail("finance_bad_response");
+      earlier = earlierRows(rowsOf(more.out), rows[0]!.date);
+    }
     data.push({
       symbol,
       market,
       currency: typeof c === "string" ? c : market === "KR" ? "KRW" : "USD",
       rows,
+      ...(earlier ? { earlier } : {}),
     });
   }
   const currencies = new Set(data.map((d) => d.currency));
@@ -303,9 +370,35 @@ function compute(d: SymbolData, fx: readonly FxRow[] | undefined): Computed[] {
   return out;
 }
 
+/**
+ * RSI(14) after the last of `closes` (#402): `us_technicals`' own function. While the price does not move it is the
+ * value of the day it last moved (C4): both means shrink alike, so the ratio is the same, but computed again each day
+ * its float noise could cross a rounding edge (59.38 → 59.37).
+ */
+function shownRsi(closes: readonly number[]): number | null {
+  let n = closes.length;
+  while (n > RSI_ROWS && closes[n - 1] === closes[n - 2]) n--;
+  return round(rsi(closes.slice(0, n)), 2);
+}
+
+/**
+ * RSI(14) of each day shown (#402), over the closes up to that day — the rows before the first one shown, then one row
+ * per date (the one the price line draws), each at the close its table row has.
+ */
+function rsiByDate(d: SymbolData): Map<string, number | null> {
+  const shown = new Map(d.rows.map((r) => [r.date, r]));
+  const closes = (d.earlier ?? []).map((r) => r.close);
+  return new Map(
+    [...shown].map(([date, r]) => {
+      closes.push(r.close);
+      return [date, shownRsi(closes)];
+    }),
+  );
+}
+
 export type BuiltArtifacts = {
   table: { title: string; data: TableData };
-  chart: { title: string; spec: ChartSpec };
+  chart: { title: string; spec: FinanceChartSpec };
   /** What the model gets: per symbol the first and last close and the return, each with its stamp. */
   summary: Record<string, unknown>;
 };
@@ -333,7 +426,11 @@ function buildPrices(
 ) {
   const names = ds.symbols.map((s) => s.symbol).join(", ");
   const span = RANGE_LABEL[ds.range];
-  const what = ds.kind === "compare" ? "수익률 비교" : ds.kind === "candle" ? "캔들 차트" : "가격";
+  // RSI(14) by day (#402): asked for one symbol's price line only (`fetchDataset`).
+  const one = ds.symbols[0]!;
+  const rsi14 = one.earlier ? rsiByDate(one) : undefined;
+  const what =
+    ds.kind === "compare" ? "수익률 비교" : ds.kind === "candle" ? "캔들 차트" : rsi14 ? "가격·RSI" : "가격";
   const chartTitle = titleHint ?? `${names} ${span} ${what}`;
   const computed = ds.symbols.map((s) => ({ s, rows: compute(s, ds.fx) }));
   const fx = !!ds.fx;
@@ -354,6 +451,7 @@ function buildPrices(
       "수익률 달러 기준(%)",
       "환율 출처·기준 시각",
     );
+  if (rsi14) columns.push("RSI(14)");
   columns.push("출처", "기준 시각");
   const rows: TableData["rows"] = [];
   const all = computed
@@ -386,6 +484,7 @@ function buildPrices(
         c.ret.USD ?? null,
         c.fx?.meta.label ?? null,
       );
+    if (rsi14) cells.push(rsi14.get(c.date) ?? null);
     cells.push(r.meta.source, whenOf(r.meta));
     rows.push(cells);
   }
@@ -449,7 +548,18 @@ function buildPrices(
     seriesFor(first).some((x) => x.ohlc?.some((q, i) => q === null && x.values[i] !== null))
   )
     notes.push("시가·고가·저가가 없는 날은 캔들 없이 종가만 있어요(툴팁에 표시).");
-  const spec: ChartSpec = {
+  // The RSI panel (#402): the table's column over the same labels, whatever the basis. No value at all: no panel.
+  const rsiValues = rsi14 ? labels.map((d) => rsi14.get(d) ?? null) : [];
+  const blank = rsiValues.filter((v) => v === null).length;
+  const hasRsi = blank < rsiValues.length;
+  if (hasRsi)
+    notes.push(
+      `RSI(14): 서버가 일봉 종가로 계산(와일더 방식, 소수점 아래 2자리) — 계산에 쓴 이력 ${(one.earlier![0] ?? one.rows[0]!).date}부터.`,
+    );
+  if (blank)
+    notes.push(`RSI(14)를 계산할 이력이 모자라요.${hasRsi ? ` 앞쪽 ${blank}거래일은 빈칸이에요.` : ""}`);
+  const asOf = seriesFor(first)[0]!.asOf;
+  const spec: FinanceChartSpec = {
     type: ds.kind === "candle" ? "candle" : "line",
     title: chartTitle,
     xLabel: "날짜",
@@ -460,6 +570,17 @@ function buildPrices(
     ...(views.length ? { seriesLabel: CURRENCY_LABEL[first!], views } : {}),
     sources,
     ...(notes.length ? { notes } : {}),
+    ...(hasRsi
+      ? {
+          panes: [
+            {
+              kind: "rsi",
+              label: "RSI(14)",
+              series: [{ name: one.symbol, values: rsiValues, ...(asOf ? { asOf } : {}) }],
+            },
+          ],
+        }
+      : {}),
   };
 
   // ---- summary for the model: stamped first/last closes and returns (the checker reads these stamps)
@@ -482,6 +603,16 @@ function buildPrices(
             lastCloseUsd: val(z.close.USD ?? null, st, "USD"),
             returnPercentKrw: val(z.ret.KRW ?? null, st, "%"),
             returnPercentUsd: val(z.ret.USD ?? null, st, "%"),
+          }
+        : {}),
+      // Computed here, as `us_technicals` marks its own (#402).
+      ...(rsi14
+        ? {
+            rsi14: val(rsi14.get(z.date), {
+              ...st,
+              source: `${st.source} (Agent Lee 계산)`,
+              kind: "computed",
+            }),
           }
         : {}),
     };

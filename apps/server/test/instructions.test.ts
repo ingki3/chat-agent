@@ -11,7 +11,7 @@ import {
   type VisualLang,
 } from "@agentlee/shared";
 import { ARTIFACT_CREATE_TOOL } from "@agentlee/mcp-tools/artifacts";
-import { FINANCE_TOOLS } from "@agentlee/mcp-tools/finance";
+import { FINANCE_CHART_TOOL, FINANCE_TOOLS } from "@agentlee/mcp-tools/finance";
 import { buildApp } from "../src/app.js";
 import { loadConfig } from "../src/config.js";
 import { createTestDb } from "../src/db/client.js";
@@ -180,7 +180,7 @@ describe("templates", () => {
     expect(common).toContain("시간에 따라 바뀌는 자료(시세·환율, 뉴스·최신 사실)에는 기준 시각(날짜");
     expect(common).toContain("다시 조회하거나 앞 답변의 출처 번호를 붙인다");
     const finance = defaultTemplates().finance;
-    expect(finance.version).toBe(8);
+    expect(finance.version).toBe(9);
     // #310·#324 (finance@8): on a weekend the latest trading day's value is its close only when a trade after the close
     // confirms it; "조회 기준" is the time asked; the last value of a chart is a close only when its label says so.
     expect(finance.body).toContain(
@@ -218,6 +218,19 @@ describe("templates", () => {
     expect(finance.body).toContain("주식·ETF의 기간·추세·흐름");
     expect(finance.body).toContain('"봉"·"캔들"이라는 말이 있으면 `candle`(한 종목)');
     expect(finance.body).toContain("가격 선·수익률 비교·봉 차트는 서버가 답변 안 표 위에 그린다");
+    // #402 (finance@9, C10): RSI as a chart is `finance_chart`'s own; what cannot be drawn yet is said, never computed.
+    expect(finance.body).toContain(
+      'RSI를 차트로 물으면 `finance_chart`의 `line`에 `indicators: ["rsi14"]`을 넣는다',
+    );
+    expect(finance.body).toContain("봉에는 아직 RSI를 붙일 수 없다고 말한다");
+    expect(finance.body).toContain("여러 종목의 RSI는 한 그림에 그릴 수 없다고 말한다");
+    expect(finance.body).toContain("이동평균·MACD·볼린저 밴드는 아직 차트로 그릴 수 없다고 말하고");
+    expect(finance.body).toContain("`us_technicals`의 마지막 값을 라벨과 함께 글로 알려 준다");
+    expect(finance.body).toContain("`finance_chart`를 두 번 이상 부르고, 한 답에 3개까지다");
+    expect(FINANCE_CHART_TOOL.description).toContain("only with chart line and one symbol");
+    expect(FINANCE_CHART_TOOL.description).toContain(
+      "moving averages, MACD and Bollinger bands cannot be drawn with an indicator yet: say so",
+    );
     expect(finance.body).not.toContain("관심 종목");
     expect(finance.body).toContain("`finance_chart`");
     const research = defaultTemplates().research;
@@ -481,7 +494,7 @@ describe("assembly", () => {
           const r = assembleInstructions({ user, mode, tools, now: NOW });
           expect(r.versions).toEqual([
             "common@17",
-            ...(kind === "finance" ? ["finance@8"] : []),
+            ...(kind === "finance" ? ["finance@9"] : []),
             ...(user.youth ? ["youth@2"] : []),
             ...(mode === "research" ? ["research@4"] : []),
           ]);
@@ -925,7 +938,7 @@ describe("run manager assembles per run", () => {
   it("the finance section follows the run's tools", async () => {
     const { f, claude, reply } = await family({ tools: ["echo_time", FAKE_FINANCE_TOOL] });
     const { run } = await reply(f.users.owner.id);
-    expect(run.instructions).toBe("common@17,finance@8");
+    expect(run.instructions).toBe("common@17,finance@9");
     expect(claude.systemPrompts[0]).toContain(FINANCE_HEADING);
     const plain = await family({ tools: ["echo_time"] });
     expect((await plain.reply(plain.f.users.owner.id)).run.instructions).toBe("common@17");

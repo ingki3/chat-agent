@@ -3,6 +3,7 @@ import {
   ARTIFACT_CHART_READY_MESSAGE,
   ChartSpec,
   chartShapeOk,
+  FinanceChartSpec,
   TableData,
   type FinanceMeta,
 } from "@agentlee/shared";
@@ -954,5 +955,659 @@ describe("tooltips and sources are never cut (#306)", () => {
     const svg = chartSvg(b.chart.spec);
     expect(svg.match(/class="candle"/g)).toHaveLength(1);
     expect(svg.match(/class="close-only"/g)).toHaveLength(1);
+  });
+});
+
+// ---- #402: RSI(14) under the price line of one symbol ------------------------------------------------------
+
+describe("RSI(14) under the price line (#402)", () => {
+  const RSI = { indicators: ["rsi14"] };
+  const day = (i: number) => new Date(Date.UTC(2026, 0, 1) + i * 86_400_000).toISOString().slice(0, 10);
+  const priceRow = (date: string, close: number) => ({
+    date,
+    open: close,
+    high: close,
+    low: close,
+    close,
+    volume: 1,
+    meta: closeMeta(date),
+  });
+  /** A price line with RSI over fixed closes: the first `before` of them are the history before the first day shown. */
+  const lineOf = (closes: number[], before = 0): FinanceDataset => {
+    const rows = closes.map((c, i) => priceRow(day(i), c));
+    return {
+      kind: "line",
+      range: "6mo",
+      currency: undefined,
+      fx: undefined,
+      symbols: [
+        {
+          symbol: "TEST",
+          market: "US",
+          currency: "USD",
+          rows: rows.slice(before),
+          earlier: rows.slice(0, before),
+        },
+      ],
+    };
+  };
+  const column = (b: BuiltArtifacts, name: string) =>
+    b.table.data.rows.map((r) => r[b.table.data.columns.indexOf(name)]);
+  const rsiOf = (b: BuiltArtifacts) => column(b, "RSI(14)") as (number | null)[];
+  const paneOf = (b: BuiltArtifacts) => b.chart.spec.panes![0]!.series[0]!;
+  /** Every URL a call asks, in order. */
+  async function asked(input: ChartInput, now = SATURDAY) {
+    const urls: string[] = [];
+    const fixture = fixtureFinanceWorker(() => now);
+    const svc = new FinanceService(
+      async (job, proxy) => {
+        urls.push(...job.steps.map((s) => s.url));
+        return fixture(job, proxy);
+      },
+      async () => ({ url: "http://127.0.0.1:9", port: 9 }),
+      { now: () => now },
+    );
+    const r = await fetchDataset(input, run(svc), () => true, now);
+    return { r, urls };
+  }
+
+  it("C2: 30 closes against a table worked out by hand (Wilder: the mean of 14 changes, then 13/14 of it and the new one)", () => {
+    // Changes: +2, −1 seven times (mean gain 1, mean loss 0.5: 100 − 100/3 = 66.67), then the ones below.
+    const closes = [
+      100, 102, 101, 103, 102, 104, 103, 105, 104, 106, 105, 107, 106, 108, 107, 107, 108, 109, 107, 107, 107,
+      110, 109, 108, 107, 109, 109, 105, 106, 107,
+    ];
+    const expected = [
+      ...Array<null>(14).fill(null),
+      66.67,
+      66.67, // no change: both means shrink alike
+      68.41, // +1: gain (13/14·13 + 1)/14, loss (6.5/14·13)/14
+      70.1,
+      62.87, // −2
+      62.87,
+      62.87,
+      68.88, // +3
+      65.1,
+      61.46,
+      57.98,
+      62.55,
+      62.55,
+      49.94, // −4
+      52.52,
+      55.01,
+    ];
+    expect(rsiOf(buildFinanceArtifacts(lineOf(closes)))).toEqual(expected);
+  });
+
+  /** An independent reference: each mean written out as a weighted sum (13/14 per day), not updated day by day. */
+  const reference = (closes: number[], at: number): number | null => {
+    if (at < 14) return null;
+    const mean = (sign: 1 | -1) => {
+      const change = (i: number) => Math.max(sign * (closes[i]! - closes[i - 1]!), 0);
+      let sum = 0;
+      for (let i = 1; i <= 14; i++) sum += (change(i) / 14) * (13 / 14) ** (at - 14);
+      for (let i = 15; i <= at; i++) sum += (change(i) / 14) * (13 / 14) ** (at - i);
+      return sum;
+    };
+    const [up, down] = [mean(1), mean(-1)];
+    return down === 0 ? 100 : Number(((100 * up) / (up + down)).toFixed(2));
+  };
+
+  it("C2: 250 closes (rising, falling, flat, mixed) equal an independent reference, with 200 of them before the first day", () => {
+    const closes: number[] = [];
+    for (let i = 0; i < 250; i++) {
+      const last = closes.at(-1) ?? 50;
+      const step =
+        i < 60 ? 0.37 : i < 120 ? -0.29 : i < 150 ? 0 : Math.sin(i * 1.7) * 1.3 + (i % 7 === 0 ? -0.9 : 0.2);
+      closes.push(Number((last + step).toFixed(4)));
+    }
+    const all = closes.map((_, i) => reference(closes, i));
+    expect(rsiOf(buildFinanceArtifacts(lineOf(closes)))).toEqual(all);
+    expect(rsiOf(buildFinanceArtifacts(lineOf(closes, 200)))).toEqual(all.slice(200));
+    expect(new Set(all).size).toBeGreaterThan(60);
+  });
+
+  it("C2, C3: four ranges, Korean and US: the requests, a value from the first day shown, the rest of the chart unchanged", async () => {
+    const byDate: Record<string, Map<string, number>> = { AAPL: new Map(), "005930": new Map() };
+    const longer = { "1mo": "1y", "3mo": "2y", "6mo": "2y", "1y": "2y" };
+    const pages = { "1mo": 4, "3mo": 5, "6mo": 6, "1y": 8 };
+    let compared = 0;
+    for (const symbol of ["AAPL", "005930"])
+      for (const range of ["1mo", "3mo", "6mo", "1y"] as const) {
+        const plain = await asked({ symbols: [symbol], range });
+        const { r, urls } = await asked({ symbols: [symbol], range, ...RSI });
+        if (!r.ok || !plain.r.ok) throw new Error("no data");
+        // The requests: the plain one and a longer one (US), more price pages and the one trade check (Korean).
+        if (symbol === "AAPL") {
+          expect(plain.urls).toHaveLength(1);
+          expect(urls).toEqual([
+            plain.urls[0],
+            plain.urls[0]!.replace(/range=\w+/, `range=${longer[range]}`),
+          ]);
+        } else {
+          expect(urls.filter((u) => u.includes("/price?pageSize=60&"))).toHaveLength(pages[range]);
+          expect(urls.filter((u) => u.endsWith("/basic"))).toHaveLength(1);
+          expect(urls).toHaveLength(pages[range] + 1);
+        }
+        const [before, after] = [buildFinanceArtifacts(plain.r.data), buildFinanceArtifacts(r.data)];
+        // 200 rows before the first day, and a value on every day shown.
+        if (r.data.kind === "financials") throw new Error("kind");
+        const earlier = r.data.symbols[0]!.earlier!;
+        expect(earlier, `${symbol} ${range}`).toHaveLength(200);
+        expect(earlier.at(-1)!.date < r.data.symbols[0]!.rows[0]!.date).toBe(true);
+        expect(rsiOf(after).every((v) => typeof v === "number")).toBe(true);
+        // Every point of the panel is the table's cell of that day.
+        const dates = column(after, "날짜");
+        expect(after.chart.spec.labels.map((d) => rsiOf(after)[dates.indexOf(d)])).toEqual(
+          paneOf(after).values,
+        );
+        // The days, the prices and the returns are the chart's without RSI.
+        const at = after.table.data.columns.indexOf("RSI(14)");
+        expect(after.table.data.columns[at + 1]).toBe("출처");
+        const without = (row: unknown[]) => row.filter((_, i) => i !== at);
+        expect(without(after.table.data.columns)).toEqual(before.table.data.columns);
+        expect(after.table.data.rows.map(without)).toEqual(before.table.data.rows);
+        const { panes, notes, title, ...rest } = after.chart.spec;
+        const { title: plainTitle, ...plainRest } = before.chart.spec;
+        expect(rest).toEqual(plainRest);
+        expect([title, plainTitle]).toEqual([
+          expect.stringMatching(/ 가격·RSI$/),
+          expect.stringMatching(/ 가격$/),
+        ]);
+        expect(panes).toHaveLength(1);
+        expect(notes).toEqual([
+          `RSI(14): 서버가 일봉 종가로 계산(와일더 방식, 소수점 아래 2자리) — 계산에 쓴 이력 ${earlier[0]!.date}부터.`,
+        ]);
+        // The same day's value from range to range, on this named synthetic data (Q8): 0.01 at most.
+        dates.forEach((d, i) => {
+          const seen = byDate[symbol]!.get(String(d));
+          const v = rsiOf(after)[i]!;
+          if (seen !== undefined) {
+            compared++;
+            expect(Math.abs(seen - v), `${symbol} ${range} ${String(d)}`).toBeLessThanOrEqual(0.0101);
+          }
+          byDate[symbol]!.set(String(d), v);
+        });
+      }
+    expect(compared).toBeGreaterThan(300);
+  });
+
+  it("C2: the last value is us_technicals' own (0.01 at most), stamped as computed", async () => {
+    const b = buildFinanceArtifacts(await dataset({ symbols: ["AAPL"], range: "1y", ...RSI }));
+    const t = await run(service())("us_technicals", { symbol: "AAPL" });
+    if (!t.ok) throw new Error(t.code);
+    const own = (t.output as unknown as { rsi14: { value: number } }).rsi14;
+    const mine = (b.summary as { items: { rsi14: { value: number } }[] }).items[0]!.rsi14;
+    expect(Math.abs(mine.value - own.value)).toBeLessThanOrEqual(0.0101);
+    expect({ ...mine, value: 0 }).toEqual({ ...own, value: 0 });
+    expect(mine).toMatchObject({ source: "Yahoo Finance (Agent Lee 계산)", kind: "computed" });
+    expect(mine.value).toBe(lastCell(b.table.data, "AAPL", "RSI(14)"));
+  });
+
+  /** US answers made up here: the shown rows (oldest first), then the longer ones. */
+  const usRun =
+    (shown: Record<string, unknown>[], longer: Record<string, unknown>[], more: object = {}) =>
+    async (tool: string, input: Record<string, unknown>) => {
+      expect(tool).toBe("us_history");
+      const second = input.range !== "1mo";
+      return {
+        ok: true as const,
+        output: {
+          symbol: "TEST",
+          currency: "USD",
+          rows: [...(second ? longer : shown)].reverse(),
+          ...(second ? more : {}),
+        } as never,
+      };
+    };
+  const out = (date: string, close: number | null, meta: object = {}) => {
+    const m: Record<string, unknown> = { ...closeMeta(date) };
+    delete m.label;
+    return { date, open: close, high: close, low: close, close, volume: 1, ...m, ...meta };
+  };
+  const NOW = Date.parse("2026-11-14T10:00:00+09:00");
+  const back = (n: number) =>
+    new Date(Date.parse("2026-11-13T00:00:00Z") - n * 86_400_000).toISOString().slice(0, 10);
+
+  it("C3, C4: rows without a close or a stamp and a date given twice are no history; the 200 valid ones before them are used", async () => {
+    const shown = Array.from({ length: 20 }, (_, i) => out(back(19 - i), 100 + (i % 5)));
+    const longer: Record<string, unknown>[] = Array.from({ length: 260 }, (_, i) =>
+      out(back(259 - i), 90 + ((i * 7) % 11)),
+    );
+    // Near the first day shown: a day without a close, one without a stamp, one twice.
+    longer[230] = out(back(29), null);
+    longer[231] = { ...longer[231], asOf: undefined, source: undefined };
+    longer.splice(233, 0, out(back(27), 1));
+    const r = await fetchDataset(
+      { symbols: ["TEST"], range: "1mo", ...RSI },
+      usRun(shown, longer),
+      () => true,
+      NOW,
+    );
+    if (!r.ok || r.data.kind === "financials") throw new Error("no data");
+    const earlier = r.data.symbols[0]!.earlier!;
+    expect(earlier).toHaveLength(200);
+    expect(new Set(earlier.map((x) => x.date)).size).toBe(200);
+    expect(earlier.map((x) => x.date)).not.toContain(back(29));
+    expect(earlier.map((x) => x.date)).not.toContain(back(28));
+    // 20 shown + 200 + the two days left out.
+    expect(earlier[0]!.date).toBe(back(221));
+    expect(earlier.at(-1)!.date).toBe(back(20));
+  });
+
+  /**
+   * A Korean stock whose price pages are `pages`, made of its synthetic rows (newest first; read once). A page that is
+   * a number is an answer of that status, a text an answer with that body.
+   */
+  type NaverRow = { localTradedAt: string; closePrice: string | null };
+  const krAll: NaverRow[] = [];
+  const krFrom = (pages: (all: NaverRow[]) => (NaverRow[] | number | string)[]) => {
+    const fixture = fixtureFinanceWorker(() => SATURDAY);
+    const body = async (step: { url: string }) => {
+      const r = await fixture({ op: "raw", steps: [step] } as never, { url: "http://127.0.0.1:9", port: 9 });
+      return (r as unknown as { responses: { body: string }[] }).responses[0]!.body;
+    };
+    const svc = new FinanceService(
+      async (job) => {
+        const responses = [];
+        for (const step of job.steps) {
+          const m = /^(.*\/price\?pageSize=)(\d+)&page=(\d+)$/.exec(step.url);
+          if (!m) {
+            responses.push({ status: 200, contentType: "application/json", body: await body(step) });
+            continue;
+          }
+          if (!krAll.length)
+            for (let k = 1; k <= 9; k++)
+              krAll.push(...(JSON.parse(await body({ url: `${m[1]!}60&page=${k}` })) as NaverRow[]));
+          const page = pages(krAll)[Number(m[3]) - 1] ?? [];
+          responses.push(
+            typeof page === "number"
+              ? { status: page, contentType: "application/json", body: "{}" }
+              : {
+                  status: 200,
+                  contentType: "application/json",
+                  body: typeof page === "string" ? page : JSON.stringify(page.slice(0, Number(m[2]))),
+                },
+          );
+        }
+        return { ok: true, responses } as never;
+      },
+      async () => ({ url: "http://127.0.0.1:9", port: 9 }),
+      { now: () => SATURDAY },
+    );
+    return async (input: Partial<ChartInput>) => {
+      const r = await fetchDataset({ symbols: ["005930"], ...input }, run(svc), () => true, SATURDAY);
+      if (!r.ok) return { code: r.code };
+      if (r.data.kind === "financials") throw new Error("kind");
+      return { ...r.data.symbols[0]!, rsi: input.indicators ? rsiOf(buildFinanceArtifacts(r.data)) : [] };
+    };
+  };
+  const paged = (rows: NaverRow[], first = 60) => [
+    rows.slice(0, first),
+    ...Array.from({ length: 8 }, (_, k) => rows.slice(first + k * 60, first + (k + 1) * 60)),
+  ];
+
+  it("C3, C4: a Korean day whose first row has no usable close is still that day's valid row in the history", async () => {
+    const clean = await krFrom((all) => paged(all))({ range: "1mo", ...RSI });
+    expect(clean.earlier).toHaveLength(200);
+    // In the pages of the history (40), and the last row of the 25 asked for the days shown, before the first of them:
+    // its valid twin is the first row after those 25.
+    // No close at all, and digits past the largest number (they are read as Infinity).
+    for (const closePrice of [null, "9".repeat(309)])
+      for (const at of [40, 24]) {
+        const ask = krFrom((all) =>
+          paged([...all.slice(0, at), { ...all[at]!, closePrice }, ...all.slice(at)]),
+        );
+        const r = await ask({ range: "1mo", ...RSI });
+        const what = `${closePrice?.length ?? "null"} at ${at}`;
+        expect(r.rows, what).toEqual(clean.rows);
+        expect(r.earlier, what).toEqual(clean.earlier);
+        expect(r.rsi, what).toEqual(clean.rsi);
+        expect(r.rows).toEqual((await ask({ range: "1mo" })).rows);
+      }
+  });
+
+  it("C3: a first page one row short does not end the Korean history; the days shown stay the public ones", async () => {
+    const clean = await krFrom((all) => paged(all))({ range: "1mo", ...RSI });
+    const ask = krFrom((all) => paged(all, 59));
+    expect(await ask({ range: "1mo", ...RSI })).toEqual(clean);
+    // Three months ask 70 days: the public history ends with the short page, and so do the days shown.
+    const [plain, r] = [await ask({ range: "3mo" }), await ask({ range: "3mo", ...RSI })];
+    expect(r.rows).toEqual(plain.rows);
+    expect(r.earlier).toHaveLength(200);
+    expect(r.earlier!.at(-1)!.date < r.rows![0]!.date).toBe(true);
+  });
+
+  it("C3, C15: every Korean page asked for RSI must come; only an empty one is the end of the history", async () => {
+    const month = { range: "1mo", ...RSI } as const; // four pages
+    for (const [bad, code] of [
+      [500, "finance_http_error"],
+      [404, "finance_not_found"],
+      ["<html>", "finance_bad_response"],
+      ["{}", "finance_bad_response"],
+    ] as const)
+      for (const first of [60, 59, 30])
+        for (const failing of [[0], [1], [3], [1, 2, 3]]) {
+          const ask = krFrom((all) => paged(all, first).map((p, k) => (failing.includes(k) ? bad : p)));
+          expect(await ask(month), `${bad} on ${failing.join()} after ${first}`).toEqual({ code });
+        }
+    // An answer that never came is no empty page.
+    const fixture = fixtureFinanceWorker(() => SATURDAY);
+    const cut = new FinanceService(
+      async (job, proxy) => {
+        const r = (await fixture(job, proxy)) as unknown as { responses: unknown[] };
+        return { ...r, responses: r.responses.slice(0, 3) } as never;
+      },
+      async () => ({ url: "http://127.0.0.1:9", port: 9 }),
+      { now: () => SATURDAY },
+    );
+    expect(await fetchDataset({ symbols: ["005930"], ...month }, run(cut), () => true, SATURDAY)).toEqual({
+      ok: false,
+      code: "finance_bad_response",
+    });
+    // A new listing: 30 days, then empty pages. Nothing after an empty page is history either (no hole in it).
+    const clean = await krFrom((all) => paged(all))(month);
+    const young = await krFrom((all) => [all.slice(0, 30)])(month);
+    expect(young.rows).toEqual(clean.rows);
+    expect(young.earlier).toEqual(clean.earlier!.slice(-(30 - clean.rows!.length)));
+    expect(
+      await krFrom((all) => [all.slice(0, 30), [], all.slice(60, 120), all.slice(120, 180)])(month),
+    ).toEqual(young);
+    // Without RSI a short page still ends the public history, whatever comes after it.
+    const plain = await krFrom((all) => [all.slice(0, 59), 500])({ range: "3mo" });
+    expect(plain.rows).toHaveLength(59);
+  });
+
+  it("C4: one day in two rows is one step of the calculation — the row the line draws — and both table rows show it", () => {
+    const ds = lineOf([...Array(20)].map((_, i) => 100 + ((i * 3) % 7)));
+    if (ds.kind === "financials") throw new Error("kind");
+    const rows = ds.symbols[0]!.rows;
+    const same = buildFinanceArtifacts(ds);
+    rows.splice(17, 0, { ...rows[17]!, close: 1 }); // the same date before it: not the one drawn
+    const twice = buildFinanceArtifacts(ds);
+    expect(twice.chart.spec.series[0]!.values).toEqual(same.chart.spec.series[0]!.values);
+    expect(paneOf(twice)).toEqual(paneOf(same));
+    expect(rsiOf(twice)).toEqual([...rsiOf(same).slice(0, 18), ...rsiOf(same).slice(17)]);
+  });
+
+  it("C4: a running last day is computed and named in the panel's tooltip as in its row", () => {
+    const ds = lineOf([...Array(20)].map((_, i) => 100 + ((i * 3) % 7)));
+    if (ds.kind === "financials") throw new Error("kind");
+    const last = ds.symbols[0]!.rows.at(-1)!;
+    last.meta = {
+      ...last.meta,
+      kind: "intraday",
+      delayed: true,
+      label: `Yahoo Finance · ${last.date} 10:12 ET 장중 (지연)`,
+    };
+    const b = buildFinanceArtifacts(ds);
+    const v = rsiOf(b).at(-1);
+    expect(typeof v).toBe("number");
+    expect(column(b, "기준 시각").at(-1)).toBe(`${last.date} 10:12 ET 장중 (지연)`);
+    const svg = chartSvg(b.chart.spec);
+    expect(svg).toContain(`${last.date}\nTEST RSI(14): ${v} · ${last.date} 10:12 ET 장중 (지연)</title>`);
+    expect(svg).toContain(`${ds.symbols[0]!.rows.at(-2)!.date}\nTEST RSI(14): ${rsiOf(b).at(-2)}</title>`);
+  });
+
+  it("C4: a flat stretch keeps the value of its first day; closes that never fell are 100", () => {
+    const moving = [...Array(20)].map((_, i) => 100 + ((i * 3) % 7));
+    const flat = rsiOf(buildFinanceArtifacts(lineOf([...moving, ...Array<number>(22).fill(111)])));
+    expect(flat[20]).not.toBe(flat[19]);
+    expect(new Set(flat.slice(20)).size).toBe(1);
+    // 59.375 exactly: computed again each day, float noise crosses the rounding edge (59.38, 59.37, 59.38).
+    const edge = [1000, 1015, ...Array<number>(13).fill(1004), ...Array<number>(22).fill(1005)];
+    const held = rsiOf(buildFinanceArtifacts(lineOf(edge)));
+    expect(held.slice(15)).toEqual(Array(22).fill(held[15]));
+    // The same when the stretch began before the first day shown; the next move is Wilder's own step over every day.
+    expect(rsiOf(buildFinanceArtifacts(lineOf(edge, 20)))).toEqual(held.slice(20));
+    const moved = rsiOf(buildFinanceArtifacts(lineOf([...edge, 1010, 1007])));
+    expect(moved.slice(0, -2)).toEqual(held);
+    expect(moved.slice(-2)).toEqual([37, 38].map((n) => reference([...edge, 1010, 1007], n)));
+    const up = rsiOf(buildFinanceArtifacts(lineOf([...Array(20)].map((_, i) => 100 + i))));
+    expect(up.slice(14)).toEqual(Array(6).fill(100));
+  });
+
+  it("C5, C14: what it does not support is refused before any request — after the permission", async () => {
+    for (const input of [
+      { symbols: ["AAPL"], indicators: ["sma20"] },
+      { symbols: ["AAPL"], indicators: ["rsi14", "macd"] },
+      { symbols: ["AAPL"], chart: "candle", ...RSI },
+      { symbols: ["AAPL", "005930"], ...RSI },
+      { symbols: ["AAPL"], chart: "compare", ...RSI },
+      { symbols: ["AAPL", "NVDA"], chart: "line", ...RSI },
+      { symbols: ["AAPL"], chart: "financials", ...RSI },
+    ] as ChartInput[]) {
+      const { r, urls } = await asked(input);
+      expect(r, JSON.stringify(input)).toEqual({ ok: false, code: "finance_bad_input" });
+      expect(urls).toEqual([]);
+    }
+    expect(
+      await fetchDataset({ symbols: ["005930"], indicators: ["x"] }, run(service()), () => false, SATURDAY),
+    ).toEqual({ ok: false, code: "finance_not_allowed" });
+    // No indicator named is a plain chart.
+    expect((await asked({ symbols: ["AAPL"], indicators: [] })).urls).toHaveLength(1);
+  });
+
+  it("C15: either US request failing is the call's failure; answers of another symbol or currency are never joined", async () => {
+    const fixture = fixtureFinanceWorker(() => SATURDAY);
+    const answers = {
+      finance_http_error: {
+        ok: true,
+        responses: [{ status: 500, contentType: "application/json", body: "{}" }],
+      },
+      finance_timeout: { ok: false, code: "web_timeout" },
+      finance_bad_response: {
+        ok: true,
+        responses: [{ status: 200, contentType: "text/html", body: "<html>" }],
+      },
+    };
+    for (const [code, answer] of Object.entries(answers))
+      for (const range of ["range=6mo", "range=2y"]) {
+        const svc = new FinanceService(
+          async (job, proxy) => (job.steps[0]!.url.includes(range) ? (answer as never) : fixture(job, proxy)),
+          async () => ({ url: "http://127.0.0.1:9", port: 9 }),
+          { now: () => SATURDAY },
+        );
+        const r = await fetchDataset({ symbols: ["AAPL"], ...RSI }, run(svc), () => true, SATURDAY);
+        expect(r, `${code} ${range}`).toEqual({ ok: false, code });
+      }
+    const rows = [out(back(1), 1), out(back(0), 2)];
+    for (const more of [{ symbol: "OTHER" }, { currency: "KRW" }])
+      expect(
+        await fetchDataset(
+          { symbols: ["TEST"], range: "1mo", ...RSI },
+          usRun(rows, rows, more),
+          () => true,
+          NOW,
+        ),
+      ).toEqual({ ok: false, code: "finance_bad_response" });
+  });
+
+  it("C3, C15: two US answers are joined only when both say the symbol and the currency; the public tool is as it was", async () => {
+    const fixture = fixtureFinanceWorker(() => SATURDAY);
+    type Meta = { symbol?: string; currency?: string };
+    const service = (change: (meta: Meta, longer: boolean) => void) =>
+      run(
+        new FinanceService(
+          async (job, proxy) => {
+            const r = (await fixture(job, proxy)) as unknown as { responses: { body: string }[] };
+            const body = JSON.parse(r.responses[0]!.body) as { chart: { result: { meta: Meta }[] } };
+            change(body.chart.result[0]!.meta, job.steps[0]!.url.includes("range=2y"));
+            return { ...r, responses: [{ ...r.responses[0]!, body: JSON.stringify(body) }] } as never;
+          },
+          async () => ({ url: "http://127.0.0.1:9", port: 9 }),
+          { now: () => SATURDAY },
+        ),
+      );
+    const ask = (change: (meta: Meta, longer: boolean) => void) =>
+      fetchDataset({ symbols: ["AAPL"], ...RSI }, service(change), () => true, SATURDAY);
+    expect((await ask(() => {})).ok).toBe(true);
+    const changes: Record<string, (meta: Meta, longer: boolean) => void> = {
+      "no symbol in the longer one": (m, longer) => void (longer && delete m.symbol),
+      "no symbol in the shown one": (m, longer) => void (!longer && delete m.symbol),
+      "no symbol in either": (m) => void delete m.symbol,
+      "another symbol": (m, longer) => void (longer && (m.symbol = "NVDA")),
+      "symbols that differ past the length kept": (m, longer) =>
+        void (m.symbol = longer ? "ABCDEFGHIJKLX" : "ABCDEFGHIJKL"),
+      "symbols too long, the same start": (m, longer) =>
+        void (m.symbol = longer ? "ABCDEFGHIJKLX" : "ABCDEFGHIJKLY"),
+      "currencies too long, the same start": (m, longer) =>
+        void (m.currency = longer ? "USDUSDX" : "USDUSDY"),
+      "no currency in the longer one": (m, longer) => void (longer && delete m.currency),
+      "no currency in either": (m) => void delete m.currency,
+      "another currency": (m, longer) => void (longer && (m.currency = "KRW")),
+    };
+    for (const [what, change] of Object.entries(changes))
+      expect(await ask(change), what).toEqual({ ok: false, code: "finance_bad_response" });
+    const open = await service((m) => void (delete m.symbol, delete m.currency))("us_history", {
+      symbol: "AAPL",
+      range: "1mo",
+    });
+    expect(open).toMatchObject({ ok: true, output: { symbol: "AAPL", currency: null } });
+    const long = await service((m) => void ((m.symbol = "ABCDEFGHIJKLX"), (m.currency = "USDUSDX")))(
+      "us_history",
+      { symbol: "AAPL", range: "1mo" },
+    );
+    expect(long).toMatchObject({ ok: true, output: { symbol: "ABCDEFGHIJKL", currency: "USDUSD" } });
+  });
+
+  it("C1, C2, C15: 14, 15 and 16 closes: nothing, one dot, a line; a value alone between gaps has its dot", () => {
+    const closes = [...Array(16)].map((_, i) => 100 + ((i * 3) % 7));
+    const drawn = (n: number) => {
+      const b = buildFinanceArtifacts(lineOf(closes.slice(0, n)));
+      const svg = chartSvg(b.chart.spec);
+      return {
+        values: rsiOf(b).filter((v) => v !== null).length,
+        points: /class="line rsi" points="([^"]*)"/.exec(svg)?.[1]!.split(" ").length ?? 0,
+        dots: svg.match(/<circle class="dot rsi"/g)?.length ?? 0,
+        panes: b.chart.spec.panes?.length ?? 0,
+      };
+    };
+    expect(drawn(14)).toEqual({ values: 0, points: 0, dots: 0, panes: 0 });
+    expect(drawn(15)).toEqual({ values: 1, points: 1, dots: 1, panes: 1 });
+    expect(drawn(16)).toEqual({ values: 2, points: 2, dots: 0, panes: 1 });
+    // The dot is where the day's tooltip is, at the value's height.
+    const one = chartSvg(buildFinanceArtifacts(lineOf(closes.slice(0, 15))).chart.spec);
+    const [cx, cy] = /class="dot rsi" cx="([\d.]+)" cy="([\d.]+)"/.exec(one)!.slice(1);
+    expect(one).toContain(`class="line rsi" points="${cx!},${cy!}"`);
+    // Masked numbers leave gaps: the one between two of them is drawn too, its neighbours' line as it was.
+    const spec = buildFinanceArtifacts(lineOf([...closes, 101, 105, 103, 104])).chart.spec;
+    const s = spec.panes![0]!.series[0]!;
+    const values = s.values.map((v, i) => (i === 15 || i === 17 ? null : v));
+    const svg = chartSvg({ ...spec, panes: [{ ...spec.panes![0]!, series: [{ ...s, values }] }] });
+    expect(svg.match(/<circle class="dot rsi"/g)).toHaveLength(2); // the 15th (a gap after it) and the 17th day
+  });
+
+  it("C15: 10 days of history: the prices and the table, no panel, one line saying why, null for the model", async () => {
+    const rows = Array.from({ length: 10 }, (_, i) => out(back(9 - i), 100 + i));
+    const r = await fetchDataset(
+      { symbols: ["TEST"], range: "1mo", ...RSI },
+      usRun(rows, rows),
+      () => true,
+      NOW,
+    );
+    if (!r.ok) throw new Error(r.code);
+    const b = buildFinanceArtifacts(r.data);
+    expect(b.chart.spec.series[0]!.values).toHaveLength(10);
+    expect(b.chart.spec.panes).toBeUndefined();
+    expect(b.chart.spec.notes).toEqual(["RSI(14)를 계산할 이력이 모자라요."]);
+    expect(rsiOf(b)).toEqual(Array(10).fill(null));
+    expect((b.summary as { items: { rsi14: { value: null } }[] }).items[0]!.rsi14.value).toBeNull();
+    expect(chartSvg(b.chart.spec)).toContain("RSI(14)를 계산할 이력이 모자라요.");
+    expect(encodeBody("chart", { chart: b.chart.spec }).content).not.toContain("panes");
+  });
+
+  it("C15, C7: no history before the first day: 14 empty days in the table and the panel, stored and drawn", () => {
+    const b = buildFinanceArtifacts(lineOf([...Array(40)].map((_, i) => 100 + ((i * 3) % 7))));
+    expect(rsiOf(b).slice(0, 14)).toEqual(Array(14).fill(null));
+    expect(
+      rsiOf(b)
+        .slice(14)
+        .every((v) => typeof v === "number"),
+    ).toBe(true);
+    expect(paneOf(b).values).toEqual(rsiOf(b));
+    expect(b.chart.spec.notes).toEqual([
+      expect.stringMatching(/^RSI\(14\): .* 이력 2026-01-01부터\.$/),
+      "RSI(14)를 계산할 이력이 모자라요. 앞쪽 14거래일은 빈칸이에요.",
+    ]);
+    const { content } = encodeBody("chart", { chart: b.chart.spec }, FinanceChartSpec);
+    expect(JSON.parse(content)).toEqual(b.chart.spec);
+    const svg = chartSvg(b.chart.spec);
+    expect(/class="line rsi" points="([^"]*)"/.exec(svg)![1]!.split(" ")).toHaveLength(26);
+    expect(svg.match(/TEST RSI\(14\): /g)).toHaveLength(26);
+  });
+
+  it("D4: only the finance tool stores a panel — a model's chart with one is refused, and so is one that does not fit", () => {
+    const spec = buildFinanceArtifacts(lineOf([...Array(40)].map((_, i) => 100 + (i % 7)))).chart.spec;
+    expect(ChartSpec.safeParse(spec).success).toBe(false);
+    expect(() => encodeBody("chart", { chart: spec })).toThrow("artifact_bad_input");
+    const pane = spec.panes![0]!;
+    const s = pane.series[0]!;
+    const bad = (panes: unknown) => () =>
+      encodeBody("chart", { chart: { ...spec, panes } }, FinanceChartSpec);
+    const values = (v: unknown) => bad([{ ...pane, series: [{ ...s, values: v }] }]);
+    expect(values(s.values.slice(1))).toThrow();
+    expect(values(s.values.map(() => 100.01))).toThrow();
+    expect(values(s.values.map(() => -1))).toThrow();
+    expect(values(s.values.map(() => "50"))).toThrow();
+    expect(bad([{ ...pane, series: [{ ...s, asOf: [null] }] }])).toThrow();
+    expect(bad([{ ...pane, kind: "macd" }])).toThrow();
+    expect(bad([])).toThrow();
+    expect(values(s.values.map(() => null))).not.toThrow(); // every number masked: still a chart
+  });
+
+  it("C1, C6: the panel follows the zoom, is the same in every basis, and the download has both drawings", async () => {
+    const b = buildFinanceArtifacts(await dataset({ symbols: ["AAPL"], currency: "KRW", ...RSI }));
+    const spec = b.chart.spec;
+    expect(spec.seriesLabel).toBe("원화 기준");
+    const html = chartPage(b.chart.title, spec);
+    expect(html).not.toMatch(/<script/i);
+    const view = (si: number, zi: number) =>
+      html.slice(html.indexOf(`class="cv v${si} z${zi}"`)).split('<div class="cv ')[0]!;
+    const panel = (v: string) => /<g class="pane">[^]*?<\/g>/.exec(v)![0];
+    for (const [zi, z] of zoomWindows(spec).entries()) {
+      const n = spec.labels.length - z.start;
+      expect(panel(view(0, zi)).match(/class="hit"/g), z.label).toHaveLength(n);
+      expect(panel(view(1, zi))).toBe(panel(view(0, zi)));
+      expect(view(1, zi)).not.toBe(view(0, zi));
+      expect(view(0, zi)).toContain('viewBox="0 0 760 560"');
+    }
+    const svg = chartSvg(spec);
+    expect(svg.match(/<svg/g)).toHaveLength(1);
+    expect(panel(svg)).toBe(panel(view(0, 0)));
+    expect(panel(svg).match(/class="guide"/g)).toHaveLength(2);
+    expect(svg).toContain("출처 AAPL: Yahoo Finance");
+    // The price drawing is the one without a panel, line for line (only the height differs).
+    const plain = { ...spec };
+    delete plain.panes;
+    expect(
+      svg
+        .replace(/<g class="pane">[^]*?<\/g>/, "")
+        .split(/viewBox="[^"]*"/)[1]!
+        .split('<text x="8"')[0],
+    ).toBe(
+      chartSvg(plain)
+        .split(/viewBox="[^"]*"/)[1]!
+        .split('<text x="8"')[0],
+    );
+  });
+
+  it("C9: the value with its computed label passes the source check; a figure without one is flagged", async () => {
+    const b = buildFinanceArtifacts(await dataset({ symbols: ["AAPL"], ...RSI }));
+    const output = finalize(FINANCE_CHART_TOOL.name, b.summary);
+    const label = "Yahoo Finance (Agent Lee 계산) · 2026-11-13 16:00 ET 계산값";
+    expect((output.sources as { label: string }[]).filter((s) => s.label === label)).toHaveLength(1);
+    const note = (text: string) =>
+      financeNote(
+        [
+          { type: "tool_call", id: "c1", name: "mcp__agentlee__finance_chart", input: {} },
+          { type: "tool_result", callId: "c1", output },
+          { type: "text", text },
+        ] as MessagePart[],
+        undefined,
+      );
+    const value = (b.summary as { items: { rsi14: { value: number } }[] }).items[0]!.rsi14.value;
+    expect(note(`AAPL의 RSI(14)는 ${value}예요 (${label}).`)!.missing).toEqual([]);
+    expect(note("AAPL은 RSI가 70을 넘으면 과매수예요.")!.missing).toEqual(["source", "as_of"]);
   });
 });

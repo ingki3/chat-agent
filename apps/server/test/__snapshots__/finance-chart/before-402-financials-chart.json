@@ -1,0 +1,1 @@
+{"type":"bar","title":"AAPL 연간 희석 EPS","xLabel":"회계 기간","yLabel":"희석 EPS (USD)","unit":"USD","labels":["2023-09-30","2024-09-28","2025-09-27"],"series":[{"name":"AAPL","values":[-1.2,6.1,7.5]}],"sources":["AAPL: Yahoo Finance · 보고치 (연간)"]}
