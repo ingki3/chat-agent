@@ -215,42 +215,46 @@ function krRowTrade(
   return naverTrade(b);
 }
 
+/** The rows a Korean history asks for, and the pages they take. */
+const krDays = (i: Obj) => Number(i.days ?? 20) + Number(i.historyRows ?? 0);
+const krPages = (i: Obj) => Math.ceil(krDays(i) / KR_PAGE);
+
 /**
  * `historyRows` (#402) is `finance_chart`'s own input, never a model's (the public schemas are strict and have no such
  * field): the Korean history asks this many rows before its `days` and hands the other days it got back as `earlier`
- * (each date's first row with a close), the `rows` staying what they are without it; the US history keeps up to this
- * many rows instead of `HISTORY_ROWS`, and its symbol and currency are only what the source gave (null when it gave
- * none), so two answers can be compared.
+ * (each date's first row with a close), the `rows` staying what they are without it, and fails when any page does; the
+ * US history keeps up to this many rows instead of `HISTORY_ROWS`, and its symbol and currency are exactly what the
+ * source gave — null when it gave none, or one that would be cut or cleaned — so two answers can be compared.
  */
 const krHistory: ToolImpl = {
   plan: (i) => {
-    const days = Number(i.days ?? 20) + Number(i.historyRows ?? 0);
+    const days = krDays(i);
     // Up to 60 a page in one request; longer histories (the 6-month chart, #31) page by 60.
     if (days <= KR_PAGE)
       return { steps: [{ url: `${NAVER_API}/stock/${String(i.code)}/price?pageSize=${days}&page=1` }] };
     return {
-      steps: Array.from({ length: Math.ceil(days / KR_PAGE) }, (_, k) => ({
+      steps: Array.from({ length: krPages(i) }, (_, k) => ({
         url: `${NAVER_API}/stock/${String(i.code)}/price?pageSize=${KR_PAGE}&page=${k + 1}`,
       })),
     };
   },
   parse: (rounds, i, ctx) => {
-    const read = (rounds[0] ?? []).map((r) => {
+    const pages: unknown[][] = [];
+    for (const r of rounds[0] ?? []) {
       const j = json(r);
-      if (!j.ok) return { rows: [], code: j.code };
-      return Array.isArray(j.v)
-        ? { rows: j.v as unknown[] }
-        : { rows: [], code: "finance_bad_response" as const };
-    });
-    // A short page is the last one of the rows shown. The history before them (#402) goes on to the last page with rows:
-    // a page may be a row short with more after it, and nothing up to there may be missing.
-    const short = read.findIndex((p) => !p.code && p.rows.length < KR_PAGE);
-    const shownEnd = short < 0 ? read.length : short + 1;
-    const end = i.historyRows ? Math.max(shownEnd, read.findLastIndex((p) => p.rows.length) + 1) : shownEnd;
-    const bad = read.slice(0, end).find((p) => p.code);
-    if (bad?.code) return fail(bad.code);
-    const rowsTo = (n: number) => read.slice(0, n).flatMap((p) => p.rows);
-    const shown = rowsTo(shownEnd).slice(0, Number(i.days ?? 20));
+      if (!j.ok) return fail(j.code);
+      if (!Array.isArray(j.v)) return fail("finance_bad_response");
+      pages.push(j.v);
+      if (!i.historyRows && j.v.length < KR_PAGE) break; // the last page
+    }
+    // With the history before the rows shown (#402), every page asked for must have come: never a shorter one instead.
+    if (i.historyRows && pages.length < krPages(i)) return fail("finance_bad_response");
+    /** The rows up to and with the first page of fewer than `n`. */
+    const until = (n: number) => {
+      const last = pages.findIndex((p) => p.length < n);
+      return pages.slice(0, last < 0 ? pages.length : last + 1).flat();
+    };
+    const shown = until(KR_PAGE).slice(0, Number(i.days ?? 20));
     if (!shown.length) return fail("finance_not_found");
     const code = String(i.code);
     const daysOf = (part: unknown[], seen: Set<string>, usable: (o: Obj) => boolean = () => true) =>
@@ -264,11 +268,11 @@ const krHistory: ToolImpl = {
         return [{ day, o }];
       });
     const found = daysOf(shown, new Set());
-    // Before the dates are made one (#402): a row without a close is no row of its day, here or among the rows shown.
-    // (A stamp is by date alone, the same for every row of a day.)
-    const priced = (o: Obj) => num(o.closePrice) !== null;
+    // Before the dates are made one (#402): a row without a finite close is no row of its day, here or among the rows
+    // shown. (A stamp is by date alone, the same for every row of a day.) The history ends at an empty page.
+    const priced = (o: Obj) => Number.isFinite(num(o.closePrice));
     const earlier = i.historyRows
-      ? daysOf(rowsTo(end), new Set(found.filter((f) => priced(f.o)).map((f) => f.day)), priced)
+      ? daysOf(until(1), new Set(found.filter((f) => priced(f.o)).map((f) => f.day)), priced)
       : undefined;
     // The price pages give a date per row, no time (#310): the latest trading day's row is judged by the trade time of
     // the quote answer (`basic`, same host) — asked in a second, optional round: without it the history still comes.
@@ -612,6 +616,10 @@ const usHistory: ToolImpl = {
     const interval = String(i.interval ?? "1d");
     const last = yahooTime(meta.regularMarketTime);
     const max = Number(i.historyRows ?? HISTORY_ROWS);
+    const given = (v: unknown, length: number) => {
+      const t = txt(v, length);
+      return i.historyRows && t !== v ? undefined : t;
+    };
     const rows: Obj[] = [];
     for (let k = timestamps.length - 1; k >= 0 && rows.length < max; k--) {
       const close = num(quote.close[k]);
@@ -663,8 +671,8 @@ const usHistory: ToolImpl = {
       ok: true,
       data: {
         market: "US",
-        symbol: txt(meta.symbol, 12) ?? (i.historyRows ? null : String(i.symbol)),
-        currency: txt(meta.currency, 6) ?? null,
+        symbol: given(meta.symbol, 12) ?? (i.historyRows ? null : String(i.symbol)),
+        currency: given(meta.currency, 6) ?? null,
         interval,
         rows,
         ...(timestamps.length > max ? { truncated: true } : {}),

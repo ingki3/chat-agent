@@ -492,6 +492,55 @@ describe("the RSI chart on every surface (#402 C6, C7, C14)", { timeout: 20_000 
     });
   });
 
+  it("C3, C15: a Korean price page that fails, whichever it is, stores no table, chart or pair", async () => {
+    const fixture = fixtureFinanceWorker(() => SATURDAY);
+    type Page = { status: number; contentType: string; body: string };
+    let change: (page: Page, n: number) => Page = (p) => p;
+    const { app, f } = await start(new RuntimeRegistry(), {
+      worker: async (job, proxy) => {
+        const r = (await fixture(job, proxy)) as unknown as { responses: Page[] };
+        const responses = r.responses.map((p, k) => {
+          const n = /&page=(\d+)$/.exec(job.steps[k]!.url)?.[1];
+          return n ? change(p, Number(n)) : p;
+        });
+        return { ...r, responses } as never;
+      },
+    });
+    const host = (
+      app.mcp! as unknown as { host(): { runTool(n: string, i: unknown, s: unknown): Promise<unknown> } }
+    ).host();
+    const stored = async () => {
+      const c = app.conversations!.create(f.users.owner.id);
+      const scope = { userId: f.users.owner.id, conversationId: c.id, runId: crypto.randomUUID() };
+      const input = { symbols: ["005930"], range: "1mo", indicators: ["rsi14"] };
+      const r = (await host.runTool("finance_chart", input, scope)) as { ok: boolean; code?: string };
+      return [
+        r.code ?? "ok",
+        app.artifacts!.list(c.id).length,
+        app.artifacts!.financePairs(scope.runId).length,
+      ];
+    };
+    const cut = (p: Page, rows: number) => ({
+      ...p,
+      body: JSON.stringify((JSON.parse(p.body) as unknown[]).slice(0, rows)),
+    });
+    const http = (p: Page) => ({ ...p, status: 500, body: "{}" });
+    const html = (p: Page) => ({ ...p, body: "<html>" });
+    for (const [bad, code] of [
+      [http, "finance_http_error"],
+      [html, "finance_bad_response"],
+    ] as const) {
+      change = (p, n) => (n === 1 ? cut(p, 59) : bad(p)); // a short first page, everything after it failing
+      expect(await stored()).toEqual([code, 0, 0]);
+      change = (p, n) => (n === 3 ? cut(p, 59) : n === 4 ? bad(p) : p); // only the last one, after a short page
+      expect(await stored()).toEqual([code, 0, 0]);
+      change = (p, n) => (n === 4 ? bad(p) : p); // only the last one, after full pages
+      expect(await stored()).toEqual([code, 0, 0]);
+    }
+    change = (p, n) => cut(p, n === 1 ? 30 : 0); // a short history, then empty pages
+    expect(await stored()).toEqual(["ok", 2, 1]);
+  });
+
   it("C10: only a call that asked for RSI gets its sentence in `shown`", async () => {
     const { r, send, f, c } = await asked();
     const shown = (parts: MessagePart[]) =>

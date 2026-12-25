@@ -1195,9 +1195,13 @@ describe("RSI(14) under the price line (#402)", () => {
     expect(earlier.at(-1)!.date).toBe(back(20));
   });
 
-  /** A Korean stock whose price pages are `pages` made of the synthetic rows (newest first); a number is that status. */
+  /**
+   * A Korean stock whose price pages are `pages`, made of its synthetic rows (newest first; read once). A page that is
+   * a number is an answer of that status, a text an answer with that body.
+   */
   type NaverRow = { localTradedAt: string; closePrice: string | null };
-  const krFrom = (pages: (all: NaverRow[]) => (NaverRow[] | number)[]) => {
+  const krAll: NaverRow[] = [];
+  const krFrom = (pages: (all: NaverRow[]) => (NaverRow[] | number | string)[]) => {
     const fixture = fixtureFinanceWorker(() => SATURDAY);
     const body = async (step: { url: string }) => {
       const r = await fixture({ op: "raw", steps: [step] } as never, { url: "http://127.0.0.1:9", port: 9 });
@@ -1212,17 +1216,17 @@ describe("RSI(14) under the price line (#402)", () => {
             responses.push({ status: 200, contentType: "application/json", body: await body(step) });
             continue;
           }
-          const all: NaverRow[] = [];
-          for (let k = 1; k <= 9; k++)
-            all.push(...(JSON.parse(await body({ url: `${m[1]!}60&page=${k}` })) as NaverRow[]));
-          const page = pages(all)[Number(m[3]) - 1] ?? [];
+          if (!krAll.length)
+            for (let k = 1; k <= 9; k++)
+              krAll.push(...(JSON.parse(await body({ url: `${m[1]!}60&page=${k}` })) as NaverRow[]));
+          const page = pages(krAll)[Number(m[3]) - 1] ?? [];
           responses.push(
             typeof page === "number"
               ? { status: page, contentType: "application/json", body: "{}" }
               : {
                   status: 200,
                   contentType: "application/json",
-                  body: JSON.stringify(page.slice(0, Number(m[2]))),
+                  body: typeof page === "string" ? page : JSON.stringify(page.slice(0, Number(m[2]))),
                 },
           );
         }
@@ -1243,21 +1247,24 @@ describe("RSI(14) under the price line (#402)", () => {
     ...Array.from({ length: 8 }, (_, k) => rows.slice(first + k * 60, first + (k + 1) * 60)),
   ];
 
-  it("C3, C4: a Korean day whose first row has no close is still that day's valid row in the history", async () => {
+  it("C3, C4: a Korean day whose first row has no usable close is still that day's valid row in the history", async () => {
     const clean = await krFrom((all) => paged(all))({ range: "1mo", ...RSI });
     expect(clean.earlier).toHaveLength(200);
     // In the pages of the history (40), and the last row of the 25 asked for the days shown, before the first of them:
     // its valid twin is the first row after those 25.
-    for (const at of [40, 24]) {
-      const ask = krFrom((all) =>
-        paged([...all.slice(0, at), { ...all[at]!, closePrice: null }, ...all.slice(at)]),
-      );
-      const r = await ask({ range: "1mo", ...RSI });
-      expect(r.rows, String(at)).toEqual(clean.rows);
-      expect(r.earlier, String(at)).toEqual(clean.earlier);
-      expect(r.rsi).toEqual(clean.rsi);
-      expect(r.rows).toEqual((await ask({ range: "1mo" })).rows);
-    }
+    // No close at all, and digits past the largest number (they are read as Infinity).
+    for (const closePrice of [null, "9".repeat(309)])
+      for (const at of [40, 24]) {
+        const ask = krFrom((all) =>
+          paged([...all.slice(0, at), { ...all[at]!, closePrice }, ...all.slice(at)]),
+        );
+        const r = await ask({ range: "1mo", ...RSI });
+        const what = `${closePrice?.length ?? "null"} at ${at}`;
+        expect(r.rows, what).toEqual(clean.rows);
+        expect(r.earlier, what).toEqual(clean.earlier);
+        expect(r.rsi, what).toEqual(clean.rsi);
+        expect(r.rows).toEqual((await ask({ range: "1mo" })).rows);
+      }
   });
 
   it("C3: a first page one row short does not end the Korean history; the days shown stay the public ones", async () => {
@@ -1269,19 +1276,46 @@ describe("RSI(14) under the price line (#402)", () => {
     expect(r.rows).toEqual(plain.rows);
     expect(r.earlier).toHaveLength(200);
     expect(r.earlier!.at(-1)!.date < r.rows![0]!.date).toBe(true);
-    // A page missing in between is a failure, never a hole or a shorter history.
+  });
+
+  it("C3, C15: every Korean page asked for RSI must come; only an empty one is the end of the history", async () => {
+    const month = { range: "1mo", ...RSI } as const; // four pages
+    for (const [bad, code] of [
+      [500, "finance_http_error"],
+      [404, "finance_not_found"],
+      ["<html>", "finance_bad_response"],
+      ["{}", "finance_bad_response"],
+    ] as const)
+      for (const first of [60, 59, 30])
+        for (const failing of [[0], [1], [3], [1, 2, 3]]) {
+          const ask = krFrom((all) => paged(all, first).map((p, k) => (failing.includes(k) ? bad : p)));
+          expect(await ask(month), `${bad} on ${failing.join()} after ${first}`).toEqual({ code });
+        }
+    // An answer that never came is no empty page.
+    const fixture = fixtureFinanceWorker(() => SATURDAY);
+    const cut = new FinanceService(
+      async (job, proxy) => {
+        const r = (await fixture(job, proxy)) as unknown as { responses: unknown[] };
+        return { ...r, responses: r.responses.slice(0, 3) } as never;
+      },
+      async () => ({ url: "http://127.0.0.1:9", port: 9 }),
+      { now: () => SATURDAY },
+    );
+    expect(await fetchDataset({ symbols: ["005930"], ...month }, run(cut), () => true, SATURDAY)).toEqual({
+      ok: false,
+      code: "finance_bad_response",
+    });
+    // A new listing: 30 days, then empty pages. Nothing after an empty page is history either (no hole in it).
+    const clean = await krFrom((all) => paged(all))(month);
+    const young = await krFrom((all) => [all.slice(0, 30)])(month);
+    expect(young.rows).toEqual(clean.rows);
+    expect(young.earlier).toEqual(clean.earlier!.slice(-(30 - clean.rows!.length)));
     expect(
-      await krFrom((all) => paged(all, 59).map((p, i) => (i === 1 ? 500 : p)))({ range: "1mo", ...RSI }),
-    ).toEqual({ code: "finance_http_error" });
-    // Nothing after a short page, however the source says so: a new listing, as before.
-    for (const after of [[], 404, 500]) {
-      const young = await krFrom((all) => [all.slice(0, 30), ...Array(8).fill(after)])({
-        range: "1mo",
-        ...RSI,
-      });
-      expect(young.rows).toEqual(clean.rows);
-      expect(young.rows!.length + young.earlier!.length).toBe(30);
-    }
+      await krFrom((all) => [all.slice(0, 30), [], all.slice(60, 120), all.slice(120, 180)])(month),
+    ).toEqual(young);
+    // Without RSI a short page still ends the public history, whatever comes after it.
+    const plain = await krFrom((all) => [all.slice(0, 59), 500])({ range: "3mo" });
+    expect(plain.rows).toHaveLength(59);
   });
 
   it("C4: one day in two rows is one step of the calculation — the row the line draws — and both table rows show it", () => {
@@ -1413,6 +1447,12 @@ describe("RSI(14) under the price line (#402)", () => {
       "no symbol in the shown one": (m, longer) => void (!longer && delete m.symbol),
       "no symbol in either": (m) => void delete m.symbol,
       "another symbol": (m, longer) => void (longer && (m.symbol = "NVDA")),
+      "symbols that differ past the length kept": (m, longer) =>
+        void (m.symbol = longer ? "ABCDEFGHIJKLX" : "ABCDEFGHIJKL"),
+      "symbols too long, the same start": (m, longer) =>
+        void (m.symbol = longer ? "ABCDEFGHIJKLX" : "ABCDEFGHIJKLY"),
+      "currencies too long, the same start": (m, longer) =>
+        void (m.currency = longer ? "USDUSDX" : "USDUSDY"),
       "no currency in the longer one": (m, longer) => void (longer && delete m.currency),
       "no currency in either": (m) => void delete m.currency,
       "another currency": (m, longer) => void (longer && (m.currency = "KRW")),
@@ -1424,6 +1464,11 @@ describe("RSI(14) under the price line (#402)", () => {
       range: "1mo",
     });
     expect(open).toMatchObject({ ok: true, output: { symbol: "AAPL", currency: null } });
+    const long = await service((m) => void ((m.symbol = "ABCDEFGHIJKLX"), (m.currency = "USDUSDX")))(
+      "us_history",
+      { symbol: "AAPL", range: "1mo" },
+    );
+    expect(long).toMatchObject({ ok: true, output: { symbol: "ABCDEFGHIJKL", currency: "USDUSD" } });
   });
 
   it("C1, C2, C15: 14, 15 and 16 closes: nothing, one dot, a line; a value alone between gaps has its dot", () => {
