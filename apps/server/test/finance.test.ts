@@ -6,7 +6,14 @@ import { fileURLToPath } from "node:url";
 import net from "node:net";
 import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it } from "vitest";
-import { FINANCE_DISCLAIMER, financeLabel, FinanceMeta, type MessagePart } from "@agentlee/shared";
+import {
+  FINANCE_DISCLAIMER,
+  financeLabel,
+  FinanceMeta,
+  type FinanceNotePart,
+  type FinanceSource,
+  type MessagePart,
+} from "@agentlee/shared";
 import { skillToolName } from "@agentlee/mcp-tools";
 import {
   FINANCE_CHART_TOOL,
@@ -29,7 +36,14 @@ import {
 } from "../src/finance/calendar.js";
 import { buildFinanceArtifacts, fetchDataset } from "../src/finance/chart.js";
 import { checkAnswer, financeEvidence, figuresOf, financeNote } from "../src/finance/checker.js";
-import { checkRecords, finalize, fxDayCloseStamp, marketStamp, val } from "../src/finance/records.js";
+import {
+  checkRecords,
+  dayStamp,
+  finalize,
+  fxDayCloseStamp,
+  marketStamp,
+  val,
+} from "../src/finance/records.js";
 import { allowed, FINANCE_CODES, FinanceService, type FinanceWorker } from "../src/finance/service.js";
 import { TOOL_IMPLS } from "../src/finance/providers.js";
 import { FINANCE_SKILLS, isFinanceTool, isInvestmentTool } from "../src/instructions/assemble.js";
@@ -38,7 +52,15 @@ import { McpTokens } from "../src/isolation/tokens.js";
 import { McpService } from "../src/mcp/service.js";
 import { FINANCE_CODES as LOGGABLE_FINANCE_CODES } from "../src/observability/policy.js";
 import { sanitizeRecord } from "../src/logging.js";
-import { loadFixtures, replayWorker, storedUrl, type Exchange } from "./helpers/finance-replay.js";
+import {
+  chartExchange,
+  loadFixtures,
+  replayWorker,
+  sixMonthHistory,
+  storedUrl,
+  yahooChart,
+  type Exchange,
+} from "./helpers/finance-replay.js";
 import { logsJson } from "./helpers/content-json.js";
 import { callOurTool } from "./helpers/live-mcp.js";
 // The worker itself (plain JS), run in-process here.
@@ -1119,47 +1141,6 @@ describe("finance output check (#30)", () => {
 
 // ---- #324 (exchange rate in KST) · #310(1) (the latest trading day's history row) ---------------------------
 
-/** A Yahoo chart answer in the fixtures' shape, for synthetic bars (`t`: the bar's start, ISO with offset). */
-function yahooChart(
-  symbol: string,
-  bars: readonly { t: string; close: number }[],
-  regularMarketTime: string | undefined,
-  currency = "USD",
-) {
-  const closes = bars.map((b) => b.close);
-  return {
-    chart: {
-      result: [
-        {
-          meta: {
-            currency,
-            symbol,
-            exchangeName: "NMS",
-            fullExchangeName: "NasdaqGS",
-            instrumentType: "EQUITY",
-            ...(regularMarketTime ? { regularMarketTime: Math.floor(T(regularMarketTime) / 1000) } : {}),
-            exchangeTimezoneName: "America/New_York",
-            regularMarketPrice: closes.at(-1),
-            longName: `${symbol} (SYNTHETIC)`,
-          },
-          timestamp: bars.map((b) => Math.floor(T(b.t) / 1000)),
-          indicators: {
-            quote: [
-              { open: closes, high: closes, low: closes, close: closes, volume: closes.map(() => 1000) },
-            ],
-          },
-        },
-      ],
-      error: null,
-    },
-  };
-}
-const chartExchange = (symbol: string, range: string, interval: string, body: unknown): Exchange => ({
-  url: `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?range=${range}&interval=${interval}&includePrePost=false`,
-  status: 200,
-  contentType: "application/json",
-  body,
-});
 /** The stamp fields of a result's rows (what a label is made from). */
 const rowStamps = (out: Record<string, unknown>) =>
   (out.rows as Record<string, unknown>[]).map((r) => ({
@@ -2584,5 +2565,236 @@ describe("#363: a US quote's and index's previous close is the close of the day 
     expect(missing("Yahoo Finance · 2026-11-13 11:14 ET 장중 (지연) 기준 지금 값은 350.40달러예요.")).toEqual(
       [],
     );
+  });
+});
+
+// ---- #400: every source of the answer's finance tools, as the note's lines ------------------------------------
+
+describe("#400: the note holds every source its tools returned — merged, in the order they were called", () => {
+  const SATURDAY = "2026-12-19T10:00:00+09:00";
+  /** The case's stock line: the 127 US trading days, 2026-11-27's 13:00 close among them. */
+  const YAHOO_127 = "Yahoo Finance · 2026-06-22 ~ 2026-12-18 16:00 ET 종가 (127개)";
+  const NAVER_18 = "네이버 증권 · 2026-12-18 15:30 KST 종가";
+  const ANSWER = "TEST는 최근 6개월 동안 189달러에서 220.5달러로 올랐어요.";
+  type Called = { name: string; output: unknown };
+
+  const called = async (
+    name: string,
+    exchanges: readonly Exchange[],
+    input: Record<string, unknown>,
+    now = SATURDAY,
+  ): Promise<Called> => {
+    const r = await replay(name, exchanges, input, now);
+    if (!r.result.ok) throw new Error(r.result.code);
+    expect(r.missing).toEqual([]);
+    return { name, output: r.result.output };
+  };
+  const usHistory = (lastTrade: string | undefined, now?: string) =>
+    called("us_history", [sixMonthHistory(lastTrade)], { symbol: "TEST", range: "6mo", interval: "1d" }, now);
+  const daily = () => usHistory("2026-12-18T16:00:00-05:00");
+  /** `count` KRX closes up to 2026-12-18, newest first. */
+  const naver = (name: string, count: number): Called => {
+    const rows: object[] = [];
+    for (let t = T("2026-12-18"); rows.length < count; t -= 86_400_000) {
+      const day = new Date(t).toISOString().slice(0, 10);
+      if (isTradingDay("KRX", day))
+        rows.push({
+          close: 70000,
+          ...dayStamp({ market: "KRX", day, now: T(SATURDAY), source: "네이버 증권" }),
+        });
+    }
+    return { name, output: finalize(name, { rows }) };
+  };
+  /** Sources as a tool result carries them. */
+  const result = (name: string, sources: FinanceSource[]): Called => ({ name, output: { sources } });
+  const close = (source: string, day: string): FinanceSource => {
+    const m = dayStamp({ market: "US", day, now: T(SATURDAY), source });
+    const meta = FinanceMeta.parse(m);
+    return { ...meta, label: financeLabel(meta) };
+  };
+
+  /** An answer that called `calls` in this order; its results came in the order `ended` lists them. */
+  const answer = (calls: Called[], text = ANSWER, ended = calls.map((_, i) => i)): MessagePart[] => [
+    ...calls.map((c, i): MessagePart => ({ type: "tool_call", id: `c${i}`, name: c.name, input: {} })),
+    ...ended.map((i): MessagePart => ({ type: "tool_result", callId: `c${i}`, output: calls[i]!.output })),
+    { type: "text", text },
+  ];
+  const linesOf = (n: FinanceNotePart) => [...n.sources, ...(n.more ?? [])];
+  const keyOf = (s: FinanceSource) =>
+    [s.source, s.kind, s.delayed, s.timeZone, s.market ?? "", s.queried ?? ""].join("|");
+
+  /**
+   * The note's labels — after each label the tools returned was found in exactly one line, counted here on its own
+   * (not with the merging function): a merged line's count, first date and last as-of are those of its group.
+   */
+  function covered(calls: Called[], ended?: number[]) {
+    const note = financeNote(answer(calls, ANSWER, ended))!;
+    const all = calls.flatMap((c) => (c.output as { sources: FinanceSource[] }).sources);
+    const returned = [...new Map(all.map((s) => [s.label, s])).values()];
+    const held = linesOf(note).flatMap((line) => {
+      const m = /^(.*) · (\d{4}-\d\d-\d\d) ~ (.*) \((\d+)개\)$/.exec(line.label);
+      if (!m) return [line.label];
+      const group = returned
+        .filter((s) => keyOf(s) === keyOf(line))
+        .sort((x, y) => Date.parse(x.asOf) - Date.parse(y.asOf));
+      expect(Number(m[4]), line.label).toBe(group.length);
+      expect(group[0]!.label.startsWith(`${m[1]} · ${m[2]} `), line.label).toBe(true);
+      expect(group.at(-1)!.label).toBe(`${m[1]} · ${m[3]}`);
+      return group.map((s) => s.label);
+    });
+    expect([...held].sort()).toEqual(returned.map((s) => s.label).sort());
+    return { note, labels: linesOf(note).map((s) => s.label) };
+  }
+
+  it("C1: six months of daily closes are one line — no `more`, the warning and the disclaimer as before", async () => {
+    const { note } = covered([await daily()]);
+    expect(note).toEqual({
+      type: "finance_note",
+      sources: [{ ...close("Yahoo Finance", "2026-12-18"), label: YAHOO_127 }],
+      missing: ["source", "as_of"],
+      disclaimer: FINANCE_DISCLAIMER,
+    });
+  });
+
+  it("C2 (a)~(f): no tool's source is left out, in the order the tools were called — whichever ended first", async () => {
+    const us = await daily();
+    const krQuote = naver("kr_quote", 1);
+    expect(covered([us, krQuote]).labels, "a").toEqual([YAHOO_127, NAVER_18]);
+    expect(covered([krQuote, us]).labels, "b").toEqual([NAVER_18, YAHOO_127]);
+    const c = covered([us, naver("kr_history", 120)]).labels;
+    expect(c, "c").toEqual([
+      YAHOO_127,
+      expect.stringMatching(/^네이버 증권 · 2026-\d\d-\d\d ~ 2026-12-18 15:30 KST 종가 \(120개\)$/),
+    ]);
+    const { fixture } = loadFixtures().find((f) => f.name === "us_quote-saturday")!;
+    const quote = await called("us_quote", fixture.exchanges, fixture.input, fixture.now);
+    expect(covered([quote]).labels, "d").toEqual([
+      "Yahoo Finance · 2026-11-13 16:00 ET 종가",
+      "Yahoo Finance · 2026-11-12 16:00 ET 종가",
+    ]);
+    expect(covered([naver("kr_history", 3)]).labels, "e").toEqual([
+      "네이버 증권 · 2026-12-16 ~ 2026-12-18 15:30 KST 종가 (3개)",
+    ]);
+    expect(covered([us, krQuote], [1, 0]).labels, "f").toEqual([YAHOO_127, NAVER_18]);
+  });
+
+  it("the call order's edges: a failed or unanswered call has no line, a label two calls returned is the first one's", () => {
+    const [a, b, both] = [close("가", "2026-12-18"), close("나", "2026-12-18"), close("다", "2026-12-18")];
+    const calls = [result("us_quote", [a, both]), result("us_index", []), result("us_quote", [both, b])];
+    const parts = answer(calls, ANSWER, [2, 0]);
+    expect(linesOf(financeNote(parts)!).map((s) => s.source)).toEqual(["가", "다", "나"]);
+    const failed = parts.map((p) =>
+      p.type === "tool_result" && p.callId === "c0" ? { ...p, isError: true } : p,
+    );
+    expect(linesOf(financeNote(failed)!).map((s) => s.source)).toEqual(["다", "나"]);
+  });
+
+  const LIVE = "2026-12-18T10:12:30-05:00";
+  const TRADE = "2026-12-18T10:12:00-05:00";
+  const YAHOO_126 = "Yahoo Finance · 2026-06-22 ~ 2026-12-17 16:00 ET 종가 (126개)";
+  const YAHOO_LIVE = "Yahoo Finance · 2026-12-18 10:12 ET 장중 (지연)";
+  /** Six months of the exchange rate while its market is open: UTC-day bars, the last one running. */
+  const fxHistory = () => {
+    const bars: { t: string; close: number }[] = [];
+    for (let t = T("2026-06-22"); t <= T("2026-12-18"); t += 86_400_000)
+      if (![0, 6].includes(new Date(t).getUTCDay())) bars.push({ t: new Date(t).toISOString(), close: 1450 });
+    const body = yahooChart("KRW=X", bars, TRADE, "KRW");
+    return called("fx_usdkrw", [chartExchange("KRW=X", "6mo", "1d", body)], { range: "6mo" }, LIVE);
+  };
+
+  it("C3 (a)·(b): the latest day still trading, or only asked about, is a line of its own", async () => {
+    expect(covered([await usHistory(TRADE, LIVE)]).labels).toEqual([YAHOO_LIVE, YAHOO_126]);
+    expect(covered([await usHistory(undefined, LIVE)]).labels).toEqual([
+      "Yahoo Finance · 2026-12-18 10:12 ET 조회 기준 장중 (지연)",
+      YAHOO_126,
+    ]);
+  });
+
+  it("C3 (c)·(e): the exchange rate's closes and its live value — and next to a stock's, four lines", async () => {
+    const fx = covered([await fxHistory()]).labels;
+    expect(fx).toEqual([
+      expect.stringMatching(/^Yahoo Finance · 2026-12-19 00:12 KST 장중/),
+      expect.stringMatching(/^Yahoo Finance · 2026-06-22 ~ 2026-12-17 종가 \(12-18 07:00 KST\) \(\d+개\)$/),
+    ]);
+    const both = covered([await usHistory(TRADE, LIVE), await fxHistory()]).labels;
+    expect(both).toEqual([YAHOO_LIVE, YAHOO_126, ...fx]);
+  });
+
+  it("C3 (d): a value the app computed is not the provider's own", async () => {
+    const { fixture } = loadFixtures().find((f) => f.name === "us_technicals")!;
+    const { labels } = covered([
+      await called("us_technicals", fixture.exchanges, fixture.input, fixture.now),
+    ]);
+    expect(labels).toEqual([
+      "Yahoo Finance · 2026-11-13 16:00 ET 종가",
+      expect.stringMatching(/^Yahoo Finance \(.+ 계산\) · 2026-11-13 16:00 ET 계산값$/),
+    ]);
+  });
+
+  it("C3 (f): a week whose end is unknown is in no line and not counted — the tool_meta warning", async () => {
+    const weeks = ["11-09", "11-16", "11-23", "11-30", "12-07", "12-14"].map((d) => ({
+      t: `2026-${d}T09:30:00-05:00`,
+      close: 340,
+    }));
+    const body = yahooChart("TEST", weeks, "2026-12-18T16:00:00-05:00");
+    // The bar after the week of 11-30 has no time: that week's end can't be told, and the undated bar is left out.
+    (body.chart.result[0]!.timestamp as unknown[])[4] = null;
+    const call = await called("us_history", [chartExchange("TEST", "3mo", "1wk", body)], {
+      symbol: "TEST",
+      range: "3mo",
+      interval: "1wk",
+    });
+    const rows = (call.output as { rows: { asOf: string | null }[] }).rows;
+    expect(rows.filter((r) => r.asOf === null)).toHaveLength(1);
+    const { note, labels } = covered([call]);
+    expect(labels).toEqual([`Yahoo Finance · 2026-11-13 ~ 2026-12-18 16:00 ET 종가 (${rows.length - 1}개)`]);
+    expect(note.missing).toContain("tool_meta");
+  });
+
+  it("C9: the order the results ended still decides `missing`, as before — the lines are in call order either way", () => {
+    const call = (code: string, source: string): Called => ({
+      name: "us_quote",
+      output: { code, sources: [close(source, "2026-12-18")] },
+    });
+    const calls = [call("1 2", "가"), call("2 A", "나")];
+    const noteOf = (ended: number[]) => financeNote(answer(calls, "1 2 A", ended))!;
+    // Two identifiers of one length are taken out of the text in the order they were read (follow-up of #400).
+    expect(noteOf([0, 1]).missing).toEqual([]);
+    expect(noteOf([1, 0]).missing).toEqual(["source", "as_of"]);
+    for (const ended of [
+      [0, 1],
+      [1, 0],
+    ])
+      expect(noteOf(ended).sources.map((s) => s.source)).toEqual(["가", "나"]);
+  });
+
+  it("more than twelve lines after merging: the first twelve in `sources`, the rest in `more`", () => {
+    const names = ["가", "나", "다", "라", "마", "바", "사"];
+    const calls = names.map((n) => result("us_quote", [close(n, "2026-12-18"), close(n, "2026-12-17")]));
+    const { note, labels } = covered(calls);
+    expect([note.sources.length, note.more?.length]).toEqual([12, 2]);
+    expect(labels).toEqual(
+      calls.flatMap((c) => (c.output as { sources: FinanceSource[] }).sources).map((s) => s.label),
+    );
+    // Merged before it is split: a group whose rows lie on both sides of the twelfth is one line.
+    const apart = covered([
+      ...calls.slice(0, 5),
+      result(
+        "us_quote",
+        ["18", "17", "16"].map((d) => close("하", `2026-12-${d}`)),
+      ),
+    ]);
+    expect(apart.labels).toHaveLength(11);
+    expect(apart.note).not.toHaveProperty("more");
+  });
+
+  it("C9: a note its schema refuses is not made — a merged label over 160 characters", () => {
+    const long = ["18", "17", "16"].map((d) => {
+      const s = close("가", `2026-12-${d}`);
+      return { ...s, label: s.label.padEnd(151, "글") };
+    });
+    expect(() => financeNote(answer([result("us_quote", long)]))).toThrow();
+    // Two are not merged: as they are.
+    expect(financeNote(answer([result("us_quote", long.slice(0, 2))]))!.sources).toHaveLength(2);
   });
 });

@@ -8,7 +8,8 @@ import {
   type RuntimeId,
 } from "@agentlee/shared";
 import { FX_USDKRW_TOOL } from "@agentlee/mcp-tools/finance";
-import { finalize, val, type Stamp } from "../finance/records.js";
+import { isTradingDay } from "../finance/calendar.js";
+import { dayStamp, finalize, val, type Stamp } from "../finance/records.js";
 import { OUR_TOOL_PREFIX, type McpConnection } from "./lockdown.js";
 import {
   CITATION_SCENARIOS,
@@ -63,6 +64,8 @@ import {
  *   /finance fx [cited]   the exchange rate alone (#256): one scripted `fx_usdkrw` result (the `fx_usdkrw-saturday`
  *                     fixture's rate, built as the tool builds it) and a cloud GPU cost converted to won — the note
  *                     has the rate's source and as-of, the warning unless `cited`, and no investment disclaimer
+ *   /finance history  one scripted six-month `us_history` (#400): 127 daily closes of a synthetic stock, asked on
+ *                     Saturday 2026-12-19 — the note stores them as one line "… (127개)"; the answer names no source
  *   "AAPL, 005930 6개월 비교 차트" (symbols + 차트; 비교·캔들·가격·재무, 1개월·3개월·6개월·1년)   a real call of our
  *                     `finance_chart` (#31): the table and chart artifacts, the table part and the finance note
  *                     come from the server (FAKE_RUNTIME=1 answers the finance URLs with synthetic data)
@@ -364,6 +367,29 @@ function financeFxSteps(cited: boolean): FakeStep[] {
     },
   ];
 }
+
+/** `/finance history` (#400, see the header comment): every US trading day from 2026-06-22 to 2026-12-18, newest first. */
+function financeHistorySteps(): FakeStep[] {
+  const now = Date.parse("2026-12-19T10:00:00+09:00");
+  const rows: object[] = [];
+  for (let t = Date.parse("2026-12-18"); t >= Date.parse("2026-06-22"); t -= 86_400_000) {
+    const day = new Date(t).toISOString().slice(0, 10);
+    if (!isTradingDay("US", day)) continue;
+    const close = 220.5 - rows.length / 4;
+    rows.push({ date: day, close, ...dayStamp({ market: "US", day, now, source: "Yahoo Finance" }) });
+  }
+  const input = { symbol: "TEST", range: "6mo", interval: "1d" };
+  return [
+    {
+      tool: `${OUR_TOOL_PREFIX}us_history`,
+      ms: 0,
+      input,
+      output: finalize("us_history", { ...input, currency: "USD", rows }),
+    },
+    { text: "TEST는 최근 6개월 동안 189달러에서 220.5달러로 올랐어요." },
+  ];
+}
+
 /**
  * A finance chart request in plain words (#31): "AAPL, 005930 6개월 비교 차트", "NVDA 캔들 차트 3개월", "AAPL 1년 RSI
  * 차트" (#402). Symbols are 6-digit codes and capital tickers; the rest picks the chart, the range and the indicator. Undefined for any other text.
@@ -575,6 +601,7 @@ export const defaultScript: FakeScript = (input, memory) => {
     return [...guide.calls.map((c) => ({ call: c.tool, input: c.input })), { textRefs: guide.answer }];
   const fin = /^\/finance(\s+fx)?(\s+cited)?$/.exec(t);
   if (fin) return fin[1] ? financeFxSteps(!!fin[2]) : financeSteps(!!fin[2]);
+  if (t === "/finance history") return financeHistorySteps();
   const artifact = artifactSteps(t);
   if (artifact) return artifact;
   const schedule = scheduleSteps(t);
