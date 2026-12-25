@@ -17,6 +17,7 @@ import {
   type FinanceChartSpec,
   type TableData,
 } from "@agentlee/shared";
+import { scrubKnown } from "../secrets/known.js";
 import { MARKDOWN_STYLE, markdownHtml, REPORT_STYLE } from "./markdown.js";
 import { VISUAL_STYLE } from "./visual.js";
 
@@ -888,9 +889,15 @@ const codeExt = (l: string | null) => {
 
 /**
  * `Content-Disposition` for a download: an ASCII fallback name and the title as RFC 5987 `filename*`. Characters
- * that file systems or headers do not take are replaced.
+ * that file systems or headers do not take are replaced. A name that holds a known secret once it is complete (#292)
+ * goes as the fixed `artifact.<ext>`, and without a name if that one holds one too: the file always goes.
  */
 export function attachment(title: string, ext: string): string {
+  return namedAttachment(title, ext) ?? namedAttachment("artifact", ext) ?? "attachment";
+}
+
+/** The header; undefined when a name in it — whole, ASCII, percent-encoded; not the header's own words — holds a known secret. */
+function namedAttachment(title: string, ext: string): string | undefined {
   const clean = title
     // A lone surrogate cannot be percent-encoded (encodeURIComponent throws): replace it.
     .replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, "\uFFFD")
@@ -899,5 +906,8 @@ export function attachment(title: string, ext: string): string {
   // Cut by code points, never inside a surrogate pair.
   const base = Array.from(clean).slice(0, 100).join("") || "artifact";
   const ascii = base.replace(/[^\x20-\x7e]/g, "_").replace(/[%;]/g, "_");
-  return `attachment; filename="${ascii}.${ext}"; filename*=UTF-8''${encodeURIComponent(`${base}.${ext}`)}`;
+  const full = `${base}.${ext}`;
+  const names = [full, `${ascii}.${ext}`, encodeURIComponent(full)];
+  if (names.some((n) => scrubKnown(n, { tail: false }) !== n)) return undefined;
+  return `attachment; filename="${names[1]}"; filename*=UTF-8''${names[2]}`;
 }
