@@ -13,11 +13,78 @@ const cache = read(".github/workflows/cache.yml");
 const setup = read(".github/actions/setup/action.yml");
 
 /** A top-level job's block in ci.yml (from `  <id>:` to the next job). */
-function job(id: string) {
-  const start = ci.indexOf(`\n  ${id}:\n`);
+function job(id: string, text = ci) {
+  const start = text.indexOf(`\n  ${id}:\n`);
   expect(start, `job ${id}`).toBeGreaterThan(0);
-  const next = ci.slice(start + 1).search(/\n {2}[a-z0-9-]+:\n/);
-  return next < 0 ? ci.slice(start) : ci.slice(start, start + 1 + next);
+  const next = text.slice(start + 1).search(/\n {2}[a-z0-9-]+:\n/);
+  return next < 0 ? text.slice(start) : text.slice(start, start + 1 + next);
+}
+
+/** How many shards the untagged vitest tests are split into (the `n-of-N` rows). */
+const SPLIT = 4;
+/** Loads only with the real Chrome Headless Shell: the untagged shards leave it out, `tagged` runs it. */
+const EXPORT_TEST = "apps/server/test/artifact-export.test.ts";
+const UNTAGGED = "!slow && !browser";
+const TAGGED = "slow || browser";
+
+/**
+ * A row of the vitest shards, whole: `--shard` or the files it takes (or neither), the tag filter, the files it leaves
+ * out. Only the form the workflow uses — any other argument, order or key makes the row unknown, and that is a problem.
+ */
+const VITEST_ROW =
+  /^ {10}- id: (\S+)\n {12}args: "(?:--shard=(\d+\/\d+) |((?:\w[\w./-]* )+))?--tags-filter '([^']*)'((?: --exclude \w[\w./-]*)*)"(\n {12}browser: shell)?$/;
+
+/** What is wrong with the vitest shards of a ci.yml — nothing when every test file is run by exactly one shard. */
+function vitestShardProblems(text: string): string[] {
+  const matrix = /\n {6}matrix:\n {8}include:\n([^]*?)\n {4}steps:\n/.exec(job("test-shard", text))?.[1];
+  if (matrix === undefined) return ["no rows found"];
+  const problems: string[] = [];
+  const rows = matrix
+    .split("\n")
+    .filter((line) => !/^ *#/.test(line))
+    .join("\n")
+    .split(/\n(?= {10}- )/)
+    .flatMap((row) => {
+      const m = VITEST_ROW.exec(row);
+      if (!m) {
+        problems.push(`unknown form: ${row.trim()}`);
+        return [];
+      }
+      const only = m[3]?.trim().split(" ") ?? [];
+      const excluded = m[5]!.split(" --exclude ").slice(1);
+      return [{ id: m[1]!, shard: m[2], only, filter: m[4]!, excluded, shell: m[6] !== undefined }];
+    });
+
+  const splitIds = Array.from({ length: SPLIT }, (_, k) => `${k + 1}-of-${SPLIT}`);
+  const ids = rows.map((r) => r.id).join(" ");
+  const expected = [...splitIds, "file-tools", "markdown", "tagged", "tagged-markdown"].join(" ");
+  if (ids !== expected) problems.push(`rows: ${ids}`);
+
+  const isTagged = (id: string) => /^tagged(-|$)/.test(id);
+  const own = (tagged: boolean) => rows.filter((r) => isTagged(r.id) === tagged).flatMap((r) => r.only);
+  for (const tagged of [false, true])
+    for (const file of new Set(own(tagged).filter((f, i, all) => all.indexOf(f) !== i)))
+      problems.push(`run twice: ${file}`);
+
+  for (const { id, shard, only, filter, excluded, shell } of rows) {
+    for (const file of [...only, ...excluded]) {
+      const found = fs.statSync(path.join(root, file), { throwIfNoEntry: false })?.isFile();
+      if (!found || !/\.test\.tsx?$/.test(file) || path.posix.normalize(file) !== file)
+        problems.push(`${id}: no such test file: ${file}`);
+    }
+    if (filter !== (isTagged(id) ? TAGGED : UNTAGGED)) problems.push(`${id}: tag filter: ${filter}`);
+    if (shell !== (id === "tagged")) problems.push(`${id}: browser shell`);
+    // `k-of-N` runs part k of N; no other row is split.
+    const part = splitIds.includes(id) ? id.replace("-of-", "/") : undefined;
+    if (shard !== part) problems.push(`${id}: shard: ${shard ?? "none"}`);
+    // Only the split rows and `tagged` take whatever is left: they leave out exactly the files with a row of their own.
+    const takesRest = part !== undefined || id === "tagged";
+    if (takesRest !== (only.length === 0)) problems.push(`${id}: files: ${only.join(" ") || "none"}`);
+    const leavesOut = !takesRest ? [] : id === "tagged" ? own(true) : [EXPORT_TEST, ...own(false)];
+    if (excluded.toSorted().join(" ") !== leavesOut.toSorted().join(" "))
+      problems.push(`${id}: leaves out: ${excluded.join(" ") || "none"}`);
+  }
+  return problems;
 }
 
 describe("ci.yml (#377)", () => {
@@ -61,50 +128,91 @@ describe("ci.yml (#377)", () => {
     expect(e2e).toContain('grep -qx "sha=$(git rev-parse HEAD)" build-info.txt');
   });
 
-  /** The vitest shards' rows: the files each is given, and the ones it leaves out. */
-  const vitestShards = () =>
-    [...job("test-shard").matchAll(/- id: (\S+)\n\s+args: "([^"]*)"/g)].map(([, id, args]) => ({
-      id: id!,
-      args: args!,
-      only: args!.match(/(?<!--exclude )(?<=^| )\S+\.test\.ts/g) ?? [],
-      excluded: [...args!.matchAll(/--exclude (\S+)/g)].map((m) => m[1]!),
-    }));
-
-  it("C10/T6: the untagged vitest shards leave the export tests out by path; only the tagged shard installs the shell", () => {
-    const rows = vitestShards();
-    expect(rows.map((r) => r.id)).toEqual(
-      "1-of-4 2-of-4 3-of-4 4-of-4 file-tools markdown tagged tagged-markdown".split(" "),
-    );
-    expect(rows.length).toBe(job("test-shard").match(/\bargs: /g)!.length);
-    for (const { id, args } of rows)
-      expect(args, id).toContain(
-        /^tagged/.test(id) ? "--tags-filter 'slow || browser'" : "--tags-filter '!slow && !browser'",
-      );
-    const parts = rows.filter((r) => r.args.includes("--shard="));
-    expect(parts.map((r) => r.args.split(" ")[0])).toEqual(
-      parts.map((_, k) => `--shard=${k + 1}/${parts.length}`),
-    );
-    for (const row of parts) expect(row.excluded).toContain("apps/server/test/artifact-export.test.ts");
+  it("C10/T5/T6: the vitest shards run every file once — the split whole, a file with a row of its own left out of the rest", () => {
+    expect(vitestShardProblems(ci)).toEqual([]);
     expect(ci.match(/browser: shell/g)).toHaveLength(1);
-    expect(job("test-shard")).toMatch(/- id: tagged\n\s+args: [^\n]*\n\s+browser: shell/);
   });
 
-  it("T5: a file with a vitest shard of its own is left out of the shards that would take it — never in two, never in none", () => {
-    const rows = vitestShards();
-    const own = (tagged: boolean) =>
-      rows.filter((r) => r.only.length && r.id.startsWith("tagged") === tagged).flatMap((r) => r.only);
-    expect(new Set(own(false)).size).toBe(own(false).length);
-    expect(new Set(own(true)).size).toBe(own(true).length);
-    for (const file of [...own(false), ...own(true)])
-      expect(fs.existsSync(path.join(root, file)), file).toBe(true);
-    for (const row of rows.filter((r) => !r.only.length))
-      expect(row.excluded.toSorted(), row.id).toEqual(
-        (row.id === "tagged"
-          ? own(true)
-          : ["apps/server/test/artifact-export.test.ts", ...own(false)]
-        ).toSorted(),
-      );
-    for (const row of rows.filter((r) => r.only.length)) expect(row.excluded, row.id).toEqual([]);
+  const pieces = "apps/server/test/public-links-location-pieces.test.ts";
+  const combos = "apps/server/test/public-links-location-combos.test.ts";
+  const growth = "apps/server/test/public-links-location-growth.test.ts";
+  const fileTools = "apps/server/test/file-tools.test.ts";
+  /** ci.yml with the args of the row `id` changed; the change must take. */
+  const inRow = (id: string, from: string | RegExp, to: string) => (text: string) =>
+    text.replace(new RegExp(`(- id: ${id}\\n\\s+args: )([^\\n]*)`), (_, head: string, args: string) => {
+      const changed = args.replace(from, to);
+      expect(changed, `${id}: ${from}`).not.toBe(args);
+      return head + changed;
+    });
+  it.each<[string, (text: string) => string, string]>([
+    // The split (#362 review round 15).
+    ["no --shard at all", (t) => t.replace(/--shard=\d\/4 /g, ""), "1-of-4: shard: none"],
+    ["one row without --shard", inRow("3-of-4", "--shard=3/4 ", ""), "3-of-4: shard: none"],
+    ["a part twice, another never", inRow("2-of-4", "=2/4", "=1/4"), "2-of-4: shard: 1/4"],
+    [
+      "a part missing",
+      (t) => t.replace(/ {10}- id: 4-of-4\n.*\n/, ""),
+      "rows: 1-of-4 2-of-4 3-of-4 file-tools markdown tagged tagged-markdown",
+    ],
+    ["another denominator in one row", inRow("4-of-4", "=4/4", "=4/5"), "4-of-4: shard: 4/5"],
+    ["another denominator in every row", (t) => t.replace(/(--shard=\d)\/4/g, "$1/5"), "1-of-4: shard: 1/5"],
+    [
+      "ids and parts crossed",
+      (t) => inRow("1-of-4", "=1/4", "=2/4")(inRow("2-of-4", "=2/4", "=1/4")(t)),
+      "1-of-4: shard: 2/4",
+    ],
+    ["a row of its own split", inRow("tagged", /^"/, '"--shard=1/2 '), "tagged: shard: 1/2"],
+    // The paths, read whole.
+    [
+      "letters after a file's name",
+      inRow("markdown", pieces, `${pieces}x`),
+      `markdown: no such test file: ${pieces}x`,
+    ],
+    [
+      "letters after a left-out file's name",
+      inRow("2-of-4", pieces, `${pieces}x`),
+      `2-of-4: no such test file: ${pieces}x`,
+    ],
+    [
+      "a folder",
+      inRow("file-tools", fileTools, "apps/server/test"),
+      "file-tools: no such test file: apps/server/test",
+    ],
+    // A file with a row of its own.
+    [
+      "not left out of one split row",
+      inRow("3-of-4", ` --exclude ${combos}`, ""),
+      `3-of-4: leaves out: ${EXPORT_TEST} ${fileTools} ${pieces}`,
+    ],
+    [
+      "not left out of `tagged`",
+      inRow("tagged", ` --exclude ${growth}`, ""),
+      "tagged: leaves out: apps/server/test/public-links-location.test.ts",
+    ],
+    [
+      "gone from its row, still left out of the others",
+      inRow("markdown", `${combos} `, ""),
+      `1-of-4: leaves out: ${EXPORT_TEST} ${fileTools} ${pieces} ${combos}`,
+    ],
+    ["a row with no file left", inRow("file-tools", `${fileTools} `, ""), "file-tools: files: none"],
+    ["in two rows", inRow("file-tools", /^"/, `"${pieces} `), `run twice: ${pieces}`],
+    ["twice in one row", inRow("markdown", /^"/, `"${pieces} `), `run twice: ${pieces}`],
+    ["the other tag filter", inRow("markdown", UNTAGGED, TAGGED), `markdown: tag filter: ${TAGGED}`],
+  ])("the vitest shards' rule finds: %s", (_, change, problem) => {
+    expect(vitestShardProblems(change(ci))).toContain(problem);
+  });
+
+  it.each([
+    ["an argument it does not know", inRow("markdown", /"$/, ' --bail 1"')],
+    ["--shard written another way", inRow("1-of-4", "--shard=1/4", "--shard 1/4")],
+    ["--exclude written another way", inRow("1-of-4", "--exclude ", "--exclude=")],
+    ["files and --shard in one row", inRow("1-of-4", "--shard=1/4", `--shard=1/4 ${pieces}`)],
+    [
+      "a key it does not know",
+      (t: string) => t.replace("            browser: shell\n", "            shell: 1\n"),
+    ],
+  ])("the vitest shards' rule refuses a row with %s", (_, change) => {
+    expect(vitestShardProblems(change(ci))).toContainEqual(expect.stringMatching(/^unknown form: /));
   });
 
   it("T6: the e2e shards of desktop and mobile leave the @slow tests out; the slow shards take only those", () => {
