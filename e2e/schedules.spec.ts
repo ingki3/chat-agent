@@ -184,6 +184,30 @@ const noStart = (page: Page) =>
     await route.fulfill({ status: res.status(), headers, json: { ...body, start: null } });
   });
 
+/** The runtimes' list as the server's own, changed by `edit`. */
+const listed = (page: Page, edit: (o: Record<string, unknown>) => Record<string, unknown>) =>
+  page.route("**/api/runtimes/usable", async (route) => {
+    const res = await route.fetch();
+    const headers: Record<string, string> = { ...res.headers() };
+    delete headers["content-length"];
+    const body = (await res.json()) as { items: Record<string, unknown>[] };
+    await route.fulfill({ status: res.status(), headers, json: { ...body, items: body.items.map(edit) } });
+  });
+/** A save without a pick, refused by the server the way it refuses with nothing to start on. */
+const refuseCreates = (page: Page) =>
+  page.route("**/api/schedules", (route) =>
+    route.request().method() === "POST"
+      ? route.fulfill({ status: 409, json: { error: "no_usable_runtime" } })
+      : route.fallback(),
+  );
+/** The page looked at again after a while: what it has read is old by now, and read again. */
+async function lookAgain(page: Page) {
+  await page.clock.fastForward(6_000);
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange", { bubbles: true })));
+}
+const PICK_ONE = "기본값을 지금 쓸 수 없어요 — 런타임을 골라 주세요.";
+const ASK_ADMIN = "쓸 수 있는 런타임이 없어요 — 관리자에게 문의하세요.";
+
 test("폼: 기본값보다 먼저 고른 런타임이 남고, 확인하는 동안 저장이 잠기고, 그 값으로 예약된다 (#326)", async ({
   page,
   browser,
@@ -282,23 +306,17 @@ test("폼: 기본값이 없거나 못 불러오면 고르라고 하고, 고르�
 }) => {
   const me = await newMember(browser, baseURL!, "schednone");
   await signIn(page, baseURL!, me);
-  const PICK = "기본값을 지금 쓸 수 없어요 — 런타임을 골라 주세요.";
   await noStart(page);
   await fillNew(page, "기본값 없음");
-  await expect(page.getByText(PICK)).toBeVisible();
-  // Saved without a pick, and refused by the server the way it refuses with nothing to start on.
-  await page.route("**/api/schedules", (route) =>
-    route.request().method() === "POST"
-      ? route.fulfill({ status: 409, json: { error: "no_usable_runtime" } })
-      : route.fallback(),
-  );
+  await expect(page.getByText(PICK_ONE)).toBeVisible();
+  await refuseCreates(page);
   await saveButton(page).click();
-  await expect(page.getByRole("alert")).toHaveText(PICK);
+  await expect(page.getByRole("alert")).toHaveText(PICK_ONE);
   await expect(page.getByText("관리자에게 문의하세요")).toHaveCount(0);
   await page.unroute("**/api/schedules");
   await pickCodex(page);
   await expect(chip(page)).toContainText("Codex");
-  await expect(page.getByText(PICK)).toHaveCount(0);
+  await expect(page.getByText(PICK_ONE)).toHaveCount(0);
 
   await page.unroute("**/api/settings/defaults");
   await page.route("**/api/settings/defaults", (route) => route.abort("connectionrefused"));
@@ -308,6 +326,124 @@ test("폼: 기본값이 없거나 못 불러오면 고르라고 하고, 고르�
   await pickCodex(page);
   await expect(failed).toHaveCount(0);
   await page.keyboard.press("Escape");
+  await saveButton(page).click();
+  await expect(page.getByTestId("schedule-settings")).toContainText("Codex");
+});
+
+test("폼: 목록보다 먼저 저장해 거절돼도 두 안내가 같고, 기본값이 돌아오면 사라진다 (#326)", async ({
+  page,
+  browser,
+  baseURL,
+}) => {
+  const me = await newMember(browser, baseURL!, "schedlatelist");
+  await signIn(page, baseURL!, me);
+  await page.clock.install();
+  await noStart(page);
+  const listGo = gate();
+  await page.route("**/api/runtimes/usable", async (route) => {
+    await listGo.p;
+    await route.continue();
+  });
+  await refuseCreates(page);
+  await fillNew(page, "목록보다 먼저");
+  await saveButton(page).click();
+  // Not known yet whether there is something to pick: nobody is sent to the administrator.
+  await expect(page.getByRole("alert")).toHaveText(PICK_ONE);
+  const listCame = page.waitForResponse((r) => r.url().endsWith("/api/runtimes/usable"));
+  listGo.open();
+  expect((await listCame).status()).toBe(200);
+  await chip(page).click();
+  await expect(popover(page).getByText("Codex", { exact: true })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("alert")).toHaveText(PICK_ONE);
+  await expect(page.getByText(PICK_ONE)).toHaveCount(2);
+  await expect(page.getByText(ASK_ADMIN)).toHaveCount(0);
+  // The defaults can be started on again: the refusal is over, and a save goes with them.
+  await page.unroute("**/api/settings/defaults");
+  await page.unroute("**/api/schedules");
+  await lookAgain(page);
+  await expect(chip(page)).toContainText("Claude Code");
+  await expect(page.getByText("내 기본값", { exact: true })).toBeVisible();
+  await expect(page.getByText(PICK_ONE)).toHaveCount(0);
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  await saveButton(page).click();
+  await expect(page.getByTestId("schedule-settings")).toContainText("Claude Code");
+});
+
+test("폼: 열어 둔 사이 한도가 풀리면 두 안내가 함께 바뀌고 고를 수 있다 (#326)", async ({
+  page,
+  browser,
+  baseURL,
+}) => {
+  const me = await newMember(browser, baseURL!, "schedlimit");
+  await signIn(page, baseURL!, me);
+  await page.clock.install();
+  const now = Date.now();
+  const connection = (runtime: unknown, scope: "personal" | "shared", until: number) => ({
+    id: `e2e-${scope}`,
+    runtime,
+    authType: "subscription",
+    scope,
+    ownerId: scope === "personal" ? "me" : null,
+    label: scope,
+    hint: null,
+    accountEmail: null,
+    status: "passed",
+    lastTestAt: now,
+    lastTestCode: "ok",
+    limits: [{ scope: "all", until }],
+    registeredByAdmin: false,
+    createdAt: now,
+  });
+  await noStart(page);
+  await listed(page, (o) => ({
+    ...o,
+    needsConnection: true,
+    connections: [
+      connection(o.runtime, "personal", now + 86_400_000),
+      connection(o.runtime, "shared", now + 600_000),
+    ],
+  }));
+  await refuseCreates(page);
+  await fillNew(page, "한도가 풀림");
+  await expect(page.getByText(ASK_ADMIN)).toHaveCount(1);
+  await saveButton(page).click();
+  await expect(page.getByRole("alert")).toHaveText(ASK_ADMIN);
+  await expect(page.getByText(ASK_ADMIN)).toHaveCount(2);
+  // The shared connection's limit ends: nothing is read, typed or pressed meanwhile.
+  await page.clock.fastForward(601_000);
+  await expect(page.getByText(PICK_ONE)).toHaveCount(2);
+  await expect(page.getByText(ASK_ADMIN)).toHaveCount(0);
+  // Refused again: the same words.
+  await saveButton(page).click();
+  await expect(page.getByRole("alert")).toHaveText(PICK_ONE);
+  await expect(page.getByText(ASK_ADMIN)).toHaveCount(0);
+  await chip(page).click();
+  await expect(popover(page).getByRole("radio", { name: /Codex/ })).toBeEnabled();
+});
+
+test("폼: 목록을 다시 읽다 실패하면 고른 값과 예전 목록이 있어도 알린다 (#326)", async ({
+  page,
+  browser,
+  baseURL,
+}) => {
+  const me = await newMember(browser, baseURL!, "schedrelist");
+  await signIn(page, baseURL!, me);
+  await page.clock.install();
+  const failed = page.getByText("런타임 목록을 불러오지 못했어요 — 화면을 새로 고쳐 주세요.");
+  await fillNew(page, "목록 다시 읽기 실패");
+  await expect(chip(page)).toContainText("Claude Code");
+  await pickCodex(page);
+  await expect(chip(page)).toContainText("Codex");
+  await page.keyboard.press("Escape");
+  await expect(failed).toHaveCount(0);
+  await page.route("**/api/runtimes/usable", (route) =>
+    route.fulfill({ status: 503, json: { error: "unavailable" } }),
+  );
+  await lookAgain(page);
+  await expect(failed).toBeVisible({ timeout: 10_000 });
+  // The choice and the list read before stay.
+  await expect(chip(page)).toContainText("Codex");
   await saveButton(page).click();
   await expect(page.getByTestId("schedule-settings")).toContainText("Codex");
 });

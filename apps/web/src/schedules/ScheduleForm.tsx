@@ -12,7 +12,7 @@ import { ChipChoice } from "../chat/chip.js";
 import { useOutbox } from "../chat/outbox.js";
 import { RuntimeChip } from "../chat/RuntimeChip.js";
 import { TYPE_LABEL, WEEKDAY_NAMES, whenText } from "./format.js";
-import { runtimeNote, saveErrorText, saveSchedule, skillRows } from "./form.js";
+import { formNotes, nextLimitEnd, saveSchedule, skillRows, type Failure } from "./form.js";
 
 const TIME_ZONES = [
   "Asia/Seoul",
@@ -124,13 +124,27 @@ export function ScheduleForm(props: {
   const { account } = useOutbox();
   const base = editing?.settings ?? defaults.data?.start ?? null;
   const shown = pending?.early ?? chosen ?? base;
-  const list = { options: usable.data, optionsFailed: usable.isError, at: usable.dataUpdatedAt };
-  const note = runtimeNote({
-    ...list,
+  const [failure, setFailure] = useState<Failure | null>(null);
+  // Usage limits end on their own (#326): the lines about the runtime follow them, drawn again when the next one does.
+  const [clock, setClock] = useState(() => Date.now());
+  const now = Math.max(clock, usable.dataUpdatedAt, failure?.at ?? 0);
+  const limitEnd = nextLimitEnd(usable.data, now);
+  useEffect(() => {
+    if (limitEnd === null) return;
+    const wait = limitEnd - Date.now();
+    if (wait > 2 ** 31 - 1) return; // further than a timer counts (24 days)
+    const t = setTimeout(() => setClock(limitEnd), wait);
+    return () => clearTimeout(t);
+  }, [limitEnd]);
+  const notes = formNotes({
     shown: shown !== null,
-    start: defaults.data ? "none" : defaults.isError ? "failed" : "loading",
+    options: usable.data,
+    optionsFailed: usable.isError,
+    start: defaults.data ? (defaults.data.start ? "ready" : "none") : defaults.isError ? "failed" : "loading",
+    startAt: defaults.dataUpdatedAt,
+    failure,
+    now,
   });
-  const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const timing = timingOf(d);
   const next = useNextRuns(timing, d.timeZone);
@@ -138,7 +152,7 @@ export function ScheduleForm(props: {
   const f = (name: string) => `${uid}-${name}`;
 
   const change = async (c: ChangeSettingsRequest) => {
-    setError(null);
+    setFailure(null);
     setPending({
       early:
         !shown && c.runtime
@@ -151,7 +165,7 @@ export function ScheduleForm(props: {
       // Said here too (the chip's popover may be closed by now), and taken: the chip is back on what it showed, and
       // that is what the next save goes with — no save was waiting for this answer.
       await choice.settled().catch(() => {});
-      setError(errorText(e));
+      setFailure({ error: e, at: Date.now() });
       throw e;
     } finally {
       setPending(null);
@@ -162,7 +176,7 @@ export function ScheduleForm(props: {
     e.preventDefault();
     // The button is locked meanwhile; a form can be submitted without it.
     if (pending) return;
-    setError(null);
+    setFailure(null);
     setSaving(true);
     try {
       const saved = await saveSchedule(
@@ -180,7 +194,7 @@ export function ScheduleForm(props: {
       );
       props.onSaved(saved);
     } catch (err) {
-      setError(saveErrorText(err, runtimeNote({ ...list, shown: false, start: "none" })));
+      setFailure({ error: err, at: Date.now() });
     } finally {
       setSaving(false);
     }
@@ -387,12 +401,12 @@ export function ScheduleForm(props: {
           />
           {!editing && base && shown === base && <span className="small muted">내 기본값</span>}
         </div>
-        {note && <span className="error small">{note}</span>}
+        {notes.chip && <span className="error small">{notes.chip}</span>}
       </div>
 
-      {error && (
+      {notes.failed && (
         <p className="error" role="alert">
-          {error}
+          {notes.failed}
         </p>
       )}
       <div className="row wrap">
