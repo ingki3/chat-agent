@@ -496,6 +496,8 @@ describe("a re-run of the failed jobs (#394)", () => {
     ["no record file", undefined],
     ["another attempt's record", { run_attempt: 1, run_started_at: "2026-12-18T16:27:48Z" }],
     ["a start that is not a time", { run_attempt: 2, run_started_at: "not a time" }],
+    ["a start that is only a number", { run_attempt: 2, run_started_at: "0" }],
+    ["a start with no time of day", { run_attempt: 2, run_started_at: "2026-12-18" }],
   ])("C10: a second attempt with %s is not judged; every job over 7:00 is warned about", (_, record) => {
     const { markdown, warnings } = runSummary(twoOver().list, { attempt: record, env: { RUN_ATTEMPT: "2" } });
     expect(times(markdown, "판정하지 못했어요")).toBe(1);

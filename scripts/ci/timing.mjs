@@ -211,9 +211,13 @@ function listResults(dir) {
   return found;
 }
 
+/** GitHub's timestamp: date, time and zone. `Date.parse` alone also takes "0" or a bare date. */
+const TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/;
+
 /** When this attempt started — only from its own record; anything else tells nothing. */
 function attemptStart(record, attempt) {
   if (record?.run_attempt !== attempt || typeof record.run_started_at !== "string") return undefined;
+  if (!TIMESTAMP.test(record.run_started_at)) return undefined;
   const ms = Date.parse(record.run_started_at);
   return Number.isNaN(ms) ? undefined : ms;
 }
