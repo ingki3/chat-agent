@@ -1431,11 +1431,10 @@ describe("fork — 이어서 대화하기 (#52, FR-14.3)", () => {
 });
 
 /**
- * A fork's copied versions in a live share of it (#439). The copies are made as a fork makes them (`copyInto`), so no
- * run wrote them: once the artifact is visible (an answer of the list wrote a version of it), a copy is shown only
- * when a message of the list names its number.
+ * A fork's copied versions in a share of it (#439, #360). The copies are made as a fork makes them (`copyInto`), so no
+ * run wrote them: a copy is shown only when a message of the list names its number.
  */
-describe("live share of a conversation with copied artifact versions (#439)", () => {
+describe("share of a conversation with copied artifact versions (#439, #360)", () => {
   type World = Awaited<ReturnType<typeof start>>;
   const live = (w: World) => ({
     target: { audience: "users", userIds: [w.f.users.shared.id] },
@@ -1471,6 +1470,28 @@ describe("live share of a conversation with copied artifact versions (#439)", ()
       contents.map((content) => ({ title: "사본", language: null, content })),
     ).id;
 
+  /** A file the reply `messageId` made (#49), stored as the tools store it — its chip is not added (`text`: its bytes). */
+  const makeFile = async (
+    w: World,
+    conversationId: string,
+    messageId: string,
+    text: string,
+    kind: "txt" | "png" | "mp4" = "txt",
+  ) => {
+    const tmp = w.app.files!.tempFile();
+    fs.writeFileSync(tmp, text);
+    return w.app.files!.addGenerated({
+      userId: w.f.users.owner.id,
+      conversationId,
+      messageId,
+      name: `보고서.${kind}`,
+      kind,
+      bytes: Buffer.byteLength(text),
+      sha256: crypto.createHash("sha256").update(text).digest("hex"),
+      tmp,
+    });
+  };
+
   /** Copies v1 and v2, named by the cards of answers 1 and 2, and v3 written by answer 3 (with its card). */
   const world = async (kind: "html" | "document") => {
     const w = await start();
@@ -1478,22 +1499,8 @@ describe("live share of a conversation with copied artifact versions (#439)", ()
     const turns = [await w.say(c.id, "하나"), await w.say(c.id, "둘"), await w.say(c.id, "셋")];
     const files: string[] = [];
     if (kind === "document")
-      for (const [i, t] of turns.entries()) {
-        const tmp = w.app.files!.tempFile();
-        const text = `보고서 ${i + 1}`;
-        fs.writeFileSync(tmp, text);
-        const f = await w.app.files!.addGenerated({
-          userId: w.f.users.owner.id,
-          conversationId: c.id,
-          messageId: t.assistant.id,
-          name: "보고서.txt",
-          kind: "txt",
-          bytes: Buffer.byteLength(text),
-          sha256: crypto.createHash("sha256").update(text).digest("hex"),
-          tmp,
-        });
-        files.push(f.id);
-      }
+      for (const [i, t] of turns.entries())
+        files.push((await makeFile(w, c.id, t.assistant.id, `보고서 ${i + 1}`)).id);
     const document = (i: number) => ({ fileId: files[i]!, name: "보고서.txt", mimeType: "text/plain" });
     const a = copies(
       w,
@@ -1629,24 +1636,24 @@ describe("live share of a conversation with copied artifact versions (#439)", ()
     expect(await versionsOf(w.viewer, written)).toBe(403);
   });
 
-  it("a named copy alone does not make its artifact visible", async () => {
+  it("a named copy is enough to show its artifact, with that version only", async () => {
     const w = await start();
     const c = w.app.conversations!.create(w.f.users.owner.id);
     const t = await w.say(c.id, "하나");
-    const a = copies(w, c.id, "html", ["<p>1</p>"]);
+    const a = copies(w, c.id, "html", ["<p>1</p>", "<p>2</p>"]);
     card(w, t.assistant.id, a, 1);
     await w.share(c.id, live(w));
-    expect(await versionsOf(w.viewer, a)).toBe(403);
-    expect(await listed(w.viewer, c.id)).toEqual([]);
+    expect(await versionsOf(w.viewer, a)).toEqual([1]);
+    expect(await listed(w.viewer, c.id)).toEqual([[a, [1]]]);
   });
 
-  it("a snapshot holds the versions its answers wrote; an artifact share holds every version", async () => {
+  it("a snapshot holds the versions its answers wrote or name; an artifact share holds every version", async () => {
     const w = await world("html");
     leaveList(w, w.answers[1]!);
     w.app.artifacts!.revert(w.a, 1); // v4
     const { target } = live(w);
     const snapshot = await w.share(w.c.id, { target, mode: "snapshot", boundaryMessageId: w.answers[2]! });
-    expect(await versionsOf(w.viewer, w.a)).toEqual([3]);
+    expect(await versionsOf(w.viewer, w.a)).toEqual([1, 3]);
     expect((await w.owner.send("DELETE", `/api/shares/${snapshot.id}`)).statusCode).toBe(200);
     for (const mode of ["live", "snapshot"]) {
       const r = await w.owner.send("POST", `/api/artifacts/${w.a}/shares`, { target, mode });
@@ -1655,6 +1662,415 @@ describe("live share of a conversation with copied artifact versions (#439)", ()
       expect((await w.owner.send("DELETE", `/api/shares/${r.json<Share>().id}`)).statusCode).toBe(200);
       expect(await versionsOf(w.viewer, w.a)).toBe(403);
     }
+  });
+
+  /**
+   * A fork shared again (#360), made the way a person makes one: `shared` forks what `owner` shared and shares the fork
+   * with `stranger` (and, frozen earlier, with `admin`).
+   */
+  describe("a fork shared again (#360)", () => {
+    type Who = "owner" | "shared" | "stranger" | "admin";
+    type FileMade = Awaited<ReturnType<typeof makeFile>>;
+    const as = (w: World, who: Who) => {
+      if (who !== "admin") return { owner: w.owner, shared: w.viewer, stranger: w.stranger }[who];
+      const headers = { host: "localhost:3000", cookie: w.f.cookies.admin };
+      return { ...w.owner, get: (url: string) => w.app.inject({ url, headers }) };
+    };
+    const shareTo = async (w: World, from: Who, url: string, to: Who, boundaryMessageId?: string) => {
+      const r = await as(w, from).send("POST", `/api/${url}/shares`, {
+        target: { audience: "users", userIds: [w.f.users[to].id] },
+        ...(boundaryMessageId ? { mode: "snapshot", boundaryMessageId } : { mode: "live" }),
+      });
+      expect(r.statusCode).toBe(201);
+      return r.json<Share>().id;
+    };
+    const unshare = async (w: World, from: Who, id: string) =>
+      expect((await as(w, from).send("DELETE", `/api/shares/${id}`)).statusCode).toBe(200);
+    const fork = async (w: World, who: Who, shareId: string) => {
+      const r = await as(w, who).send("POST", `/api/shares/${shareId}/fork`);
+      expect(r.statusCode).toBe(201);
+      const id = r.json<Fork>().conversation.id;
+      const messages = w.app.conversations!.messages(id, { limit: 100 });
+      return { id, last: messages.at(-1)!.id, messages };
+    };
+    /** Both kinds of share of a fork, one after the other: each gives the same answers. */
+    const bothWays = async (
+      w: World,
+      from: Who,
+      f: { id: string; last: string },
+      to: Who,
+      check: () => Promise<void>,
+    ) => {
+      for (const boundary of [undefined, f.last]) {
+        const s = await shareTo(w, from, `conversations/${f.id}`, to, boundary);
+        await check();
+        await unshare(w, from, s);
+      }
+    };
+    const made = (w: World, conversationId: string, title: string) =>
+      w.app.artifacts!.list(conversationId).find((a) => a.title === title)!.id;
+    const html = (w: World, conversationId: string, runId: string, title: string) =>
+      w.app.artifacts!.create(w.artifactScope(conversationId, runId), {
+        kind: "html",
+        title,
+        content: `<p>${title} 1</p>`,
+      }).artifact.id;
+    const fileStatuses = async (who: World["viewer"], id: string) =>
+      Promise.all(
+        ["", "/content", "/extract", "/view"].map(
+          async (x) => (await who.get(`/api/files/${id}${x}`)).statusCode,
+        ),
+      );
+    const versionStatuses = async (who: World["viewer"], a: string, v: number) =>
+      Promise.all(
+        [
+          `/api/artifacts/${a}/versions/${v}`,
+          ...["raw", "download", "png", "pdf"].map((x) => `/a/${a}/v/${v}/${x}`),
+        ].map(async (url) => (await who.get(url)).statusCode),
+      );
+    const all = (n: number, status: number) => Array.from({ length: n }, () => status);
+    const fileList = async (who: World["viewer"], conversationId: string) =>
+      ids(
+        (await who.get(`/api/conversations/${conversationId}/files`)).json<{ items: { id: string }[] }>()
+          .items,
+      );
+    const ref = (f: FileMade, mimeType: string = f.mediaType) => ({ fileId: f.id, name: f.name, mimeType });
+    /** The fork's copy of a file, by its bytes. */
+    const copyOf = (w: World, conversationId: string, f: FileMade) =>
+      w.app.files!.list(conversationId).find((x) => x.sha256 === f.sha256)!.id;
+    const chip = (w: World, messageId: string, f: FileMade) =>
+      addPart(w, messageId, { type: "file_ref", fileId: f.id, name: f.name });
+    /** Registers `value`, waits for the stored rows to be masked, runs `check`, and takes the value out again. */
+    const masked = async (w: World, value: string, check: () => Promise<void>) => {
+      knownSecrets.add(value);
+      try {
+        await w.app.storedRescrub!.idle();
+        await check();
+      } finally {
+        knownSecrets.remove(value);
+      }
+    };
+
+    it("opens the copies its cards, tables and charts name by number, a document's file with them", async () => {
+      const w = await start();
+      const c = w.app.conversations!.create(w.f.users.owner.id);
+      const t = await w.say(c.id, "하나");
+      const [card1, table, chart] = ["글", "표", "차트"].map((x) => html(w, c.id, t.run.id, x)) as [
+        string,
+        string,
+        string,
+      ];
+      card(w, t.assistant.id, card1, 1);
+      addPart(w, t.assistant.id, {
+        type: "table",
+        columns: [{ key: "a", label: "a" }],
+        rows: [{ a: 1 }],
+        artifactId: table,
+        artifactVersion: 1,
+        chart: { artifactId: chart, version: 1 },
+      });
+      // No chip: the version its card names is what opens the file.
+      const file = await makeFile(w, c.id, t.assistant.id, "보고서");
+      const doc = w.app.artifacts!.create(w.artifactScope(c.id, t.run.id), {
+        kind: "document",
+        title: "보고서",
+        document: ref(file),
+      }).artifact.id;
+      card(w, t.assistant.id, doc, 1);
+      const f = await fork(w, "shared", await shareTo(w, "owner", `conversations/${c.id}`, "shared"));
+      await bothWays(w, "shared", f, "stranger", async () => {
+        for (const title of ["글", "표", "차트"]) {
+          expect(await versionsOf(w.stranger, made(w, f.id, title))).toEqual([1]);
+          expect(await versionStatuses(w.stranger, made(w, f.id, title), 1)).toEqual(all(5, 200));
+        }
+        expect(await versionsOf(w.stranger, made(w, f.id, "보고서"))).toEqual([1]);
+        expect(await fileStatuses(w.stranger, copyOf(w, f.id, file))).toEqual(all(4, 200));
+        expect(await fileList(w.stranger, f.id)).toEqual([copyOf(w, f.id, file)]);
+      });
+      expect(await versionsOf(w.stranger, made(w, f.id, "글"))).toBe(403);
+    });
+
+    it("forked twice, a card still names its own version; a copy no card in the list names stays out", async () => {
+      const w = await start();
+      const c = w.app.conversations!.create(w.f.users.owner.id);
+      const turns = [await w.say(c.id, "하나"), await w.say(c.id, "둘"), await w.say(c.id, "셋")] as const;
+      const a = html(w, c.id, turns[0].run.id, "글");
+      const plain = html(w, c.id, turns[0].run.id, "번호 없음");
+      // v2 and v3 in one answer, whose card names v3 only.
+      for (const n of [2, 3])
+        w.app.artifacts!.update(w.artifactScope(c.id, turns[1].run.id), a, { content: `<p>글 ${n}</p>` });
+      w.app.artifacts!.update(w.artifactScope(c.id, turns[2].run.id), a, { content: "<p>글 4</p>" });
+      card(w, turns[0].assistant.id, a, 1);
+      card(w, turns[0].assistant.id, plain);
+      card(w, turns[1].assistant.id, a, 3);
+      card(w, turns[2].assistant.id, a, 4);
+      const f = await fork(w, "shared", await shareTo(w, "owner", `conversations/${c.id}`, "shared"));
+      const copy = made(w, f.id, "글");
+      const shut = async (versions: number[]) => {
+        for (const v of versions) expect(await versionStatuses(w.stranger, copy, v)).toEqual(all(5, 403));
+        expect(await versionsOf(w.stranger, made(w, f.id, "번호 없음"))).toBe(403);
+      };
+      await bothWays(w, "shared", f, "stranger", async () => {
+        expect(await listed(w.stranger, f.id)).toEqual([[copy, [1, 3, 4]]]);
+        await shut([2]);
+      });
+      // Up to the second answer: the version the third one's card names is not in it.
+      const partly = await shareTo(w, "shared", `conversations/${f.id}`, "stranger", f.messages[3]!.id);
+      expect(await listed(w.stranger, f.id)).toEqual([[copy, [1, 3]]]);
+      await shut([2, 4]);
+      await unshare(w, "shared", partly);
+      const again = await fork(
+        w,
+        "stranger",
+        await shareTo(w, "shared", `conversations/${f.id}`, "stranger"),
+      );
+      const second = made(w, again.id, "글");
+      await bothWays(w, "stranger", again, "owner", async () => {
+        expect(await listed(w.owner, again.id)).toEqual([[second, [1, 2, 3]]]);
+        const contents = await Promise.all(
+          [1, 2, 3].map(async (v) => (await w.owner.get(`/a/${second}/v/${v}/download`)).body),
+        );
+        for (const [i, n] of [1, 3, 4].entries()) expect(contents[i]).toContain(`<p>글 ${n}</p>`);
+      });
+      // The answer with v4's card is made again: a live share follows at the next read.
+      const regen = await w.viewer.send(
+        "POST",
+        `/api/conversations/${f.id}/messages/${f.last}/regenerate`,
+        {},
+      );
+      expect(regen.statusCode).toBe(200);
+      await w.waitRun(regen.json<{ run: Run }>().run.id, w.viewer);
+      expect(await listed(w.stranger, f.id)).toEqual([[copy, [1, 3]]]);
+      await shut([2, 4]);
+    });
+
+    it("a version the forker restored waits for an answer that writes one — a named copy does not open it", async () => {
+      const w = await start();
+      const c = w.app.conversations!.create(w.f.users.owner.id);
+      const t = await w.say(c.id, "하나");
+      card(w, t.assistant.id, html(w, c.id, t.run.id, "글"), 1);
+      const f = await fork(w, "shared", await shareTo(w, "owner", `conversations/${c.id}`, "shared"));
+      const copy = made(w, f.id, "글");
+      w.app.artifacts!.revert(copy, 1); // v2
+      await bothWays(w, "shared", f, "stranger", async () =>
+        expect(await versionsOf(w.stranger, copy)).toEqual([1]),
+      );
+      const next = await w.say(f.id, "둘", undefined, w.viewer);
+      const scope = { userId: w.f.users.shared.id, conversationId: f.id, runId: next.run.id };
+      w.app.artifacts!.update(scope, copy, { content: "<p>3</p>" });
+      const url = `conversations/${f.id}`;
+      const live = await shareTo(w, "shared", url, "stranger");
+      expect(await versionsOf(w.stranger, copy)).toEqual([1, 2, 3]);
+      await unshare(w, "shared", live);
+      await shareTo(w, "shared", url, "stranger", next.assistant.id);
+      expect(await versionsOf(w.stranger, copy)).toEqual([1, 3]);
+    });
+
+    it("a held-back document's file is out, whatever its type — also once the document cannot be read", async () => {
+      const w = await start();
+      const secret = `syn360${crypto.randomUUID().slice(0, 13)}`;
+      const c = w.app.conversations!.create(w.f.users.owner.id);
+      const t1 = await w.say(c.id, "보고서");
+      const old = await makeFile(w, c.id, t1.assistant.id, "잘린 답의 보고서");
+      const oldPicture = await makeFile(w, c.id, t1.assistant.id, "잘린 답의 그림", "png");
+      const document = (title: string, runId: string, f: FileMade) =>
+        w.app.artifacts!.create(w.artifactScope(c.id, runId), {
+          kind: "document",
+          title,
+          // The type is where the value registered later stands: masked, the reference is no reference any more.
+          document: ref(f, `application/x-${secret}`),
+        }).artifact.id;
+      const report = document("보고서", t1.run.id, old);
+      const pictures = document("그림 문서", t1.run.id, oldPicture);
+      const regen = await w.owner.send(
+        "POST",
+        `/api/conversations/${c.id}/messages/${t1.assistant.id}/regenerate`,
+        {},
+      );
+      const { run, assistant } = regen.json<{ run: Run; assistant: Message }>();
+      await w.waitRun(run.id);
+      const now = await makeFile(w, c.id, assistant.id, "새 보고서");
+      const chipped = await makeFile(w, c.id, assistant.id, "칩이 있는 문서");
+      const video = await makeFile(w, c.id, assistant.id, "칩이 없는 영상", "mp4");
+      const chippedVideo = await makeFile(w, c.id, assistant.id, "칩이 있는 영상", "mp4");
+      for (const x of [chipped, chippedVideo]) chip(w, assistant.id, x);
+      for (const a of [report, pictures]) {
+        w.app.artifacts!.update(w.artifactScope(c.id, run.id), a, {
+          document: ref(now, `application/x-${secret}`),
+        });
+        w.app.artifacts!.revert(a, 1);
+        card(w, assistant.id, a, 2);
+      }
+      const f = await fork(w, "shared", await shareTo(w, "owner", `conversations/${c.id}`, "shared"));
+      const at = (x: FileMade) => copyOf(w, f.id, x);
+      const url = `conversations/${f.id}`;
+      const opens = async (shown: FileMade[]) => {
+        expect(await fileList(w.stranger, f.id)).toEqual(shown.map(at).sort());
+        for (const x of [old, oldPicture, now, chipped, video, chippedVideo])
+          expect((await fileStatuses(w.stranger, at(x))).slice(0, 2)).toEqual(
+            all(2, shown.includes(x) ? 200 : 403),
+          );
+        for (const x of [old, now]) {
+          const want = shown.includes(x) ? 200 : 403;
+          expect(await fileStatuses(w.stranger, at(x))).toEqual(all(4, want));
+        }
+      };
+      const before = [now, chipped, video, chippedVideo];
+      await bothWays(w, "shared", f, "stranger", () => opens(before));
+      const frozen = await shareTo(w, "shared", url, "admin", f.last);
+      const readable = (title: string) =>
+        w.app.artifacts!.versions(made(w, f.id, title)).map((v) => v.content.includes("fileId"));
+      expect(readable("보고서")).toEqual([true, true]);
+      await masked(w, secret, async () => {
+        for (const title of ["보고서", "그림 문서"]) expect(readable(title)).toEqual([false, false]);
+        // Which picture or video the document named is not known any more: one without a chip is out too.
+        await bothWays(w, "shared", f, "stranger", () => opens([chipped, chippedVideo]));
+        // The list frozen before is as it was, and the forker's own reads are whole.
+        expect(await fileList(as(w, "admin"), f.id)).toEqual(before.map(at).sort());
+        for (const x of [old, oldPicture, now, chipped, video, chippedVideo])
+          expect((await fileStatuses(w.viewer, at(x))).slice(0, 2)).toEqual([200, 200]);
+        const preview = async (id: string) =>
+          ids(SharedView.parse((await w.viewer.get(`/api/shares/${id}/view`)).json()).files);
+        expect(await preview(frozen)).toEqual(before.map(at).sort());
+        const live = await shareTo(w, "shared", url, "stranger");
+        expect(await preview(live)).toEqual([chipped, chippedVideo].map(at).sort());
+      });
+    });
+
+    it.each(["txt", "mp4"] as const)(
+      "one document forked (%s): neither it nor its files are shown until an answer or a chip names them",
+      async (kind) => {
+        const w = await start();
+        const secret = `syn360${crypto.randomUUID().slice(0, 13)}`;
+        const c = w.app.conversations!.create(w.f.users.owner.id);
+        const t = await w.say(c.id, "보고서");
+        const [one, two] = [
+          await makeFile(w, c.id, t.assistant.id, "하나", kind),
+          await makeFile(w, c.id, t.assistant.id, "둘", kind),
+        ];
+        const scope = w.artifactScope(c.id, t.run.id);
+        const document = (f: FileMade) => ({ document: ref(f, `application/x-${secret}`) });
+        const a = w.app.artifacts!.create(scope, { kind: "document", title: "보고서", ...document(one) })
+          .artifact.id;
+        w.app.artifacts!.update(scope, a, document(two));
+        const f = await fork(w, "shared", await shareTo(w, "owner", `artifacts/${a}`, "shared"));
+        const copies = [one, two].map((x) => copyOf(w, f.id, x));
+        const nothing = async () => {
+          expect(await listed(w.stranger, f.id)).toEqual([]);
+          expect(await fileList(w.stranger, f.id)).toEqual([]);
+          for (const id of copies) expect(await fileStatuses(w.stranger, id)).toEqual(all(4, 403));
+        };
+        await bothWays(w, "shared", f, "stranger", nothing);
+        await masked(w, secret, () => bothWays(w, "shared", f, "stranger", nothing));
+        // An answer of the fork writes a version that names one; its chip names the other.
+        const next = await w.say(f.id, "이어서", undefined, w.viewer);
+        const own = w.app.files!.get(copies[0]!)!;
+        w.app.artifacts!.update(
+          { userId: w.f.users.shared.id, conversationId: f.id, runId: next.run.id },
+          made(w, f.id, "보고서"),
+          { document: { fileId: own.id, name: own.name, mimeType: own.mediaType } },
+        );
+        const live = await shareTo(w, "shared", `conversations/${f.id}`, "stranger");
+        expect(await versionsOf(w.stranger, made(w, f.id, "보고서"))).toEqual([3]);
+        expect(await fileList(w.stranger, f.id)).toEqual([copies[0]]);
+        const other = w.app.files!.get(copies[1]!)!;
+        chip(w, next.assistant.id, other);
+        expect(await fileList(w.stranger, f.id)).toEqual([...copies].sort());
+        await unshare(w, "shared", live);
+      },
+    );
+
+    it("a document file of an answer still being written, moved to the fork's last message, is out", async () => {
+      const w = await start();
+      const c = w.app.conversations!.create(w.f.users.owner.id);
+      await w.say(c.id, "하나");
+      const writing = (await w.say(c.id, "둘")).assistant.id;
+      // Its chips come when it ends. A picture is no document (docs/decisions/sharing.md).
+      const [doc, picture] = [
+        await makeFile(w, c.id, writing, "쓰는 중인 문서"),
+        await makeFile(w, c.id, writing, "쓰는 중인 그림", "png"),
+      ];
+      w.db.update(messages).set({ status: "streaming" }).where(eq(messages.id, writing)).run();
+      const f = await fork(w, "shared", await shareTo(w, "owner", `conversations/${c.id}`, "shared"));
+      const at = (x: FileMade) => copyOf(w, f.id, x);
+      expect(w.app.files!.list(f.id).map((x) => x.messageId)).toEqual([f.last, f.last]);
+      await bothWays(w, "shared", f, "stranger", async () => {
+        expect(await fileList(w.stranger, f.id)).toEqual([at(picture)]);
+        expect(await fileStatuses(w.stranger, at(doc))).toEqual(all(4, 403));
+      });
+    });
+
+    it("a list stored before stays as it is; a live share stores none and follows the rule at its next read", async () => {
+      const w = await start();
+      const c = w.app.conversations!.create(w.f.users.owner.id);
+      const t = await w.say(c.id, "보고서");
+      const file = await makeFile(w, c.id, t.assistant.id, "보고서");
+      const a = w.app.artifacts!.create(w.artifactScope(c.id, t.run.id), {
+        kind: "document",
+        title: "보고서",
+        document: ref(file),
+      }).artifact.id;
+      const page = html(w, c.id, t.run.id, "글");
+      for (const x of [a, page]) card(w, t.assistant.id, x, 1);
+      const f = await fork(w, "shared", await shareTo(w, "owner", `conversations/${c.id}`, "shared"));
+      const url = `conversations/${f.id}`;
+      const snapshot = await shareTo(w, "shared", url, "stranger", f.last);
+      // As an earlier build stored it: every attached file, no copied version.
+      const sql = w.db.$client;
+      sql
+        .prepare("delete from share_snapshots where share_id = ? and item_type = 'artifact_version'")
+        .run(snapshot);
+      const open = async () => [
+        await fileList(w.stranger, f.id),
+        await versionsOf(w.stranger, made(w, f.id, "보고서")),
+        await versionsOf(w.stranger, made(w, f.id, "글")),
+      ];
+      const copy = copyOf(w, f.id, file);
+      expect(await open()).toEqual([[copy], 403, 403]);
+      expect(await fileStatuses(w.stranger, copy)).toEqual(all(4, 200));
+      await unshare(w, "shared", snapshot);
+      const live = await shareTo(w, "shared", url, "stranger");
+      expect(sql.prepare("select count(*) as n from share_snapshots where share_id = ?").get(live)).toEqual({
+        n: 0,
+      });
+      expect(await open()).toEqual([[copy], [1], [1]]);
+      // The answer that names them is made again: neither the versions nor the file is in the list any more.
+      const regen = await w.viewer.send("POST", `/api/${url}/messages/${f.last}/regenerate`, {});
+      expect(regen.statusCode).toBe(200);
+      await w.waitRun(regen.json<{ run: Run }>().run.id, w.viewer);
+      expect(await open()).toEqual([[], 403, 403]);
+      expect(await fileStatuses(w.stranger, copy)).toEqual(all(4, 403));
+    });
+
+    it("a conversation that is no fork keeps every attached file, chip or none, readable documents or not", async () => {
+      const w = await start();
+      const secret = `syn360${crypto.randomUUID().slice(0, 13)}`;
+      const c = w.app.conversations!.create(w.f.users.owner.id);
+      const t = await w.say(c.id, "보고서");
+      const files = [
+        await makeFile(w, c.id, t.assistant.id, "문서"),
+        await makeFile(w, c.id, t.assistant.id, "영상", "mp4"),
+      ];
+      const a = w.app.artifacts!.create(w.artifactScope(c.id, t.run.id), {
+        kind: "document",
+        title: "보고서",
+        document: ref(files[0]!, `application/x-${secret}`),
+      }).artifact.id;
+      const opens = async () => {
+        expect(await versionsOf(w.viewer, a)).toEqual([1]);
+        expect(await fileList(w.viewer, c.id)).toEqual(ids(files));
+        for (const x of files) expect((await fileStatuses(w.viewer, x.id)).slice(0, 2)).toEqual([200, 200]);
+      };
+      const f = { id: c.id, last: t.assistant.id };
+      await bothWays(w, "owner", f, "shared", opens);
+      const own = await shareTo(w, "owner", `artifacts/${a}`, "shared");
+      expect(await versionsOf(w.viewer, a)).toEqual([1]);
+      expect(await Promise.all(files.map(async (x) => (await fileStatuses(w.viewer, x.id))[1]))).toEqual([
+        200, 403,
+      ]);
+      await unshare(w, "owner", own);
+      await masked(w, secret, () => bothWays(w, "owner", f, "shared", opens));
+    });
   });
 });
 

@@ -188,8 +188,11 @@ export class SharePolicy {
    * The list rule (#3): the messages of the history (up to and including the boundary message), and only what those
    * messages brought — the files sent with or made by them, the artifact versions their runs wrote, the citations of
    * their runs and the sources those cite. Material of later messages is left out even if it existed already.
-   * Live adds, of the artifacts visible that way, two kinds of versions no run wrote: the ones the owner restored, and
-   * a fork's copies that a message of the list names by number (#439) — a copy no such message names stays out.
+   * A fork's copied versions have no run (#360): each is in when a message of the list names it by number, live and
+   * snapshot alike, and out otherwise (#439). Live adds the versions the owner restored, of the artifacts an answer of
+   * the list wrote a version of. A fork's copied files may be with a message they did not come with (`ForkService`), so
+   * attached is not enough for the ones that could be a held-back document's: those need a file chip of the list, or
+   * a listed document version that can be read, to name them.
    */
   compute(
     conversationId: string,
@@ -229,12 +232,26 @@ export class SharePolicy {
     }
     const sent = this.sql
       .prepare(
-        `select id, sha256 from files where conversation_id = ? and message_id in (select value from json_each(?))`,
+        `select id, sha256, media_type as type from files
+           where conversation_id = ? and message_id in (select value from json_each(?))`,
       )
-      .all(conversationId, ids) as { id: string; sha256: string }[];
+      .all(conversationId, ids) as { id: string; sha256: string; type: string }[];
+    // The files a fork copied into this conversation → what was forked (none in any other conversation).
+    const copied = new Map(
+      (
+        this.sql
+          .prepare(
+            `select i.copy_id as id, k.source_item_kind as kind from forks k join fork_items i on i.fork_id = k.id
+               where k.conversation_id = ? and i.item_type = 'file'`,
+          )
+          .all(conversationId) as { id: string; kind: string }[]
+      ).map((f) => [f.id, f.kind]),
+    );
     // What the messages' parts name — a fork's copied rows belong to no run of it: citations in the notes (#186 review
-    // 3차), artifact versions in the cards, the tables and their charts (#439; a card without a number names none).
+    // 3차), artifact versions in the cards, the tables and their charts (#439; a card without a number names none), files
+    // in the chips (#360).
     const noted = new Set<string>();
+    const chips = new Set<unknown>();
     const shown = new Set<string>();
     const show = (a: unknown, v: unknown) => {
       if (typeof a === "string" && typeof v === "number") shown.add(`${a}:${v}`);
@@ -246,7 +263,8 @@ export class SharePolicy {
         if (p?.type === "citation_note" && Array.isArray(p.citations)) {
           for (const c of p.citations as { citationId?: unknown }[])
             if (typeof c?.citationId === "string") noted.add(c.citationId);
-        } else if (p?.type === "artifact_ref") show(p.artifactId, p.version);
+        } else if (p?.type === "file_ref") chips.add(p.fileId);
+        else if (p?.type === "artifact_ref") show(p.artifactId, p.version);
         else if (p?.type === "table") {
           show(p.artifactId, p.artifactVersion);
           show(p.chart?.artifactId, p.chart?.version);
@@ -257,24 +275,32 @@ export class SharePolicy {
            join artifacts x on x.id = v.artifact_id where x.conversation_id = ? order by v.artifact_id, v.version`,
       )
       .all(conversationId) as { a: string; v: number; r: string | null; f: number | null }[];
-    const linked = versions.filter((v) => v.r !== null && runIds.has(v.r));
-    const visible = new Set(linked.map((v) => v.a));
+    const wrote = (v: (typeof versions)[number]) => v.r !== null && runIds.has(v.r);
+    const written = new Set(versions.filter(wrote).map((v) => v.a));
     // No run and `reverted_from`: restored by the owner. No run and none: a fork's copy (`ArtifactStore.copyInto`).
-    const kept = opts.live
-      ? versions.filter((v) =>
-          v.r === null ? visible.has(v.a) && (v.f !== null || shown.has(`${v.a}:${v.v}`)) : runIds.has(v.r),
-        )
-      : linked;
+    const isCopy = (v: (typeof versions)[number]) => v.r === null && v.f === null;
+    const named = (v: (typeof versions)[number]) => shown.has(`${v.a}:${v.v}`);
+    const kept = versions.filter((v) =>
+      isCopy(v) ? named(v) : wrote(v) || (opts.live && v.r === null && written.has(v.a)),
+    );
+    // Which attached files need a chip or a kept version to name them (#360, the user's decision): the ones a
+    // held-back copy names, and a fork's copied files that may be such a document's — all of them when one artifact was
+    // forked (it copied that artifact's files only) or when a copied document cannot be read any more (which file it
+    // named is not known), else the ones of a document's type (an answer's always has its chip; a video may have none).
+    const heldBack = this.documentNames(
+      conversationId,
+      versions.filter((v) => isCopy(v) && !named(v)),
+    ).files;
+    const unreadable = this.documentNames(conversationId, versions.filter(isCopy)).unreadable;
+    const needsName = (f: (typeof sent)[number]) =>
+      heldBack.has(f.id) ||
+      (copied.has(f.id) &&
+        (copied.get(f.id) === "artifact" || unreadable || !/^(image|audio|video)\//.test(f.type)));
+    const brought = sent.filter((f) => chips.has(f.id) || !needsName(f));
     // The files the kept `document` versions name (a restored version's file came with an answer now cut, review
     // #117) — of those versions only, never of every past version.
-    const named = new Set(sent.map((f) => f.id));
-    const files = [
-      ...sent,
-      ...this.documentFiles(
-        conversationId,
-        kept.map((v) => [v.a, v.v] as const),
-      ).filter((f) => !named.has(f.id)),
-    ];
+    const listed = new Set(brought.map((f) => f.id));
+    const files = [...brought, ...this.documentFiles(conversationId, kept).filter((f) => !listed.has(f.id))];
     const cites = this.sql
       .prepare(
         `select c.id, c.source_id as s, c.quote, c.snippet, src.body_hash as h from citations c
@@ -335,7 +361,7 @@ export class SharePolicy {
     }));
     for (const f of this.documentFiles(
       conversationId,
-      versions.map((v) => [artifactId, v.version] as const),
+      versions.map((v) => ({ a: artifactId, v: v.version })),
     ))
       out.push({ itemType: "file", itemId: f.id, revision: 0, digest: f.sha256 });
     return out;
@@ -345,32 +371,39 @@ export class SharePolicy {
    * The files of the conversation named by these artifact versions — `document` artifacts only (their content is a
    * `DocumentRef`); other kinds name none.
    */
-  private documentFiles(
-    conversationId: string,
-    versions: readonly (readonly [string, number])[],
-  ): { id: string; sha256: string }[] {
-    if (!versions.length) return [];
-    const contents = this.sql
-      .prepare(
-        `select v.content as c from artifact_versions v join artifacts x on x.id = v.artifact_id, json_each(?) k
-           where x.kind = 'document' and x.conversation_id = ?
-             and v.artifact_id = json_extract(k.value, '$[0]') and v.version = json_extract(k.value, '$[1]')`,
-      )
-      .all(JSON.stringify(versions), conversationId) as { c: string }[];
-    const named = new Set<string>();
-    for (const { c } of contents)
-      try {
-        const id = (JSON.parse(c) as { fileId?: unknown }).fileId;
-        if (typeof id === "string") named.add(id);
-      } catch {
-        // not a document reference: names no file
-      }
+  private documentFiles(conversationId: string, versions: readonly VersionKey[]) {
+    const named = this.documentNames(conversationId, versions).files;
     if (!named.size) return [];
     return this.sql
       .prepare(
         "select id, sha256 from files where conversation_id = ? and id in (select value from json_each(?))",
       )
       .all(conversationId, json(named)) as { id: string; sha256: string }[];
+  }
+
+  /** The file ids these `document` versions name, and whether one of them names none (unreadable: masked since). */
+  private documentNames(conversationId: string, versions: readonly VersionKey[]) {
+    const files = new Set<string>();
+    let unreadable = false;
+    if (!versions.length) return { files, unreadable };
+    const contents = this.sql
+      .prepare(
+        `select v.content as c from artifact_versions v join artifacts x on x.id = v.artifact_id, json_each(?) k
+           where x.kind = 'document' and x.conversation_id = ?
+             and v.artifact_id = json_extract(k.value, '$[0]') and v.version = json_extract(k.value, '$[1]')`,
+      )
+      .all(JSON.stringify(versions.map((v) => [v.a, v.v])), conversationId) as { c: string }[];
+    for (const { c } of contents) {
+      let id: unknown;
+      try {
+        id = (JSON.parse(c) as { fileId?: unknown } | null)?.fileId;
+      } catch {
+        // not a document reference
+      }
+      if (typeof id === "string") files.add(id);
+      else unreadable = true;
+    }
+    return { files, unreadable };
   }
 
   // ---- combined views (each made of `project` results only) ----
@@ -609,10 +642,14 @@ export function sharedWith(
   return app.sharing ? app.sharing.viewers(conversationId, conversationOnly, test) : [];
 }
 
-/** The fields of a stored part that name a citation row or an artifact version. */
+/** One artifact version: the artifact's id and the version's number. */
+type VersionKey = { a: string; v: number };
+
+/** The fields of a stored part that name a citation row, a file or an artifact version. */
 type NamingPart = {
   type?: unknown;
   citations?: unknown;
+  fileId?: unknown;
   artifactId?: unknown;
   version?: unknown;
   artifactVersion?: unknown;
