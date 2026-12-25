@@ -136,6 +136,14 @@ const scripted =
   (input, memory) =>
     over(input.text) ?? defaultScript(input, memory);
 
+/** `script` without the planning turn's fixed wait, for a test that only waits for the plan. */
+const noPlanWait =
+  (script: FakeScript): FakeScript =>
+  (input, memory) => {
+    const steps = script(input, memory);
+    return input.text.trim().startsWith(TURN_MARK.plan) ? steps.filter((s) => !("delayMs" in s)) : steps;
+  };
+
 async function start(
   o: {
     script?: FakeScript;
@@ -3575,7 +3583,9 @@ describe("#242: the card's summary preview — whole sentences within 1,500 char
 
   it("C1 · 1,500 characters: the whole summary, no notice", async () => {
     const lengths = [150, ...Array<number>(9).fill(149)];
-    const t = await start({ script: writing(() => lengths.map((n, i) => cited(n, CHARS[i]!)).join(" ")) });
+    const t = await start({
+      script: noPlanWait(writing(() => lengths.map((n, i) => cited(n, CHARS[i]!)).join(" "))),
+    });
     const r = await done(t);
     const summary = lengths.map((n, i) => shown(n, CHARS[i]!)).join(" ");
     expect(Array.from(summary)).toHaveLength(1500);
@@ -3901,7 +3911,7 @@ describe("#243: an owner's action that cannot be saved is refused, nothing chang
 
   it("C7 · a stop that cannot be saved: 409, the job as it was, its steps going on to the report", async () => {
     const logs = logCapture();
-    const t = await start({ script: holding("c7-run"), logStream: logs.stream });
+    const t = await start({ script: noPlanWait(holding("c7-run")), logStream: logs.stream });
     const job = await running(t);
     const before = t.app.research!.get(job.id)!;
     const f = failingWrites();

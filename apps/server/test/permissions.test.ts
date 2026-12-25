@@ -153,7 +153,7 @@ describe("resource routes", () => {
     const rows: MatrixRow[] = [
       { route: "GET /api/test/notes/:id", expect: READ, fixture: () => create() },
       { route: "PATCH /api/test/notes/:id", expect: OWNER_ONLY, fixture: () => create() },
-      // Real delete: without a fresh fixture per caller, everyone after the owner would get 404.
+      // Real delete: without a fresh fixture for the owner's (it succeeds), everyone after them would get 404.
       { route: "DELETE /api/test/notes/:id", expect: OWNER_ONLY, fixture: () => create() },
       { route: "GET /api/test/notes/:id/usage", expect: USAGE, fixture: () => create() },
       // Ids from the query string and the body, and a fixed non-API path.
@@ -168,6 +168,33 @@ describe("resource routes", () => {
       },
     ];
     expect(await runMatrix(f, rows)).toEqual([]);
+  });
+
+  it("the matrix makes one fixture per row plus one per successful write, and still sends every request", async () => {
+    const { app, f, create } = await withNotes();
+    let made = 0;
+    let sent = 0;
+    const inject = app.inject.bind(app) as (o: unknown) => unknown;
+    app.inject = ((o: unknown) => (sent++, inject(o))) as typeof app.inject;
+    const fixture = () => (made++, create());
+    const counts: [route: string, made: number, sent: number][] = [];
+    for (const [route, expected] of [
+      ["GET /api/test/notes/:id", READ],
+      ["PATCH /api/test/notes/:id", OWNER_ONLY],
+      ["DELETE /api/test/notes/:id", OWNER_ONLY],
+      ["POST /api/test/note-by-body", READ],
+    ] as const) {
+      made = sent = 0;
+      expect(await runMatrix(f, [{ route, expect: expected, fixture }])).toEqual([]);
+      counts.push([route, made, sent]);
+    }
+    // Five callers and three missing-id requests per row, whatever the fixtures.
+    expect(counts).toEqual([
+      ["GET /api/test/notes/:id", 1, 8],
+      ["PATCH /api/test/notes/:id", 2, 8],
+      ["DELETE /api/test/notes/:id", 2, 8],
+      ["POST /api/test/note-by-body", 3, 8],
+    ]);
   });
 
   it("checks ids taken from the query string or the body the same way", async () => {
@@ -260,7 +287,7 @@ describe("resource routes", () => {
     const declared = app.resources.routes.map((r) => `${r.method} ${r.url}`).sort();
     expect(declared).toEqual(APP_MATRIX.map((r) => r.route).sort());
     expect(await runMatrix(await createFamily(app), APP_MATRIX)).toEqual([]);
-  }, 20_000); // every route × every caller on the real app: 4.4–5.0 s on the CI's runners (5 s was the default)
+  });
 });
 
 describe("admin-only routes", () => {
