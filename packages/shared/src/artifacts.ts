@@ -212,6 +212,8 @@ export const ArtifactVersionInfo = z.object({
    * 409 `artifact_redacted`. Absent otherwise.
    */
   redacted: z.literal(true).optional(),
+  /** A 깊이 조사 report as the server wrote it, or a copy of one by a revert (#386): its name and frame. Computed, never stored. */
+  report: z.literal(true).optional(),
 });
 /** What the viewer shows in place of a redacted version (#53 review). */
 export const ARTIFACT_REDACTED_NOTICE = "이 버전은 알려진 비밀이 들어 있어 가렸어요. 내용을 볼 수 없어요.";
@@ -227,7 +229,11 @@ export type ArtifactListResponse = z.infer<typeof ArtifactListResponse>;
  * "내가 만든 것" (#28, FR-6.6): the caller's own artifacts across conversations, most recently changed first, with
  * the conversation's title. Paged by an opaque cursor.
  */
-export const MyArtifact = Artifact.extend({ conversationTitle: z.string() });
+export const MyArtifact = Artifact.extend({
+  conversationTitle: z.string(),
+  /** Its newest version is a 깊이 조사 report (#386, as `ArtifactVersionInfo.report`). */
+  report: z.literal(true).optional(),
+});
 export type MyArtifact = z.infer<typeof MyArtifact>;
 export const MY_ARTIFACTS_PAGE = 50;
 export const MyArtifactsQuery = z.object({
@@ -281,7 +287,7 @@ export const artifactDownloadPath = (id: string, version: number, format?: "html
  * Kinds whose original is not HTML but whose served page is (#28 "HTML·원본 내려받기"): the download route also
  * gives that page as a file (`?format=html`). An html artifact's original already is its HTML.
  */
-export const ARTIFACT_HTML_DOWNLOAD: ReadonlySet<ArtifactKind> = new Set(["chart", "table"]);
+export const ARTIFACT_HTML_DOWNLOAD: ReadonlySet<ArtifactKind> = new Set(["chart", "table", "markdown"]);
 
 /** PNG/PDF export (#51): which formats each kind exports to (pictures → PNG, documents → PDF). */
 export const ARTIFACT_EXPORT_FORMATS = ["png", "pdf"] as const;

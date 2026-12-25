@@ -14,7 +14,7 @@ import { BASE_HEADERS } from "../headers.js";
 import { logEvent } from "../logging.js";
 import { EXPORT_FORMATS, exportDocument, exportFormats, type ExportCode, type Renderer } from "./export.js";
 import { artifactCsp, attachment, downloadVersion, serveVersion } from "./serve.js";
-import { ArtifactError, toArtifact, toVersionInfo, type ArtifactRow, type ArtifactStore } from "./store.js";
+import { ArtifactError, toArtifact, type ArtifactRow, type ArtifactStore } from "./store.js";
 import { sharedWith, viewOf } from "../shares/projection.js";
 import { isRedactedContent } from "../secrets/known.js";
 
@@ -53,7 +53,7 @@ const notFound = (reply: FastifyReply) =>
  *   version's stored text as JSON (the app renders markdown and code from it with its own safe renderer, #172)
  * - `POST /api/artifacts/:id/revert` `{ version }` — copy an earlier version as the newest
  * - `GET /a/:id` — the app page (viewer); `GET /a/:id/v/:version/raw` — the sandboxed original;
- *   `GET /a/:id/v/:version/download` — the file (`?format=html`: a chart's or table's page as HTML, #28)
+ *   `GET /a/:id/v/:version/download` — the file (`?format=html`: a chart's, table's or markdown's page as HTML, #28, #386)
  * - `GET /a/:id/v/:version/png` · `/pdf` — rendered by the isolated browser (#51, `export.ts`); the renderer gets
  *   the stored version only — never the request, its cookies or session
  */
@@ -128,7 +128,11 @@ export function registerArtifactRoutes(
         at !== undefined && id !== undefined ? { updatedAt: Number(at), id } : undefined,
       );
       return reply.header("Cache-Control", "no-store").send({
-        items: page.items.map((a) => ({ ...toArtifact(a), conversationTitle: a.conversationTitle })),
+        items: page.items.map((a) => ({
+          ...toArtifact(a),
+          conversationTitle: a.conversationTitle,
+          ...(store.isReport(a.id, a.latestVersion) ? { report: true as const } : {}),
+        })),
         nextCursor: page.next ? `${page.next.updatedAt}:${page.next.id}` : null,
       } satisfies MyArtifactsResponse);
     },
@@ -145,13 +149,10 @@ export function registerArtifactRoutes(
           const { versions: visible, ...artifact } = shared;
           return {
             ...artifact,
-            versions: store
-              .versions(a.id)
-              .filter((v) => visible.includes(v.version))
-              .map(toVersionInfo),
+            versions: store.versionInfos(a.id).filter((v) => visible.includes(v.version)),
           };
         })()
-      : { ...toArtifact(a), versions: store.versions(a.id).map(toVersionInfo) };
+      : { ...toArtifact(a), versions: store.versionInfos(a.id) };
     return reply.header("Cache-Control", "no-store").send(detail);
   });
 
@@ -182,7 +183,7 @@ export function registerArtifactRoutes(
         const { artifact } = store.revert(req.params.id, body.data.version);
         const detail: ArtifactDetail = {
           ...toArtifact(artifact),
-          versions: store.versions(artifact.id).map(toVersionInfo),
+          versions: store.versionInfos(artifact.id),
         };
         return reply.header("Cache-Control", "no-store").send(detail);
       } catch (e) {
@@ -221,7 +222,12 @@ export function registerArtifactRoutes(
         : undefined;
       if (v && isRedactedContent(v.content)) return redacted(reply);
       // In the app's frame: Escape inside the artifact reaches the panel (#28, `ESCAPE_BRIDGE`).
-      const served = v && serveVersion(a.kind, v.title, v.content, { escapeBridge: true });
+      const served =
+        v &&
+        serveVersion(a.kind, v.title, v.content, {
+          escapeBridge: true,
+          report: store.isReport(a.id, v.version),
+        });
       if (!served) return notFound(reply);
       // The CSP set here is kept by the app's onSend hook (it adds the app CSP only where none is set).
       return reply
@@ -250,7 +256,10 @@ export function registerArtifactRoutes(
         return notFound(reply);
       if (v && isRedactedContent(v.content)) return redacted(reply);
       // `?format=html` (#28): the page the original is served as (server-drawn, no script), as a file.
-      const page = v && format === "html" ? serveVersion(a.kind, v.title, v.content) : undefined;
+      const page =
+        v && format === "html"
+          ? serveVersion(a.kind, v.title, v.content, { report: store.isReport(a.id, v.version) })
+          : undefined;
       const file = page
         ? { type: page.type, body: page.body, ext: "html" }
         : v && format === undefined
@@ -282,7 +291,7 @@ export function registerArtifactRoutes(
         if (v && isRedactedContent(v.content)) return redacted(reply);
         const doc =
           v && exportFormats(a.kind).includes(format)
-            ? exportDocument(a.kind, v.title, v.content)
+            ? exportDocument(a.kind, v.title, v.content, store.isReport(a.id, v.version))
             : undefined;
         if (!v || !doc) return notFound(reply);
         const started = Date.now();

@@ -40,6 +40,10 @@ export const KIND_LABEL: Record<ArtifactDetail["kind"], string> = {
   document: "문서",
 };
 
+/** What a version is called: a 깊이 조사 report by its own name (#386), anything else by its kind. */
+export const kindLabel = (kind: ArtifactDetail["kind"], report: boolean | undefined) =>
+  report ? "깊이 조사 보고서" : KIND_LABEL[kind];
+
 export const KIND_ICON: Record<ArtifactDetail["kind"], string> = {
   html: "🌐",
   svg: "🖼",
@@ -503,6 +507,7 @@ function TextBody({
   language,
   hash,
   hidden,
+  report,
 }: {
   id: string;
   version: number;
@@ -512,6 +517,8 @@ function TextBody({
   hash: string;
   /** The detail is being read again: nothing of the version is shown meanwhile. */
   hidden: boolean;
+  /** A 깊이 조사 report: the same text in its frame (#386, `.artifact-doc.report`). */
+  report: boolean;
 }) {
   const query = useQuery({
     queryKey: [...artifactKey(id), "v", version, hash],
@@ -530,7 +537,7 @@ function TextBody({
   const text = kind === "markdown" ? content : fenced(content, lang);
   return (
     <div
-      className="artifact-doc"
+      className={report ? "artifact-doc report" : "artifact-doc"}
       data-testid="artifact-text"
       data-kind={kind}
       data-version={version}
@@ -544,6 +551,10 @@ function TextBody({
 /** Whether the version on screen is redacted (#53 review: its content is never loaded). */
 const isRedactedVersion = (v: Pick<ArtifactViewer, "data" | "version">) =>
   !!v.data?.versions.find((x) => x.version === v.version)?.redacted;
+
+/** Whether the version on screen is a 깊이 조사 report (#386: its name and frame). */
+export const isReportVersion = (v: Pick<ArtifactViewer, "data" | "version">) =>
+  !!v.data?.versions.find((x) => x.version === v.version)?.report;
 
 /**
  * The chosen version: markdown and code rendered by the app, the sandboxed frame for the rest, or the document's
@@ -573,6 +584,7 @@ export function ArtifactBody({ v }: { v: ArtifactViewer }) {
         language={data.versions.find((x) => x.version === version)?.language ?? data.language}
         hash={data.versions.find((x) => x.version === version)?.contentHash ?? ""}
         hidden={!v.confirmed}
+        report={isReportVersion(v)}
       />
     );
   const shown = data.versions.find((x) => x.version === version);

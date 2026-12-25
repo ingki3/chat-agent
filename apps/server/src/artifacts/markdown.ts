@@ -60,3 +60,20 @@ export const MARKDOWN_STYLE =
   "@supports (baseline-source:last){.md .math-inline{display:inline-block;max-width:100%;overflow-x:auto;" +
   "overflow-y:hidden;baseline-source:last;box-sizing:border-box;padding:4px 3px 4px 0;" +
   "margin:-4px -3px -4px 0}.md a{position:relative;z-index:1}}}";
+
+/**
+ * The frame of a 깊이 조사 report (#386, `ArtifactStore.isReport`), after `MARKDOWN_STYLE`: its four parts as
+ * `renderReport` writes them — the head (title and the job's line), the body, "출처" and "한계" (always the last two
+ * top-level `h2`; a footnote section has one of its own, inside it). Looks only: it never adds, hides, moves or joins
+ * text (no `content`, no `display`), so nothing shows that the scrubbing of the text has not seen. The app's own is
+ * in `styles.css`.
+ */
+export const REPORT_STYLE =
+  ".report>h1:first-child{font-size:28px;line-height:1.3;margin:8px 0 10px}" +
+  // The title is written as code (kept verbatim, #233): shown as a title.
+  ".report>h1:first-child>code{font:inherit;background:none;padding:0}" +
+  ".report>h1:first-child+blockquote{margin:0 0 24px;padding:0 0 4px;border-left:0;border-bottom:1px solid #8886;font-size:13px}" +
+  ".report>h2:nth-last-of-type(-n+2){margin-top:32px;padding-top:16px;border-top:1px solid #8886;font-size:17px;break-after:avoid}" +
+  ".report>h2:nth-last-of-type(-n+2)~:not(h2){font-size:13px}" +
+  "@media print{.report>h2:nth-last-of-type(-n+2)~ol>li{break-inside:avoid}}" +
+  "@media screen and (prefers-color-scheme:dark){.report a{color:#7fb0e0}}";

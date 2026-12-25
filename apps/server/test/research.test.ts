@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { Writable } from "node:stream";
 import { afterEach, describe, expect, it } from "vitest";
-import { CSRF_HEADER, ResearchJob, type MessagePart } from "@agentlee/shared";
+import { CSRF_HEADER, ResearchJob, type ArtifactDetail, type MessagePart } from "@agentlee/shared";
 import { SELFTEST_SKILL } from "@agentlee/mcp-tools/skills";
 import { buildApp, type BuildOptions } from "../src/app.js";
 import { loadConfig } from "../src/config.js";
@@ -243,6 +243,13 @@ const sourcesOf = (db: Db, conversationId: string) =>
     }
   ).n;
 
+/** A job that ended without a report (#386 C16): no artifact of it, and its card's message names none. */
+const expectNoReport = (t: Awaited<ReturnType<typeof start>>, conversationId: string, messageId: string) => {
+  expect(t.app.artifacts!.list(conversationId)).toEqual([]);
+  const parts = t.app.conversations!.messageById(messageId)!.parts as MessagePart[];
+  expect(parts.filter((p) => p.type === "artifact_ref")).toEqual([]);
+};
+
 /** Every research write fails while `on` (the database refusing), the rest of the app as usual. */
 const failingWrites = () => {
   const update = ResearchStore.prototype.update;
@@ -324,6 +331,13 @@ describe("깊이 조사: plan → approve → research → verified report", () 
     expect(tools.at(-2)).toEqual([]);
     const a = t.app.artifacts!.get(end.result!.artifactId)!;
     expect(a.kind).toBe("markdown");
+    // One artifact, stored as markdown, shown as a report (#386): its version says so, its page has the frame.
+    expect(t.app.artifacts!.list(conversationId).map((x) => x.runId)).toEqual([`research:${job.id}`]);
+    const detail = (await t.api(t.f.cookies.owner, "GET", `/api/artifacts/${a.id}`)).json() as ArtifactDetail;
+    expect(detail.versions).toEqual([expect.objectContaining({ version: 1, report: true })]);
+    expect((await t.api(t.f.cookies.owner, "GET", `/a/${a.id}/v/1/raw`)).body).toContain(
+      '<article class="md report">',
+    );
     const content = t.app.artifacts!.version(a.id, 1)!.content;
     expect(content).toMatch(/^# `10월 반도체 수출 조사`\n/);
     expect(content).not.toContain("50%");
@@ -342,6 +356,7 @@ describe("깊이 조사: plan → approve → research → verified report", () 
     // The card's message: its lines, the summary as a plain part of its own (#242), and the report's card.
     const card = t.app.conversations!.messageById(done.messageId)!.parts as MessagePart[];
     expect(card.map((p) => p.type)).toEqual(["research", "text", "text", "artifact_ref"]);
+    expect(card[3]).toMatchObject({ artifactId: a.id, version: 1 });
     expect((card[1] as { text: string }).text).toContain("확인하지 못해 뺀 문장 2개");
     expect(card[2]).toMatchObject({ type: "text", plain: true });
     for (const p of card.slice(1, 3)) expect((p as { text: string }).text).not.toMatch(/\[\d\]/);
@@ -458,7 +473,7 @@ describe("깊이 조사: plan → approve → research → verified report", () 
 
   it("asks one clarifying question at most, and cancels at the card", async () => {
     const t = await start();
-    const { job } = await begin(t, "모호한 질문이에요");
+    const { conversationId, job } = await begin(t, "모호한 질문이에요");
     const c = await statusIs(t.app, job.id, "clarifying");
     expect(c.clarifyQuestion).toContain("기간");
     const r = await t.api(t.f.cookies.owner, "POST", `/api/research/${job.id}/clarify`, {
@@ -474,6 +489,7 @@ describe("깊이 조사: plan → approve → research → verified report", () 
     expect(again.statusCode).toBe(409);
     expect(again.json()).toEqual({ error: "research_state" });
     expect(t.app.notifications!.list(t.f.users.owner.id).items).toHaveLength(0);
+    expectNoReport(t, conversationId, job.messageId);
   });
 
   it("researches attached files with file_cite (decision 5)", async () => {
@@ -621,6 +637,20 @@ describe("깊이 조사: the 30-minute cap, stop and restart", () => {
     expect(card.map((p) => p.type)).toEqual(["research", "text", "artifact_ref"]);
     expect(card[1]).not.toHaveProperty("plain");
     expect((card[1] as { text: string }).text).toMatch(/^\*\*깊이 조사 보고서\*\*를 만들었어요 — [^\n]+$/);
+  });
+
+  it("stopped while the report is written: no report, no card of one (#386 C16)", async () => {
+    const script = scripted((x) => (x.startsWith(TURN_MARK.writer) ? [{ gate: "never" }] : undefined));
+    const t = await start({ script });
+    const { conversationId, job } = await begin(t);
+    await statusIs(t.app, job.id, "awaiting_approval");
+    await t.api(t.f.cookies.owner, "POST", `/api/research/${job.id}/approve`, {});
+    await until(() => t.counting.turns.some((x) => x.startsWith(TURN_MARK.writer)), "the writer's step");
+    const r = await t.api(t.f.cookies.owner, "POST", `/api/research/${job.id}/stop`);
+    expect(ResearchJob.parse(r.json()).status).toBe("stopped");
+    await t.app.research!.idle();
+    expect(t.app.research!.get(job.id)!.status).toBe("stopped");
+    expectNoReport(t, conversationId, job.messageId);
   });
 
   it("stops at the owner's 중지: every step ends, research_failed says so", async () => {
@@ -1413,6 +1443,8 @@ describe("깊이 조사: review 1 (#212)", () => {
     const mine = t.app.artifacts!.list(conversationId).filter((a) => a.runId === `research:${job.id}`);
     expect(mine).toHaveLength(1);
     expect(JSON.parse(done.result!)).toMatchObject({ artifactId: mine[0]!.id, version: 2 });
+    expect(mine[0]!.kind).toBe("markdown");
+    expect(t.app.artifacts!.versionInfos(mine[0]!.id).map((v) => v.report)).toEqual([true, true]);
   });
 
   it("shares the report with the card: live share, snapshot (only once the job ended) and a fork read its body", async () => {
@@ -1436,6 +1468,21 @@ describe("깊이 조사: review 1 (#212)", () => {
     const body = await t.api(t.f.cookies.shared, "GET", `/api/artifacts/${artifactId}/versions/1`);
     expect(body.statusCode, body.body).toBe(200);
     expect(body.body).toContain("10월 반도체 수출 조사");
+    // The viewer sees the same report, in its frame (#386) — and no file of a version the share does not show.
+    const shown = await t.api(t.f.cookies.shared, "GET", `/api/artifacts/${artifactId}`);
+    expect((shown.json() as ArtifactDetail).versions).toEqual([
+      expect.objectContaining({ version: 1, report: true }),
+    ]);
+    const file = (v: number, cookie = t.f.cookies.shared) =>
+      t.api(cookie, "GET", `/a/${artifactId}/v/${v}/download?format=html`);
+    expect((await file(1)).body).toContain('<article class="md report">');
+    t.app.artifacts!.update(
+      { userId: t.f.users.owner.id, conversationId, runId: crypto.randomUUID() },
+      artifactId,
+      { content: "공유에 없는 버전" },
+    );
+    expect((await file(2, t.f.cookies.owner)).statusCode).toBe(200);
+    expect((await file(2)).statusCode).toBe(403);
     const snap = await share(done.messageId);
     expect(snap.statusCode, snap.body).toBe(201);
     const fork = await t.api(
@@ -1454,6 +1501,14 @@ describe("깊이 조사: review 1 (#212)", () => {
     expect(list.items).toHaveLength(1);
     const copy = await t.api(t.f.cookies.shared, "GET", `/api/artifacts/${list.items[0]!.id}/versions/1`);
     expect(copy.body).toContain("## 출처");
+    // The copy (#386): the same text, a plain markdown artifact of the forker's — with the HTML file too.
+    expect((copy.json() as { content: string }).content).toBe((body.json() as { content: string }).content);
+    const own = (
+      await t.api(t.f.cookies.shared, "GET", `/api/artifacts/${list.items[0]!.id}`)
+    ).json() as ArtifactDetail;
+    expect([own.kind, own.versions.map((v) => v.report)]).toEqual(["markdown", [undefined]]);
+    const page = await t.api(t.f.cookies.shared, "GET", `/a/${list.items[0]!.id}/v/1/download?format=html`);
+    expect(page.body).toContain('<article class="md">');
   });
 
   it("ends a card's open progress stream at shutdown", async () => {
@@ -2091,11 +2146,12 @@ describe("깊이 조사: fewer gaps — note repair and the automatic retry (#23
         : undefined,
     );
     const t = await start({ script });
-    const { job } = await begin(t);
+    const { conversationId, job } = await begin(t);
     await statusIs(t.app, job.id, "awaiting_approval");
     await t.api(t.f.cookies.owner, "POST", `/api/research/${job.id}/approve`, {});
     const failed = await statusIs(t.app, job.id, "failed");
     expect(failed.errorCode).toBe("no_findings");
+    expectNoReport(t, conversationId, job.messageId);
   });
 
   it("a runtime error whose retry was skipped for time is still the job's error", async () => {

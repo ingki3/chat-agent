@@ -1072,6 +1072,33 @@ a.chip.fileref:hover {
   max-width: 860px;
   margin: 0 auto;
 }
+/*
+ * A 깊이 조사 report's frame (#386), as the server's `REPORT_STYLE`: the head (title, the job's line), the body, 출처 and
+ * 한계 (the last two top-level h2). Looks only — no `content`, no `display`: it never adds, hides or joins text.
+ */
+.artifact-doc.report .md > h1:first-child {
+  font-size: 1.7em;
+}
+.artifact-doc.report .md > h1:first-child > code {
+  font: inherit;
+  background: none;
+  padding: 0;
+}
+.artifact-doc.report .md > h1:first-child + blockquote {
+  margin-bottom: 22px;
+  padding-left: 0;
+  border-left: 0;
+  border-bottom: 1px solid var(--line);
+  font-size: 0.9em;
+}
+.artifact-doc.report .md > h2:nth-last-of-type(-n + 2) {
+  margin-top: 30px;
+  padding-top: 16px;
+  border-top: 1px solid var(--line);
+}
+.artifact-doc.report .md > h2:nth-last-of-type(-n + 2) ~ :not(h2) {
+  font-size: 0.9em;
+}
 
 /* ---- artifact cards and list (#28) ---- */
 .art-card {

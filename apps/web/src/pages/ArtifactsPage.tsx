@@ -3,7 +3,7 @@ import { Link, useSearchParams } from "react-router";
 import { artifactPath } from "@agentlee/shared";
 import { artifacts, errorText } from "../api.js";
 import { TopBar } from "../Shell.js";
-import { KIND_ICON, KIND_LABEL, MY_ARTIFACTS_KEY } from "../artifacts/viewer.js";
+import { KIND_ICON, kindLabel, MY_ARTIFACTS_KEY } from "../artifacts/viewer.js";
 
 const TABS = [
   ["mine", "내가 만든 것"],
@@ -94,7 +94,7 @@ function Mine() {
               <b>{a.title}</b>
             </Link>
             <span className="small muted">
-              {KIND_LABEL[a.kind]} · v{a.latestVersion} · {when.format(a.updatedAt)}
+              {kindLabel(a.kind, a.report)} · v{a.latestVersion} · {when.format(a.updatedAt)}
             </span>
             <Link className="small muted ellipsis" to={`/c/${encodeURIComponent(a.conversationId)}`}>
               💬 {a.conversationTitle}

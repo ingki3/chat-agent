@@ -1,5 +1,9 @@
-import { expect, test, type Page } from "@playwright/test";
-import { csrf, newConversation, newMember, signIn } from "./helpers.js";
+import fs from "node:fs";
+import { expect, test, type Frame, type Page } from "@playwright/test";
+import { serveVersion } from "../apps/server/src/artifacts/serve.js";
+import { renderReport } from "../apps/server/src/research/report.js";
+import { FIXTURE_PAGES } from "../apps/server/src/runtime/fake-citations.js";
+import { csrf, newConversation, newMember, sendMessage, signIn } from "./helpers.js";
 
 /**
  * 깊이 조사 (#211, PRD FR-17): the plan card (승인 / 고치기 / 취소) before any search, the live progress after
@@ -91,7 +95,7 @@ test("plan card: edit and approve, live progress, then the verified report", asy
   // Each sub-question's notes, and the one left out (its check could not verify it).
   await expect(card.getByTestId("research-counts").first()).toContainText("노트 2개 · 제외 1개");
   const reply = page.getByTestId("assistant").last();
-  await expect(reply.getByTestId("artifact-card")).toBeVisible();
+  await expect(reply.getByTestId("artifact-card")).toContainText("깊이 조사 보고서 · v1 만듦");
   await expect(reply).toContainText("깊이 조사 보고서");
   // Three passages of two pages: two sources (#233) — the completion message's own wording (the card says "·").
   await expect(reply).toContainText("하위 질문 2개, 보고서에 인용한 출처 2개");
@@ -194,4 +198,183 @@ test("Codex conversations: the button says why it cannot be used", async ({ page
   const button = page.getByTestId("research-start");
   await expect(button).toBeDisabled();
   await expect(button).toHaveAttribute("title", "깊이 조사는 Claude 대화에서만 쓸 수 있어요");
+});
+
+/** A public link of a version, made by its owner; the visitor's page of it, open, and the document in its frame. */
+async function publicPage(page: Page, baseURL: string, id: string) {
+  const made = await page.request.post(`/api/artifacts/${id}/public-links`, {
+    data: { version: 1, expiresInDays: 7 },
+    headers: csrf(baseURL),
+  });
+  expect(made.status(), await made.text()).toBe(201);
+  const { path } = (await made.json()) as { path: string };
+  await page.goto(path);
+  const el = page.getByTestId("public-frame");
+  await expect(el).toHaveAttribute("sandbox", "allow-scripts");
+  const frame = (await (await el.elementHandle())!.contentFrame())!;
+  await expect(frame.locator("article.md.report")).toBeVisible();
+  return { frame, path };
+}
+
+/** The lowest contrast (WCAG 2) of the text in `selector` with what is behind it, and that text. */
+const lowestContrast = (where: Page | Frame, selector: string) =>
+  where.locator(selector).evaluate((root) => {
+    type Rgba = [number, number, number, number];
+    const colour = (s: string): Rgba => {
+      const n = (s.match(/[\d.]+/g) ?? []).map(Number);
+      return [n[0] ?? 0, n[1] ?? 0, n[2] ?? 0, n[3] ?? 1];
+    };
+    const over = (top: Rgba, below: Rgba, opacity = 1): Rgba => {
+      const a = top[3] * opacity;
+      return [0, 1, 2].map((i) => top[i]! * a + below[i]! * (1 - a)).concat(1) as Rgba;
+    };
+    const light = (c: Rgba) => {
+      const [r, g, b] = c.slice(0, 3).map((v) => {
+        const x = v / 255;
+        return x <= 0.03928 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4;
+      });
+      return 0.2126 * r! + 0.7152 * g! + 0.0722 * b!;
+    };
+    let lowest = { ratio: 99, text: "" };
+    const walk = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    while (walk.nextNode()) {
+      const text = walk.currentNode.textContent!.trim();
+      const el = walk.currentNode.parentElement!;
+      if (!text) continue;
+      const chain: Element[] = [];
+      for (let e: Element | null = el; e; e = e.parentElement) chain.unshift(e);
+      let behind: Rgba = [255, 255, 255, 1];
+      let opacity = 1;
+      for (const e of chain) {
+        const style = getComputedStyle(e);
+        opacity *= Number(style.opacity);
+        behind = over(colour(style.backgroundColor), behind, opacity);
+      }
+      const front = over(colour(getComputedStyle(el).color), behind, opacity);
+      const [a, b] = [light(front), light(behind)].sort((x, y) => y - x) as [number, number];
+      const ratio = (a + 0.05) / (b + 0.05);
+      if (ratio < lowest.ratio) lowest = { ratio, text: text.slice(0, 40) };
+    }
+    return lowest;
+  });
+
+test("the report (#386): opened from its card in its frame, a source in a new tab, the HTML file, its name in the list, a public link", async ({
+  page,
+  baseURL,
+}) => {
+  const card = await openResearch(page, baseURL!, "research-report", "10월 반도체 수출을 깊이 조사해 줘");
+  await card.getByTestId("research-approve").click();
+  await expect(card).toHaveAttribute("data-status", "done", { timeout: 30_000 });
+  await page.getByTestId("assistant").last().getByTestId("artifact-card").click();
+  await expect(page.getByTestId("artifact-kind")).toHaveText("깊이 조사 보고서");
+  const doc = page.getByTestId("artifact-text");
+  await expect(doc).toHaveClass("artifact-doc report");
+  await expect(doc.getByRole("heading", { level: 1 })).toHaveText("10월 반도체 수출 조사");
+  await expect(doc.locator(".md > h2").last()).toHaveText("한계");
+  await expect(page.getByTestId("artifact-frame")).toHaveCount(0);
+  const at = page.url();
+  const id = new URL(at).pathname.split("/").pop()!;
+
+  // A source: its address in a new tab, the report as it was.
+  const source = FIXTURE_PAGES[0]!.url;
+  await page.context().route(source, (r) => r.fulfill({ contentType: "text/html", body: "<h1>출처</h1>" }));
+  const opened = page.waitForEvent("popup");
+  await doc.locator(`a[href="${source}"]`).first().click();
+  const tab = await opened;
+  await expect(tab).toHaveURL(source);
+  await tab.close();
+  expect(page.url()).toBe(at);
+  await expect(doc.getByRole("heading", { level: 1 })).toBeVisible();
+
+  // The HTML file: the page in its frame, with no script.
+  const download = page.waitForEvent("download");
+  await page.getByTestId("artifact-download-html").click();
+  const file = await download;
+  expect(file.suggestedFilename()).toMatch(/\.html$/);
+  const html = fs.readFileSync(await file.path(), "utf8");
+  expect(html).toContain('<article class="md report">');
+  expect(html).not.toContain("<script");
+
+  await page.goto("/artifacts");
+  await expect(page.getByTestId("artifact-item")).toContainText("깊이 조사 보고서 · v1");
+
+  const { frame, path } = await publicPage(page, baseURL!, id);
+  await expect(frame.locator("article > h2").last()).toHaveText("한계");
+  expect(await (await page.request.get(`${path}/download?format=html`)).text()).toBe(html);
+});
+
+test("a report with long lines (#386): no sideways scroll, its end in reach, contrast 4.5:1 — the app and a public link, light and dark", async ({
+  page,
+  baseURL,
+}) => {
+  const who = await newMember(page.context().browser()!, baseURL!, "report-long");
+  await signIn(page, baseURL!, who);
+  const conv = await newConversation(page.request, baseURL!, "긴 보고서");
+  await page.goto(`/c/${conv.id}`);
+  await sendMessage(page, "/artifact markdown 긴 보고서\n자리");
+  await expect(page).toHaveURL(/\/a\/[^/?]+$/);
+  const id = new URL(page.url()).pathname.split("/").pop()!;
+
+  // Its text as a job writes one (no fixture page has such lines): a 2,048-character address, 300 characters of code,
+  // 200 of Korean without a space — and text of a page that would be markup.
+  const url = `https://example.org/${"a".repeat(2048 - 20)}`;
+  const report = renderReport({
+    title: `긴 보고서 <img src=x onerror="window.pwned=1">`,
+    date: "2026-12-25",
+    body: `## 요약\n\n${"가".repeat(200)}[1]. [링크](https://example.org/b)\n\n\`${"c".repeat(300)}\``,
+    sources: [
+      { k: 1, kind: "web", title: "나".repeat(200), site: "신문", url, passages: [{ quote: "구절" }] },
+      { k: 2, kind: "web", title: "주소", url: `${url} x`, passages: [{ quote: "q".repeat(300) }] },
+    ],
+    removed: 1,
+    timedOut: false,
+    fallback: false,
+    unanswered: ["질문"],
+    questions: 2,
+  });
+  await page.route(`**/api/artifacts/${id}`, async (route) => {
+    const res = await route.fetch();
+    const d = (await res.json()) as { versions: object[] };
+    await route.fulfill({
+      response: res,
+      json: { ...d, versions: d.versions.map((v) => ({ ...v, report: true })) },
+    });
+  });
+  await page.route(`**/api/artifacts/${id}/versions/1`, (route) =>
+    route.fulfill({ json: { version: 1, kind: "markdown", content: report } }),
+  );
+  const served = serveVersion("markdown", "긴 보고서", report, { report: true })!;
+  await page.route("**/artifact/*/raw", (route) =>
+    route.fulfill({
+      contentType: served.type,
+      headers: { "content-security-policy": served.csp[0]! },
+      body: served.body,
+    }),
+  );
+
+  for (const colorScheme of ["light", "dark"] as const) {
+    await page.emulateMedia({ colorScheme });
+    await page.goto(`/a/${id}`);
+    const doc = page.getByTestId("artifact-text");
+    await expect(doc).toHaveClass("artifact-doc report");
+    await expect(doc.locator(".md > h1")).toContainText("<img src=x");
+    expect(await doc.evaluate((e) => e.scrollWidth - e.clientWidth)).toBeLessThanOrEqual(0);
+    const end = doc.locator(".md > ul").last().locator("li").last();
+    await end.scrollIntoViewIfNeeded();
+    await expect(end).toBeInViewport();
+    const app = await lowestContrast(page, '[data-testid="artifact-text"] .md');
+    expect(app.ratio, `app, ${colorScheme}: ${app.text}`).toBeGreaterThanOrEqual(4.5);
+    expect(await page.evaluate(() => "pwned" in window)).toBe(false);
+
+    const { frame } = await publicPage(page, baseURL!, id);
+    expect(
+      await frame.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth),
+    ).toBeLessThanOrEqual(0);
+    const last = frame.locator("article > ul").last().locator("li").last();
+    await last.scrollIntoViewIfNeeded();
+    await expect(last).toBeInViewport();
+    const open = await lowestContrast(frame, "article");
+    expect(open.ratio, `public link, ${colorScheme}: ${open.text}`).toBeGreaterThanOrEqual(4.5);
+    expect(await frame.evaluate(() => "pwned" in window)).toBe(false);
+  }
 });

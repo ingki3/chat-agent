@@ -15,7 +15,7 @@ import {
   type FinanceChartSpec,
   type TableData,
 } from "@agentlee/shared";
-import { MARKDOWN_STYLE, markdownHtml } from "./markdown.js";
+import { MARKDOWN_STYLE, markdownHtml, REPORT_STYLE } from "./markdown.js";
 import { VISUAL_STYLE } from "./visual.js";
 
 /**
@@ -685,7 +685,7 @@ export function serveVersion(
   kind: ArtifactKind,
   title: string,
   content: string,
-  opts: { escapeBridge?: boolean } = {},
+  opts: { escapeBridge?: boolean; report?: boolean } = {},
 ): Served | undefined {
   const none = [artifactCsp([])];
   switch (kind) {
@@ -710,7 +710,7 @@ export function serveVersion(
             : kind === "markdown"
               ? page(
                   title,
-                  `<style>${MARKDOWN_STYLE}${VISUAL_STYLE}</style><article class="md">${markdownHtml(content)}</article>`,
+                  `<style>${MARKDOWN_STYLE}${VISUAL_STYLE}${opts.report ? REPORT_STYLE : ""}</style><article class="md${opts.report ? " report" : ""}">${markdownHtml(content)}</article>`,
                 )
               : page(
                   title,

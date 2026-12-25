@@ -423,7 +423,10 @@ export function registerPublicLinkRoutes(app: FastifyInstance, o: PublicLinkRout
   const resolve = (
     req: FastifyRequest<{ Params: { token: string } }>,
     reply: FastifyReply,
-  ): { live: LiveLink; title: string; content: string; language: string | null } | "limited" | undefined => {
+  ):
+    | { live: LiveLink; title: string; content: string; language: string | null; report: boolean }
+    | "limited"
+    | undefined => {
     if (!config.publicLinks) return undefined;
     if (!limits.any()) return (limited(req, reply, 60), "limited");
     const live = store.live(req.params.token);
@@ -431,7 +434,9 @@ export function registerPublicLinkRoutes(app: FastifyInstance, o: PublicLinkRout
     if (!limits.perLink(live.link.id)) return (limited(req, reply, 60), "limited");
     const v = artifacts.version(live.artifact.id, live.link.version);
     if (!v || isRedactedContent(v.content)) return undefined;
-    return { live, title: v.title, content: v.content, language: v.language ?? null };
+    // A 깊이 조사 report is shown in its frame (#386) — its look only.
+    const report = artifacts.isReport(live.artifact.id, v.version);
+    return { live, title: v.title, content: v.content, language: v.language ?? null, report };
   };
 
   app.get<{ Params: { token: string } }>("/artifact/:token", { config: publicRoute }, async (req, reply) => {
@@ -457,7 +462,7 @@ export function registerPublicLinkRoutes(app: FastifyInstance, o: PublicLinkRout
       if (r === "limited") return reply;
       // Exactly as `/a/:id/v/:ver/raw` serves it (serve.ts): `sandbox allow-scripts`, `connect-src 'none'`, scripts by
       // hash and the allow-listed CDN URLs with SRI only. No Escape bridge: there is no app around it.
-      const served = r && serveVersion(r.live.artifact.kind, r.title, r.content);
+      const served = r && serveVersion(r.live.artifact.kind, r.title, r.content, { report: r.report });
       if (!served) return gone(reply);
       return reply
         .headers(PUBLIC_HEADERS)
@@ -494,12 +499,12 @@ export function registerPublicLinkRoutes(app: FastifyInstance, o: PublicLinkRout
       }
       if (format === "html") {
         if (!HTML_PAGE(kind)) return gone(reply);
-        const page = serveVersion(kind, r.title, r.content);
+        const page = serveVersion(kind, r.title, r.content, { report: r.report });
         return page ? send(page.type, page.body, "html") : gone(reply);
       }
       if (!ARTIFACT_EXPORTS[kind].includes(format)) return gone(reply);
       if (!limits.render(r.live.link.id)) return limited(req, reply, 600);
-      const doc = exportDocument(kind, r.title, r.content);
+      const doc = exportDocument(kind, r.title, r.content, r.report);
       if (!doc) return gone(reply);
       const out = o.renderer
         ? await o.renderer.render({ format, doc, scripts: kind === "html" })
