@@ -25,8 +25,9 @@ const isDomainName = (host: string): boolean => {
 /**
  * `PUBLIC_HOST` for the uptime check, from the `.env` file only — never the shell's environment, and no other name of
  * the file is taken out. Throws, naming the setting and not its value, unless it is a real address: the check sends the
- * Access service token there. Stricter than the server, which takes `.test` (the e2e run is a production one) and does
- * not look at the labels.
+ * Access service token there. Stricter than the server, which takes `.test` (the e2e run is a production one) and looks
+ * at the characters only: here the labels must be right, and the URL parser must take the address the check asks (it
+ * knows the rest, such as international names).
  */
 export function readPublicHost(envFile: string): string {
   let host = "";
@@ -35,7 +36,8 @@ export function readPublicHost(envFile: string): string {
   } catch {
     // no readable file: not set
   }
-  if (!isDomainName(host) || isExampleDomain(host) || /(^|\.)test\.*$/.test(host))
+  const url = `https://${host}/api/health`;
+  if (!isDomainName(host) || !URL.canParse(url) || isExampleDomain(host) || /(^|\.)test\.*$/.test(host))
     throw new Error(
       "PUBLIC_HOST 설정 오류 — .env에 실제 공개 주소가 있어야 측정해요 (지금은 없거나, 예시·시험용 주소이거나, 모양이 틀려요. docs/ops.md §9.3)",
     );

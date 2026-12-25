@@ -231,7 +231,10 @@ function tmp(): string {
   dirs.push(d);
   return d;
 }
-/** Runs a command in its own process group under a time limit; fails when it runs over or leaves a process behind. */
+/**
+ * Runs a command in its own process group under a time limit; fails when it runs over or leaves a process behind. A
+ * failure ends the group, checks that it is gone, and is reported as it was.
+ */
 async function runGroup(command: string, args: string[], opts: { cwd?: string; env: NodeJS.ProcessEnv }) {
   const child = spawn(command, args, { ...opts, detached: true, stdio: ["ignore", "pipe", "pipe"] });
   const signal = (s: "SIGKILL" | 0) => {
@@ -241,6 +244,7 @@ async function runGroup(command: string, args: string[], opts: { cwd?: string; e
       return (e as NodeJS.ErrnoException).code === "EPERM";
     }
   };
+  const gone = () => expect.poll(() => signal(0), { timeout: 5_000 }).toBe(false);
   let [stdout, stderr, late] = ["", "", false];
   child.stdout.setEncoding("utf8").on("data", (d: string) => (stdout += d));
   child.stderr.setEncoding("utf8").on("data", (d: string) => (stderr += d));
@@ -252,11 +256,15 @@ async function runGroup(command: string, args: string[], opts: { cwd?: string; e
     const [status] = (await once(child, "close")) as [number | null];
     clearTimeout(timer);
     expect(late, `over the time limit: ${stderr}`).toBe(false);
-    await expect.poll(() => signal(0), { timeout: 5_000 }).toBe(false);
+    await gone();
     return { status, stdout, stderr };
-  } finally {
+  } catch (e) {
     clearTimeout(timer);
     signal("SIGKILL");
+    await gone().catch(() => {
+      throw new Error(`${String(e)} — and its process group is still there`, { cause: e });
+    });
+    throw e;
   }
 }
 /** A folder with a token file and, unless `env` is undefined, a `.env` of that text. */
@@ -347,12 +355,14 @@ describe("health probe", () => {
   });
 });
 
-/** Only characters a hostname may have, but no name DNS can hold. */
+/** Only characters a hostname may have, but no address: a label DNS cannot hold, or one the URL parser refuses. */
 const BAD_NAMES: [string, string][] = [
   ["an empty label", "chat..app.invalid"],
   ["a leading hyphen", "-chat.app.invalid"],
   ["a single dot", "."],
   ["a 64-character label", `${"a".repeat(64)}.app.invalid`],
+  ["a wrong international label", `${"a".repeat(63)}.xn--app-x.invalid`],
+  ["a number as the last label", "chat.app.1"],
 ];
 
 describe("uptime check (#401 C6)", () => {
@@ -429,22 +439,23 @@ describe("uptime check (#401 C6)", () => {
   it.each([
     [HOST, DEFAULT_LOCAL],
     [`${HOST}.`, "http://localhost:3000/api/health"],
-    [`${"a".repeat(63)}.xn--app-x.invalid`, "http://[::1]:3000/api/health"],
+    [`${"a".repeat(63)}.xn--bcher-kva.invalid`, "http://[::1]:3000/api/health"],
     ["localhost", "http://127.0.0.2:3000/api/health"],
   ])("still takes the address %s and the local one %s", async (host, local) => {
     const { tokenFile, envFile, file } = setup(`PUBLIC_HOST=${host}\n`);
     const inner = vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response(health));
     vi.spyOn(console, "log").mockImplementation(() => {});
     const asked: string[] = [];
-    const request: ExternalRequest = async (url) => {
+    // The real request takes the address too, and stops at the lookup's answer: nothing is connected.
+    const request: ExternalRequest = (url, o) => {
       asked.push(url);
-      throw new Error("not sent");
+      return safeFetch(url, { ...o, resolve: async () => ["127.0.0.1"] });
     };
     const args = ["check", "--file", file, "--token-file", tokenFile];
     if (local !== DEFAULT_LOCAL) args.push("--local", local);
     expect(await main(args, { envFile, request })).toBe(0);
     expect([inner.mock.calls.map((c) => c[0]), asked]).toEqual([[local], [`https://${host}/api/health`]]);
-    expect(readRecords(file)).toHaveLength(1);
+    expect(readRecords(file)).toMatchObject([{ local: { ok: true }, external: { error: "blocked" } }]);
   });
 
   it("the token file: mode 600 only, none is fine", () => {
@@ -491,7 +502,7 @@ describe("uptime check (#401 C6)", () => {
     };
     release("r1");
 
-    const { stdout: plist } = await runGroup(
+    const render = await runGroup(
       process.execPath,
       [path.join(root, "scripts/launchd-helper.mjs"), "render", "uptime"],
       {
@@ -504,7 +515,8 @@ describe("uptime check (#401 C6)", () => {
         },
       },
     );
-    const args = /<key>ProgramArguments<\/key>\s*<array>([\s\S]*?)<\/array>/.exec(plist)![1]!;
+    expect(render.status, render.stderr).toBe(0);
+    const args = /<key>ProgramArguments<\/key>\s*<array>([\s\S]*?)<\/array>/.exec(render.stdout)![1]!;
     const [node, ...command] = [...args.matchAll(/<string>(.*?)<\/string>/g)].map((m) => m[1]!);
     const noFetch = path.join(home, "no-fetch.mjs");
     fs.writeFileSync(noFetch, `globalThis.fetch = async () => new Response("{}", { status: 503 });\n`);

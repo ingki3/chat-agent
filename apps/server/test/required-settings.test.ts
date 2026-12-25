@@ -82,8 +82,14 @@ describe("settings production refuses to run without (#401 C4)", () => {
       });
   });
 
-  it("takes every name it took before: the labels are the uptime check's business", () => {
-    for (const PUBLIC_HOST of ["chat..app.test", "-chat.app.test", ".", `${"a".repeat(64)}.app.test`])
+  it("takes every name it took before: the shape is the uptime check's business", () => {
+    for (const PUBLIC_HOST of [
+      "chat..app.test",
+      "-chat.app.test",
+      ".",
+      `${"a".repeat(64)}.app.test`,
+      "xn--app-x.test",
+    ])
       expect(refusal({ PUBLIC_HOST }), PUBLIC_HOST).toBe("");
   });
 
