@@ -1,3 +1,4 @@
+import { GFM_OPTIONS } from "@agentlee/shared";
 import { micromark } from "micromark";
 import { gfm, gfmHtml } from "micromark-extension-gfm";
 import { math, mathHtml } from "micromark-extension-math";
@@ -20,7 +21,7 @@ export function markdownHtml(markdown: string): string {
   const html = micromark(markdown, {
     allowDangerousHtml: false,
     allowDangerousProtocol: false,
-    extensions: [gfm(), math()],
+    extensions: [gfm(GFM_OPTIONS), math()],
     htmlExtensions: [
       gfmHtml(),
       mathHtml({ output: "mathml", throwOnError: false, trust: false, strict: "ignore" }),
