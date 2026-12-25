@@ -243,6 +243,17 @@ describe("ci.yml (#377)", () => {
     expect(job("summary")).toContain("if: ${{ !cancelled() }}");
   });
 
+  it("#394: the summary reads this attempt's record ({} when it cannot), logs it and hands it to timing.mjs", () => {
+    const summary = job("summary");
+    expect(summary).toContain(
+      `gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$RUN_ATTEMPT" --jq '{run_attempt, run_started_at}' > attempt.json || echo '{}' > attempt.json\n`,
+    );
+    expect(summary).toContain("\n          cat attempt.json\n");
+    expect(summary).toContain(
+      "\n          node scripts/ci/timing.mjs summary jobs.json results attempt.json\n",
+    );
+  });
+
   it("S3: the synthetic keys come from EXTERNAL_KEY_NAMES, not a copy of them", () => {
     for (const name of EXTERNAL_KEY_NAMES) expect(ci).not.toContain(`${name}:`);
     expect(ci.match(/pnpm exec tsx scripts\/ci\/synthetic-keys\.ts >> "\$GITHUB_ENV"/g)).toHaveLength(2);
