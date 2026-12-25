@@ -2920,6 +2920,8 @@ describe("#369 (C4): the numbers in an indicator's name are not checked; every o
       "6개월 차트에 20일·50일·200일 이동평균과 RSI(14)를 함께 그렸어요.",
       "RSI가 70을 넘으면 과매수예요.",
       "120일 이동평균도 더했어요.",
+      "5일 이동평균도 더했어요.",
+      "250일 이동평균도 더했어요.",
       "1,020일 이동평균도 더했어요.",
       "1**20일 이동평균**도 더했어요.",
       "5·20·60일 이동평균도 더했어요.",
@@ -2957,6 +2959,7 @@ describe("#369 (C4): the numbers in an indicator's name are not checked; every o
     // It reads "120일": no name of the list, whatever the marks split.
     expect(read("1**20일 이동평균**", true)).toEqual([1, 20]);
     expect(read("1,**200일 이동평균**", true)).toEqual([1, 200]);
+    expect(read("**349.8**,20일 이동평균", true)).toEqual([349.8, 20]);
     // A date is taken out first: its day is not a moving average's.
     expect(read("11월 20일 이동평균 340", true)).toEqual([340]);
   });
