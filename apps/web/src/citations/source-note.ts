@@ -42,17 +42,24 @@ export type DataSourceView = {
   /** "2026-11-13 15:30 KST 종가", "… 장중 (지연)". */
   asOf: string;
   delayed: boolean;
+  /** #400: several dates of the same source in one line — "2026-12-03 ~ 2026-12-18 16:00 ET 종가 (12개)". */
+  merged: boolean;
 };
 
 /** One view per line: the same source three times or more is one (#400) — stored notes too, as they are drawn. */
 export function dataSourceViews(finance: FinanceNotePart | undefined): DataSourceView[] {
-  return financeSourceLines(finance?.sources ?? []).map((s) => ({
-    key: s.label,
-    kind: "finance",
-    name: s.source,
-    asOf: financeSourceAsOf(s),
-    delayed: s.delayed,
-  }));
+  return financeSourceLines(finance?.sources ?? []).map((s) => {
+    const asOf = financeSourceAsOf(s);
+    // Read from the text, so a line merged before it was stored is one too: only a merged line has a period.
+    return {
+      key: s.label,
+      kind: "finance",
+      name: s.source,
+      asOf,
+      delayed: s.delayed,
+      merged: asOf.includes(" ~ "),
+    };
+  });
 }
 
 /** What the finance check found missing, as the warning reads (old and new notes alike). */

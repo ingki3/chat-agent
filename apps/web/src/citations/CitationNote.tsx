@@ -101,15 +101,19 @@ function SourceRow({ v }: { v: CitationView }) {
   );
 }
 
-/** A recorded data source (#185): its name and, next to it, the as-of time (time-sensitive data) — one line of it. */
+/**
+ * A recorded data source (#185): its name and, under it, the as-of time (time-sensitive data). A merged line (#400)
+ * reads on as one text, "Yahoo Finance · 2026-12-03 ~ … (12개)"; where it wraps, the "·" stays with the name.
+ */
 function DataSourceRow({ d }: { d: DataSourceView }) {
   return (
     <li data-testid="source-data" data-kind={d.kind}>
       <span className="cite-n" aria-hidden="true">
         ·
       </span>
-      <span className="cite-body">
+      <span className={d.merged ? "cite-body merged" : "cite-body"}>
         <span className="cite-title">{d.name}</span>
+        {d.merged && "\u00a0· "}
         <span className="cite-meta" data-testid="source-as-of">
           {d.asOf}
         </span>

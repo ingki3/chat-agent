@@ -41,21 +41,17 @@ async function foldedThenOpen(answer: Locator) {
 const asOf = (note: ReturnType<Page["getByTestId"]>, source: string) =>
   note.getByTestId("source-data").filter({ hasText: source }).getByTestId("source-as-of");
 
-/** An answer's whole source box (#256): each data source with its as-of, whether it warns, how many disclaimers. */
+/** The data rows as they read on screen, from the list's marker ("·") on: every piece as drawn, white space as one. */
+const rowTexts = (rows: Locator) =>
+  rows.evaluateAll((all) => all.map((r) => (r as HTMLElement).innerText.replace(/\s+/g, " ").trim()));
+
+/** An answer's whole source box (#256): the text of each data source, whether it warns, how many disclaimers. */
 type Box = { sources: string[]; warning: boolean; disclaimers: number };
 
 async function boxOf(answer: Locator): Promise<Box> {
   const note = answer.getByTestId("source-note");
   return {
-    sources: await note
-      .getByTestId("source-data")
-      .evaluateAll((rows) =>
-        rows.map((r) =>
-          [r.querySelector(".cite-title"), r.querySelector('[data-testid="source-as-of"]')]
-            .map((e) => (e?.textContent ?? "").replace(/\s+/g, " ").trim())
-            .join(" · "),
-        ),
-      ),
+    sources: await rowTexts(note.getByTestId("source-data")),
     warning: (await note.getByTestId("finance-missing").count()) > 0,
     disclaimers: await note.getByTestId("source-disclaimer").count(),
   };
@@ -90,7 +86,7 @@ const HISTORY_NOTE = {
   disclaimer:
     "투자 판단의 참고 자료일 뿐이며 투자 권유가 아닙니다. Agent Lee는 매수·매도 같은 거래를 하지 않습니다.",
 };
-const HISTORY_LINE = "Yahoo Finance · 2026-12-03 ~ 2026-12-18 16:00 ET 종가 (12개)";
+const HISTORY_LINE = "· Yahoo Finance · 2026-12-03 ~ 2026-12-18 16:00 ET 종가 (12개)";
 
 /** Answers as if stored with other parts: every message read, and a shared view's, with `edit` over each `parts`. */
 async function storedAs(page: Page, edit: (parts: Part[]) => object[]) {
@@ -144,14 +140,14 @@ function gate() {
 
 /** `/finance`: investment tools (us_quote, kr_quote) — the answer leaves out sources and as-of. */
 const INVESTMENT_BOX: Box = {
-  sources: ["Yahoo Finance · 2026-11-13 16:00 ET 종가", "네이버 증권 · 2026-11-13 15:30 KST 종가"],
+  sources: ["· Yahoo Finance 2026-11-13 16:00 ET 종가", "· 네이버 증권 2026-11-13 15:30 KST 종가"],
   warning: true,
   disclaimers: 1,
 };
 /** `/finance fx`: the exchange rate alone — the rate's source and as-of, the warning as before, no disclaimer. */
 /** #324: the rate's close in KST — its own date, and when that was in Korea. */
 const FX_BOX: Box = {
-  sources: ["Yahoo Finance · 2026-11-13 종가 (11-14 06:59 KST)"],
+  sources: ["· Yahoo Finance 2026-11-13 종가 (11-14 06:59 KST)"],
   warning: true,
   disclaimers: 0,
 };
@@ -297,8 +293,7 @@ test("#400 C1·C4·C6: a stored history of twelve closes — folded, one line wh
     await expect(toggle).toHaveAttribute("aria-expanded", "true");
     await expect(rows).toHaveCount(1);
     await expect(rows).toBeVisible();
-    await expect(rows.locator(".cite-title")).toHaveText("Yahoo Finance");
-    await expect(rows.getByTestId("source-as-of")).toHaveText("2026-12-03 ~ 2026-12-18 16:00 ET 종가 (12개)");
+    expect(await rowTexts(rows)).toEqual([HISTORY_LINE]);
   };
   await folded();
   const size = (await toggle.boundingBox())!;
@@ -317,6 +312,26 @@ test("#400 C1·C4·C6: a stored history of twelve closes — folded, one line wh
   await page.keyboard.press("Enter");
   await unfolded();
   expect(await note.evaluate((e) => e.scrollWidth <= e.clientWidth)).toBe(true);
+  // However narrow the box: the "·" ends the line the name ends on, never starts one.
+  expect(
+    await rows.evaluate((row) => {
+      const box = row.closest<HTMLElement>('[data-testid="source-note"]')!;
+      const name = row.querySelector(".cite-title")!;
+      const text = name.nextSibling!;
+      const dot = document.createRange();
+      dot.setStart(text, text.textContent!.indexOf("·"));
+      dot.setEnd(text, text.textContent!.indexOf("·") + 1);
+      const strayed: number[] = [];
+      for (let width = 100; width <= 420; width += 4) {
+        box.style.width = `${width}px`;
+        const end = [...name.getClientRects()].at(-1)!;
+        const at = dot.getBoundingClientRect();
+        if (at.left < end.right || at.top >= end.bottom || at.bottom <= end.top) strayed.push(width);
+      }
+      box.style.width = "";
+      return strayed;
+    }),
+  ).toEqual([]);
   await page.emulateMedia({ media: "print" });
   await unfolded();
   await page.emulateMedia({ media: "screen" });
@@ -345,9 +360,7 @@ test("#400 C4 (b): web citations and a stored history in one answer — all of t
   await expect(reply.getByTestId("citation-source")).toHaveCount(0);
   await foldedThenOpen(reply);
   await expect(reply.getByTestId("citation-source")).toHaveCount(2);
-  await expect(reply.getByTestId("source-data").getByTestId("source-as-of")).toHaveText(
-    "2026-12-03 ~ 2026-12-18 16:00 ET 종가 (12개)",
-  );
+  expect(await rowTexts(reply.getByTestId("source-data"))).toEqual([HISTORY_LINE]);
   await page.unrouteAll({ behavior: "wait" });
 });
 

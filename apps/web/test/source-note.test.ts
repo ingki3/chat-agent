@@ -5,6 +5,7 @@ import {
   CITATION_UNBACKED_TEXT,
   FINANCE_DISCLAIMER,
   financeLabel,
+  financeSourceLines,
   type CitationNotePart,
   type FinanceMeta,
   type FinanceNotePart,
@@ -423,13 +424,17 @@ describe("#400: the same source merged into one line, the data list folded", () 
   const both = (finance: FinanceNotePart, citation?: CitationNotePart) =>
     [box(finance, citation), box(finance, citation, true)] as const;
   const summary = (h: string) => /data-testid="citation-summary">([^<]*)</.exec(h)?.[1];
-  /** The data rows as read: "name · as-of". */
+  /** The text of the data rows as drawn: nothing is put between their pieces but the row break of two boxes. */
   const rows = (h: string) =>
-    [
-      ...h.matchAll(
-        /class="cite-title">([^<]*)<\/span><span class="cite-meta" data-testid="source-as-of">([^<]*)</g,
-      ),
-    ].map((m) => `${m[1]} · ${m[2]}`);
+    [...h.matchAll(/<li data-testid="source-data".*?<span class="cite-body[^>]*>(.*?)<\/span><\/li>/g)].map(
+      (m) =>
+        m[1]!
+          .replace(/<\/span><span[^>]*>/g, "\n")
+          .replace(/<[^>]*>/g, "")
+          .replaceAll("\u00a0", " "),
+    );
+  /** A source that is not merged: its name, and its as-of time in the row under it. */
+  const apart = (label: string) => label.replace(" · ", "\n");
   const dataRows = (sources: FinanceSource[]) => rows(box(note(sources), undefined, true));
   const toggle = (h: string) => /<button[^>]*data-testid="citation-toggle"[^>]*>/.exec(h)?.[0] ?? "";
   const dataListId = (h: string) => /<ul id="([^"]+)" class="cite-sources source-data"/.exec(h)?.[1];
@@ -454,6 +459,8 @@ describe("#400: the same source merged into one line, the data list folded", () 
     expect(rows(open)).toEqual([`Yahoo Finance · ${MERGED}`]);
     expect(open).not.toMatch(/<ul [^>]*hidden=""/);
     expect(stored).toEqual(before);
+    // Merged before it was stored: drawn the same.
+    expect(dataRows(financeSourceLines(TWELVE))).toEqual(rows(open));
   });
 
   it("C4 (b)·(d): with verified web citations everything folds; no finance warning when nothing is missing", () => {
@@ -524,12 +531,12 @@ describe("#400: the same source merged into one line, the data list folded", () 
 
   it("C5 (b)·(c): two sources stay two; an exchange rate stored before #324 keeps its label", () => {
     expect(rows(box(finance(), undefined, true))).toEqual([
-      "Yahoo Finance · 2026-11-13 16:00 ET 종가",
-      "네이버 증권 · 2026-11-13 10:12 KST 장중 (지연)",
+      "Yahoo Finance\n2026-11-13 16:00 ET 종가",
+      "네이버 증권\n2026-11-13 10:12 KST 장중 (지연)",
     ]);
     const old = { ...yahoo, asOf: "2026-11-13T16:59:00-05:00" };
     expect(dataRows([{ ...old, label: "Yahoo Finance · 2026-11-13 16:59 ET 종가" }])).toEqual([
-      "Yahoo Finance · 2026-11-13 16:59 ET 종가",
+      "Yahoo Finance\n2026-11-13 16:59 ET 종가",
     ]);
   });
 
@@ -538,10 +545,13 @@ describe("#400: the same source merged into one line, the data list folded", () 
 
   it("C2 (b)·(d)·(e): every stored label is in exactly one line", () => {
     expect(dataRows([naver("18"), ...TWELVE.slice(0, 11)])).toEqual([
-      naver("18").label,
+      apart(naver("18").label),
       "Yahoo Finance · 2026-12-04 ~ 2026-12-18 16:00 ET 종가 (11개)",
     ]);
-    expect(dataRows([close("18"), close("17")])).toEqual([close("18").label, close("17").label]);
+    expect(dataRows([close("18"), close("17")])).toEqual([
+      apart(close("18").label),
+      apart(close("17").label),
+    ]);
     expect(dataRows([naver("18"), naver("17"), naver("16")])).toEqual([
       "네이버 증권 · 2026-12-16 ~ 2026-12-18 15:30 KST 종가 (3개)",
     ]);
@@ -551,7 +561,7 @@ describe("#400: the same source merged into one line, the data list folded", () 
     const live = src({ asOf: "2026-12-18T10:12:00-05:00", kind: "intraday", delayed: true });
     for (const latest of [live, src({ ...live, queried: true })])
       expect(dataRows([latest, ...TWELVE.slice(1)])).toEqual([
-        latest.label,
+        apart(latest.label),
         "Yahoo Finance · 2026-12-03 ~ 2026-12-17 16:00 ET 종가 (11개)",
       ]);
   });
@@ -561,14 +571,14 @@ describe("#400: the same source merged into one line, the data list folded", () 
   it("C3 (c): an exchange rate's closes end on the latest close's KST text, the live value apart", () => {
     const live = src({ asOf: "2026-12-17T20:00:00-05:00", kind: "intraday", delayed: true, market: "FX" });
     expect(dataRows([live, rate("17"), rate("16"), rate("15")])).toEqual([
-      "Yahoo Finance · 2026-12-18 10:00 KST 장중 (지연)",
+      "Yahoo Finance\n2026-12-18 10:00 KST 장중 (지연)",
       "Yahoo Finance · 2026-12-15 ~ 2026-12-17 종가 (12-18 07:00 KST) (3개)",
     ]);
   });
 
   it("C3 (d)·(e): another provider name, or an exchange rate next to a stock, is another line", () => {
     const computed = close("18", { source: "Yahoo Finance (Agent Lee 계산)", kind: "computed" });
-    expect(dataRows([close("18"), computed])).toEqual([close("18").label, computed.label]);
+    expect(dataRows([close("18"), computed])).toEqual([apart(close("18").label), apart(computed.label)]);
     // Only the key is under test: the server's own answer for (a)+(c) is the second PR's.
     expect(dataRows([...TWELVE.slice(0, 3), rate("17"), rate("16"), rate("15")])).toEqual([
       "Yahoo Finance · 2026-12-16 ~ 2026-12-18 16:00 ET 종가 (3개)",

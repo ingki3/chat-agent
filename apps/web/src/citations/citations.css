@@ -183,6 +183,10 @@ a.cite-title:hover {
 .source-data .cite-meta {
   color: var(--muted);
 }
+/* A merged line (#400) is one running text, not the name over its as-of time. */
+.source-data .cite-body.merged {
+  display: block;
+}
 .source-disclaimer {
   margin: 8px 0 0;
   color: var(--muted);
