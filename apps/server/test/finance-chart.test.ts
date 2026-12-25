@@ -24,6 +24,7 @@ import {
   type ChartInput,
   type FinanceDataset,
 } from "../src/finance/chart.js";
+import { deviation } from "../src/finance/providers.js";
 import { FinanceService, splitJobs } from "../src/finance/service.js";
 import { fakeBars, fixtureFinanceWorker } from "../src/runtime/fake-finance.js";
 import {
@@ -1196,6 +1197,47 @@ describe("indicators on the price line and the candles (#402)", () => {
     expect(drawn(21)).toEqual({ values: 2, overlays: 1, dots: 0, notes: [how, blank] });
     expect(drawn(19, 12)).toEqual({ values: 0, overlays: 0, dots: 0, notes: [missing] });
     expect(drawn(21, 19)).toEqual({ values: 2, overlays: 1, dots: 0, notes: [how] });
+  });
+
+  it("C2, C15: a close so large that its square is no number: the band has its values, the middle those of the 20-day average, and no history is called short", () => {
+    const usual = [...Array(24)].map((_, i) => 100 + ((i * 3) % 7));
+    for (const big of [1e155, 1e200, 1.7e308]) {
+      const b = buildFinanceArtifacts(lineOf([...usual, big], 0, ["bollinger", "sma20"]));
+      expect(column(b, "볼린저 가운데")).toEqual(column(b, "20일 이동평균"));
+      expect(bandLine(b)).toEqual(bandCells(b));
+      // One of 20 closes is `big`, the others next to nothing: mean big/20, deviation big × √19/20.
+      const [upper, middle, lower] = bandCells(b).at(-1) as [number, number, number];
+      expect(middle / big).toBeCloseTo(1 / 20, 12);
+      expect(upper / big).toBeCloseTo((1 + 2 * Math.sqrt(19)) / 20, 12);
+      expect(lower / big).toBeCloseTo((1 - 2 * Math.sqrt(19)) / 20, 12);
+      const short = b.chart.spec.notes!.filter((n) => n.includes("모자라요"));
+      expect(short).toEqual(
+        ["볼린저(20, 2σ)를", "20일 이동평균을"].map(
+          (x) => `${x} 계산할 이력이 모자라요. 앞쪽 19거래일은 빈칸이에요.`,
+        ),
+      );
+      // The days before it are what they were without it.
+      const without = buildFinanceArtifacts(lineOf(usual, 0, ["bollinger"]));
+      expect(bandCells(b).slice(0, -1)).toEqual(bandCells(without));
+    }
+  });
+
+  it("C1, C4: the deviation of usual closes is, to the last bit, the root of the mean square; equal closes are 0 apart, whatever their size", () => {
+    const plain = (xs: number[]) => {
+      const from = xs.map((x) => x - xs[0]!);
+      const mean = from.reduce((a, b) => a + b, 0) / xs.length;
+      return Math.sqrt(from.map((x) => (x - mean) ** 2).reduce((a, b) => a + b, 0) / xs.length);
+    };
+    let seed = 402;
+    const next = () => (seed = (seed * 48271) % 2147483647) / 2147483647;
+    for (const price of [0.0123, 1, 97.31, 206_000, 3_456_789, 1e9])
+      for (let k = 0; k < 200; k++) {
+        const closes = [...Array(20)].map(() => Number((price * (0.8 + 0.4 * next())).toFixed(4)));
+        expect(deviation([1, ...closes], 20)).toBe(plain(closes));
+      }
+    for (const same of [0, 0.1, 111, 1e155, 1.7e308])
+      expect(deviation(Array<number>(20).fill(same), 20)).toBe(0);
+    expect(deviation(Array<number>(19).fill(1), 20)).toBeNull();
   });
 
   it("C2, C15: 29 and 30 days of closes, those before the first day counted: no MACD, then every day of it", () => {

@@ -687,14 +687,17 @@ export const sma = (xs: number[], n: number) =>
   xs.length >= n ? xs.slice(-n).reduce((a, b) => a + b, 0) / n : null;
 /**
  * Population standard deviation of the last `n` (over `n`, not `n - 1`) — the chart's Bollinger bands (#402). Taken
- * from the first of them, so that `n` equal values are exactly 0 apart, without float noise.
+ * from the first of them, so that `n` equal values are exactly 0 apart, without float noise, and in units of a power
+ * of two near the largest: the squares stay numbers whatever its size, and no digit of a usual value changes.
  */
 export function deviation(xs: number[], n: number): number | null {
   if (xs.length < n) return null;
-  const from = xs.slice(-n).map((x, _, days) => x - days[0]!);
+  const last = xs.slice(-n);
+  const unit = 2 ** Math.floor(Math.log2(Math.max(...last.map(Math.abs)) || 1));
+  const from = last.map((x) => x / unit - last[0]! / unit);
   const mean = sma(from, n)!;
   const squares = from.map((x) => (x - mean) ** 2);
-  return Math.sqrt(sma(squares, n)!);
+  return Math.sqrt(sma(squares, n)!) * unit;
 }
 function emaSeries(xs: number[], n: number): number[] {
   const k = 2 / (n + 1);

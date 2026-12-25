@@ -447,8 +447,8 @@ const movingAverage = (n: number, style: ChartOverlay["style"]): Indicator => ({
   style,
   lines: [{ key: `sma${n}`, label: `${n}일 이동평균`, values: daily((closes) => round(sma(closes, n))) }],
 });
-/** The 20-day average and `side` × 2 deviations of the same 20 closes (0: the average itself, as `sma20` has it). */
-const bollinger = (side: 1 | 0 | -1) =>
+/** The 20-day average and `side` × 2 deviations of the same 20 closes. */
+const bollinger = (side: 1 | -1) =>
   daily((closes) => {
     const mean = sma(closes, 20);
     return mean === null ? null : round(mean + side * 2 * deviation(closes, 20)!);
@@ -468,7 +468,8 @@ const INDICATORS: readonly Indicator[] = [
     style: "solid",
     lines: [
       { key: "bollingerUpper", label: "볼린저 위", values: bollinger(1) },
-      { key: "bollingerMiddle", label: "볼린저 가운데", values: bollinger(0) },
+      // The average itself, as `sma20` has it.
+      { key: "bollingerMiddle", label: "볼린저 가운데", values: daily((closes) => round(sma(closes, 20))) },
       { key: "bollingerLower", label: "볼린저 아래", values: bollinger(-1) },
     ],
   },
@@ -514,6 +515,25 @@ function dayIndicators(d: SymbolData, asked: readonly string[] = []): DayIndicat
     const values = x.lines.map((l) => l.values(closes).slice(earlier.length));
     return { ...x, byDate: new Map([...shown.keys()].map((k, i) => [k, values.map((v) => v[i]!)])) };
   });
+}
+
+/**
+ * What the model is told the chart has of the indicators asked for (#402): the ones drawn — one with too few closes
+ * is not, its values are null and the chart's note says so. "" when none is. A call with neither the bands nor MACD
+ * keeps the words it has always had.
+ */
+export function indicatorsTold(asked: readonly string[], spec: FinanceChartSpec): string {
+  if (!asked.includes("bollinger") && !asked.includes("macd"))
+    return "moving averages over the price, RSI(14) under it";
+  const lines = spec.overlays ?? [];
+  const over = [
+    ...(lines.some((o) => !o.band) ? ["moving averages"] : []),
+    ...(lines.some((o) => o.band) ? ["Bollinger bands (20, 2σ)"] : []),
+  ].join(" and ");
+  const under = (spec.panes ?? []).map((p) => p.label).join(" and ");
+  return [over && `${over} over the price`, under && `${under} under ${over ? "it" : "the price"}`]
+    .filter(Boolean)
+    .join(", ");
 }
 
 export type BuiltArtifacts = {

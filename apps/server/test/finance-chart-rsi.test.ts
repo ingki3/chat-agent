@@ -757,6 +757,71 @@ describe("every indicator on every surface (#402 C6, C7, C14)", { timeout: 20_00
     const rsi = shown((await send(f.cookies.owner, c.id, "AAPL 1개월 RSI 차트")).parts);
     expect(rsi).toContain("(moving averages over the price, RSI(14) under it)");
   });
+
+  it("C10, C15: with the bands or MACD asked, `shown` names what is drawn, no more; without them it is the sentence it was", async () => {
+    let days = 60; // the closes there are
+    const fixture = fixtureFinanceWorker(() => SATURDAY);
+    const { app, f } = await start(new RuntimeRegistry(), {
+      worker: async (job, proxy) => {
+        const r = (await fixture(job, proxy)) as unknown as { responses: { body: string }[] };
+        const responses = r.responses.map((p, k) => {
+          const page = Number(/&page=(\d+)$/.exec(job.steps[k]!.url)?.[1]);
+          const rows = JSON.parse(p.body) as unknown[];
+          return { ...p, body: JSON.stringify(days < 60 ? rows.slice(0, page === 1 ? days : 0) : rows) };
+        });
+        return { ...r, responses } as never;
+      },
+    });
+    const host = (
+      app.mcp! as unknown as { host(): { runTool(n: string, i: unknown, s: unknown): Promise<unknown> } }
+    ).host();
+    const shown = async (...indicators: string[]) => {
+      const c = app.conversations!.create(f.users.owner.id);
+      const scope = { userId: f.users.owner.id, conversationId: c.id, runId: crypto.randomUUID() };
+      const input = { symbols: ["005930"], range: "1mo", ...(indicators.length ? { indicators } : {}) };
+      const r = (await host.runTool("finance_chart", input, scope)) as { output: { shown: string } };
+      return r.output.shown;
+    };
+    const plain = await shown();
+    const said = async (...indicators: string[]) => {
+      const all = await shown(...indicators);
+      expect(all.startsWith(`${plain} The indicators`)).toBe(true);
+      const how =
+        " are the server's own computation: do not compute or draw them again, and quote their values with their 계산값 label (null: the history is too short — say so).";
+      expect(all.endsWith(how)).toBe(true);
+      return all.slice(plain.length + " The indicators".length, -how.length);
+    };
+    const [BANDS, UNDER] = ["Bollinger bands (20, 2σ)", "MACD(12, 26, 9)"];
+    const ALL = ["sma20", "sma50", "sma200", "bollinger", "rsi14", "macd"];
+    const SIX = ` in the chart (moving averages and ${BANDS} over the price, RSI(14) and ${UNDER} under it)`;
+    const BEFORE = " in the chart (moving averages over the price, RSI(14) under it)";
+    for (const [asked, names] of [
+      [["bollinger"], ` in the chart (${BANDS} over the price)`],
+      [["bollinger", "sma20"], ` in the chart (moving averages and ${BANDS} over the price)`],
+      [["bollinger", "rsi14"], ` in the chart (${BANDS} over the price, RSI(14) under it)`],
+      [["macd"], ` in the chart (${UNDER} under the price)`],
+      [["rsi14", "macd"], ` in the chart (RSI(14) and ${UNDER} under the price)`],
+      [["macd", "sma200"], ` in the chart (moving averages over the price, ${UNDER} under it)`],
+      [["bollinger", "macd"], ` in the chart (${BANDS} over the price, ${UNDER} under it)`],
+      [ALL, SIX],
+      [[...ALL].reverse(), SIX],
+      [["sma20"], BEFORE],
+      [["rsi14"], BEFORE],
+      [["sma20", "sma50", "sma200", "rsi14"], BEFORE],
+    ] as const)
+      expect(await said(...asked), asked.join()).toBe(names);
+    // Too few closes for one: it is not in the chart, and its values are null.
+    days = 25;
+    expect(await said(...ALL)).toBe(
+      ` in the chart (moving averages and ${BANDS} over the price, RSI(14) under it)`,
+    );
+    expect(await said("bollinger", "macd")).toBe(` in the chart (${BANDS} over the price)`);
+    days = 16;
+    expect(await said(...ALL)).toBe(" in the chart (RSI(14) under the price)");
+    expect(await said("bollinger")).toBe("");
+    expect(await said("macd", "sma20")).toBe("");
+    expect(await said("sma20")).toBe(BEFORE);
+  });
 });
 
 describe("adding an indicator to the chart of the answer before (#402 C20)", { timeout: 20_000 }, () => {
