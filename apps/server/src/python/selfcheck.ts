@@ -99,7 +99,7 @@ export async function selfCheckAccount(opts: {
     const fd = fs.openSync(srcFile, "r");
     let copied: boolean;
     try {
-      copied = writeInputCopy(fd, path.join(dir, "selfcheck-input.csv"), data.length, sha256);
+      copied = await writeInputCopy(fd, path.join(dir, "selfcheck-input.csv"), data.length, sha256);
     } finally {
       fs.closeSync(fd);
     }
