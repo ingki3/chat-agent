@@ -39,6 +39,7 @@ import {
   type Launcher,
 } from "./browser.js";
 import { CDN_ALLOW_LIST, serveVersion, type Served } from "./serve.js";
+import { scrubKnown } from "../secrets/known.js";
 
 /**
  * PNG and PDF export of artifacts (#51, PRD FR-6.4; docs/decisions/isolation.md "아티팩트 내보내기 (#51)").
@@ -276,6 +277,10 @@ export class Renderer {
     const worker = via?.worker ?? this.o.account?.verified();
     if (this.closed || (!worker && !this.o.browser)) return { ok: false, code: "export_unavailable" };
     if (!worker) this.o.account?.onFallback?.();
+    // #292: a file is not text, so the response scrub never sees it — the document gets the same check here, as it is
+    // asked for (before any wait: a value may leave the registry meanwhile). Nothing to mask: the job as it came.
+    const body = scrubKnown(job.doc.body, { tail: false });
+    if (body !== job.doc.body) job = { ...job, doc: { ...job.doc, body } };
     if (this.active >= this.limits.concurrent) {
       // A few wait for a free slot (each render is short); beyond that the caller is told to come back.
       if (this.queue.length >= this.limits.queue) return { ok: false, code: "export_busy" };

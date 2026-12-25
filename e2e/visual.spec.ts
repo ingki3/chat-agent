@@ -223,27 +223,31 @@ async function within(inner: Locator, outer: Locator, what: string) {
   expect(a.x + a.width, `${what}: right`).toBeLessThanOrEqual(b.x + b.width + 1);
 }
 
-/** The colour of a PNG's pixel. */
+/** The colour of a PNG's pixel. A point outside the picture is an error — the canvas would read it as black. */
 async function pngPixel(browser: Browser, png: Buffer, x: number, y: number) {
   const ctx = await browser.newContext();
-  const p = await ctx.newPage();
-  const c = await p.evaluate(
-    async ({ b64, x, y }) => {
-      const img = new Image();
-      img.src = `data:image/png;base64,${b64}`;
-      await img.decode();
-      const canvas = document.createElement("canvas");
-      canvas.width = img.width;
-      canvas.height = img.height;
-      const g = canvas.getContext("2d")!;
-      g.drawImage(img, 0, 0);
-      const [r, gr, b] = g.getImageData(x, y, 1, 1).data;
-      return { rgb: `rgb(${r}, ${gr}, ${b})`, width: img.width, height: img.height };
-    },
-    { b64: png.toString("base64"), x, y },
-  );
-  await ctx.close();
-  return c;
+  try {
+    const p = await ctx.newPage();
+    return await p.evaluate(
+      async ({ b64, x, y }) => {
+        const img = new Image();
+        img.src = `data:image/png;base64,${b64}`;
+        await img.decode();
+        if (x < 0 || y < 0 || x >= img.width || y >= img.height)
+          throw new Error(`pixel (${x}, ${y}) is outside the ${img.width}x${img.height} picture`);
+        const canvas = document.createElement("canvas");
+        canvas.width = img.width;
+        canvas.height = img.height;
+        const g = canvas.getContext("2d")!;
+        g.drawImage(img, 0, 0);
+        const [r, gr, b] = g.getImageData(x, y, 1, 1).data;
+        return { rgb: `rgb(${r}, ${gr}, ${b})`, width: img.width, height: img.height };
+      },
+      { b64: png.toString("base64"), x, y },
+    );
+  } finally {
+    await ctx.close();
+  }
 }
 
 /**
@@ -419,8 +423,12 @@ test("hover shows the value with its unit; 표로 보기 by keyboard; SVG, PNG a
     expect(corner.rgb, mode).toBe(rgb(THEME[mode].panel));
     expect(corner.width).toBeGreaterThan(400);
     // Not only the background: the middle of the first bar is in the series colour (the PNG is the drawing at 2×).
-    const svgBox = (await chart.getByTestId("chart-svg").boundingBox())!;
-    const barBox = (await chart.getByTestId("chart-svg").locator("path").first().boundingBox())!;
+    // Both measured in one go: the thread may still be following down to its end, and a move between two
+    // measurements puts the point off the picture (#325).
+    const { svgBox, barBox } = await chart.getByTestId("chart-svg").evaluate((el) => ({
+      svgBox: el.getBoundingClientRect().toJSON() as DOMRect,
+      barBox: el.querySelector("path")!.getBoundingClientRect().toJSON() as DOMRect,
+    }));
     const scale = corner.width / svgBox.width;
     const inside = await pngPixel(
       browser,

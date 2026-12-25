@@ -8,8 +8,10 @@ import {
   niceTicks,
   wrapText,
   type ArtifactKind,
+  type ChartOverlay,
   type ChartSeries,
   CHART_PANE_HEIGHT,
+  chartIndicators,
   type ChartPane,
   type ChartSpec,
   type FinanceChartSpec,
@@ -230,8 +232,12 @@ type Drawing = {
   unit?: string | undefined;
   labels: readonly string[];
   series: readonly ChartSeries[];
+  /** Lines over the price (#402: moving averages), over the same labels. */
+  overlays?: readonly ChartOverlay[] | undefined;
   /** Panels under the price drawing (#402), over the same labels. */
   panes?: readonly ChartPane[] | undefined;
+  /** The page's indicator names (#402): each one's drawing is in a group of class `i<its index>`, to hide it by. */
+  marks?: readonly string[] | undefined;
   /** Text lines under the plot (the download carries the sources this way); long ones wrap. */
   footer?: readonly string[];
 };
@@ -243,16 +249,60 @@ function volumeTicks(max: number): [number, string][] {
   return t.ticks.map((v, i) => [v, labels[i]!] as [number, string]);
 }
 
+/** How each line over the price looks (#402): told apart by its dash as well as its colour. */
+const OVERLAY_STYLE: Record<ChartOverlay["style"], { colour: string; dash: string }> = {
+  solid: { colour: COLOURS[1]!, dash: "" },
+  dash: { colour: COLOURS[2]!, dash: ' stroke-dasharray="7 3"' },
+  dot: { colour: "currentColor", dash: ' stroke-dasharray="2 3"' },
+};
+
+/**
+ * An indicator's line (#402): a day without a value is skipped, as in the price line; a value with none on either side
+ * is also a dot — alone it has no line.
+ */
+function indicatorLine(
+  values: readonly (number | null)[],
+  x: (i: number) => number,
+  y: (v: number) => string,
+  o: { cls: string; colour: string; width: number; dash?: string },
+): string[] {
+  const pts = values.flatMap((v, i) => (v === null ? [] : [`${x(i).toFixed(2)},${y(v)}`])).join(" ");
+  return [
+    `<polyline class="line ${o.cls}" points="${pts}" fill="none" stroke="${o.colour}" stroke-width="${o.width}"${o.dash ?? ""}/>`,
+    ...values.flatMap((v, i) =>
+      v === null || (values[i - 1] ?? values[i + 1] ?? null) !== null
+        ? []
+        : [`<circle class="dot ${o.cls}" cx="${x(i).toFixed(2)}" cy="${y(v)}" r="2.5" fill="${o.colour}"/>`],
+    ),
+  ];
+}
+
+/** What a day says when pointed at (`tips`, one per label, escaped; "" for none), over `[y, y + h]`. */
+const hoverBands = (tips: readonly string[], x: (i: number) => number, band: number, y: number, h: number) =>
+  tips.flatMap((t, i) =>
+    t
+      ? [
+          `<rect class="hit" x="${(x(i) - band / 2).toFixed(2)}" y="${y}" width="${band.toFixed(2)}" height="${h}" fill="#888" fill-opacity="0"><title>${t}</title></rect>`,
+        ]
+      : [],
+  );
+
 /**
  * One panel (#402: RSI) from `top` down, `CHART_PANE_HEIGHT` tall: its own 0–100 axis with the 30 and 70 guides, one
- * line per series (a day without a value is skipped, as in the price line; a value with none on either side is also a
- * dot — alone it has no line) and its own hover bands.
+ * line per series, and the days' hover bands (the same text as over the price).
  */
-function drawPane(p: ChartPane, labels: readonly string[], left: number, pw: number, top: number): string[] {
+function drawPane(
+  p: ChartPane,
+  tips: readonly string[],
+  left: number,
+  pw: number,
+  top: number,
+  mark = "",
+): string[] {
   const y0 = top + 20;
   const ph = CHART_PANE_HEIGHT - 40;
   const y = (v: number) => (y0 + ph - (v / 100) * ph).toFixed(2);
-  const band = pw / labels.length;
+  const band = pw / tips.length;
   const x = (i: number) => left + band * (i + 0.5);
   const parts = [`<text x="${left}" y="${top + 12}" font-size="12">${escapeHtml(p.label)}</text>`];
   for (const v of [0, 30, 70, 100])
@@ -260,37 +310,19 @@ function drawPane(p: ChartPane, labels: readonly string[], left: number, pw: num
       `<line${v % 100 ? ' class="guide" stroke-dasharray="4 3"' : ""} x1="${left}" x2="${left + pw}" y1="${y(v)}" y2="${y(v)}" stroke="${v % 100 ? "#888" : "#8884"}" stroke-width="1"/>`,
       `<text x="${left - 6}" y="${Number(y(v)) + 4}" text-anchor="end" font-size="11">${v}</text>`,
     );
-  p.series.forEach((s, si) => {
-    const pts = s.values.flatMap((v, i) => (v === null ? [] : [`${x(i).toFixed(2)},${y(v)}`])).join(" ");
-    const colour = COLOURS[(si + 4) % COLOURS.length];
+  p.series.forEach((s, si) =>
     parts.push(
-      `<polyline class="line rsi" points="${pts}" fill="none" stroke="${colour}" stroke-width="2"/>`,
-      ...s.values.flatMap((v, i) =>
-        v === null || (s.values[i - 1] ?? s.values[i + 1] ?? null) !== null
-          ? []
-          : [`<circle class="dot rsi" cx="${x(i).toFixed(2)}" cy="${y(v)}" r="2.5" fill="${colour}"/>`],
-      ),
-    );
-  });
-  labels.forEach((l, i) => {
-    const lines = p.series.flatMap((s) => {
-      const v = s.values[i];
-      return v === null || v === undefined
-        ? []
-        : [`${s.name} ${p.label}: ${tip.format(v)}${s.asOf?.[i] ? ` · ${s.asOf[i]}` : ""}`];
-    });
-    if (lines.length)
-      parts.push(
-        `<rect class="hit" x="${(x(i) - band / 2).toFixed(2)}" y="${y0}" width="${band.toFixed(2)}" height="${ph}" fill="#888" fill-opacity="0"><title>${escapeHtml([l, ...lines].join("\n"))}</title></rect>`,
-      );
-  });
-  return [`<g class="pane">${parts.join("")}</g>`];
+      ...indicatorLine(s.values, x, y, { cls: "rsi", colour: COLOURS[(si + 4) % COLOURS.length]!, width: 2 }),
+    ),
+  );
+  parts.push(...hoverBands(tips, x, band, y0, ph));
+  return [`<g class="pane${mark}">${parts.join("")}</g>`];
 }
 
 /**
  * Draws one chart as an SVG document fragment (no script). Every text — title, labels, series names, tooltips,
  * footer — comes from the spec and is escaped. Tooltips are SVG `<title>`s: one hover band per label naming every
- * series' value there.
+ * value of that day — the series', the lines' over them and the panels' (#402).
  */
 function drawSvg(d: Drawing): string {
   const W = 760;
@@ -299,22 +331,27 @@ function drawSvg(d: Drawing): string {
   // The drawing itself, then the panels (#402), then the footer: the drawing is the same with and without them.
   const DH = 420;
   const panes = d.panes ?? [];
+  const overlays = d.overlays ?? [];
   const H = DH + panes.length * CHART_PANE_HEIGHT + footer.length * 16;
   const m = { top: d.title ? 40 : 16, right: 16, bottom: 64, left: 72 };
   const pw = W - m.left - m.right;
   const ph = DH - m.top - m.bottom;
-  // Candles with volumes (#306): the volume panel takes the plot's lower quarter, on its own axis from 0.
+  // Candles with volumes (#306): the volume panel takes the plot's lower quarter, on its own axis from 0 — a little
+  // more with indicators (#402 C8: 40px or more on a phone; a chart without them stays as it was).
   const volumes =
     d.type === "candle"
       ? d.series.flatMap((s) => (s.volume ?? []).filter((v): v is number => v !== null))
       : [];
-  const volH = volumes.length ? Math.round(ph * 0.25) : 0;
+  const volH = volumes.length ? Math.round(ph * (overlays.length || panes.length ? 0.3 : 0.25)) : 0;
   const gap = volumes.length ? 18 : 0;
   const priceH = ph - volH - gap;
-  const vals = d.series.flatMap((s) => [
-    ...s.values.filter((v): v is number => v !== null),
-    ...(d.type === "candle" ? (s.ohlc ?? []).flatMap((q) => (q ? [q[1], q[2]] : [])) : []),
-  ]);
+  const vals = [
+    ...d.series.flatMap((s) => [
+      ...s.values,
+      ...(d.type === "candle" ? (s.ohlc ?? []).flatMap((q) => (q ? [q[1], q[2]] : [])) : []),
+    ]),
+    ...overlays.flatMap((o) => o.values),
+  ].filter((v): v is number => v !== null);
   let lo: number;
   let hi: number;
   if (d.type === "bar" || !vals.length) {
@@ -430,39 +467,62 @@ function drawSvg(d: Drawing): string {
       `<text x="${m.left + si * 130 + 16}" y="${DH - 12}" font-size="12">${escapeHtml(s.name.slice(0, 16))}</text>`,
     );
   });
+  // The lines over the price (#402), each with its own dash in the legend too.
+  overlays.forEach((o, oi) => {
+    const { colour, dash } = OVERLAY_STYLE[o.style];
+    const at = m.left + (k + oi) * 130;
+    const [open, close] = d.marks ? [`<g class="i${d.marks.indexOf(o.name)}">`, "</g>"] : ["", ""];
+    parts.push(
+      open,
+      ...indicatorLine(o.values, x, (v) => y(v).toFixed(2), { cls: "overlay", colour, width: 1.5, dash }),
+      `<line class="key" x1="${at}" x2="${at + 24}" y1="${DH - 16}" y2="${DH - 16}" stroke="${colour}" stroke-width="2"${dash}/>`,
+      `<text x="${at + 28}" y="${DH - 12}" font-size="12">${escapeHtml(o.name.slice(0, 16))}</text>`,
+      close,
+    );
+  });
   if (lo <= 0 && hi >= 0)
     parts.push(
       `<line x1="${m.left}" x2="${W - m.right}" y1="${y(0)}" y2="${y(0)}" stroke="#888" stroke-width="1"/>`,
     );
-  // Hover bands (line and candle): the date and every series' value there — exact (#306), with the volume and,
-  // for a value that is not the day's final close, its as-of (장중 · 지연).
-  if (d.type !== "bar")
-    d.labels.forEach((l, i) => {
-      const lines = d.series.flatMap((s) => {
-        const vol = s.volume
-          ? ` · 거래량 ${s.volume[i] === null || s.volume[i] === undefined ? "없음" : tip.format(s.volume[i])}`
-          : "";
-        const asOf = s.asOf?.[i] ? ` · ${s.asOf[i]}` : "";
-        const q = d.type === "candle" ? s.ohlc?.[i] : undefined;
-        if (q)
-          return [
-            `${s.name}: 시가 ${tip.format(q[0])} · 고가 ${tip.format(q[1])} · 저가 ${tip.format(q[2])} · 종가 ${tip.format(q[3])}${unit}${vol}${asOf}`,
-          ];
-        const v = s.values[i];
-        if (v === null || v === undefined)
-          // No price in this basis (a date before the first exchange rate): its volume is still read (#306).
-          return s.volume?.[i] !== null && s.volume?.[i] !== undefined
-            ? [`${s.name}: 환산 가격 없음 · 거래량 ${tip.format(s.volume[i])}${asOf}`]
-            : [];
-        // A candle day with a close but no open/high/low: no candle is drawn — say why (review #111).
-        const none = d.type === "candle" ? " (시가·고가·저가 없음)" : "";
-        return [`${s.name}: ${tip.format(v)}${unit}${none}${vol}${asOf}`];
-      });
-      if (!lines.length) return;
-      parts.push(
-        `<rect class="hit" x="${(x(i) - band / 2).toFixed(2)}" y="${m.top}" width="${band.toFixed(2)}" height="${ph}" fill="#888" fill-opacity="0"><title>${escapeHtml([l, ...lines].join("\n"))}</title></rect>`,
-      );
+  // Hover bands (line and candle): the date and every value there — exact (#306), with the volume and, for a value
+  // that is not the day's final close, its as-of (장중 · 지연); then the indicators' values of that day (#402). The
+  // price and the panels say the same.
+  const tips = d.labels.map((l, i) => {
+    if (d.type === "bar") return "";
+    const lines = d.series.flatMap((s) => {
+      const vol = s.volume
+        ? ` · 거래량 ${s.volume[i] === null || s.volume[i] === undefined ? "없음" : tip.format(s.volume[i])}`
+        : "";
+      const asOf = s.asOf?.[i] ? ` · ${s.asOf[i]}` : "";
+      const q = d.type === "candle" ? s.ohlc?.[i] : undefined;
+      if (q)
+        return [
+          `${s.name}: 시가 ${tip.format(q[0])} · 고가 ${tip.format(q[1])} · 저가 ${tip.format(q[2])} · 종가 ${tip.format(q[3])}${unit}${vol}${asOf}`,
+        ];
+      const v = s.values[i];
+      if (v === null || v === undefined)
+        // No price in this basis (a date before the first exchange rate): its volume is still read (#306).
+        return s.volume?.[i] !== null && s.volume?.[i] !== undefined
+          ? [`${s.name}: 환산 가격 없음 · 거래량 ${tip.format(s.volume[i])}${asOf}`]
+          : [];
+      // A candle day with a close but no open/high/low: no candle is drawn — say why (review #111).
+      const none = d.type === "candle" ? " (시가·고가·저가 없음)" : "";
+      return [`${s.name}: ${tip.format(v)}${unit}${none}${vol}${asOf}`];
     });
+    const stamp = d.series[0]?.asOf?.[i] ? ` · ${d.series[0].asOf[i]}` : "";
+    for (const o of overlays) {
+      const v = o.values[i] ?? null;
+      if (v !== null) lines.push(`${o.name}: ${tip.format(v)}${unit}${stamp}`);
+    }
+    for (const p of panes)
+      for (const s of p.series) {
+        const v = s.values[i] ?? null;
+        if (v !== null)
+          lines.push(`${s.name} ${p.label}: ${tip.format(v)}${s.asOf?.[i] ? ` · ${s.asOf[i]}` : ""}`);
+      }
+    return lines.length ? escapeHtml([l, ...lines].join("\n")) : "";
+  });
+  parts.push(...hoverBands(tips, x, band, m.top, ph));
   if (d.yLabel)
     parts.push(
       `<text transform="translate(14 ${m.top + ph / 2}) rotate(-90)" text-anchor="middle" font-size="12">${escapeHtml(d.yLabel)}</text>`,
@@ -471,7 +531,10 @@ function drawSvg(d: Drawing): string {
     parts.push(
       `<text x="${m.left + pw / 2}" y="${m.top + ph + 38}" text-anchor="middle" font-size="12">${escapeHtml(d.xLabel)}</text>`,
     );
-  panes.forEach((p, i) => parts.push(...drawPane(p, d.labels, m.left, pw, DH + i * CHART_PANE_HEIGHT)));
+  panes.forEach((p, i) => {
+    const mark = d.marks ? ` i${d.marks.indexOf(p.label)}` : "";
+    parts.push(...drawPane(p, tips, m.left, pw, DH + i * CHART_PANE_HEIGHT, mark));
+  });
   footer.forEach((l, i) =>
     parts.push(
       `<text x="8" y="${H - 6 - (footer.length - 1 - i) * 16}" font-size="${FOOTER_FONT}">${escapeHtml(l)}</text>`,
@@ -486,20 +549,30 @@ const footerOf = (spec: ChartSpec) => [
   ...(spec.notes ?? []),
 ];
 
-/** The chart's own series as one SVG (the download and the PNG/PDF), with its sources and notes under it. */
+/**
+ * The chart's own series as one SVG, with its sources and notes under it: the SVG download, and the PNG the browser
+ * draws from it. The server's PNG and PDF are made from the page (`chartPage`), its buttons included.
+ */
 export function chartSvg(spec: FinanceChartSpec): string {
   return drawSvg({ ...spec, footer: footerOf(spec) });
 }
 
 /** One series set to switch to: the chart's own (first) and its views (원화·달러 기준, #31). */
-function seriesSets(spec: ChartSpec) {
+function seriesSets(spec: FinanceChartSpec) {
   return [
-    { label: spec.seriesLabel ?? "기본", yLabel: spec.yLabel, unit: spec.unit, series: spec.series },
+    {
+      label: spec.seriesLabel ?? "기본",
+      yLabel: spec.yLabel,
+      unit: spec.unit,
+      series: spec.series,
+      overlays: spec.overlays,
+    },
     ...(spec.views ?? []).map((v) => ({
       label: v.label,
       yLabel: v.yLabel ?? spec.yLabel,
       unit: v.unit ?? spec.unit,
       series: v.series,
+      overlays: v.overlays,
     })),
   ];
 }
@@ -548,15 +621,22 @@ const CHART_STYLE =
   ".seg span{font-size:12px;opacity:.7;margin-right:2px}.seg label{border:1px solid #8886;border-radius:999px;padding:2px 10px;font-size:13px;cursor:pointer;user-select:none}" +
   ".cv{display:none}.hit:hover{fill-opacity:.14}" +
   ".src{margin:8px 0 0;padding-left:18px;font-size:12px}.note{margin:4px 0 0;font-size:12px;opacity:.85}";
+/** The indicators' own row (#402; its height is counted in the app's `chartFrameHeight`). The ✓ always has its place. */
+const INDICATOR_STYLE =
+  ".ind{flex:0 0 100%;flex-wrap:wrap;gap:8px 4px}" +
+  ".ind label{box-sizing:border-box;min-height:36px;display:inline-flex;align-items:center}" +
+  '.ind label::before{content:"✓";width:16px;visibility:hidden}';
 
 /**
- * The chart page (served original, HTML download, exports): the drawing, a 기준 switch over the series sets and a
- * zoom switch (#31) — radio buttons and CSS only, so it needs no script (the artifact's CSP allows none but the
- * Escape bridge) and a PNG/PDF export shows the first set over the whole range — then the sources and notes.
+ * The chart page (served original, HTML download, exports): the drawing, a 기준 switch over the series sets, a zoom
+ * switch (#31) and a button per drawn indicator (#402) — radio buttons, checkboxes and CSS only, so it needs no
+ * script (the artifact's CSP allows none but the Escape bridge) and a PNG/PDF export shows the first set over the
+ * whole range with every indicator — then the sources and notes.
  */
 export function chartPage(title: string, spec: FinanceChartSpec): string {
   const sets = seriesSets(spec);
   const zooms = zoomWindows(spec);
+  const indicators = chartIndicators(spec);
   const draw = (si: number, zi: number) => {
     const set = sets[si]!;
     const start = zooms[zi]!.start;
@@ -575,7 +655,8 @@ export function chartPage(title: string, spec: FinanceChartSpec): string {
         ...(s.volume ? { volume: s.volume.slice(start) } : {}),
         ...(s.asOf ? { asOf: s.asOf.slice(start) } : {}),
       })),
-      // The panels (#402): the same window, the same values in every basis.
+      // The indicators (#402): the same window — the lines over the price in this basis, the panels the same in every.
+      overlays: set.overlays?.map((o) => ({ ...o, values: o.values.slice(start) })),
       panes: spec.panes?.map((p) => ({
         ...p,
         series: p.series.map((s) => ({
@@ -584,16 +665,19 @@ export function chartPage(title: string, spec: FinanceChartSpec): string {
           ...(s.asOf ? { asOf: s.asOf.slice(start) } : {}),
         })),
       })),
+      marks: indicators.length ? indicators : undefined,
     });
   };
   const notes =
     (spec.sources?.length
       ? `<ul class="src" aria-label="출처·기준 시각">${spec.sources.map((s) => `<li>${escapeHtml(s)}</li>`).join("")}</ul>`
       : "") + (spec.notes ?? []).map((n) => `<p class="note">${escapeHtml(n)}</p>`).join("");
-  if (sets.length === 1 && zooms.length === 1) return `<style>${CHART_STYLE}</style>${draw(0, 0)}${notes}`;
-  // Radios first (siblings of .controls and .views, so `:checked ~` selects), labels in .controls.
-  const radio = (g: string, i: number) =>
-    `<input type="radio" name="${g}" id="${g}${i}"${i === 0 ? " checked" : ""}>`;
+  if (sets.length === 1 && zooms.length === 1 && !indicators.length)
+    return `<style>${CHART_STYLE}</style>${draw(0, 0)}${notes}`;
+  // Inputs first (siblings of .controls and .views, so `:checked ~` selects), labels in .controls. With indicators
+  // a switch of one choice has no label: its radio is `hidden`, so the keyboard does not stop at it.
+  const radio = (g: string, i: number, of: readonly unknown[]) =>
+    `<input type="radio" name="${g}" id="${g}${i}"${i === 0 ? " checked" : ""}${indicators.length && of.length === 1 ? " hidden" : ""}>`;
   const seg = (g: string, aria: string, items: readonly { label: string }[]) =>
     items.length > 1
       ? `<div class="seg" role="radiogroup" aria-label="${aria}"><span>${aria}</span>${items.map((it, i) => `<label for="${g}${i}">${escapeHtml(it.label)}</label>`).join("")}</div>`
@@ -602,13 +686,22 @@ export function chartPage(title: string, spec: FinanceChartSpec): string {
   for (const [g, items] of [
     ["cv", sets],
     ["cz", zooms],
-  ] as const)
+    ["ci", indicators],
+  ] as const) {
+    if (g === "ci" && items.length) css.push(INDICATOR_STYLE);
     items.forEach((_, i) =>
       css.push(
         `#${g}${i}:checked~.controls label[for=${g}${i}]{background:#2f6fb0;border-color:#2f6fb0;color:#fff}`,
         `#${g}${i}:focus-visible~.controls label[for=${g}${i}]{outline:2px solid #d9822b;outline-offset:1px}`,
+        ...(g === "ci"
+          ? [
+              `#ci${i}:checked~.controls label[for=ci${i}]::before{visibility:visible}`,
+              `#ci${i}:not(:checked)~.views .i${i}{display:none}`,
+            ]
+          : []),
       ),
     );
+  }
   const views: string[] = [];
   sets.forEach((_, si) =>
     zooms.forEach((__, zi) => {
@@ -618,9 +711,20 @@ export function chartPage(title: string, spec: FinanceChartSpec): string {
   );
   return (
     `<style>${css.join("")}</style><div class="chart">` +
-    sets.map((_, i) => radio("cv", i)).join("") +
-    zooms.map((_, i) => radio("cz", i)).join("") +
-    `<div class="controls">${seg("cv", "기준", sets)}${seg("cz", "확대", zooms)}</div>` +
+    sets.map((_, i) => radio("cv", i, sets)).join("") +
+    zooms.map((_, i) => radio("cz", i, zooms)).join("") +
+    // `autocomplete="off"`: a page loaded again starts with all of them on (the browser does not restore them).
+    indicators
+      .map(
+        (name, i) =>
+          `<input type="checkbox" id="ci${i}" aria-label="${escapeHtml(name)}" autocomplete="off" checked>`,
+      )
+      .join("") +
+    `<div class="controls">${seg("cv", "기준", sets)}${seg("cz", "확대", zooms)}` +
+    (indicators.length
+      ? `<div class="seg ind" role="group" aria-label="지표"><span>지표</span>${indicators.map((name, i) => `<label for="ci${i}">${escapeHtml(name)}</label>`).join("")}</div>`
+      : "") +
+    "</div>" +
     `<div class="views">${views.join("")}</div></div>${notes}`
   );
 }

@@ -258,7 +258,10 @@ export const TEXT_COLUMNS: Record<string, ColumnRule> = {
   "files.upload_id": { exempt: "the client's upload id, a UUID checked on upload (UPLOAD_ID_HEADER)" },
   // A name cut to its 200 characters keeps, of a secret registered after it was stored, only the start the cut left
   // before its extension — the rescrub masks it at that end too (`name`, #376 U1 review).
-  "files.name": { write: "FileStore.add / addGenerated (cleanName, scrubbed)", rescrub: "name" },
+  "files.name": {
+    write: "FileStore.add / addAll / addGenerated (maskedName, inside the lock)",
+    rescrub: "name",
+  },
   "files.kind": ENUM,
   "files.media_type": { exempt: "the media type of the detected kind (FILE_KINDS, server-chosen)" },
   "files.sha256": HASH,

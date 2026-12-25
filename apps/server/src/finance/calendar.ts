@@ -195,6 +195,11 @@ export function closeInstant(market: "KRX" | "US", ymd: string): number {
   return zonedInstant(ymd, early ?? s.close, s.timeZone);
 }
 
+/** Whether `ymd` is a trading day whose session has closed by `now`: the only days that have a close (#363, #379). */
+export function isClosedDay(market: "KRX" | "US", ymd: string, now: number): boolean {
+  return isTradingDay(market, ymd) && closeInstant(market, ymd) <= now;
+}
+
 /** Whether the market's regular session is running at `now`. */
 export function isOpen(market: Market, now: number): boolean {
   if (market === "FX") {

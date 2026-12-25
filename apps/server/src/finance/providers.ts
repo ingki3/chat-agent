@@ -1,9 +1,8 @@
 import { frameExternal, isoInstant, isSourceDate, isSourceTime } from "@agentlee/shared";
 import type { RawResponse, RawStep } from "../web/service.js";
 import {
-  closeInstant,
   FX_TIME_ZONE,
-  isTradingDay,
+  isClosedDay,
   latestTradingDay,
   localDate,
   previousTradingDay,
@@ -409,7 +408,7 @@ function previousClose(c: Chart, day: string | undefined): { value: number | nul
 function usClosedDay(t: number | undefined, now: number): string | undefined {
   if (t === undefined) return undefined;
   const day = localDate(t, SESSIONS.US.timeZone);
-  return isTradingDay("US", day) && closeInstant("US", day) <= now ? day : undefined;
+  return isClosedDay("US", day, now) ? day : undefined;
 }
 
 /**
@@ -629,7 +628,8 @@ const usHistory: ToolImpl = {
       const start = localDate(t, tz);
       let stamp: Stamp;
       if (interval === "1d")
-        // The latest trading day's row by the last trade, like the quote (#310); the others as before.
+        // The latest trading day's row by the last trade, like the quote (#310); another day's is its close, or has no
+        // as-of when that day has no close (#369).
         stamp = historyRowStamp({
           market: "US",
           day: start,
@@ -682,7 +682,8 @@ const usHistory: ToolImpl = {
 };
 
 // Technical indicators, computed here from the daily closes (oldest first).
-const sma = (xs: number[], n: number) =>
+/** Simple moving average of the last `n` — also the lines over the chart's price, day by day (#402). */
+export const sma = (xs: number[], n: number) =>
   xs.length >= n ? xs.slice(-n).reduce((a, b) => a + b, 0) / n : null;
 function emaSeries(xs: number[], n: number): number[] {
   const k = 2 / (n + 1);

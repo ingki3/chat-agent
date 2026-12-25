@@ -116,16 +116,47 @@ export type ChartPane = z.infer<typeof ChartPane>;
 export const CHART_PANE_HEIGHT = 140;
 
 /**
- * What `finance_chart` stores (#402): a chart and its panels. Only the server writes them — `ChartSpec`, which a model
- * may write (`artifact_create`, `artifact_update`), has no `panes` and refuses them (D4: indicators are computed here).
+ * A line over the price (#402: a moving average), on the price's own axis and in the basis of the series it is drawn
+ * with — null where the history is too short (and where a known secret was masked). `style` is its colour and dash,
+ * the same for one indicator whatever else is drawn.
  */
-export const FinanceChartSpec = ChartSpec.extend({ panes: z.array(ChartPane).min(1).max(1).optional() });
+export const ChartOverlay = z.strictObject({
+  name: label(40).min(1),
+  style: z.enum(["solid", "dash", "dot"]),
+  values: z.array(z.number().finite().nullable()).max(ARTIFACT_LIMITS.chartLabels),
+});
+export type ChartOverlay = z.infer<typeof ChartOverlay>;
+const overlays = z.array(ChartOverlay).min(1).max(10).optional();
+export const FinanceChartView = ChartView.extend({ overlays });
+export type FinanceChartView = z.infer<typeof FinanceChartView>;
+
+/**
+ * What `finance_chart` stores (#402): a chart, the lines over its price and its panels. Only the server writes them —
+ * `ChartSpec`, which a model may write (`artifact_create`, `artifact_update`), has neither and refuses them (D4:
+ * indicators are computed here).
+ */
+export const FinanceChartSpec = ChartSpec.extend({
+  overlays,
+  views: z.array(FinanceChartView).max(ARTIFACT_LIMITS.chartViews).optional(),
+  panes: z.array(ChartPane).min(1).max(1).optional(),
+});
 export type FinanceChartSpec = z.infer<typeof FinanceChartSpec>;
+
+/**
+ * The indicators a chart draws, by name, each once (#402): the lines over the price, then the panels — one button
+ * each on the chart page. From every basis: a line without any value in one is not stored there.
+ */
+export const chartIndicators = (c: FinanceChartSpec): string[] => [
+  ...new Set([
+    ...[c, ...(c.views ?? [])].flatMap((v) => (v.overlays ?? []).map((o) => o.name)),
+    ...(c.panes ?? []).map((p) => p.label),
+  ]),
+];
 
 /**
  * Every series of a chart (its own and its views') has one value per label, a candle chart's an OHLC per label —
  * what the schema cannot say on its own. Volumes (#306) belong to candles only, one per label; as-of labels one per
- * label. A panel's series (#402) likewise.
+ * label. A panel's series and the lines over the price (#402) likewise.
  */
 export function chartShapeOk(c: FinanceChartSpec): boolean {
   const all = [...c.series, ...(c.views ?? []).flatMap((v) => v.series)];
@@ -138,6 +169,7 @@ export function chartShapeOk(c: FinanceChartSpec): boolean {
         (s.volume === undefined || (c.type === "candle" && s.volume.length === n)) &&
         (s.asOf === undefined || s.asOf.length === n),
     ) &&
+    [c, ...(c.views ?? [])].flatMap((v) => v.overlays ?? []).every((o) => o.values.length === n) &&
     (c.panes ?? [])
       .flatMap((p) => p.series)
       .every((s) => s.values.length === n && (s.asOf === undefined || s.asOf.length === n))

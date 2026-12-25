@@ -10,9 +10,19 @@ import { FileLocator, locatorLabel, fileCitationLabel } from "@agentlee/shared";
 import { run } from "../extract/worker.mjs";
 import { openZip, resolvePart, safeEntryName } from "../extract/zip.mjs";
 import { parseXml } from "../extract/xml.mjs";
+import { cellText, xlsx } from "../extract/ooxml.mjs";
+import { escapeCellText } from "../docgen/xlsx-fill.mjs";
 import { Segments } from "../extract/segments.mjs";
-import { extractRunOptions, ocrCapability, packageFolders, workerResult } from "../src/files/extract.js";
+import {
+  extractRunOptions,
+  keptSegments,
+  ocrCapability,
+  packageFolders,
+  workerResult,
+  type WorkerSegment,
+} from "../src/files/extract.js";
 import { runIsolated } from "../src/isolation/sandbox.js";
+import { KNOWN_PLACEHOLDER, KnownSecrets } from "../src/secrets/known.js";
 
 /**
  * The extractor (#48): each format's fixture with the locators it must produce, the hostile fixtures (zip bomb
@@ -232,6 +242,160 @@ describe("extractor fixtures: text with locators per format (#48)", () => {
   it("the bytes read must be the stored file's size", async () => {
     const r = await run({ ...job("sample.txt"), bytes: 1 }).catch((e: { code: string }) => e.code);
     expect(r).toBe("extract_changed");
+  });
+});
+
+describe("Excel's _xHHHH_ notation is read as the characters it stands for (#334)", () => {
+  const esc = (t: string) => t.replace(/&/g, "&amp;").replace(/</g, "&lt;");
+  /** The rows read from one sheet of these `<row>`s (and the shared strings they name). */
+  const read = (rows: string, shared = ""): Seg[] => {
+    const parts: Record<string, string> = {
+      "xl/workbook.xml": `<workbook><sheets><sheet name="표" r:id="r1"/></sheets></workbook>`,
+      "xl/_rels/workbook.xml.rels": `<Relationships><Relationship Id="r1" Target="worksheets/s1.xml"/></Relationships>`,
+      "xl/worksheets/s1.xml": `<worksheet><sheetData>${rows}</sheetData></worksheet>`,
+      ...(shared ? { "xl/sharedStrings.xml": `<sst>${shared}</sst>` } : {}),
+    };
+    const out = new Segments();
+    xlsx(
+      {
+        read: (n: string) => (parts[n] === undefined ? undefined : Buffer.from(parts[n])),
+        has: (n: string) => n in parts,
+      },
+      out,
+    );
+    return out.items as Seg[];
+  };
+  const runsXml = (pieces: string[]) => pieces.map((p) => `<r><t xml:space="preserve">${p}</t></r>`).join("");
+  /** The text of a cell with these `<t>` pieces (XML), as a shared and as an inline string: "" when it is empty. */
+  const stored = (pieces: string[]) => [
+    read(`<row r="1"><c r="A1" t="s"><v>0</v></c></row>`, `<si>${runsXml(pieces)}</si>`)[0]?.text ?? "",
+    read(`<row r="1"><c r="A1" t="inlineStr"><is>${runsXml(pieces)}</is></c></row>`)[0]?.text ?? "",
+  ];
+  /** The same text as a formula's stored result. */
+  const formula = (text: string) =>
+    read(`<row r="1"><c r="A1" t="str"><f>B1</f><v>${text}</v></c></row>`)[0]?.text ?? "";
+
+  // [what it shows, the cell's `<t>` pieces, the text read] — no space around, so every path keeps it whole.
+  const CASES: [string, string[], string][] = [
+    ["a written CR is one line break", ["가_x000D_나"], "가\n나"],
+    ["… with the LF after it", ["가_x000D_\n나"], "가\n나"],
+    ["… with a written LF after it", ["가_x000D__x000A_나"], "가\n나"],
+    ["two written CRs are two", ["가_x000D__x000D_나"], "가\n\n나"],
+    ["only the first LF belongs to the CR", ["가_x000D_\n\n나"], "가\n\n나"],
+    ["the LF right after only", ["가_x000D_나\n다"], "가\n나\n다"],
+    ["a CR over a run's end, the LF raw", ["가_x000D_", "\n나"], "가\n나"],
+    ["… the LF written", ["가_x000D_", "_x000A_나"], "가\n나"],
+    ["… past an empty run and a character left out", ["가_x000D_", "", "_x0007_\n나"], "가\n나"],
+    ["two line breaks of the text stay two", ["가\n", "\n나"], "가\n\n나"],
+    ["a literal notation, then a line break", ["가_x005F_x000D_", "\n나"], "가_x000D_\n나"],
+    ["never made by joining two runs", ["a_x00", "0D_b"], "a_x000D_b"],
+    ["… nor by the `_` just read", ["a_x005F_", "x0041_b"], "a_x0041_b"],
+    ["one run given in parts by the XML reader", ["a_x00<!-- -->41_<![CDATA[_x00]]>42_b"], "aABb"],
+    ["tab", ["가_x0009_나"], "가\t나"],
+    ["a literal notation", ["_x005F_x0041_"], "_x0041_"],
+    ["left to right, each once", ["_x005F_x005F_x0041_"], "_x005FA"],
+    ["a literal escaped notation", ["_x005F_x005F_x005F_x0041_"], "_x005F_x0041_"],
+    ["a literal CR notation", ["_x005F_x000D_"], "_x000D_"],
+    ["a letter, either case of the digits", ["_xAC00__xac01_"], "가각"],
+    ["C0 left out", ["가_x0007_나_x0000_다"], "가나다"],
+    ["DEL and C1 left out", ["가_x007F_나_x0085_다_x009F_라"], "가나다라"],
+    ["noncharacters left out", ["가_xFFFE_나_xFFFF_다"], "가나다"],
+    ["half a surrogate pair as written", ["가_xD83D__xDE00_나"], "가_xD83D__xDE00_나"],
+    ["not the notation", ["_X000D_ _x00 a_x_b _x00D_ _x000G_"], "_X000D_ _x00 a_x_b _x00D_ _x000G_"],
+    ["characters of the text itself are kept", ["가&#7;나&#133;다"], "가\u0007나\u0085다"],
+    ["a cell of characters left out is empty", ["_x0007_", "_x0000_"], ""],
+    ["… and of written space", ["_x0020__x0009__x000D_"], ""],
+  ];
+
+  it("in shared strings, inline strings and formula results alike", () => {
+    for (const [what, pieces, want] of CASES) {
+      expect(stored(pieces), what).toEqual([want, want]);
+      if (pieces.length === 1) expect(formula(pieces[0]!), what).toBe(want);
+    }
+  });
+
+  it("phonetic text (`rPh`) is no text of the cell: a shared and an inline string read alike", () => {
+    // [the `<si>` / `<is>` content, the text read]
+    const cases: [string, string][] = [
+      [`<t>가_x000D_\n나</t><rPh sb="0" eb="1"><t>음_x0041_</t></rPh>`, "가\n나"],
+      [`<r><t>서울_x000D_</t></r><rPh sb="0" eb="2"><t>_x0042_</t></rPh><r><t>\n종로</t></r>`, "서울\n종로"],
+      // No notation at all, two readings, and nothing but a reading.
+      [
+        `<t>東京</t><rPh sb="0" eb="1"><t>トウ</t></rPh><rPh sb="1" eb="2"><t>キョウ</t></rPh><phoneticPr/>`,
+        "東京",
+      ],
+      [`<rPh sb="0" eb="1"><t>トウ</t></rPh>`, ""],
+    ];
+    for (const [xml, want] of cases) {
+      const shared = read(`<row r="1"><c r="A1" t="s"><v>0</v></c></row>`, `<si>${xml}</si>`);
+      // The cell after it is read whole: the phonetic part ends with its element.
+      const inline = read(
+        `<row r="1"><c r="A1" t="inlineStr"><is>${xml}</is></c></row>` +
+          `<row r="2"><c r="A2" t="inlineStr"><is><t>다음</t></is></c></row>`,
+      );
+      expect(
+        shared.map((x) => x.text),
+        xml,
+      ).toEqual(want ? [want] : []);
+      expect(
+        inline.map((x) => x.text),
+        xml,
+      ).toEqual(want ? [want, "다음"] : ["다음"]);
+    }
+  });
+
+  it("the function itself keeps the space around", () => {
+    expect(cellText([" 가_x000D_", "\n_x0020_"])).toBe(" 가\n ");
+    expect(cellText([])).toBe("");
+  });
+
+  it("a row: every cell's mark is its text; numbers, booleans, errors and phonetic text as before", () => {
+    const [seg, ...rest] = read(
+      `<row r="3"><c r="A3" t="s"><v>0</v></c><c r="B3" t="inlineStr"><is><t>_x0007_</t></is></c>` +
+        `<c r="C3" t="str"><f>A3</f><v> _x005F_x0041_ _x000D_</v></c><c r="D3"><v>42.5</v></c>` +
+        `<c r="E3" t="b"><v>1</v></c><c r="F3" t="e"><v>#N/A</v></c><c r="G3" t="d"><v>_x0041_</v></c>` +
+        `<c r="H3" t="s"><v>1</v></c></row>` +
+        // Only characters left out: no row, like an empty one.
+        `<row r="4"><c r="A4" t="inlineStr"><is><t>_x0007_</t></is></c></row>`,
+      `<si><r><t>서울시_x000D_</t></r><rPh><t>_x0042_</t></rPh><r><t>\n종로</t></r></si><si><t>끝</t></si>`,
+    );
+    expect(rest).toEqual([]);
+    const cells = ["서울시\n종로", "_x0041_", "42.5", "TRUE", "#N/A", "_x0041_", "끝"];
+    expect(seg!.text).toBe(cells.join(" | "));
+    expect(seg!.marks!.map((_, i) => markText(seg!, i))).toEqual(cells);
+    expect(seg!.marks!.map((m) => m[2].range)).toEqual(["A3", "C3", "D3", "E3", "F3", "G3", "H3"]);
+    expect(seg!.loc).toMatchObject({ row: 3, range: "A3:H3" });
+  });
+
+  it("text written by the workbook filler reads back as it was", () => {
+    const texts = [
+      "_x000D_",
+      "_x005F_x0041_",
+      "_x0041_x0042_",
+      "a__x0041__b",
+      "_x_ _x00 _X0041_",
+      "첫 줄\n둘째 줄\n\n넷째",
+      "첫 줄\r\n둘째\t칸",
+      "<b>&amp;</b> _xD83D_ 😀",
+    ];
+    for (const t of texts) expect(stored([escapeCellText(t)]), t).toEqual([t, t]);
+  });
+
+  it("a known secret with a character written that way is masked, and the marks follow", () => {
+    const secret = `sk-ant-${crypto.randomUUID().replaceAll("-", "")}`;
+    const reg = new KnownSecrets();
+    reg.add(secret);
+    const segs = read(
+      `<row r="1"><c r="A1" t="inlineStr"><is>${runsXml(["키: _x0073_", `${esc(secret.slice(1))} 끝`])}</is></c>` +
+        `<c r="B1" t="str"><v>${secret.slice(0, 9)}_x0007_${secret.slice(9)}</v></c>` +
+        `<c r="C1" t="inlineStr"><is><t>다음 칸</t></is></c></row>`,
+    );
+    const [kept, ...rest] = keptSegments(segs as unknown as WorkerSegment[], reg);
+    expect(rest).toEqual([]);
+    const { text, marks } = kept!.scrubbed;
+    const cells = [`키: ${KNOWN_PLACEHOLDER} 끝`, KNOWN_PLACEHOLDER, "다음 칸"];
+    expect(text).toBe(cells.join(" | "));
+    expect(marks!.map(([a, b]) => text.slice(a, b))).toEqual(cells);
   });
 });
 

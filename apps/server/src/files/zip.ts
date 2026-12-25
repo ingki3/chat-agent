@@ -20,6 +20,7 @@ import { contentMatches } from "./detect.js";
 import { EXTRACT_LIMITS, EXTRACT_WORKER_DIR } from "./extract.js";
 import {
   cleanName,
+  maskedName,
   FileLimitError,
   scrubName,
   StoreLateError,
@@ -34,7 +35,7 @@ import {
  * sandbox, reading the archive with the extractor's checked ZIP reader (D1), in two runs: the zip's list first, then
  * — once the server has chosen by the shared rules (`fileKindOf`, `isZipName`, the upload limit) — the entries it
  * takes, written to the one folder the run may write, under their place in the zip. Back here every entry gets an
- * upload's checks (size, content against its extension), an upload's name rules (`cleanName`, known secrets masked)
+ * upload's checks (size, content against its extension), an upload's name rules (`maskedName`, inside the store's lock)
  * and, all together, one transaction that stores every entry or none — within the conversation's places, and not at
  * all once its upload was cancelled. Entries left out are listed with their reason. One deadline — the zip received
  * + `ZIP_INTAKE.timeoutMs` — covers the wait for a turn, both runs, the checks and the store (to the lock it takes).
@@ -273,15 +274,16 @@ class Turns {
 }
 
 /**
- * The names a zip's files get (#372 C10): an upload's rules (`cleanName`), numbered where they meet, masked whole at
- * the end. Known secrets are masked first too, in the whole name as read — so cutting a long name to its 200
- * characters can never leave part of one behind. Masked at the end by a file name's rule (`scrubName`, #376 U1 review —
- * the rule every answer and the list show a name by): the names are different as they are shown.
+ * The names a zip's files get (#372 C10): an upload's (`maskedName` — masked whole as read, cleaned, masked again),
+ * numbered where they meet. The number goes in only after that mask: put in first, it would push the start of a value
+ * away from the extension, right before which the rule finds it (#406). Masked once more with the number, by a file
+ * name's rule (`scrubName`, #376 U1 review — the rule every answer and the list show a name by): the names are
+ * different as they are shown. The store asks for them inside the file-write lock (`FileStore.addAll`'s `names`).
  */
 export function zipFileNames(decoded: readonly string[]): string[] {
   const used = new Set<string>();
   return decoded.map((raw) => {
-    const base = cleanName(scrubKnown(raw)) || "file";
+    const base = maskedName(raw);
     for (let n = 1; ; n++) {
       // A name masked away entirely is `file`, numbered like any other.
       const shown = scrubName(n === 1 ? base : numbered(base, n)) || (n === 1 ? "file" : numbered("file", n));
@@ -480,8 +482,6 @@ export class ZipIntake {
       const said = leftOut();
       if (!said) return timedOut;
       if (!taken.length) return { ok: false, error: "zip_empty", skipped: said };
-      const names = zipFileNames(taken.map((x) => x.name));
-      if (late()) return timedOut;
       let rows: FileRow[];
       try {
         rows = await this.o.store.addAll({
@@ -489,7 +489,8 @@ export class ZipIntake {
           conversationId: t.conversationId,
           uploadId: t.uploadId,
           createdAt: this.now(),
-          entries: taken.map((x, k) => ({ ...x, name: names[k]! })),
+          entries: taken,
+          names: () => zipFileNames(taken.map((x) => x.name)),
           late,
         });
       } catch (e) {

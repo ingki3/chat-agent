@@ -125,6 +125,19 @@ export function sha256File(file: string): string {
   return h.digest("hex");
 }
 
+/** `sha256File` for the running server: reads 1 MB at a time and lets other work run between the reads. */
+async function sha256FileAsync(file: string): Promise<string> {
+  const h = crypto.createHash("sha256");
+  const f = await fs.promises.open(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+  try {
+    const buf = Buffer.allocUnsafe(1 << 20);
+    for (let n; (n = (await f.read(buf, 0, buf.length, null)).bytesRead) > 0;) h.update(buf.subarray(0, n));
+  } finally {
+    await f.close();
+  }
+  return h.digest("hex");
+}
+
 /** The backup folder: created owner-only, never a symlink, permissions tightened if loose. */
 export function ensureBackupDir(dir: string): void {
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -264,16 +277,17 @@ export async function createBackup(o: CreateBackupOptions): Promise<BackupInfo> 
       snap.close();
     }
     fs.chmodSync(dbFile, 0o600);
-    const files = copied.files.map((rel) => {
+    const files: Manifest["files"] = [];
+    for (const rel of copied.files) {
       const abs = path.join(tmp, rel);
-      return { path: rel, bytes: fs.statSync(abs).size, sha256: sha256File(abs) };
-    });
+      files.push({ path: rel, bytes: fs.statSync(abs).size, sha256: await sha256FileAsync(abs) });
+    }
     const manifest: Manifest = {
       format: BACKUP_FORMAT,
       id,
       createdAt,
       schema: { migrations: migrations.length, lastMigrationAt: migrations.at(-1)?.createdAt ?? null },
-      db: { file: DB_FILE, bytes: fs.statSync(dbFile).size, sha256: sha256File(dbFile) },
+      db: { file: DB_FILE, bytes: fs.statSync(dbFile).size, sha256: await sha256FileAsync(dbFile) },
       files,
       skipped: copied.skipped,
       keyCheck: keyCheck(o.masterKey),

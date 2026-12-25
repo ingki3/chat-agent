@@ -33,6 +33,7 @@ import { RuntimeScheduleHandler } from "../src/schedules/handler.js";
 import { clock } from "../src/notifications/compose.js";
 import { knownSecrets } from "../src/secrets/known.js";
 import { createFamily, type Family } from "./helpers/permission-matrix.js";
+import { refuseEnd } from "./helpers/refuse-end.js";
 
 /**
  * #56: a schedule run is a turn of the schedule's own result conversation, run by the RunManager on the FakeRuntime —
@@ -442,6 +443,34 @@ describe("schedule runs in the result conversation (#56)", () => {
     ]);
   });
 
+  for (const n of [1, 2])
+    it(`#280: the conversation run's end refused ${n === 1 ? "once: the retry's reply is the result" : "at both attempts: run_failed"}`, async () => {
+      const box: { end?: ReturnType<typeof refuseEnd> } = {};
+      let turns = 0;
+      const t = await world({
+        script: () => {
+          if (++turns <= n) box.end!.left.set("run", 1); // this attempt's end, once
+          return reply("요약");
+        },
+      });
+      const end = (box.end = refuseEnd(t.app, t.db));
+      const { s, run } = await runNow(t);
+      await until(() => t.finished(run.id) && t.runRow(run.id).notified_at !== null);
+      expect(end.refused).toHaveLength(n);
+      expect(t.runRow(run.id)).toMatchObject({
+        attempts: 2,
+        ...(n === 1
+          ? { status: "succeeded", error_code: null }
+          : { status: "failed", error_code: "run_failed" }),
+      });
+      const convId = t.app.schedules!.store.byId(s.id)!.conversation_id!;
+      expect(t.chatRuns(convId).map((r) => [r.status, r.error_code])).toEqual([
+        ["failed", "runtime_error"],
+        n === 1 ? ["done", null] : ["failed", "runtime_error"],
+      ]);
+      expect(t.notes(t.f!.users.owner.id)).toHaveLength(1);
+    });
+
   it("runs with the owner's permissions only: a model taken away fails `not_allowed`, nothing is run", async () => {
     const t = await world({ script: () => reply("x") });
     const made = Schedule.parse((await t.req("owner", "POST", "/api/schedules", create)).json());
@@ -491,6 +520,72 @@ describe("schedule runs in the result conversation (#56)", () => {
     await until(() => t.finished(run.id) && t.runRow(run.id).notified_at !== null);
     expect(t.runRow(run.id)).toMatchObject({ status: "failed", error_code: "timeout", attempts: 2 });
     expect(t.notes(t.f!.users.owner.id)[0]!.body).toBe("실행 실패 — 제한 시간 안에 끝나지 않았어요");
+  });
+
+  for (const n of [1, 2])
+    it(`#280: stopped at the time limit, the end refused at attempt ${n}: run_failed for that attempt only`, async () => {
+      const box: { end?: ReturnType<typeof refuseEnd> } = {};
+      let turns = 0;
+      const t = await world({
+        script: () => {
+          if (++turns === n) box.end!.left.set("run", 1);
+          return [{ delayMs: 5000 }, { text: "늦음" }];
+        },
+        runTimeoutMs: 60,
+      });
+      const end = (box.end = refuseEnd(t.app, t.db));
+      const { s, run } = await runNow(t);
+      await until(() => t.finished(run.id) && t.runRow(run.id).notified_at !== null);
+      expect(end.refused).toEqual(["run"]);
+      const last = n === 2;
+      expect(t.runRow(run.id)).toMatchObject({
+        status: "failed",
+        error_code: last ? "run_failed" : "timeout",
+        attempts: 2,
+      });
+      const convId = t.app.schedules!.store.byId(s.id)!.conversation_id!;
+      const refused = ["failed", "runtime_error"];
+      const stopped = ["interrupted", null];
+      expect(t.chatRuns(convId).map((r) => [r.status, r.error_code])).toEqual(
+        last ? [stopped, refused] : [refused, stopped],
+      );
+      expect(t.notes(t.f!.users.owner.id).map((x) => x.body)).toEqual([
+        `실행 실패 — ${last ? "응답 중 오류가 났어요" : "제한 시간 안에 끝나지 않았어요"}`,
+      ]);
+    });
+
+  it("#280: no connection, that end refused at the first attempt: one retry, its own reason", async () => {
+    const t = await world({ needsConnection: true });
+    const end = refuseEnd(t.app, t.db);
+    end.left.set("run", 1);
+    // Straight into the store: the API makes no schedule without a connection (it was lost since).
+    const store = t.app.schedules!.store;
+    const s = store.create(
+      t.f!.users.owner.id,
+      {
+        ...create,
+        timing: { type: "daily", time: "09:00" },
+        timeZone: "Asia/Seoul",
+        skills: [],
+        notify: true,
+        settings: { runtime: "claude-code", model: "fake-large", effort: "medium", useShared: false },
+      },
+      Date.now(),
+    );
+    const run = store.manual(s.id, Date.now())!;
+    await until(() => t.finished(run.id) && t.runRow(run.id).notified_at !== null);
+    expect(end.refused).toEqual(["run"]);
+    expect(t.runRow(run.id)).toMatchObject({
+      status: "failed",
+      error_code: "runtime_unavailable",
+      attempts: 2,
+    });
+    const convId = t.app.schedules!.store.byId(s.id)!.conversation_id!;
+    expect(t.chatRuns(convId).map((r) => [r.status, r.error_code])).toEqual([
+      ["failed", "runtime_error"],
+      ["failed", "no_connection"],
+    ]);
+    expect(t.notes(t.f!.users.owner.id)).toHaveLength(1);
   });
 
   it("the same attempt asked twice begins one conversation run with one message (idempotent per attempt)", async () => {

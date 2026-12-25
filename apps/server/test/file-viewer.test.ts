@@ -583,6 +583,50 @@ describe("resolveTarget and viewWindow (pure)", () => {
     expect([pending.status, pending.reasons]).toEqual(["unreadable", ["pending"]]);
   });
 
+  it("a workbook's row not verified: the row only, never its cell (#334) — a CSV's cell as before", () => {
+    const locator = { ...base, kind: "cell_range" as const, row: 2, range: "B2" };
+    const row = (seq: number, split = false) =>
+      s(seq, { kind: "cell_range", row: 2, range: "A2:B2" }, "서울 | 종로", {
+        split,
+        marks: [
+          { start: 0, end: 2, col: 1, range: "A2" },
+          { start: 5, end: 7, col: 2, range: "B2" },
+        ],
+      });
+    const at = (kind: "xlsx" | "csv", loc: FileLocator, unitHash?: string | null, split = false) => {
+      const cited =
+        unitHash === undefined ? [] : [{ locator: loc, quote: "종로", textHash: undefined, unitHash }];
+      const units = new Map([[0, { hash: "now", sheetNo: undefined }]]);
+      const t = resolveTarget({ ...file, kind }, { status: "ok" }, [row(0, split)], loc, cited, units);
+      return [t.status, t.reasons, t.seqs, t.focus];
+    };
+    const cell = { seq: 0, start: 5, end: 7 };
+    const loc = { ...locator, charRange: [5, 7] as [number, number] };
+    const past = { ...locator, charRange: [5, 70] as [number, number] };
+    expect(at("xlsx", loc, "now")).toEqual(["exact", [], [0], cell]);
+    // Changed, changed to a shorter one, cited without a hash, and a link naming no citation.
+    for (const [l, hash, reason] of [
+      [loc, "then", "unverified"],
+      [past, "then", "out_of_range"],
+      [loc, null, "unverified"],
+      [loc, undefined, "unverified"],
+    ] as const) {
+      expect(at("xlsx", l, hash), `${reason} ${hash}`).toEqual(["unit", [reason], [0], undefined]);
+      expect(at("csv", l, hash), `${reason} ${hash}`).toEqual(["unit", [reason], [0], cell]);
+    }
+    // An older citation: only the quote and the text before it, no hash of the row — a workbook's is not exact by it.
+    const older = [{ locator: loc, quote: "종로", textHash: prefixHash("서울 | 종로", 7), unitHash: null }];
+    const byText = (kind: "xlsx" | "csv") => {
+      const t = resolveTarget({ ...file, kind }, { status: "ok" }, [row(0)], loc, older, new Map());
+      return [t.status, t.reasons, t.focus];
+    };
+    expect(byText("xlsx")).toEqual(["unit", ["unverified"], undefined]);
+    expect(byText("csv")).toEqual(["exact", [], cell]);
+    // A piece of a split row has no range of its own: unchanged, its cell is still sure.
+    expect(at("xlsx", locator, "now", true)).toEqual(["unit", ["split", "no_range"], [0], cell]);
+    expect(at("xlsx", locator, "then", true)[3]).toBeUndefined();
+  });
+
   it("a run of lines: the named line, its range inside it; a run whose marks were lost is the unit", () => {
     const text = "첫 줄\n둘째 줄 인용 구절\n셋째 줄";
     const items = [

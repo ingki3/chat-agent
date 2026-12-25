@@ -9,6 +9,7 @@ import {
 } from "@agentlee/shared";
 import { FX_USDKRW_TOOL } from "@agentlee/mcp-tools/finance";
 import { isTradingDay } from "../finance/calendar.js";
+import { chartDefaults, type ChartInput, type ChartKind, type Range } from "../finance/chart.js";
 import { dayStamp, finalize, val, type Stamp } from "../finance/records.js";
 import { OUR_TOOL_PREFIX, type McpConnection } from "./lockdown.js";
 import {
@@ -66,7 +67,7 @@ import {
  *                     has the rate's source and as-of, the warning unless `cited`, and no investment disclaimer
  *   /finance history  one scripted six-month `us_history` (#400): 127 daily closes of a synthetic stock, asked on
  *                     Saturday 2026-12-19 — the note stores them as one line "… (127개)"; the answer names no source
- *   "AAPL, 005930 6개월 비교 차트" (symbols + 차트; 비교·캔들·가격·재무, 1개월·3개월·6개월·1년)   a real call of our
+ *   "AAPL, 005930 6개월 비교 차트" (only the sentence shapes at `NEW_CHART`, #402)   a real call of our
  *                     `finance_chart` (#31): the table and chart artifacts, the table part and the finance note
  *                     come from the server (FAKE_RUNTIME=1 answers the finance URLs with synthetic data)
  *   /burst <n>        n words as fast as possible, in paragraphs (rendering performance, #14)
@@ -162,7 +163,14 @@ export type FakeStep =
   | { gate: string }
   | { release: string };
 
-export type FakeScript = (input: TurnInput, memory: string[]) => FakeStep[];
+/** The input of a finance chart that was made, with the server's own defaults where it named no kind or range (#402). */
+type LastChart = ChartInput & ReturnType<typeof chartDefaults>;
+/** `lastChart`: the one finance chart the answer just before made (#402 C20), if it made just one. */
+export type FakeScript = (
+  input: TurnInput,
+  memory: string[],
+  lastChart?: LastChart | undefined,
+) => FakeStep[];
 
 /**
  * The connection test prompt (#17), answered like a real runtime would: our tool, the verification skill (its
@@ -404,44 +412,81 @@ function financeHistorySteps(): FakeStep[] {
 }
 
 /**
- * A finance chart request in plain words (#31): "AAPL, 005930 6개월 비교 차트", "NVDA 캔들 차트 3개월", "AAPL 1년 RSI
- * 차트" (#402). Symbols are 6-digit codes and capital tickers; the rest picks the chart, the range and the indicator. Undefined for any other text.
+ * The words of a chart request (#31, #402), in the two sentence shapes below and nowhere else. Each indicator word is
+ * one fixed entry, its days included: no number is read on its own, so none passes from one indicator to another.
  */
-export function financeChartSteps(t: string): FakeStep[] | undefined {
-  if (!/차트/.test(t)) return undefined;
-  const symbols = [...new Set(t.match(/\b(\d{6}|[A-Z][A-Z0-9.-]{0,9})\b/g) ?? [])]
-    .filter((x) => x !== "USD" && x !== "KRW" && x !== "RSI")
-    .slice(0, 5);
-  if (!symbols.length) return undefined;
-  const range = /1\s*년/.test(t)
-    ? "1y"
-    : /3\s*개월/.test(t)
-      ? "3mo"
-      : /1\s*개월|한\s*달/.test(t)
-        ? "1mo"
-        : "6mo";
-  const chart = /캔들/.test(t)
-    ? "candle"
-    : /재무|매출|이익/.test(t)
-      ? "financials"
-      : /비교|수익률/.test(t) || symbols.length > 1
-        ? "compare"
-        : "line";
-  const currency = /달러\s*기준|USD/.test(t) ? "USD" : /원화\s*기준/.test(t) ? "KRW" : undefined;
-  return [
-    { text: "표와 차트를 만들게요. " },
-    {
-      call: "finance_chart",
-      input: {
-        symbols,
-        chart,
-        ...(chart === "financials" ? {} : { range }),
-        ...(currency ? { currency } : {}),
-        ...(/RSI/.test(t) ? { indicators: ["rsi14"] } : {}),
+const CHART_RANGES: Record<string, Range> = { "1개월": "1mo", "3개월": "3mo", "6개월": "6mo", "1년": "1y" };
+const CHART_KINDS: Record<string, ChartKind> = {
+  가격: "line",
+  봉: "candle",
+  캔들: "candle",
+  비교: "compare",
+  재무: "financials",
+};
+const CHART_INDICATORS: Record<string, string[]> = {
+  RSI: ["rsi14"],
+  "RSI(14)": ["rsi14"],
+  이동평균: ["sma20", "sma50", "sma200"],
+  ...Object.fromEntries(
+    [20, 50, 200].flatMap((n) => [`${n}일선`, `${n}일 이동평균`].map((word) => [word, [`sma${n}`]])),
+  ),
+};
+const oneOf = (words: object) => `(?:${Object.keys(words).join("|").replace(/[()]/g, "\\$&")})`;
+const JOIN = "(?:과|와|이랑|랑|,) ";
+const INDICATORS = `${oneOf(CHART_INDICATORS)}(?:${JOIN}${oneOf(CHART_INDICATORS)})*`;
+const SYMBOL = "(?!(?:RSI|MACD)\\b)(?:\\d{6}|[A-Z][A-Z0-9.-]{0,9})";
+const RANGE = oneOf(CHART_RANGES);
+/** "AAPL, 005930 6개월 비교 차트", "NVDA 캔들 차트 3개월", "AAPL 1년 봉 차트에 이동평균과 RSI 원화 기준". */
+const NEW_CHART = new RegExp(
+  `^(?<symbols>${SYMBOL}(?:, ?${SYMBOL}){0,4})(?: (?<range>${RANGE}))?(?: (?<on>${INDICATORS}))?` +
+    `(?: (?<kind>${oneOf(CHART_KINDS)}))? 차트(?: (?<later>${RANGE}))?(?:에 (?<more>${INDICATORS}))?` +
+    `(?: (?<basis>원화|달러) 기준)?$`,
+);
+/** "이동평균도 추가해줘", "앞 AAPL 차트에 20일선이랑 RSI도 추가해줘" (#402 C20). */
+const ADD_TO_CHART = new RegExp(
+  `^(?:앞 )?(?:(?:(?<symbol>${SYMBOL}) )?차트에 )?(?<added>${INDICATORS})[도만]? 추가해 ?(?:줘|주세요)[.]?$`,
+);
+const indicatorsIn = (...lists: (string | undefined)[]) =>
+  lists.flatMap((x) => x?.split(new RegExp(JOIN)) ?? []).flatMap((word) => CHART_INDICATORS[word]!);
+
+/**
+ * A finance chart request in one of the two shapes above: one real `finance_chart` call. An indicator is added only to
+ * the chart of the answer just before (`last`, there when that answer made exactly one), of one symbol, line or candles
+ * — the text may name that symbol again, no other. Any other text about a chart is not guessed at: no call, a question.
+ * Undefined for a text that is not about one.
+ */
+function financeChartSteps(t: string, last: LastChart | undefined): FakeStep[] | undefined {
+  const add = ADD_TO_CHART.exec(t)?.groups;
+  const made = NEW_CHART.exec(t)?.groups;
+  let input: ChartInput | undefined;
+  if (add && last && [last.symbols[0], undefined].includes(add.symbol))
+    input = { ...last, indicators: [...new Set([...(last.indicators ?? []), ...indicatorsIn(add.added)])] };
+  else if (made && !(made.range && made.later)) {
+    const range = CHART_RANGES[made.range ?? made.later ?? ""];
+    const named = { symbols: made.symbols!.split(/, ?/), chart: CHART_KINDS[made.kind ?? ""], range };
+    const indicators = [...new Set(indicatorsIn(made.on, made.more))];
+    const { range: shown, ...rest } = chartDefaults(named);
+    input = {
+      ...rest,
+      ...(rest.chart === "financials" ? {} : { range: shown }),
+      ...(made.basis ? { currency: made.basis === "원화" ? "KRW" : "USD" } : {}),
+      ...(indicators.length ? { indicators } : {}),
+    };
+  }
+  const one = input?.symbols.length === 1 && (input.chart === "line" || input.chart === "candle");
+  if (input && (one || !input.indicators))
+    return [
+      { text: add ? "앞 차트에 더해 새로 그릴게요. " : "표와 차트를 만들게요. " },
+      { call: "finance_chart", input },
+      {
+        text: "같은 데이터로 표와 차트를 만들었어요. 모든 값의 출처와 기준 시각은 표의 열과 차트 아래에 적었어요.",
       },
-    },
+    ];
+  const asksNew = /차트/.test(t) && /\b(\d{6}|[A-Z][A-Z0-9.-]{0,9})\b/.test(t);
+  if (!asksNew && !(/추가해/.test(t) && /RSI|이동평균|일선|MACD|볼린저/.test(t))) return undefined;
+  return [
     {
-      text: "같은 데이터로 표와 차트를 만들었어요. 모든 값의 출처와 기준 시각은 표의 열과 차트 아래에 적었어요.",
+      text: "어떤 차트인지 알 수 없어 그리지 않았어요. 종목과 기간을 알려 주세요. 지표는 20일·50일·200일 이동평균과 RSI(14)만, 한 종목의 가격 선이나 봉 차트에 그릴 수 있어요.",
     },
   ];
 }
@@ -588,7 +633,7 @@ function mdEchoSteps(body: string): FakeStep[] {
   return steps;
 }
 
-export const defaultScript: FakeScript = (input, memory) => {
+export const defaultScript: FakeScript = (input, memory, lastChart) => {
   const t = input.text.trim();
   if (t.startsWith(SUMMARY_MARKER))
     return [
@@ -737,7 +782,7 @@ export const defaultScript: FakeScript = (input, memory) => {
       },
       { text: "카드에서 진행 상황을 확인해 주세요." },
     ];
-  const chart = financeChartSteps(t);
+  const chart = financeChartSteps(t, lastChart);
   if (chart) return chart;
   if (t === "/md") return FAKE_MARKDOWN.flatMap((text) => [{ text }, { delayMs: 15 }]);
   if (t === "/xss") return FAKE_XSS.map((text) => ({ text }));
@@ -869,6 +914,8 @@ export class FakeRuntime implements RuntimeAdapter {
       mcp?: McpConnection | undefined;
       /** The ids its start context named (#53), read back from the rendered text like a model would. */
       refs: ReadReferences;
+      /** The one finance chart the answer just before made (#402 C20). */
+      lastChart?: LastChart | undefined;
     }
   >();
 
@@ -985,12 +1032,16 @@ export class FakeRuntime implements RuntimeAdapter {
         const steps = script(
           { ...input, text: typedText(input.text), model: input.model || state.model },
           state.memory,
+          state.lastChart,
         );
+        // Only a finished answer leaves its chart to the next one, and only when it made just one (#402 C20).
+        state.lastChart = undefined;
         if (this.opts.minutesGate && typedText(input.text).trim() === MEETING_MINUTES_PROMPT)
           steps.unshift({ gate: this.opts.minutesGate });
         async function* events(): AsyncGenerator<RuntimeEvent> {
           let seq = 0;
           const outputs: unknown[] = [];
+          const charts: ChartInput[] = [];
           for (const step of steps) {
             if (ctrl.signal.aborted) return;
             if ("text" in step) {
@@ -1117,6 +1168,7 @@ export class FakeRuntime implements RuntimeAdapter {
               yield { type: "tool_start", callId, name: `${OUR_TOOL_PREFIX}${call}`, input };
               const r = await callOurTool(state.mcp, call, input);
               outputs.push(r.output);
+              if (call === "finance_chart" && !r.isError) charts.push(input as ChartInput);
               if (ctrl.signal.aborted) return;
               yield { type: "tool_end", callId, output: r.output, ...(r.isError ? { isError: true } : {}) };
             } else if ("usage" in step) yield { type: "usage", ...step.usage };
@@ -1136,6 +1188,8 @@ export class FakeRuntime implements RuntimeAdapter {
             else if ("gate" in step) await waitGate(step.gate, ctrl.signal);
             else if ("release" in step) releaseGate(step.release);
           }
+          const [chart, another] = charts;
+          if (chart && !another) state.lastChart = { ...chart, ...chartDefaults(chart) };
         }
         return { events: events(), interrupt: async () => ctrl.abort() };
       },

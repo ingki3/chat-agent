@@ -170,7 +170,7 @@ function cutName(base: string): string {
  * start right before the extension, no whole value — and is found as the start of a value a text ends inside:
  * `scrubKnown`'s tail rule, `TAIL_MIN` characters of it or more (fewer stay — they can be any word's). A stored name does
  * not say whether it was cut (a mask after the cut changes its length), so every name is masked so. The one rule of a
- * file name: the store's (`uploadName`; a zip's numbered names, `zipFileNames`), the answers' and the list's
+ * file name: the store's (`maskedName`; a zip's numbered names, `zipFileNames`), the answers' and the list's
  * (`toUploadedFile`), and the rescrub's (`secrets/columns.ts`, `files.name` — kind `name`).
  */
 export function scrubName(name: string, opts: { registry?: KnownSecrets } = {}): string {
@@ -183,14 +183,21 @@ export function scrubName(name: string, opts: { registry?: KnownSecrets } = {}):
 }
 
 /**
- * The name an uploaded file is stored under (#376 U1 review): `cleanName` with the known secrets masked in the whole
- * name before it is cut — cut first, a secret across the cut kept all but its last characters before the extension,
- * no whole value left to find — and in the name as cut, by the name's rule (`scrubName`: what the cut keeps can join
- * the extension into a known value, and the start of one can end its stem); `file` when nothing is left. It masks with
- * the secrets known when it runs: `FileStore.add` calls it inside the file-write lock, in the step that inserts the row.
+ * The name a file is stored under — uploaded, out of a zip or made by the agent (#376 U1 review, #406). `raw`: the name
+ * as it came, whole — never masked, cut or changed by the caller. In this order:
+ *
+ * 1. the known secrets are masked in it (whatever changes the name first can leave parts of a value no rule finds);
+ * 2. it is shaped: the caller's own `shape` (a made file's extension, a suffix), then `cleanName`, with the secrets
+ *    masked once more before its cut (tidying can put a value together);
+ * 3. the finished name is masked by the name's rule (`scrubName`: what the cut keeps can join the extension into a
+ *    known value, and the start of one can end its stem).
+ *
+ * `empty` when nothing is left. It masks with the secrets known when it runs: the store calls it inside the file-write
+ * lock, in the synchronous step that inserts the row — neither it nor `shape` may wait.
  */
-function uploadName(raw: string): string {
-  return scrubName(cutName(scrubKnown(tidyName(raw)))) || "file";
+export function maskedName(raw: string, empty = "file", shape?: (masked: string) => string): string {
+  const masked = scrubName(raw);
+  return scrubName(cutName(scrubKnown(tidyName(shape ? shape(masked) : masked)))) || empty;
 }
 
 /**
@@ -446,39 +453,43 @@ export class FileStore {
    * none (`FileLimitError` with the places left). Refused as cancelled (`UploadCancelledError`) when the zip's
    * upload was cancelled meanwhile. Each row's upload id is `<the zip's upload id>:<n>` (the index is unique per
    * user), and its `createdAt` the zip's time plus its place, so the list keeps the zip's order. A failure on the way
-   * — a move, the commit — takes every moved file out again.
+   * — a move, the commit — takes every moved file out again. The names are made inside the file-write lock (`names`,
+   * #406), in the same synchronous step as the insert: masked with the secrets known then, as `add`'s.
    */
   async addAll(input: {
     userId: string;
     conversationId: string;
     uploadId: string;
     createdAt: number;
-    entries: readonly { name: string; kind: FileKind; bytes: number; sha256: string; tmp: string }[];
+    entries: readonly { kind: FileKind; bytes: number; sha256: string; tmp: string }[];
+    /** The entries' names, in their order (`zipFileNames`): asked once, inside the lock, when there is room for all. */
+    names: () => readonly string[];
     /** The zip's time is over (#372 Q2 A): looked at once the lock is held and right before the rows go in. */
     late?: () => boolean;
   }): Promise<FileRow[]> {
     await this.opts.beforeCommit?.();
-    const rows: FileRow[] = input.entries.map((e, k) => ({
-      id: crypto.randomUUID(),
-      userId: input.userId,
-      conversationId: input.conversationId,
-      messageId: null,
-      uploadId: `${input.uploadId}:${k}`,
-      // Known secrets never reach a stored row (the names come masked; masked again here, as for an upload).
-      name: scrubKnown(e.name) || "file",
-      kind: e.kind,
-      mediaType: FILE_KINDS[e.kind].mediaType,
-      bytes: e.bytes,
-      sha256: e.sha256,
-      createdAt: input.createdAt + k,
-    }));
     return this.lock.write(() => {
       if (this.takeCancel(input.userId, input.uploadId)) throw new UploadCancelledError();
       // A backup may have held the lock past the zip's time.
       if (input.late?.()) throw new StoreLateError();
       if (this.uploadTaken(input.userId, input.uploadId)) throw new UploadIdTakenError();
       const left = FILE_LIMITS.perConversation - this.placesTaken(input.conversationId);
-      if (rows.length > left) throw new FileLimitError(Math.max(0, left));
+      if (input.entries.length > left) throw new FileLimitError(Math.max(0, left));
+      const names = input.names();
+      const rows: FileRow[] = input.entries.map((e, k) => ({
+        id: crypto.randomUUID(),
+        userId: input.userId,
+        conversationId: input.conversationId,
+        messageId: null,
+        uploadId: `${input.uploadId}:${k}`,
+        // Known secrets never reach a stored row: just made, with the secrets known now.
+        name: names[k]!,
+        kind: e.kind,
+        mediaType: FILE_KINDS[e.kind].mediaType,
+        bytes: e.bytes,
+        sha256: e.sha256,
+        createdAt: input.createdAt + k,
+      }));
       const dir = this.storeDir(input.userId, input.conversationId, true);
       if (!dir) throw new StoreLinkError();
       const moved: FileRow[] = [];
@@ -551,9 +562,8 @@ export class FileStore {
         messageId: null,
         uploadId: input.uploadId,
         // Known secrets never reach a stored row (round 26): masked here, with no wait before the insert below — a
-        // secret registered after it is the rescrub's (`files.name`), which its registration schedules. The whole name
-        // is masked before it is cut, and the name as cut again (`uploadName`, U1 review).
-        name: uploadName(input.name),
+        // secret registered after it is the rescrub's (`files.name`), which its registration schedules.
+        name: maskedName(input.name),
         kind: input.kind,
         mediaType: FILE_KINDS[input.kind].mediaType,
         bytes: input.bytes,
@@ -621,13 +631,17 @@ export class FileStore {
    * stored its text is queued for extraction (`onGenerated`, #340). `tmp` is gone afterwards either way. `guard`:
    * asked inside the file-write lock, right before the rename and the insert — false (or a throw) stores nothing
    * (`FileAddCancelledError`). A writer that waited behind a backup re-checks there whether it may still store (#173
-   * review 2: an interrupted run).
+   * review 2: an interrupted run). The row is made inside the lock too, in the same synchronous step as its insert
+   * (#406, as `add`): its name is masked with the secrets known then.
    */
   async addGenerated(input: {
     userId: string;
     conversationId: string;
     messageId: string;
+    /** The name it is made from, as it came — whole, not masked, cut or suffixed (`maskedName`'s `raw`). */
     name: string;
+    /** What the tool makes of that name (an extension, a suffix): given it masked, inside the lock — synchronous. */
+    shape?: (masked: string) => string;
     kind: FileKind;
     bytes: number;
     sha256: string;
@@ -646,20 +660,22 @@ export class FileStore {
      */
     commit?: (row: FileRow) => boolean;
   }): Promise<FileRow> {
-    const row: FileRow = {
-      id: crypto.randomUUID(),
-      userId: input.userId,
-      conversationId: input.conversationId,
-      messageId: input.messageId,
-      uploadId: null,
-      name: scrubKnown(cleanName(input.name)) || `document.${input.kind}`,
-      kind: input.kind,
-      mediaType: FILE_KINDS[input.kind].mediaType,
-      bytes: input.bytes,
-      sha256: input.sha256,
-      createdAt: this.now(),
-    };
+    // When it was made (the list's order), not when a backup let it in.
+    const createdAt = this.now();
     const stored = await this.lock.write(() => {
+      const row: FileRow = {
+        id: crypto.randomUUID(),
+        userId: input.userId,
+        conversationId: input.conversationId,
+        messageId: input.messageId,
+        uploadId: null,
+        name: maskedName(input.name, `document.${input.kind}`, input.shape),
+        kind: input.kind,
+        mediaType: FILE_KINDS[input.kind].mediaType,
+        bytes: input.bytes,
+        sha256: input.sha256,
+        createdAt,
+      };
       let allowed: boolean;
       try {
         allowed = input.guard?.() ?? true;

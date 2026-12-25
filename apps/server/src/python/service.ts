@@ -280,7 +280,9 @@ export class PythonScratchpad {
     let made: { jobId: string; dir: string } | undefined;
     try {
       made = makeJobWorkdir(this.opts.dataDir);
-      const copies = this.copyInputs(store, inputs, made.dir);
+      const copies = await this.copyInputs(store, inputs, made.dir);
+      // Shut down while the inputs were copied: the interpreter is not started (#382).
+      if (this.stop.signal.aborted) throw new PythonError("python_failed");
       const job: PythonJob = {
         code: req.code,
         workdir: made.dir,
@@ -309,11 +311,11 @@ export class PythonScratchpad {
   }
 
   /** Copies the inputs into the working folder, checked against their stored hash. Local name → what was copied. */
-  private copyInputs(
+  private async copyInputs(
     store: FileStore,
     inputs: readonly FileRow[],
     workdir: string,
-  ): Map<string, { fileId: string; bytes: number; sha256: string }> {
+  ): Promise<Map<string, { fileId: string; bytes: number; sha256: string }>> {
     const taken = new Set<string>([".tmp"]);
     const out = new Map<string, { fileId: string; bytes: number; sha256: string }>();
     for (const f of inputs) {
@@ -321,7 +323,7 @@ export class PythonScratchpad {
       const fd = store.open(f);
       if (fd === undefined) throw new PythonError("python_file_not_found");
       try {
-        if (!writeInputCopy(fd, path.join(workdir, name), f.bytes, f.sha256))
+        if (!(await writeInputCopy(fd, path.join(workdir, name), f.bytes, f.sha256)))
           throw new PythonError("python_file_not_found");
       } finally {
         fs.closeSync(fd);
@@ -394,8 +396,9 @@ export class PythonScratchpad {
       if (out.skipped.length < PYTHON_LIMITS.skippedListed)
         out.skipped.push({ name: scrubKnown(name.split("/").map(cleanName).join("/")) || "file", reason });
     };
+    // `rel`: the output's path in the work folder, whole — the store masks it before it takes the last segment (#406).
     const register = async (
-      name: string,
+      rel: string,
       kind: FileKind,
       text: string,
     ): Promise<PythonFileOut | undefined> => {
@@ -404,14 +407,14 @@ export class PythonScratchpad {
       try {
         fs.writeFileSync(tmp, data, { flag: "wx", mode: 0o600 });
         if (!contentMatches(tmp, kind)) {
-          skip(name, "not_text");
+          skip(path.basename(rel), "not_text");
           return undefined;
         }
         const row = await store.addGenerated({
           userId: scope.userId,
           conversationId: scope.conversationId,
           messageId,
-          name,
+          name: rel,
           kind,
           bytes: data.length,
           sha256: crypto.createHash("sha256").update(data).digest("hex"),
@@ -427,7 +430,7 @@ export class PythonScratchpad {
       } catch (e) {
         if (e instanceof FileLimitError) {
           full = true;
-          skip(name, "conversation_full");
+          skip(path.basename(rel), "conversation_full");
           return undefined;
         }
         // The reply or the conversation went while the code ran (their foreign keys).
@@ -452,7 +455,7 @@ export class PythonScratchpad {
         skip(c.rel, "too_many");
         continue;
       }
-      const f = await register(path.basename(c.rel), c.kind, clean(c.text));
+      const f = await register(c.rel, c.kind, clean(c.text));
       if (f) out.files.push(f);
     }
     if (out.stdoutTruncated && stdoutAll && !full) {
@@ -489,25 +492,40 @@ export function makeJobWorkdir(dataDir: string): { jobId: string; dir: string } 
 /**
  * Writes one input copy into a working folder exactly as a real call does: a new server-owned file (`O_EXCL`, mode
  * 0600 — the account reads it through the scratch ACL), the bytes of `fd`, checked against the expected size and
- * SHA-256. False when they do not match. Shared with the account self-check (#121 round 8).
+ * SHA-256. False when they do not match. Shared with the account self-check (#121 round 8). Reads and writes 1 MB at
+ * a time off the event loop, so other requests are answered meanwhile (#382): the caller keeps `fd` open until this
+ * settles, and looks again whether it was stopped before it starts the next step.
  */
-export function writeInputCopy(fd: number, dest: string, bytes: number, sha256: string): boolean {
-  let wfd: number | undefined;
+export async function writeInputCopy(
+  fd: number,
+  dest: string,
+  bytes: number,
+  sha256: string,
+): Promise<boolean> {
+  const wfd = fs.openSync(dest, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o600);
   try {
-    wfd = fs.openSync(dest, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o600);
     const hash = crypto.createHash("sha256");
     const buf = Buffer.alloc(1024 * 1024);
     let at = 0;
     for (;;) {
-      const n = fs.readSync(fd, buf, 0, buf.length, at);
+      const n = await new Promise<number>((resolve, reject) =>
+        fs.read(fd, buf, 0, buf.length, at, (e, got) => (e ? reject(e) : resolve(got))),
+      );
       if (n <= 0) break;
       hash.update(buf.subarray(0, n));
-      fs.writeSync(wfd, buf, 0, n);
+      // A write may take fewer bytes than asked: the rest follows. One that takes none is a failure, never a loop.
+      for (let off = 0; off < n;) {
+        const put = await new Promise<number>((resolve, reject) =>
+          fs.write(wfd, buf, off, n - off, null, (e, got) => (e ? reject(e) : resolve(got))),
+        );
+        if (put <= 0) throw new Error("a write made no progress");
+        off += put;
+      }
       at += n;
     }
     return at === bytes && hash.digest("hex") === sha256;
   } finally {
-    if (wfd !== undefined) fs.closeSync(wfd);
+    fs.closeSync(wfd);
   }
 }
 

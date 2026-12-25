@@ -11,21 +11,51 @@ import { KNOWN_PLACEHOLDER } from "../../src/secrets/known.js";
  * `toUploadedFile`, which masks the name again on the way out, so they cannot show what was stored.
  */
 
-/** Copies of the rows `FileStore.add` really returned, in order — taken as each came back. `restore` ends it. */
+/**
+ * Copies of the rows the store's three ways in (`add`, a zip's `addAll`, `addGenerated`) really returned, in order —
+ * taken as each came back. `restore` ends it.
+ */
 export function addedRows(store: FileStore): { rows: FileRow[]; restore: () => void } {
-  const add = store.add.bind(store);
   const rows: FileRow[] = [];
-  const spy = vi.spyOn(store, "add").mockImplementation(async (input) => {
-    const row = await add(input);
-    rows.push({ ...row });
-    return row;
-  });
-  return { rows, restore: () => spy.mockRestore() };
+  const note = <R extends FileRow | FileRow[]>(got: R): R => {
+    for (const row of [got].flat() as FileRow[]) rows.push({ ...row });
+    return got;
+  };
+  const add = store.add.bind(store);
+  const addAll = store.addAll.bind(store);
+  const addGenerated = store.addGenerated.bind(store);
+  const spies = [
+    vi.spyOn(store, "add").mockImplementation(async (input) => note(await add(input))),
+    vi.spyOn(store, "addAll").mockImplementation(async (input) => note(await addAll(input))),
+    vi.spyOn(store, "addGenerated").mockImplementation(async (input) => note(await addGenerated(input))),
+  ];
+  return { rows, restore: () => spies.forEach((s) => s.mockRestore()) };
 }
 
 /** `files.name` as stored: read straight from the table. */
 export const storedName = (db: Db, id: string): string | undefined =>
   (db.$client.prepare("SELECT name FROM files WHERE id = ?").get(id) as { name: string } | undefined)?.name;
+
+/**
+ * Any part of `secret` of six characters or more in `text` (#406) — a name that held the value whole keeps none of it.
+ * Asked for as a yes or no, so a failing case never prints a value.
+ */
+export const holdsPart = (text: string, secret: string): boolean =>
+  Array.from({ length: secret.length - 5 }, (_, i) => secret.slice(i, i + 6)).some((p) => text.includes(p));
+
+/** A backup holding the file-write lock until `release`; `waiting(n)`: `n` more writers wait for it than now. */
+export function holdFileWrites(lock: FileWriteLock) {
+  let release!: () => void;
+  const backup = lock.exclusive(() => new Promise<void>((r) => (release = r)));
+  const before = lockWaiters(lock);
+  return {
+    waiting: (n = 1) => vi.waitFor(() => expect(lockWaiters(lock)).toBe(before + n), { timeout: 10_000 }),
+    release: async () => {
+      release();
+      await backup;
+    },
+  };
+}
 
 /** Writers waiting for the file-write lock: the lock's own list, read only (as file-slots.test.ts reads it). */
 export const lockWaiters = (lock: FileWriteLock): number =>

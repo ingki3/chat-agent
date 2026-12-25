@@ -100,9 +100,13 @@ export function registerRunRoutes(
     "/api/conversations/:id/active-run",
     { config: { resource: { kind: "conversation", action: "read" } } },
     async (req, reply) => {
-      const r = runs.active(req.params.id);
       const p = viewOf(app, req, { conversationId: req.params.id });
       if (p === null) return reply.code(403).header("Cache-Control", "no-store").send({ error: "forbidden" });
+      let r = runs.active(req.params.id);
+      if (r && p === undefined) {
+        runs.closeLeft(r.id); // #280: the owner only — a shared viewer's poll changes nothing
+        r = runs.active(req.params.id);
+      }
       // A shared viewer (#29) sees a run only when its reply is in their projection (never past a snapshot).
       const visible = r && (!p || p.messages.has(r.assistantMessageId)) ? r : undefined;
       return reply.header("Cache-Control", "no-store").send({ run: visible ? toRun(visible) : null });
