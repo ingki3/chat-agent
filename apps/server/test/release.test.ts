@@ -222,7 +222,7 @@ describe("predeployBackup", () => {
     ).toEqual([first!.id, later!.id].sort());
   });
 
-  it("holds the same hashes for a file of several pieces, and a failed read leaves nothing (#382)", async () => {
+  it("holds the same hashes for a file of several pieces, and a read that fails while the backup is made leaves nothing (#382)", async () => {
     const root = tmp();
     const { dataDir, paths, db } = dataFolder(root);
     db.$client.close();
