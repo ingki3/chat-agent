@@ -685,6 +685,17 @@ const usHistory: ToolImpl = {
 /** Simple moving average of the last `n` — also the lines over the chart's price, day by day (#402). */
 export const sma = (xs: number[], n: number) =>
   xs.length >= n ? xs.slice(-n).reduce((a, b) => a + b, 0) / n : null;
+/**
+ * Population standard deviation of the last `n` (over `n`, not `n - 1`) — the chart's Bollinger bands (#402). Taken
+ * from the first of them, so that `n` equal values are exactly 0 apart, without float noise.
+ */
+export function deviation(xs: number[], n: number): number | null {
+  if (xs.length < n) return null;
+  const from = xs.slice(-n).map((x, _, days) => x - days[0]!);
+  const mean = sma(from, n)!;
+  const squares = from.map((x) => (x - mean) ** 2);
+  return Math.sqrt(sma(squares, n)!);
+}
 function emaSeries(xs: number[], n: number): number[] {
   const k = 2 / (n + 1);
   const out: number[] = [];

@@ -167,6 +167,13 @@ describe("the chart above the finance table (#306)", () => {
       chartFrameHeight({ ...plain, notes: [note] }, 386) - chartFrameHeight({ ...plain, notes: [] }, 386),
     ).toBe(4 + 4 * 18);
     expect(over({ values: [5] })).toBeUndefined();
+    // A band (#402): one line with two edges, one button; cut edges are a notice too.
+    const band = { upper: [null, 6], lower: [null, 4] };
+    expect(over({ band })!.overlays![0]!.band).toEqual(band);
+    for (const width of [360, 760])
+      expect(chartFrameHeight(over({ band })!, width)).toBe(chartFrameHeight(plain, width) + 44);
+    for (const cut of [{ upper: [6] }, { lower: [4] }, { lower: undefined }])
+      expect(over({ band: { ...band, ...cut } })).toBeUndefined();
     expect(over({ style: "later" })).toBeUndefined();
   });
 
@@ -262,6 +269,26 @@ describe("the row of indicator buttons (#402 C22, C7)", () => {
     }
     expect(more(four, 360)).toBe(88);
     expect(more(four, 760)).toBe(44);
+    // Every indicator: the band's button first, the MACD's last.
+    const gaps = labels.map(() => null);
+    const six: FinanceChartSpec = {
+      ...four,
+      overlays: [
+        { name: "볼린저(20, 2σ)", style: "solid", values, band: { upper: values, lower: gaps } },
+        ...four.overlays!,
+      ],
+      panes: [
+        ...four.panes!,
+        {
+          kind: "macd",
+          label: "MACD(12, 26, 9)",
+          unit: "USD",
+          series: (["solid", "dash", "bar"] as const).map((style) => ({ name: style, style, values })),
+        },
+      ],
+    };
+    // Three lines on a phone and two at 760px, as Chromium lays them out (2 + 3 + 1 and 5 + 1 buttons).
+    expect([360, 380, 760].map((width) => more(six, width))).toEqual([132, 132, 88]);
     // A line only another basis has is counted too, once.
     const views = [{ ...plain.views![0]!, overlays: four.overlays }];
     expect(more({ ...plain, views }, 360)).toBe(more({ ...plain, views, overlays: four.overlays }, 360));

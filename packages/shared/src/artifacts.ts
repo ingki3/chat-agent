@@ -134,15 +134,18 @@ export type ChartPane = z.infer<typeof ChartPane>;
 /** Height of one panel in the drawing's units (the price drawing is 760×420): the server draws it, the app's frame adds it. */
 export const CHART_PANE_HEIGHT = 140;
 
+const overlayValues = z.array(z.number().finite().nullable()).max(ARTIFACT_LIMITS.chartLabels);
 /**
  * A line over the price (#402: a moving average), on the price's own axis and in the basis of the series it is drawn
  * with — null where the history is too short (and where a known secret was masked). `style` is its colour and dash,
- * the same for one indicator whatever else is drawn.
+ * the same for one indicator whatever else is drawn. With `band` it is the middle line of a band (Bollinger) between
+ * those two, and has the band's own look: one indicator, one name, one button.
  */
 export const ChartOverlay = z.strictObject({
   name: label(40).min(1),
   style: z.enum(["solid", "dash", "dot"]),
-  values: z.array(z.number().finite().nullable()).max(ARTIFACT_LIMITS.chartLabels),
+  values: overlayValues,
+  band: z.strictObject({ upper: overlayValues, lower: overlayValues }).optional(),
 });
 export type ChartOverlay = z.infer<typeof ChartOverlay>;
 const overlays = z.array(ChartOverlay).min(1).max(10).optional();
@@ -188,7 +191,11 @@ export function chartShapeOk(c: FinanceChartSpec): boolean {
         (s.volume === undefined || (c.type === "candle" && s.volume.length === n)) &&
         (s.asOf === undefined || s.asOf.length === n),
     ) &&
-    [c, ...(c.views ?? [])].flatMap((v) => v.overlays ?? []).every((o) => o.values.length === n) &&
+    [c, ...(c.views ?? [])]
+      .flatMap((v) => v.overlays ?? [])
+      .every((o) =>
+        [o.values, ...(o.band ? [o.band.upper, o.band.lower] : [])].every((x) => x.length === n),
+      ) &&
     (c.panes ?? [])
       .flatMap((p) => p.series)
       .every((s) => s.values.length === n && (s.asOf === undefined || s.asOf.length === n))

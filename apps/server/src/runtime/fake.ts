@@ -429,8 +429,10 @@ const CHART_INDICATORS: Record<string, string[]> = {
   "RSI(14)": ["rsi14"],
   MACD: ["macd"],
   이동평균: AVERAGES,
-  "보조 지표": [...AVERAGES, "rsi14", "macd"],
-  "지표 모두": [...AVERAGES, "rsi14", "macd"],
+  볼린저: ["bollinger"],
+  "볼린저 밴드": ["bollinger"],
+  "보조 지표": [...AVERAGES, "bollinger", "rsi14", "macd"],
+  "지표 모두": [...AVERAGES, "bollinger", "rsi14", "macd"],
   ...Object.fromEntries(
     [20, 50, 200].flatMap((n) => [`${n}일선`, `${n}일 이동평균`].map((word) => [word, [`sma${n}`]])),
   ),
@@ -491,7 +493,7 @@ function financeChartSteps(t: string, last: LastChart | undefined): FakeStep[] |
   if (!asksNew && !(/차트|추가해/.test(t) && names)) return undefined;
   return [
     {
-      text: "어떤 차트인지 알 수 없어 그리지 않았어요. 종목과 기간을 알려 주세요. 지표는 20일·50일·200일 이동평균, RSI(14), MACD(12, 26, 9)만, 한 종목의 가격 선이나 봉 차트에 그릴 수 있어요.",
+      text: "어떤 차트인지 알 수 없어 그리지 않았어요. 종목과 기간을 알려 주세요. 지표는 20일·50일·200일 이동평균, 볼린저(20, 2σ), RSI(14), MACD(12, 26, 9)만, 한 종목의 가격 선이나 봉 차트에 그릴 수 있어요.",
     },
   ];
 }
