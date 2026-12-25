@@ -120,6 +120,7 @@
   - **읽기:** 이 폴더와 CA 묶음(`/private/etc/ssl/cert.pem`)만.
   - **쓰기:** `codex-home`과 `tmp`만. `work`·`home`에는 쓸 수 없다(아래 "스킬 파일" 참고).
   - 서버만 쓰는 thread 정보(시작 지시문·이전 대화)는 폴더 밖 `<연결 폴더>-meta/<thread id>.json`. Claude의 세션 정보와 같은 함수로 가려서 쓴다. 열 때 한 번만 쓰므로 그 뒤에 등록된 비밀은 가려지지 않는다(#290).
+  - 이어 쓰지 않는 단발 세션(요약·기억 정리 — 깊이 조사와 회의 번역은 Claude만 한다)은 `thread/start`에 `ephemeral: true`를 넘겨 thread 기록과 상태 DB의 행을 만들지 않고 이 정보만 쓴다. 세션이 끝나면 삭제를 예약한다(#290, `ops.md` 38.2).
 - **실행:** 바이너리 하나. 자식 프로세스는 만들 수 없다.
   - **fork 없이 동작함을 확인했다**(0.165.0, 2026-11-11). 단 기본 설정 그대로는 아니다. 내장 카탈로그는 MCP 호출을 JavaScript `exec`로만 하게 하고, `exec`는 `codex-code-mode-host`를 **자식 프로세스로** 띄운다(샌드박스에서 `Operation not permitted`).
   - 그래서 **우리 모델 카탈로그**를 쓴다(`codexModelCatalog`). 이것은 시작할 때 고정 바이너리의 `codex debug models --bundled`를 샌드박스 안(네트워크 없음)에서 실행해 만든다. 모델은 우리가 제공하는 것만 남기고 다음 값을 덮어쓴다.

@@ -974,7 +974,7 @@ export class CodexAdapter implements RuntimeAdapter {
           sandbox: "read-only",
           baseInstructions: meta.instructions,
           developerInstructions: meta.history || null,
-          ephemeral: false,
+          ephemeral: ctx.ephemeral === true, // a one-off session: no record of it is kept (#290)
         });
         const started = (r.thread as { id?: unknown } | undefined)?.id;
         if (typeof started !== "string" || !/^[0-9a-f-]{36}$/.test(started))

@@ -762,6 +762,20 @@ describe("Codex adapter (#16): settings it hands to the app-server", () => {
     expect(resume.baseInstructions).toBe("You are Agent Lee.");
   });
 
+  it("a one-off session's thread is ephemeral, a conversation's own is not (#290)", async () => {
+    for (const [over, want] of [
+      [{ ephemeral: true }, true],
+      [{ ephemeral: false }, false],
+      [{}, false], // unset: a session to be resumed
+    ] as const) {
+      const { a, log } = adapter({ x: cx.answer("ok") });
+      const s = await a.start(ctx(over));
+      await collect(s.turn({ text: "x", model: "gpt-6.1-sol" }).events);
+      await s.close();
+      expect(log.requests.find((r) => r.method === "thread/start")!.params.ephemeral).toBe(want);
+    }
+  });
+
   it("changes the model between turns (turn/start carries it); refuses unknown models and efforts", async () => {
     const { a, log } = adapter({ x: cx.answer("ok"), y: cx.answer("ok") });
     const s = await a.start(ctx());
