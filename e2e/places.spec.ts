@@ -534,6 +534,50 @@ test("C4 (d)(f): the app's 10 s — still waiting at 9.999 s, the note at 10 s; 
   ).toBe(atFailure);
 });
 
+test("#419 C3: a map object made but never ready — its style or its tiles missing — is a failure after 10 s, not a map", async ({
+  page,
+  baseURL,
+}) => {
+  // The app's clock flows as usual; only the wait for the 10 s is skipped (their exact edge: C4 (d)).
+  await page.clock.install();
+  await page.addInitScript(() => {
+    if (location.pathname.startsWith("/map-frame")) return;
+    const w = window as unknown as { __mapMessages: string[] };
+    w.__mapMessages = [];
+    addEventListener("message", (e) => {
+      const type = (e.data as { type?: unknown } | null)?.type;
+      if (e.origin === "null" && typeof type === "string") w.__mapMessages.push(type);
+    });
+  });
+  const id = await openNew(page, baseURL!);
+  await answer(page, "/places 서울역 근처 카페");
+  const list = page.getByTestId("place-list");
+  await drawnMap(list);
+  for (const scene of ["no-style", "no-tiles"]) {
+    await page.route(`**${SDK_PATH}*`, async (route) => {
+      const res = await route.fetch();
+      await route.fulfill({ response: res, body: `window.__fakeMapScene="${scene}";${await res.text()}` });
+    });
+    const made = page.waitForEvent("console", (m) => m.text() === "agentlee-e2e:map-made");
+    await page.goto(`/c/${id}`);
+    await showMapBox(page);
+    await made;
+    // Time enough for a tile (the ordinary map above takes less): the object is there, and nothing was said of a map.
+    await page.waitForTimeout(700);
+    await expect(list.getByTestId("place-map"), scene).toHaveAttribute("data-state", "loading");
+    const said = await page.evaluate(() => (window as unknown as { __mapMessages: string[] }).__mapMessages);
+    expect(said, scene).toContain("agentlee:map-ready");
+    expect(said, scene).not.toContain("agentlee:map-loaded");
+    await page.clock.runFor(10_000);
+    await expect(list.getByTestId("place-map-failed"), scene).toHaveText(
+      "지도를 불러오지 못했어요. 목록의 링크로 열 수 있어요.",
+    );
+    await expect(list.getByTestId("place-map-frame"), scene).toHaveCount(0);
+    await expectOrdinaryList(list);
+    await page.unroute(`**${SDK_PATH}*`);
+  }
+});
+
 /** An owner's answer with the ordinary list, and a share of it (live, or a snapshot to that answer). */
 async function sharedAnswer(page: Page, browser: Browser, baseURL: string, viewers: { id: string }[]) {
   const owner = await newMember(browser, baseURL, "places-owner");
