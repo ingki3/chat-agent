@@ -1856,10 +1856,10 @@ PRD FR-2.4, FR-8.8, FR-14.3~14.6. 투영·경로 규칙은 §33과 `docs/decisio
 - `/a/:id`를 공유받은 사람이 직접 열었을 때는 포크 버튼이 없다(공유 id를 모른다). 공유 화면에서 포크한다.
 
 ### 36.5 확인 방법
-- `pnpm -C apps/server exec vitest run test/shares.test.ts`: 포크가 투영과 정확히 같은지(snapshot 경계 뒤 메시지·파일·버전·출처 없음, reasoning·원본 결과 없음, 새 id·포크한 사람 소유·별도 바이트, 출처 본문 없음, `fork_items`), 원래 대화를 지워도 남는지, 주인 400·남 403·해제 뒤 403(대화가 생기지 않음), 늦게 등록된 비밀이 사본에 없는지, 아티팩트 공유 포크(문서 파일 사본), `remapParts`, 열람 기록(주인 미리보기·거부는 기록 안 함), 예약 결과 알림(켠 사람만, 공유 본문, 실행마다 한 번, snapshot 경계 뒤 없음, 해제 뒤 없음).
-- `pnpm -C apps/server exec vitest run test/fork-copy.test.ts`: 포크가 파일을 복사하는 동안(#382) 다른 요청에 답하는지, 그사이의 해제·대상 변경·삭제·비활성화(403, 남는 것 없음), 새 파일·편집·비밀 등록, 디스크 부족·DB 실패, 백업·정상 종료·연결 끊김.
+- `pnpm exec vitest run apps/server/test/shares.test.ts`: 포크가 투영과 정확히 같은지(snapshot 경계 뒤 메시지·파일·버전·출처 없음, reasoning·원본 결과 없음, 새 id·포크한 사람 소유·별도 바이트, 출처 본문 없음, `fork_items`), 원래 대화를 지워도 남는지, 주인 400·남 403·해제 뒤 403(대화가 생기지 않음), 늦게 등록된 비밀이 사본에 없는지, 아티팩트 공유 포크(문서 파일 사본), `remapParts`, 열람 기록(주인 미리보기·거부는 기록 안 함), 예약 결과 알림(켠 사람만, 공유 본문, 실행마다 한 번, snapshot 경계 뒤 없음, 해제 뒤 없음).
+- `pnpm exec vitest run apps/server/test/fork-copy.test.ts`: 포크가 파일을 복사하는 동안(#382) 다른 요청에 답하는지, 그사이의 해제·대상 변경·삭제·비활성화(403, 남는 것 없음), 새 파일·편집·비밀 등록, 디스크 부족·DB 실패, 백업·정상 종료·연결 끊김.
 - `apps/server/test/permissions.test.ts`: `POST /api/shares/:id/fork`, `PUT /api/shares/:id/subscription` 행.
-- `pnpm -C apps/web exec vitest run test/shares.test.ts`: 열람 확인 표시, 0명은 가족 전체가 아님.
+- `pnpm exec vitest run apps/web/test/shares.test.ts`: 열람 확인 표시, 0명은 가족 전체가 아님.
 - `E2E_PORT=3103 pnpm e2e e2e/share-screens.spec.ts`(데스크톱·모바일, 테스트마다 새 계정): 대화 메뉴에서 공유 → 받은 사람 사이드바에 "새로"와 공유한 사람 → 열면 주인 화면에 "열어봄" → 이어서 대화하기 → 원래 대화 삭제 뒤에도 포크 유지. 아티팩트 화면에서 공유 → 받은 사람이 복사.
 
 ## 37. 파일 뷰어와 파일 인용 딥링크 (#24)
@@ -1971,7 +1971,7 @@ PRD NFR 개인정보("사용자가 대화를 지우면 파일·아티팩트·공
 - 로그: `conversation.deleted`(대화 id, 남은 작업 수), `conversation.session_forgotten`(재시도 끝에 된 것), `conversation.forget_failed`, `conversation.sessions_reconciled`(시작 때 찾은 수). 경로·내용은 없다.
 
 ### 38.7 확인 방법
-- `pnpm -C apps/server exec vitest run test/delete-cascade.test.ts`(실제 DB 파일): 두 턴·파일 두 개(추출 글)·아티팩트 두 버전·출처·요약·세션 파일·스냅샷 공유·열람 기록·포크·알림을 만든 뒤 지우면, 스냅샷 밖의 표지 글이 **모든 표의 모든 행과 `DATA_DIR`의 모든 파일 바이트(DB 파일·WAL 포함)**에 없고, 알림(받은 사람 무관)·세션 파일·업로드 폴더가 없으며, 다른 대화는 그대로이고 포크는 남는다. 포크를 지우면 나머지도 없다. 그 밖에: 실행 중 삭제, 커밋 뒤 죽었을 때 다음 시작이 이어 함, 실패한 `forget`의 재시도, 링크된 연결 폴더(작업이 남음), 지우지 못한 업로드 폴더(작업이 남고 백업에 안 들어가며 풀리면 확인 후 끝남), 인용 캐시 비움, run이 실제로 멈출 때까지 작업이 끝나지 않음, 행 저장 전 죽은 세션을 시작 때 대조가 지움.
+- `pnpm exec vitest run apps/server/test/delete-cascade.test.ts`(실제 DB 파일): 두 턴·파일 두 개(추출 글)·아티팩트 두 버전·출처·요약·세션 파일·스냅샷 공유·열람 기록·포크·알림을 만든 뒤 지우면, 스냅샷 밖의 표지 글이 **모든 표의 모든 행과 `DATA_DIR`의 모든 파일 바이트(DB 파일·WAL 포함)**에 없고, 알림(받은 사람 무관)·세션 파일·업로드 폴더가 없으며, 다른 대화는 그대로이고 포크는 남는다. 포크를 지우면 나머지도 없다. 그 밖에: 실행 중 삭제, 커밋 뒤 죽었을 때 다음 시작이 이어 함, 실패한 `forget`의 재시도, 링크된 연결 폴더(작업이 남음), 지우지 못한 업로드 폴더(작업이 남고 백업에 안 들어가며 풀리면 확인 후 끝남), 인용 캐시 비움, run이 실제로 멈출 때까지 작업이 끝나지 않음, 행 저장 전 죽은 세션을 시작 때 대조가 지움.
 - `test/codex.test.ts` "forget (#54)": 녹화 재생(`thread/delete`, 네트워크 없음·키 없음, VACUUM으로 SQLite에서 사라짐, 링크된 CODEX_HOME·`home`·`work`·`tmp`에서 멈춤(바깥 `AGENTS.md`가 그대로), 내부 오류는 실패이고 파일도 남음, "없음"만 끝남, `storedSessions`)와 **macOS 실제 바이너리**(진짜 턴 두 개 → 하나를 지우면 그 글이 CODEX_HOME 어디에도 없고, 다른 스레드는 그대로 이어지며, 다시 지우면 "없음"으로 끝남).
 - `test/claude.test.ts` "forget (#54)": 세션 id 이름의 항목만, 링크는 링크로만, 링크된 연결·config·`-meta` 폴더에서 멈춤, `storedSessions`(메모만 있는 세션 포함), 시작이 메모 전에 id를 알림·링크된 폴더에서 시작 거부.
 - `test/codex.test.ts`(2차): `thread/start` 뒤 다른 스레드 알림으로 실패한 시작이 id를 먼저 알리고 그 메모를 `forget`이 지움, 링크된 연결 폴더·`home`·`work`·`tmp`·`codex-home`에서 시작 거부(바깥 `AGENTS.md` 그대로, 프로세스 없음), 종료가 늦으면 `close()`가 `ExitUnconfirmedError`이고 `exited()`는 실제 종료 때.
@@ -2010,7 +2010,7 @@ PRD FR-3.5("넘어가는 것: 대화 기록, 업로드 파일 목록, 이 대화
 - **범위 결정(리뷰 #128 6차)**: 등록된 값이 **서로 다른 JSON 값을 JSON 문법(`","`, `":"` …)으로 이어 붙여야만** 나타나는 경우는 구조화된 값 — run 이벤트, 메시지 파트, 도구 입력·출력, API 응답 — 에서 찾지 않는다(임의 구분자로 쪼갠 값과 같은 취급, 실제 토큰에는 JSON 문법이 없다). 이들은 값마다 가린다(`scrubKnownDeep`, 형태 그대로). **아티팩트 원본만** 글 그대로 내보내므로 위의 읽을 수 없는 상태로 막는다.
 
 ### 39.3 시나리오와 확인
-- `pnpm -C apps/server exec vitest run test/runtime-switch.test.ts` — Claude Agent SDK·Codex app-server **녹화 재생**과 실제 MCP 호출, 두 방향(Claude→Codex, Codex→Claude). 새 런타임은 어댑터가 실제로 보낸 프롬프트에서 읽은 id만 쓴다(`fake-switch.ts` `readReferences`):
+- `pnpm exec vitest run apps/server/test/runtime-switch.test.ts` — Claude Agent SDK·Codex app-server **녹화 재생**과 실제 MCP 호출, 두 방향(Claude→Codex, Codex→Claude). 새 런타임은 어댑터가 실제로 보낸 프롬프트에서 읽은 id만 쓴다(`fake-switch.ts` `readReferences`):
   - PDF·HWP를 올려 비교 인용 → 전환 → 같은 파일을 인용: "assignment.hwp · 3번째 표 · 2행 · 2열", "report.pdf · 12쪽" 모두 확인됨, locator의 파일 id가 원래 파일. 다음 턴(이어간 세션)도 시작 때 받은 id를 쓴다.
   - 웹 출처 인용 → 전환 → 같은 sourceId로 다시 인용, 저장된 본문으로 확인됨.
   - 아티팩트 v1 → 전환 → `artifact_read`로 v1을 읽고 `artifact_update`로 같은 아티팩트 v2(그 run의 버전, 카드 v2).
@@ -2057,7 +2057,7 @@ PRD FR-3.5("넘어가는 것: 대화 기록, 업로드 파일 목록, 이 대화
 - 정상 사용에서 보이면: 대화에 비밀(게이트 코드, API 키 조각)을 붙여 넣고 그것으로 검색·가져오기를 시킨 경우다. 비밀을 바꾸거나(§3), 그 글을 빼고 다시 묻는다.
 
 ### 40.3 확인 방법
-- `pnpm -C apps/server exec vitest run test/web-egress.test.ts`: 합성 비밀 4종(대소문자 토큰, 소문자 hex 키, 짧은 코드, 한글 값) × 전체·16자 구간 × 18가지 인코딩(전송 한 겹 포함) × 요청 부분(쿼리·경로·조각·호스트·검색어·raw 헤더) × 홉(첫 요청·첫 리다이렉트·두 번째 리다이렉트). 막힌 요청은 작업이 생기지 않고, 리다이렉트는 그 홉 앞까지의 작업만 있으며 사이트는 비밀 홉을 받지 않는다. 기록된 모든 작업을 풀어 본 어느 글에도 비밀 구간이 없다. 대조군: 보통 URL·검색어·리다이렉트는 그대로 나간다. MCP 도구로 부르면 가져오기는 `{"error":"web_blocked"}`, 검색은 빈 결과(제공자는 미끼만 받음)이고 로그에만 `web_secret_blocked`가 있으며 내용은 없다. 작업 캡처 검사는 가드의 `decodedViews`가 아니라 시험 쪽의 독립 해독기(퍼센트·JSON·공백 뺀 base64/hex 모든 정렬)와 인코딩 18가지의 정방향 형태로 확인한다.
+- `pnpm exec vitest run apps/server/test/web-egress.test.ts`: 합성 비밀 4종(대소문자 토큰, 소문자 hex 키, 짧은 코드, 한글 값) × 전체·16자 구간 × 18가지 인코딩(전송 한 겹 포함) × 요청 부분(쿼리·경로·조각·호스트·검색어·raw 헤더) × 홉(첫 요청·첫 리다이렉트·두 번째 리다이렉트). 막힌 요청은 작업이 생기지 않고, 리다이렉트는 그 홉 앞까지의 작업만 있으며 사이트는 비밀 홉을 받지 않는다. 기록된 모든 작업을 풀어 본 어느 글에도 비밀 구간이 없다. 대조군: 보통 URL·검색어·리다이렉트는 그대로 나간다. MCP 도구로 부르면 가져오기는 `{"error":"web_blocked"}`, 검색은 빈 결과(제공자는 미끼만 받음)이고 로그에만 `web_secret_blocked`가 있으며 내용은 없다. 작업 캡처 검사는 가드의 `decodedViews`가 아니라 시험 쪽의 독립 해독기(퍼센트·JSON·공백 뺀 base64/hex 모든 정렬)와 인코딩 18가지의 정방향 형태로 확인한다.
 - 리뷰 #127 1차 회귀: 공백·줄바꿈 base64/hex(MIME, 줄을 넘는 구간), `[`·`{`로 시작하는 보통 비밀, 32,768자 비밀의 조각 경계 구간, 짧은 설정 값의 base64/hex, JWT(같은 헤더의 다른 JWT는 통과, 페이로드·서명 구간은 차단), 금융 raw(실제 작업자를 TLS fixture에서 돌리고 도구 호스트를 경로 접두사로 대신함): Yahoo 세션 정상 흐름은 요청 3개가 각각 승인된 뒤 쿠키·crumb와 함께 그대로 나감, 응답 본문 crumb·보통 응답 `Set-Cookie`가 비밀이면 다음 요청 전에 `finance_bad_input`(리뷰 2차 재현 3), `crtfc_key` 중복 쌍(재현 1), `\uXXXX` 경로 리다이렉트(재현 2), 3번째 리다이렉트·다른 호스트·http는 `finance_blocked`, 승인과 다른 요청은 보내지 않음. JWT 공개 헤더가 입력 끝에 있어도 통과.
 - 리뷰 #127 3차 회귀: 한글 비밀의 UTF-8 바이트를 담은 `Set-Cookie`(실제 작업자) → 다음 요청 전에 `finance_bad_input`, 보통 한글 쿠키는 통과. 시간 한도: 작업마다 25초 걸리는 가짜 시계에서 세 번째 작업 뒤 `finance_timeout`, 작업이 받은 남은 시간 60·35·10초. Google News: `web_search`로 부를 때만 `noRedirects`, 정책 인자에 부트 코드, 실제 python으로 `urlopen`·`build_opener().open` 모두 302를 따라가지 않음(대조: 부트 없이는 비밀 URL까지 따라감 — python이 없으면 이 하나만 건너뜀).
 - 금융 회귀: `test/finance*.test.ts`(같은 판정기, 제자리 예외 그대로).
@@ -2099,7 +2099,7 @@ PRD FR-3.5("넘어가는 것: 대화 기록, 업로드 파일 목록, 이 대화
 - 위 우회는 모두 **스크립트가 스스로 해야** 한다(모델 입력으로는 생기지 않는다). 실행되는 스크립트는 검사·고정된 설치본뿐이므로, 막는 곳은 §15.5의 스킬 추가·갱신 검토다 — urllib·http.client 밖의 송신, 부트·fd 3을 건드리는 코드가 있으면 들이지 않는다.
 
 ### 42.4 확인 방법
-- `pnpm -C apps/server exec vitest run test/skill-egress.test.ts`
+- `pnpm exec vitest run apps/server/test/skill-egress.test.ts`
   - 승인(`skillSendGate`, 전송될 그대로의 google-news 요청): 합성 비밀 3종(대소문자 토큰, 한글 값, 짧은 코드)과 설정 키 × 전체·16자 구간 × 8가지 인코딩(스크립트의 퍼센트 인코딩이 전송 한 겹)이 검색어에 있으면 거부. **리뷰 #132 재현**(합친 `q`의 24자, `when:30d` 조합, 비밀 전체) 거부. 헤더·본문·한글 비밀의 UTF-8 바이트 쿠키·다른 호스트·다른 호스트로의 CONNECT 거부. 대조군: 보통 검색어·15자 조각·보통 base64·`published`/`relevance`가 등록돼도 보통 호출(정렬 값은 요청에 없음) 통과. Alpha Vantage 키는 자기 호스트의 `apikey=` 한 쌍만 통과, 다른 허용 호스트·다른 매개변수·두 번째 쌍·옆의 다른 비밀·헤더·키를 받지 않는 명령에서는 거부. 형식이 틀린 줄, 17번째 요청, 거부 뒤 요청 거부.
   - 승인 소켓(`serveGate`, #135): 한도 그대로의 줄은 넘기고, 1바이트 넘는 줄은 개행이 같은 조각에 와도·여러 조각에 걸쳐도 승인에 넘기지 않고 `0` 한 번 뒤 끝. 소켓 오류는 한 번만 실패로 알리고 그 뒤는 승인하지 않음. `deny()` 뒤 승인 거부. macOS `runIsolated`(bash 내장 명령)로 같은 경계와 `killed: "output"`. 실행기는 고정 사본 변경·없는 키·python 없음·네트워크 node 스킬에서 프록시를 만들지 않음. `TEST_SKILL_PYTHON`이 있으면 줄 초과도 `skill_secret_blocked`.
   - 실제 python(부트 + fd 3): 합친 질의는 보내기 전에 거부되어 사이트가 받은 요청 0개, 승인이 본 것은 urllib이 인코딩한 요청 줄 그대로. 보통 요청은 승인된 그대로 1개. 선언 키는 자리에서만, 같은 키를 기호에도 넣으면 0개. 리다이렉트는 요청 1개 뒤 `HTTPError 302`. fd 3이 없으면 아무것도 보내지 않음.
