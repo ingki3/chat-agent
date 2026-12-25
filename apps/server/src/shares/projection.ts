@@ -188,7 +188,8 @@ export class SharePolicy {
    * The list rule (#3): the messages of the history (up to and including the boundary message), and only what those
    * messages brought — the files sent with or made by them, the artifact versions their runs wrote, the citations of
    * their runs and the sources those cite. Material of later messages is left out even if it existed already.
-   * Live adds the reverted copies of visible artifacts (made by the owner, not a message).
+   * Live adds, of the artifacts visible that way, two kinds of versions no run wrote: the ones the owner restored, and
+   * a fork's copies that a message of the list names by number (#439) — a copy no such message names stays out.
    */
   compute(
     conversationId: string,
@@ -231,16 +232,38 @@ export class SharePolicy {
         `select id, sha256 from files where conversation_id = ? and message_id in (select value from json_each(?))`,
       )
       .all(conversationId, ids) as { id: string; sha256: string }[];
+    // What the messages' parts name — a fork's copied rows belong to no run of it: citations in the notes (#186 review
+    // 3차), artifact versions in the cards, the tables and their charts (#439; a card without a number names none).
+    const noted = new Set<string>();
+    const shown = new Set<string>();
+    const show = (a: unknown, v: unknown) => {
+      if (typeof a === "string" && typeof v === "number") shown.add(`${a}:${v}`);
+    };
+    for (const m of this.sql
+      .prepare(`select parts from messages where id in (select value from json_each(?))`)
+      .all(ids) as { parts: string }[])
+      for (const p of (safeParts(m.parts) ?? []) as (NamingPart | null)[])
+        if (p?.type === "citation_note" && Array.isArray(p.citations)) {
+          for (const c of p.citations as { citationId?: unknown }[])
+            if (typeof c?.citationId === "string") noted.add(c.citationId);
+        } else if (p?.type === "artifact_ref") show(p.artifactId, p.version);
+        else if (p?.type === "table") {
+          show(p.artifactId, p.artifactVersion);
+          show(p.chart?.artifactId, p.chart?.version);
+        }
     const versions = this.sql
       .prepare(
-        `select v.artifact_id as a, v.version as v, v.run_id as r from artifact_versions v
+        `select v.artifact_id as a, v.version as v, v.run_id as r, v.reverted_from as f from artifact_versions v
            join artifacts x on x.id = v.artifact_id where x.conversation_id = ? order by v.artifact_id, v.version`,
       )
-      .all(conversationId) as { a: string; v: number; r: string | null }[];
+      .all(conversationId) as { a: string; v: number; r: string | null; f: number | null }[];
     const linked = versions.filter((v) => v.r !== null && runIds.has(v.r));
     const visible = new Set(linked.map((v) => v.a));
+    // No run and `reverted_from`: restored by the owner. No run and none: a fork's copy (`ArtifactStore.copyInto`).
     const kept = opts.live
-      ? versions.filter((v) => runIds.has(v.r ?? "") || (v.r === null && visible.has(v.a)))
+      ? versions.filter((v) =>
+          v.r === null ? visible.has(v.a) && (v.f !== null || shown.has(`${v.a}:${v.v}`)) : runIds.has(v.r),
+        )
       : linked;
     // The files the kept `document` versions name (a restored version's file came with an answer now cut, review
     // #117) — of those versions only, never of every past version.
@@ -252,15 +275,6 @@ export class SharePolicy {
         kept.map((v) => [v.a, v.v] as const),
       ).filter((f) => !named.has(f.id)),
     ];
-    // And the rows the messages' notes name (#186 review 3차): a fork's copied rows belong to no run of it.
-    const noted = new Set<string>();
-    for (const m of this.sql
-      .prepare(`select parts from messages where id in (select value from json_each(?))`)
-      .all(ids) as { parts: string }[])
-      for (const p of (safeParts(m.parts) ?? []) as { type?: unknown; citations?: unknown }[])
-        if (p?.type === "citation_note" && Array.isArray(p.citations))
-          for (const c of p.citations as { citationId?: unknown }[])
-            if (typeof c?.citationId === "string") noted.add(c.citationId);
     const cites = this.sql
       .prepare(
         `select c.id, c.source_id as s, c.quote, c.snippet, src.body_hash as h from citations c
@@ -594,6 +608,16 @@ export function sharedWith(
 ): string[] {
   return app.sharing ? app.sharing.viewers(conversationId, conversationOnly, test) : [];
 }
+
+/** The fields of a stored part that name a citation row or an artifact version. */
+type NamingPart = {
+  type?: unknown;
+  citations?: unknown;
+  artifactId?: unknown;
+  version?: unknown;
+  artifactVersion?: unknown;
+  chart?: { artifactId?: unknown; version?: unknown } | null;
+};
 
 /** A stored `parts` column, parsed (null when it is not JSON). */
 function safeParts(raw: string): unknown[] | null {

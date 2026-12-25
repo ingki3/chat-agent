@@ -84,23 +84,23 @@ async function start(o: { runner?: DocRunner; rescrub?: { delayMs: number } } = 
   const owner = as(f.cookies.owner);
   const viewer = as(f.cookies.shared);
   const stranger = as(f.cookies.stranger);
-  const waitRun = async (id: string) => {
+  const waitRun = async (id: string, who = owner) => {
     for (let i = 0; i < 500; i++) {
-      const r = (await owner.get(`/api/runs/${id}`)).json<Run>();
+      const r = (await who.get(`/api/runs/${id}`)).json<Run>();
       if (r.endedAt !== null) return r;
       await new Promise((res) => setTimeout(res, 10));
     }
     throw new Error("run did not finish");
   };
-  /** Sends a message as the owner and waits for the reply: the user message, the reply and the run. */
-  const say = async (conversationId: string, text: string, fileIds?: string[]) => {
-    const r = await owner.send("POST", `/api/conversations/${conversationId}/messages`, {
+  /** Sends a message as the owner (or `who`, in a conversation of theirs) and waits for the reply: the user message, the reply and the run. */
+  const say = async (conversationId: string, text: string, fileIds?: string[], who = owner) => {
+    const r = await who.send("POST", `/api/conversations/${conversationId}/messages`, {
       text,
       ...(fileIds ? { fileIds } : {}),
     });
     expect(r.statusCode).toBe(201);
     const body = r.json<{ message: Message; assistant: Message; run: Run }>();
-    await waitRun(body.run.id);
+    await waitRun(body.run.id, who);
     return { user: body.message, assistant: body.assistant, run: body.run };
   };
   const upload = async (conversationId: string, name: string, text: string) => {
@@ -1427,6 +1427,234 @@ describe("fork — 이어서 대화하기 (#52, FR-14.3)", () => {
     const v = w.app.artifacts!.version(arts[0]!.id, 1)!;
     expect(JSON.parse(v.content)).toMatchObject({ fileId: files[0]!.id });
     expect(JSON.stringify(files)).not.toContain(other);
+  });
+});
+
+/**
+ * A fork's copied versions in a live share of it (#439). The copies are made as a fork makes them (`copyInto`), so no
+ * run wrote them: once the artifact is visible (an answer of the list wrote a version of it), a copy is shown only
+ * when a message of the list names its number.
+ */
+describe("live share of a conversation with copied artifact versions (#439)", () => {
+  type World = Awaited<ReturnType<typeof start>>;
+  const live = (w: World) => ({
+    target: { audience: "users", userIds: [w.f.users.shared.id] },
+    mode: "live",
+  });
+  const addPart = (w: World, messageId: string, part: MessagePart) => {
+    const row = w.db.select().from(messages).where(eq(messages.id, messageId)).get()!;
+    w.db
+      .update(messages)
+      .set({ parts: [...(row.parts as MessagePart[]), part] as Message["parts"] })
+      .where(eq(messages.id, messageId))
+      .run();
+  };
+  const card = (w: World, messageId: string, artifactId: string, version?: number) =>
+    addPart(w, messageId, { type: "artifact_ref", artifactId, ...(version ? { version } : {}) });
+  const leaveList = (w: World, messageId: string) =>
+    w.db.update(messages).set({ active: false }).where(eq(messages.id, messageId)).run();
+  /** The version numbers `who` is listed, or the refusal. */
+  const versionsOf = async (who: World["viewer"], artifactId: string) => {
+    const r = await who.get(`/api/artifacts/${artifactId}`);
+    return r.statusCode === 200
+      ? r.json<{ versions: { version: number }[] }>().versions.map((v) => v.version)
+      : r.statusCode;
+  };
+  const listed = async (who: World["viewer"], conversationId: string) =>
+    (await who.get(`/api/conversations/${conversationId}/artifacts`))
+      .json<{ items: { id: string; versions?: number[] }[] }>()
+      .items.map((a) => [a.id, a.versions]);
+  const copies = (w: World, conversationId: string, kind: "html" | "document", contents: string[]) =>
+    w.app.artifacts!.copyInto(
+      { userId: w.f.users.owner.id, conversationId },
+      { kind },
+      contents.map((content) => ({ title: "사본", language: null, content })),
+    ).id;
+
+  /** Copies v1 and v2, named by the cards of answers 1 and 2, and v3 written by answer 3 (with its card). */
+  const world = async (kind: "html" | "document") => {
+    const w = await start();
+    const c = w.app.conversations!.create(w.f.users.owner.id);
+    const turns = [await w.say(c.id, "하나"), await w.say(c.id, "둘"), await w.say(c.id, "셋")];
+    const files: string[] = [];
+    if (kind === "document")
+      for (const [i, t] of turns.entries()) {
+        const tmp = w.app.files!.tempFile();
+        const text = `보고서 ${i + 1}`;
+        fs.writeFileSync(tmp, text);
+        const f = await w.app.files!.addGenerated({
+          userId: w.f.users.owner.id,
+          conversationId: c.id,
+          messageId: t.assistant.id,
+          name: "보고서.txt",
+          kind: "txt",
+          bytes: Buffer.byteLength(text),
+          sha256: crypto.createHash("sha256").update(text).digest("hex"),
+          tmp,
+        });
+        files.push(f.id);
+      }
+    const document = (i: number) => ({ fileId: files[i]!, name: "보고서.txt", mimeType: "text/plain" });
+    const a = copies(
+      w,
+      c.id,
+      kind,
+      [0, 1].map((i) => (kind === "html" ? `<p>v${i + 1}</p>` : JSON.stringify(document(i)))),
+    );
+    w.app.artifacts!.update(
+      w.artifactScope(c.id, turns[2]!.run.id),
+      a,
+      kind === "html" ? { content: "<p>v3</p>" } : { document: document(2) },
+    );
+    turns.forEach((t, i) => card(w, t.assistant.id, a, i + 1));
+    return { ...w, c, a, files, answers: turns.map((t) => t.assistant.id) };
+  };
+  /** Every read path of a version (and of a document version's file) → its status. */
+  const paths = async (w: Awaited<ReturnType<typeof world>>, who: World["viewer"], v: number) => {
+    const at = [`/api/artifacts/${w.a}/versions/${v}`];
+    for (const x of ["raw", "download", "png", "pdf"]) at.push(`/a/${w.a}/v/${v}/${x}`);
+    const file = w.files[v - 1];
+    if (file) for (const x of ["", "/content", "/extract", "/view"]) at.push(`/api/files/${file}${x}`);
+    return Promise.all(at.map(async (url) => (await who.get(url)).statusCode));
+  };
+
+  it.each(["html", "document"] as const)(
+    "%s: a copy is shown while a message of the list names it, and refused on every path otherwise",
+    async (kind) => {
+      const w = await world(kind);
+      // A document's own page, picture and PDF do not exist (404); its file has four paths instead.
+      const open =
+        kind === "html" ? [200, 200, 200, 200, 200] : [200, 404, 404, 404, 404, 200, 200, 200, 200];
+      leaveList(w, w.answers[1]!);
+      const s = await w.share(w.c.id, live(w));
+      expect(await paths(w, w.viewer, 1)).toEqual(open);
+      expect(await paths(w, w.viewer, 2)).toEqual(open.map(() => 403));
+      expect(await paths(w, w.viewer, 3)).toEqual(open);
+      expect(await versionsOf(w.viewer, w.a)).toEqual([1, 3]);
+      expect(await listed(w.viewer, w.c.id)).toEqual([[w.a, [1, 3]]]);
+      const files = (await w.viewer.get(`/api/conversations/${w.c.id}/files`)).json<{
+        items: { id: string }[];
+      }>().items;
+      expect(ids(files)).toEqual([w.files[0], w.files[2]].filter((x) => x !== undefined).sort());
+      // The owner's own reads are whole; the preview of the share shows what its viewer sees.
+      for (const v of [1, 2, 3]) expect(await paths(w, w.owner, v)).toEqual(open);
+      expect(await versionsOf(w.owner, w.a)).toEqual([1, 2, 3]);
+      for (const who of [w.owner, w.viewer]) {
+        const view = SharedView.parse((await who.get(`/api/shares/${s.id}/view`)).json());
+        expect(view.artifacts.map((a) => a.versions)).toEqual([[1, 3]]);
+      }
+      // A fork of it copies the shown versions only — and its cards name them by their new numbers, so they are shown
+      // in a live share of that fork too.
+      const fork = (await w.viewer.send("POST", `/api/shares/${s.id}/fork`)).json<Fork>().conversation.id;
+      const copy = w.app.artifacts!.list(fork)[0]!.id;
+      const kept = w.app.artifacts!.versions(copy);
+      expect(kept.map((v) => v.version)).toEqual([1, 2]);
+      if (kind === "html") expect(kept.map((v) => v.content)).toEqual(["<p>v1</p>", "<p>v3</p>"]);
+      else {
+        // The two files those versions point at, and no other.
+        const sums = new Map(w.app.files!.list(fork).map((f) => [f.id, f.sha256]));
+        const sum = (text: string) => crypto.createHash("sha256").update(text).digest("hex");
+        const at = kept.map((v) => sums.get((JSON.parse(v.content) as { fileId: string }).fileId));
+        expect(at).toEqual([sum("보고서 1"), sum("보고서 3")]);
+        expect(sums.size).toBe(2);
+      }
+      const t = await w.say(fork, "넷", undefined, w.viewer);
+      const scope = { userId: w.f.users.shared.id, conversationId: fork, runId: t.run.id };
+      const own = w.app.files!.list(fork)[0];
+      const next = own
+        ? { document: { fileId: own.id, name: "새.txt", mimeType: "text/plain" } }
+        : { content: "<p>v4</p>" };
+      w.app.artifacts!.update(scope, copy, next);
+      const again = await w.viewer.send("POST", `/api/conversations/${fork}/shares`, {
+        target: { audience: "users", userIds: [w.f.users.stranger.id] },
+        mode: "live",
+      });
+      expect(again.statusCode).toBe(201);
+      expect(await versionsOf(w.stranger, copy)).toEqual([1, 2, 3]);
+    },
+  );
+
+  it("a share already on follows the list at the next read", async () => {
+    const w = await world("html");
+    await w.share(w.c.id, live(w));
+    expect(await versionsOf(w.viewer, w.a)).toEqual([1, 2, 3]);
+    leaveList(w, w.answers[1]!);
+    expect(await versionsOf(w.viewer, w.a)).toEqual([1, 3]);
+    expect(await paths(w, w.viewer, 2)).toEqual([403, 403, 403, 403, 403]);
+  });
+
+  it("a table and its chart name their versions; a card without a number names none", async () => {
+    const w = await start();
+    const c = w.app.conversations!.create(w.f.users.owner.id);
+    const t = await w.say(c.id, "표");
+    const [table, chart, plain] = [1, 2, 3].map(() =>
+      copies(w, c.id, "html", ["<p>1</p>", "<p>2</p>", "<p>3</p>"]),
+    ) as [string, string, string];
+    addPart(w, t.assistant.id, {
+      type: "table",
+      columns: [{ key: "a", label: "a" }],
+      rows: [{ a: 1 }],
+      artifactId: table,
+      artifactVersion: 1,
+      chart: { artifactId: chart, version: 2 },
+    });
+    card(w, t.assistant.id, plain);
+    for (const a of [table, chart, plain])
+      w.app.artifacts!.update(w.artifactScope(c.id, t.run.id), a, { content: "<p>4</p>" });
+    await w.share(c.id, live(w));
+    expect(await versionsOf(w.viewer, table)).toEqual([1, 4]);
+    expect(await versionsOf(w.viewer, chart)).toEqual([2, 4]);
+    expect(await versionsOf(w.viewer, plain)).toEqual([4]);
+  });
+
+  it("a version the owner restored needs no message, only a visible artifact — copies or not", async () => {
+    const w = await start();
+    const c = w.app.conversations!.create(w.f.users.owner.id);
+    const t1 = await w.say(c.id, "하나");
+    const written = w.app.artifacts!.create(w.artifactScope(c.id, t1.run.id), {
+      kind: "html",
+      title: "글",
+      content: "<p>1</p>",
+    }).artifact.id;
+    const copied = copies(w, c.id, "html", ["<p>1</p>", "<p>2</p>"]);
+    w.app.artifacts!.revert(written, 1); // v2
+    w.app.artifacts!.revert(copied, 1); // v3
+    await w.share(c.id, live(w));
+    expect(await versionsOf(w.viewer, written)).toEqual([1, 2]);
+    expect(await versionsOf(w.viewer, copied)).toBe(403); // no answer of the list wrote a version of it
+    const t2 = await w.say(c.id, "둘");
+    w.app.artifacts!.update(w.artifactScope(c.id, t2.run.id), copied, { content: "<p>4</p>" });
+    expect(await versionsOf(w.viewer, copied)).toEqual([3, 4]);
+    leaveList(w, t1.assistant.id);
+    expect(await versionsOf(w.viewer, written)).toBe(403);
+  });
+
+  it("a named copy alone does not make its artifact visible", async () => {
+    const w = await start();
+    const c = w.app.conversations!.create(w.f.users.owner.id);
+    const t = await w.say(c.id, "하나");
+    const a = copies(w, c.id, "html", ["<p>1</p>"]);
+    card(w, t.assistant.id, a, 1);
+    await w.share(c.id, live(w));
+    expect(await versionsOf(w.viewer, a)).toBe(403);
+    expect(await listed(w.viewer, c.id)).toEqual([]);
+  });
+
+  it("a snapshot holds the versions its answers wrote; an artifact share holds every version", async () => {
+    const w = await world("html");
+    leaveList(w, w.answers[1]!);
+    w.app.artifacts!.revert(w.a, 1); // v4
+    const { target } = live(w);
+    const snapshot = await w.share(w.c.id, { target, mode: "snapshot", boundaryMessageId: w.answers[2]! });
+    expect(await versionsOf(w.viewer, w.a)).toEqual([3]);
+    expect((await w.owner.send("DELETE", `/api/shares/${snapshot.id}`)).statusCode).toBe(200);
+    for (const mode of ["live", "snapshot"]) {
+      const r = await w.owner.send("POST", `/api/artifacts/${w.a}/shares`, { target, mode });
+      expect(r.statusCode).toBe(201);
+      expect(await versionsOf(w.viewer, w.a)).toEqual([1, 2, 3, 4]);
+      expect((await w.owner.send("DELETE", `/api/shares/${r.json<Share>().id}`)).statusCode).toBe(200);
+      expect(await versionsOf(w.viewer, w.a)).toBe(403);
+    }
   });
 });
 
