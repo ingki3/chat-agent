@@ -249,19 +249,37 @@ export const CONTEXTS: { line: string; head: string; sign: (html: string) => boo
 /** The shapes of a block mark's families checked against `BLOCK_SIGNS` (each line of them starts with the mark). */
 export const SIGNED_SHAPES = ["one per line", "one per paragraph", "trailing spaces", "long spaces"];
 
-/** Each mark's families (above), named `shape: mark`. */
+/** Marks whose run is another mark's run (two of it, or the block's): their repeated shapes would be the same texts. */
+const SAME_RUNS = new Set(["**", "__", "~~", "``", "$"]);
+/** Families that are a named input above, byte for byte: measured there, by that name. */
+const NAMED = new Set([
+  'repeated, then an indented line "+ "', // deepItemsThenLongIndent
+  'repeated, then odd character 0 "~"', // tildesThenLineSeparator
+  'repeated, then odd character 0 "$$"', // dollarsThenLineSeparator
+]);
+
+/** Each mark's families (above), named `shape: mark` — no text twice, the named inputs' either (round 14: 38 were). */
 export function markdownGrowthFamilies(): Record<string, Family> {
   const out: Record<string, Family> = {};
   const per = (unit: string, bytes: number) =>
     Math.max(1, Math.floor(bytes / Math.max(1, Buffer.byteLength(unit))));
   const add = (name: string, f: Family) => {
-    out[name] = (n) => padded(f(n), n);
+    if (!NAMED.has(name)) out[name] = (n) => padded(f(n), n);
   };
-  for (const x of [...BLOCK_MARKS, ...INLINE_MARKS]) {
+  const blocks = BLOCK_MARKS.length;
+  for (const [k, x] of [...BLOCK_MARKS, ...INLINE_MARKS].entries()) {
     const m = JSON.stringify(x);
-    add(`repeated ${m}`, (n) => `${x.repeat(per(x, n / 2))}ok`);
-    add(`repeated, then blank lines ${m}`, (n) => `${x.repeat(per(x, n / 8))}ok${"\n".repeat(n / 4)}`);
-    add(`repeated, then an indented line ${m}`, (n) => `${x.repeat(per(x, n / 8))}ok\n${" ".repeat(n / 4)}x`);
+    if (k < blocks || !SAME_RUNS.has(x)) {
+      add(`repeated ${m}`, (n) => `${x.repeat(per(x, n / 2))}ok`);
+      add(`repeated, then blank lines ${m}`, (n) => `${x.repeat(per(x, n / 8))}ok${"\n".repeat(n / 4)}`);
+      add(
+        `repeated, then an indented line ${m}`,
+        (n) => `${x.repeat(per(x, n / 8))}ok\n${" ".repeat(n / 4)}x`,
+      );
+      ODD.forEach((c, i) =>
+        add(`repeated, then odd character ${i} ${m}`, (n) => `${x.repeat(per(x, n / 8))}${c}`),
+      );
+    }
     add(`one per line ${m}`, (n) => `${x}a\n`.repeat(per(`${x}a\n`, n / 2)));
     add(`one per paragraph ${m}`, (n) => `${x}a\n\n`.repeat(per(`${x}a\n\n`, n / 2)));
     add(`trailing spaces ${m}`, (n) => `${x}a \n`.repeat(per(`${x}a \n`, n / 2)));
@@ -269,9 +287,6 @@ export function markdownGrowthFamilies(): Record<string, Family> {
     add(`long spaces ${m}`, (n) => `${x}a${" ".repeat(n / 4)}${x}b\n${x}c`);
     // Round 12: long spaces right after the mark (a definition with no destination yet, an empty item…).
     add(`spaces after the mark ${m}`, (n) => `${x}${" ".repeat(n / 4)}`);
-    ODD.forEach((c, k) =>
-      add(`repeated, then odd character ${k} ${m}`, (n) => `${x.repeat(per(x, n / 8))}${c}`),
-    );
   }
   for (const ctx of CONTEXTS)
     for (const x of INLINE_MARKS) {

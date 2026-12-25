@@ -25,9 +25,10 @@ describe("round 12 (#362): grammars joined — the renderer's count of each docu
   it("the generator: its lines and documents, as many as it says", () => {
     expect([LINE_TEXTS.length, LINE_MARKS.length, LINES.length, TAILS.length]).toEqual([68, 7, 476, 4]);
     const two = Array.from({ length: TWO_PARTS }, (_, k) => twoLineDocuments(k, TWO_PARTS)).flat();
-    expect(two.length).toBe(476 * 476);
-    // A mark before an empty line or spaces before a line meet another mark now and then: the same document twice.
-    expect(new Set(two).size).toBe(219_952);
+    // Not 476 × 476: a mark before an empty line or spaces before a line meet another mark now and then, and the document
+    // they make is there once.
+    expect(two.length).toBe(219_952);
+    expect(new Set(two).size).toBe(two.length);
   });
 
   it.each(Array.from({ length: TWO_PARTS }, (_, k) => k))(

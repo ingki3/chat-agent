@@ -61,21 +61,50 @@ describe("ci.yml (#377)", () => {
     expect(e2e).toContain('grep -qx "sha=$(git rev-parse HEAD)" build-info.txt');
   });
 
+  /** The vitest shards' rows: the files each is given, and the ones it leaves out. */
+  const vitestShards = () =>
+    [...job("test-shard").matchAll(/- id: (\S+)\n\s+args: "([^"]*)"/g)].map(([, id, args]) => ({
+      id: id!,
+      args: args!,
+      only: args!.match(/(?<!--exclude )(?<=^| )\S+\.test\.ts/g) ?? [],
+      excluded: [...args!.matchAll(/--exclude (\S+)/g)].map((m) => m[1]!),
+    }));
+
   it("C10/T6: the untagged vitest shards leave the export tests out by path; only the tagged shard installs the shell", () => {
-    const shard = job("test-shard");
-    const rows = shard.match(/args: "--shard=\d\/\d[^"]*"/g) ?? [];
-    expect(rows.length).toBeGreaterThan(0);
-    for (const row of rows) {
-      expect(row).toContain("--tags-filter '!slow && !browser'");
-      expect(row).toContain("--exclude apps/server/test/artifact-export.test.ts");
-      // file-tools.test.ts has a shard of its own (T5): never in two.
-      expect(row).toContain("--exclude apps/server/test/file-tools.test.ts");
-    }
-    expect(shard).toContain(
-      "args: \"apps/server/test/file-tools.test.ts --tags-filter '!slow && !browser'\"",
+    const rows = vitestShards();
+    expect(rows.map((r) => r.id)).toEqual(
+      "1-of-4 2-of-4 3-of-4 4-of-4 file-tools markdown tagged tagged-markdown".split(" "),
     );
-    expect(shard).toContain("args: \"--tags-filter 'slow || browser'\"");
+    expect(rows.length).toBe(job("test-shard").match(/\bargs: /g)!.length);
+    for (const { id, args } of rows)
+      expect(args, id).toContain(
+        /^tagged/.test(id) ? "--tags-filter 'slow || browser'" : "--tags-filter '!slow && !browser'",
+      );
+    const parts = rows.filter((r) => r.args.includes("--shard="));
+    expect(parts.map((r) => r.args.split(" ")[0])).toEqual(
+      parts.map((_, k) => `--shard=${k + 1}/${parts.length}`),
+    );
+    for (const row of parts) expect(row.excluded).toContain("apps/server/test/artifact-export.test.ts");
     expect(ci.match(/browser: shell/g)).toHaveLength(1);
+    expect(job("test-shard")).toMatch(/- id: tagged\n\s+args: [^\n]*\n\s+browser: shell/);
+  });
+
+  it("T5: a file with a vitest shard of its own is left out of the shards that would take it — never in two, never in none", () => {
+    const rows = vitestShards();
+    const own = (tagged: boolean) =>
+      rows.filter((r) => r.only.length && r.id.startsWith("tagged") === tagged).flatMap((r) => r.only);
+    expect(new Set(own(false)).size).toBe(own(false).length);
+    expect(new Set(own(true)).size).toBe(own(true).length);
+    for (const file of [...own(false), ...own(true)])
+      expect(fs.existsSync(path.join(root, file)), file).toBe(true);
+    for (const row of rows.filter((r) => !r.only.length))
+      expect(row.excluded.toSorted(), row.id).toEqual(
+        (row.id === "tagged"
+          ? own(true)
+          : ["apps/server/test/artifact-export.test.ts", ...own(false)]
+        ).toSorted(),
+      );
+    for (const row of rows.filter((r) => r.only.length)) expect(row.excluded, row.id).toEqual([]);
   });
 
   it("T6: the e2e shards of desktop and mobile leave the @slow tests out; the slow shards take only those", () => {
@@ -221,7 +250,7 @@ describe("the test configs (#377)", () => {
     expect(turnsOn).toEqual([]);
   });
 
-  it("T6: the seven tests over 20 s carry the tag `slow` with a time limit of their own; the export tests `browser`", () => {
+  it("T6: the tests over 20 s carry the tag `slow` with a time limit of their own; the export tests `browser`", () => {
     const slow: [string, string][] = [
       [
         "packages/shared/test/redact.test.ts",
@@ -251,6 +280,14 @@ describe("the test configs (#377)", () => {
         "apps/server/test/citation-runs.test.ts",
         "Claude Code and Codex: real cite calls through our MCP server, the same note for each scenario",
       ],
+      [
+        "apps/server/test/public-links-location.test.ts",
+        "markdown: every generated family (block and inline marks, repeated, nested, spaced, broken) grows in proportion to the size — first half",
+      ],
+      [
+        "apps/server/test/public-links-location-growth.test.ts",
+        "markdown: every generated family (block and inline marks, repeated, nested, spaced, broken) grows in proportion to the size — second half",
+      ],
     ];
     for (const [file, title] of slow)
       expect(read(file)).toMatch(
@@ -258,6 +295,10 @@ describe("the test configs (#377)", () => {
           `it\\(\\s*${JSON.stringify(title).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")},\\s*\\{ tags: \\["slow"\\], timeout: [\\d_]+ \\}`,
         ),
       );
+    // C15's two encodings (#362) share one test's text: each its own options.
+    const c15 = read("apps/server/test/places-c15.test.ts").match(/^ +options: .*$/gm) ?? [];
+    expect(c15).toHaveLength(2);
+    for (const line of c15) expect(line).toMatch(/options: \{ tags: \["slow"\], timeout: [\d_]+ \},$/);
     // Spelled out in pieces: Vitest reads that pragma anywhere in a test file, so the whole of it here would tag this
     // file `browser` too.
     expect(read("apps/server/test/artifact-export.test.ts").split("\n")[0]).toBe(

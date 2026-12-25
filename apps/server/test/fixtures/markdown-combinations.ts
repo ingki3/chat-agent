@@ -5,7 +5,7 @@ import { G } from "./map-link-inputs.js";
  * containers left out, tables, inline HTML, footnotes and code found 140 the reader counted otherwise, where each
  * grammar's own boundary values (round 11) had found none. Here every line is a container's mark (or none) and a line of
  * one grammar, and documents are lines joined:
- * - `twoLineDocuments`: every line followed by every line (`LINES`: 7 marks × 68 lines = 476 lines, 226,576 documents),
+ * - `twoLineDocuments`: every line followed by every line (`LINES`: 7 marks × 68 lines = 476 lines, 226,576 pairs),
  *   each with a start (a byte order mark on every seventh) and an ending that uses what was defined (`TAILS`, in turn);
  * - `manyLineDocuments`: three to six lines drawn from more of each (`MORE_LINES`: 22 marks × 164 lines), with the
  *   same starts and more endings — a fixed seed, so the same documents every run.
@@ -13,7 +13,8 @@ import { G } from "./map-link-inputs.js";
  *   ending decides — an address in two parts (`SPACED_TEXTS`), GFM tasks, a tag alone before a delimiter row.
  * - `piecedDocuments` (round 13): three to sixteen short pieces (`PIECES`: marks, delimiters, halves of an address, spaces,
  *   line endings) one after another, wherever a line ends — lines made of what no list of lines has.
- * Each is small: the renderer reads them all (`public-links-location-combos.test.ts`).
+ * Each is small: the renderer reads them all (`public-links-location-combos.test.ts`, `…-pieces.test.ts`). No list holds a
+ * document twice (round 14): a pair that joins to an earlier one's text is left out, a repeated draw is drawn again.
  */
 
 const ch = (c: number) => String.fromCharCode(c);
@@ -98,19 +99,21 @@ export const LINES = LINE_MARKS.flatMap((m) => LINE_TEXTS.map((t) => m + t));
 export const TAILS = ["", "\n\n[x][r]", "\n\n[^n]", "\n[x][r]"];
 const BOM = ch(0xfeff);
 
-/** The `part`-th of `parts` (in order) of the two-line documents. */
-export function twoLineDocuments(part: number, parts: number): string[] {
-  const n = LINES.length;
-  const from = Math.floor((n * part) / parts);
-  const to = Math.floor((n * (part + 1)) / parts);
-  const out: string[] = [];
-  for (let x = from; x < to; x++)
-    for (let y = 0; y < n; y++) {
-      const t = x * n + y;
-      out.push(`${t % 7 === 0 ? BOM : ""}${LINES[x]}\n${LINES[y]}${TAILS[t % TAILS.length]}`);
-    }
-  return out;
+/** Every line of `lines` followed by every one, as `join` writes the pair: each document once, in order. */
+function pairs(lines: readonly string[], join: (x: number, y: number) => string): () => string[] {
+  let all: string[] | undefined;
+  return () => (all ??= [...new Set(lines.flatMap((_, x) => lines.map((_, y) => join(x, y))))]);
 }
+/** The `part`-th of `parts` of `all`, in order. */
+const partOf = (all: string[], part: number, parts: number): string[] =>
+  all.slice(Math.floor((all.length * part) / parts), Math.floor((all.length * (part + 1)) / parts));
+
+const twoLines = pairs(LINES, (x, y) => {
+  const t = x * LINES.length + y;
+  return `${t % 7 === 0 ? BOM : ""}${LINES[x]}\n${LINES[y]}${TAILS[t % TAILS.length]}`;
+});
+/** The `part`-th of `parts` (in order) of the two-line documents. */
+export const twoLineDocuments = (part: number, parts: number): string[] => partOf(twoLines(), part, parts);
 
 /** mulberry32 (32-bit integer steps: exact, unlike a product past 2^53 in doubles): integers under `n`, from a seed. */
 function draws(seed: number): (n: number) => number {
@@ -159,19 +162,12 @@ export const SPACED_MARKS = ["", "> ", "- ", "-\t", "  ", "\t", "[^n]: "];
 export const SPACED_LINES = SPACED_MARKS.flatMap((m) => SPACED_TEXTS.map((t) => m + t));
 export const SPACED_TAILS = ["", `\n\n[x]: ${G}`, "\n/maps", "\n  /maps\n\n[^n]"];
 
+const spaced = pairs(SPACED_LINES, (x, y) => {
+  const tail = SPACED_TAILS[(x * SPACED_LINES.length + y + x) % SPACED_TAILS.length];
+  return `${SPACED_LINES[x]}\n${SPACED_LINES[y]}${tail}`;
+});
 /** The `part`-th of `parts` (in order) of the two-line documents of `SPACED_LINES`. */
-export function spacedDocuments(part: number, parts: number): string[] {
-  const n = SPACED_LINES.length;
-  const from = Math.floor((n * part) / parts);
-  const to = Math.floor((n * (part + 1)) / parts);
-  const out: string[] = [];
-  for (let x = from; x < to; x++)
-    for (let y = 0; y < n; y++)
-      out.push(
-        `${SPACED_LINES[x]}\n${SPACED_LINES[y]}${SPACED_TAILS[(x * n + y + x) % SPACED_TAILS.length]}`,
-      );
-  return out;
-}
+export const spacedDocuments = (part: number, parts: number): string[] => partOf(spaced(), part, parts);
 
 /** More lines of each grammar: inline constructs over two lines, more HTML, fences, tables, breaks and definitions. */
 export const MORE_TEXTS = [
@@ -271,16 +267,21 @@ export const MORE_MARKS = [
 export const MORE_LINES = MORE_MARKS.flatMap((m) => MORE_TEXTS.map((t) => m + t));
 export const MORE_TAILS = [...TAILS, "\n\n[^n] [^m]", `\n\n[r]: ${G}`, "\n", "\n\n[^m]\n\n[a]"];
 
+/** `count` documents, each once: what `draw` draws (its number given), a repeat drawn again. */
+function distinct(count: number, draw: (k: number) => string): string[] {
+  const out = new Set<string>();
+  for (let k = 0; out.size < count; k++) out.add(draw(k));
+  return [...out];
+}
+
 /** `count` documents of three to six lines drawn from `MORE_LINES` (seeded: the same every run). */
 export function manyLineDocuments(count: number, seed: number): string[] {
   const next = draws(seed);
-  const out: string[] = [];
-  for (let k = 0; k < count; k++) {
+  return distinct(count, () => {
     const lines: string[] = [];
     for (let j = 3 + next(4); j > 0; j--) lines.push(MORE_LINES[next(MORE_LINES.length)]!);
-    out.push(`${next(7) === 0 ? BOM : ""}${lines.join("\n")}${MORE_TAILS[next(MORE_TAILS.length)]}`);
-  }
-  return out;
+    return `${next(7) === 0 ? BOM : ""}${lines.join("\n")}${MORE_TAILS[next(MORE_TAILS.length)]}`;
+  });
 }
 
 /** Review round 13: short pieces — an address's halves the most, so that what joins them decides. */
@@ -310,13 +311,11 @@ export const PIECES_TAILS = ["", "", `\n\n[x]: ${G}`, "\n\n[^n]"];
 
 export function piecedDocuments(count: number, seed: number): string[] {
   const next = draws(seed);
-  const out: string[] = [];
-  for (let k = 0; k < count; k++) {
+  return distinct(count, () => {
     let s = "";
     for (let j = 3 + next(14); j > 0; j--) s += PIECES[next(PIECES.length)]!;
-    out.push(s + PIECES_TAILS[next(PIECES_TAILS.length)]);
-  }
-  return out;
+    return s + PIECES_TAILS[next(PIECES_TAILS.length)];
+  });
 }
 
 /** An item's HTML over two lines: a link in a loose list only (a tight one joins the lines), and in a tight one only. */
@@ -480,16 +479,14 @@ export function blockLineDocuments(of: BlockLines, count: number, seed: number):
     ends?: readonly string[];
   } = BLOCK_LINES[of];
   const { texts, marks, tails = MORE_TAILS, heads, ends = ["", "\n>", "\n>\n>"] } = lines;
-  const out: string[] = [];
-  for (let k = 0; k < count; k++) {
+  return distinct(count, (k) => {
     const drawn = Array.from(
       { length: 2 + next(7) },
       () => marks[next(marks.length)]! + texts[next(texts.length)]!,
     );
     const text = drawn.join("\n");
-    if (heads && k % 2)
-      out.push(heads[next(heads.length)]! + (next(2) ? ">\n" : "") + text + ends[next(ends.length)]!);
-    else out.push(text + tails[next(tails.length)]!);
-  }
-  return out;
+    return heads && k % 2
+      ? heads[next(heads.length)]! + (next(2) ? ">\n" : "") + text + ends[next(ends.length)]!
+      : text + tails[next(tails.length)]!;
+  });
 }

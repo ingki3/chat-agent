@@ -113,9 +113,12 @@ export function testsReport(tool, file) {
   return lines;
 }
 
-/** A shard's kind: vitest — `tagged`, or untagged (normal); Playwright — normal (n-of-N), slow, or a project's own. */
+/**
+ * A shard's kind: vitest — tagged (`tagged`, `tagged-<name>`) or untagged (normal); Playwright — normal (n-of-N), slow, or
+ * a project's own.
+ */
 const shardKind = (tool, id) => {
-  if (tool === "vitest") return id === "tagged" ? "tagged" : "normal";
+  if (tool === "vitest") return /^tagged(-|$)/.test(id) ? "tagged" : "normal";
   if (/^\d/.test(id)) return "normal";
   if (id.startsWith("slow")) return "slow";
   return "own";

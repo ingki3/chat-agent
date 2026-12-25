@@ -708,13 +708,13 @@ describe("C15 v3 (#362): what is around the list", () => {
 // Rows 32–36, 46 (designs v4–v5).
 
 describe("C15 v4–v5 (#362): the one judgement while the answer runs", () => {
-  // The escaped case took 14–31 s on CI's runners (its JSON escapes are read at every save): over 20 s, it runs in the
-  // tagged shard with a time limit of its own (principle T6); the percent-encoded case stays well under.
+  // On CI's runners the escaped case took 14–31 s (its JSON escapes are read at every save) and the percent-encoded one
+  // up to 21.5 s: over 20 s, both run in the tagged shard with a time limit of their own (principle T6).
   for (const { what, encode, options } of [
     {
       what: "percent-encoded",
       encode: (s: string) => [...s].map((c) => `%${c.charCodeAt(0).toString(16)}`).join(""),
-      options: { timeout: 30_000 },
+      options: { tags: ["slow"], timeout: 30_000 },
     },
     {
       what: "escaped",

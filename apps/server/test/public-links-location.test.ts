@@ -994,6 +994,14 @@ describe("round 11 (#362): the renderer's character classes in every grammar", (
         }
     expect(missing).toEqual([]);
   });
+
+  // Round 14: 38 of its 1,155 inputs were another's text again — each measured once, the named ones by their name.
+  it("the growth generator and the named inputs: no text twice", () => {
+    const named = [REVIEW_ROUND_10, SWEEP_ROUND_11, REVIEW_ROUND_11, SWEEP_ROUND_12, SWEEP_ROUND_13];
+    const all = [...named, markdownGrowthFamilies()].flatMap((f) => Object.values(f));
+    expect(all.length).toBe(1_117);
+    expect(new Set(all.map((make) => make(32 * 1024))).size).toBe(1_117);
+  });
 });
 
 /**

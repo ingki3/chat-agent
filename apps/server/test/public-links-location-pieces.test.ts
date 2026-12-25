@@ -25,11 +25,18 @@ import {
  * #362 review rounds 12 to 14 (C11): documents drawn at random — lines of a larger grammar, lines where a space
  * decides, short pieces joined — counted as the renderer's page of each counts them, and, for those of pieces, the text
  * the reader hands out compared with the page's own: a difference in the text shows long before it changes a count.
- * A file of its own (CI's shards take files, T5): each test a few seconds (T6: under 20 s).
+ * A file of its own (CI's shards take files, T5): each test under 20 s (T6) — the text's comparison, the slower, in halves
+ * (whole, 19.5 s on CI's runners).
  */
 const SPACED_PARTS = 3;
 const MANY = [362, 363, 364, 365].map((seed) => [seed, 10_000] as const);
 const PIECED = [362, 363, 364, 365].map((seed) => [seed, 20_000] as const);
+
+/** A half of what `documents` are drawn, 0 or 1. */
+const half = (documents: string[], k: number) =>
+  documents.slice(k * (documents.length / 2), (k + 1) * (documents.length / 2));
+const halves = <T extends readonly unknown[]>(rows: readonly T[]) =>
+  rows.flatMap((row) => [0, 1].map((k) => [...row, k] as [...T, number]));
 
 const BLOCKED = [
   ["listed", 362, 20_000],
@@ -152,10 +159,13 @@ describe("rounds 12 to 14 (#362): documents drawn at random — the renderer's c
       [25, 35],
     ]);
     const spaced = Array.from({ length: SPACED_PARTS }, (_, k) => spacedDocuments(k, SPACED_PARTS)).flat();
+    // Fewer than 182 × 182: each document once.
+    expect(spaced.length).toBe(32_757);
+    expect(new Set(spaced).size).toBe(spaced.length);
     const many = MANY.flatMap(([seed, n]) => manyLineDocuments(n, seed));
-    expect(spaced.length).toBe(182 * 182);
-    expect(new Set(spaced).size).toBe(32_757);
     expect(new Set(many).size).toBe(40_000);
+    for (const [seed, n] of PIECED) expect(new Set(piecedDocuments(n, seed)).size).toBe(n);
+    for (const [of, seed, n] of BLOCKED) expect(new Set(blockLineDocuments(of, n, seed)).size).toBe(n);
   });
 
   it.each(Array.from({ length: SPACED_PARTS }, (_, k) => k))(
@@ -176,23 +186,23 @@ describe("rounds 12 to 14 (#362): documents drawn at random — the renderer's c
     },
   );
 
-  it.each(PIECED)(
-    "round 13: short pieces one after another, their text too — seed %i, %i documents",
+  it.each(halves(PIECED))(
+    "round 13: short pieces one after another, their text too — seed %i, %i documents, half %i",
     { timeout: 60_000 },
-    (seed, n) => {
-      const { differ, compared } = textDifferences(piecedDocuments(n, seed));
+    (seed, n, k) => {
+      const { differ, compared } = textDifferences(half(piecedDocuments(n, seed), k));
       expect(differ.length, JSON.stringify(differ.slice(0, 8))).toBe(0);
-      expect(compared).toBeGreaterThan(n / 2);
+      expect(compared).toBeGreaterThan(n / 4);
     },
   );
 
-  it.each(BLOCKED)(
-    "rounds 13 and 14: two to eight short lines of blocks (%s), their text too — seed %i, %i documents",
+  it.each(halves(BLOCKED))(
+    "rounds 13 and 14: two to eight short lines of blocks (%s), their text too — seed %i, %i documents, half %i",
     { timeout: 60_000 },
-    (of, seed, n) => {
-      const { differ, compared } = textDifferences(blockLineDocuments(of, n, seed));
+    (of, seed, n, k) => {
+      const { differ, compared } = textDifferences(half(blockLineDocuments(of, n, seed), k));
       expect(differ.length, JSON.stringify(differ.slice(0, 8))).toBe(0);
-      expect(compared).toBeGreaterThan(n / 2);
+      expect(compared).toBeGreaterThan(n / 4);
     },
   );
 });
