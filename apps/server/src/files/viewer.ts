@@ -223,9 +223,10 @@ export function resolveTarget(
     // it was checked in (review #123: the same quote elsewhere after a shift is not the cited place).
     const now = units.get(only!.seq)?.hash;
     // The link's own citation must stand behind the range: a unit hash when it has one, else the quote and prefix
-    // hash (older rows). A link naming no citation is never exact.
+    // hash (older rows; not a workbook's, whose other cells they say nothing of, #334). A link naming no citation is
+    // never exact.
     const holds = (c: CitedPassage) =>
-      c.unitHash ? c.unitHash === now : c.quote === at && c.textHash === before;
+      c.unitHash ? c.unitHash === now : file.kind !== "xlsx" && c.quote === at && c.textHash === before;
     // A line citation with a unit hash: its whole passage found in the (unchanged) unit again shows whether it goes on
     // past the line it is placed on (#186 review 6·7차 — no stored flag); not found (e.g. the stored passage masked
     // since) → not claimed (8차).

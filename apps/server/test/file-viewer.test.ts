@@ -614,6 +614,14 @@ describe("resolveTarget and viewWindow (pure)", () => {
       expect(at("xlsx", l, hash), `${reason} ${hash}`).toEqual(["unit", [reason], [0], undefined]);
       expect(at("csv", l, hash), `${reason} ${hash}`).toEqual(["unit", [reason], [0], cell]);
     }
+    // An older citation: only the quote and the text before it, no hash of the row — a workbook's is not exact by it.
+    const older = [{ locator: loc, quote: "종로", textHash: prefixHash("서울 | 종로", 7), unitHash: null }];
+    const byText = (kind: "xlsx" | "csv") => {
+      const t = resolveTarget({ ...file, kind }, { status: "ok" }, [row(0)], loc, older, new Map());
+      return [t.status, t.reasons, t.focus];
+    };
+    expect(byText("xlsx")).toEqual(["unit", ["unverified"], undefined]);
+    expect(byText("csv")).toEqual(["exact", [], cell]);
     // A piece of a split row has no range of its own: unchanged, its cell is still sure.
     expect(at("xlsx", locator, "now", true)).toEqual(["unit", ["split", "no_range"], [0], cell]);
     expect(at("xlsx", locator, "then", true)[3]).toBeUndefined();
