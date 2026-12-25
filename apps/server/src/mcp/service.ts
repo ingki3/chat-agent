@@ -1383,7 +1383,8 @@ export class McpService {
             durationMs: now() - t0,
             ...(r.ok ? {} : { financeCode: r.code }),
           });
-          if (!r.ok)
+          // The user's own stop is no failure for the admin's list (#402).
+          if (!r.ok && !this.tokens.wasRevoked(scope.runId))
             this.opts.errors?.record({
               source: "tool",
               code: r.code,
@@ -2089,6 +2090,8 @@ export class McpService {
     if (!parsed.success) return { ok: false, code: "finance_bad_input" };
     const data = parsed.data as ChartInput;
     const byName = new Map(FINANCE_TOOLS.map((t) => [t.name, t]));
+    // A stopped run (its token revoked, #211): no further provider request, and nothing stored (#402 C16).
+    const stopped = () => this.tokens.wasRevoked(scope.runId);
     const r = await this.withSlot(scope, () =>
       fetchDataset(
         data,
@@ -2096,7 +2099,7 @@ export class McpService {
           const t = byName.get(tool);
           // Checked again per call: a permission may change during the run.
           if (!t || !this.mayUse(scope, t.skill)) return { ok: false, code: "finance_not_allowed" };
-          return finance.run(t, args);
+          return finance.run(t, args, stopped);
         },
         (skill) => this.mayUse(scope, skill),
         (this.opts.finance?.now ?? Date.now)(),
@@ -2104,6 +2107,7 @@ export class McpService {
     );
     if (!r) return { ok: false, code: "finance_busy" };
     if (!r.ok) return { ok: false, code: r.code };
+    if (stopped()) return { ok: false, code: "finance_failed" };
     const built = buildFinanceArtifacts(r.data, data.title);
     try {
       // Both artifacts and the record of their pair in one transaction (#306): all three or none. The chart is drawn
@@ -2127,7 +2131,10 @@ export class McpService {
             table: { ...ref(table), title: table.artifact.title, rows: built.table.data.rows.length },
             chartArtifact: { ...ref(chart), title: chart.artifact.title },
             shown:
-              "The chart and the table are already shown to the user (a price, comparison or candle chart is drawn above the table in the answer; the artifact cards are there too). Do not draw them again (no ```chart or ```stats of these prices) and do not repeat the rows; summarise the first and last value and the return with the labels of sources (the last value is a close only when its label says 종가).",
+              "The chart and the table are already shown to the user (a price, comparison or candle chart is drawn above the table in the answer; the artifact cards are there too). Do not draw them again (no ```chart or ```stats of these prices) and do not repeat the rows; summarise the first and last value and the return with the labels of sources (the last value is a close only when its label says 종가)." +
+              (data.indicators?.length
+                ? " The RSI(14) panel under the price is the server's own computation: do not compute or draw it again, and quote its value with its 계산값 label (null: the history is too short — say so)."
+                : ""),
           }),
         ),
       };

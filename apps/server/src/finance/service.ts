@@ -114,6 +114,7 @@ export class FinanceService {
     proxy: { url: string; port: number },
     secrets: Readonly<Record<string, string>>,
     deadline: number,
+    stopped: () => boolean,
   ): Promise<{ ok: true; responses: RawResponse[] } | { ok: false; code: FinanceCode }> {
     const now = this.opts.now ?? Date.now;
     const responses: RawResponse[] = [];
@@ -125,6 +126,8 @@ export class FinanceService {
     for (let round = 0; round < maxRounds; round++) {
       const left = deadline - now();
       if (left <= 0) return { ok: false, code: "finance_timeout" };
+      // Each worker job sends at most one approved request: asked here, a stopped run sends no further one (#402 C16).
+      if (stopped()) return { ok: false, code: "finance_failed" };
       const r = await this.worker(
         {
           op: "raw",
@@ -161,6 +164,7 @@ export class FinanceService {
     jobs: RawStep[][],
     secrets: Readonly<Record<string, string>>,
     deadline: number,
+    stopped: () => boolean,
   ): Promise<{ ok: true; responses: RawResponse[] } | { ok: false; code: FinanceCode }> {
     let proxy;
     try {
@@ -171,7 +175,7 @@ export class FinanceService {
     const responses: RawResponse[] = [];
     try {
       for (const steps of jobs) {
-        const r = await this.runJob(tool, steps, proxy, secrets, deadline);
+        const r = await this.runJob(tool, steps, proxy, secrets, deadline, stopped);
         if (!r.ok) return r;
         responses.push(...r.responses);
       }
@@ -181,8 +185,16 @@ export class FinanceService {
     return { ok: true, responses };
   }
 
-  /** Runs one validated call. Never throws: a fixed `finance_*` code on failure. */
-  async run(tool: FinanceToolInfo, input: Record<string, unknown>): Promise<SkillResult> {
+  /**
+   * Runs one validated call. Never throws: a fixed `finance_*` code on failure. `stopped` (`finance_chart`, #402): the
+   * caller's run was stopped — asked before every worker job. An optional round ended by it is a round without an
+   * answer like any other, so the caller asks once more before it stores anything.
+   */
+  async run(
+    tool: FinanceToolInfo,
+    input: Record<string, unknown>,
+    stopped: () => boolean = () => false,
+  ): Promise<SkillResult> {
     const impl = TOOL_IMPLS[tool.name];
     if (!impl) return { ok: false, code: "finance_not_allowed" };
     const secrets = this.opts.secrets ?? {};
@@ -208,7 +220,7 @@ export class FinanceService {
         // in one job's cookie jar, so a plan that has them must fit in one job.
         const jobs = splitJobs(plan.steps);
         if (!jobs) return { ok: false, code: "finance_bad_input" };
-        const r = await this.runRound(tool, jobs, secrets, deadline);
+        const r = await this.runRound(tool, jobs, secrets, deadline, stopped);
         if (!r.ok) {
           // An optional round (#310: the Korean history's trade time) that could not be had — the proxy, the network,
           // the time, the worker — is a round without responses: `parse` decides without it. A refusal of a request

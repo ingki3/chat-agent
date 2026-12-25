@@ -3,7 +3,12 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { MemoryRouter } from "react-router";
 import { QueryClient, QueryClientProvider, QueryObserver, onlineManager } from "@tanstack/react-query";
 import { describe, expect, it } from "vitest";
-import { ARTIFACT_CHART_READY_MESSAGE, type ChartSpec, type PublicPart } from "@agentlee/shared";
+import {
+  ARTIFACT_CHART_READY_MESSAGE,
+  CHART_PANE_HEIGHT,
+  type ChartSpec,
+  type PublicPart,
+} from "@agentlee/shared";
 import { Parts } from "../src/chat/Parts.js";
 import { autoShowRef, chartFrameHeight, chartOf, isChartReady } from "../src/chat/finance-chart.js";
 import { Rounds, backIntoView, countingFetch, nextGeneration, readFresh, waitersOn } from "../src/rounds.js";
@@ -135,6 +140,27 @@ describe("the chart above the finance table (#306)", () => {
     expect(wide).toBeGreaterThanOrEqual(Math.ceil(((760 - 32) * 420) / 760) + 32);
     const more = { ...SPEC, notes: ["가".repeat(200)] };
     expect(chartFrameHeight(more, 360)).toBeGreaterThan(narrow + 18 * 3);
+  });
+
+  it("a chart with an RSI panel (#402) is read, its frame taller by the panel; one that does not fit is a notice", () => {
+    const line = { name: SPEC.series[0]!.name, values: SPEC.series[0]!.values };
+    const plain: ChartSpec = { ...SPEC, type: "line", series: [line] };
+    const pane = (values: unknown[]) => ({
+      ...plain,
+      panes: [{ kind: "rsi", label: "RSI(14)", series: [{ name: "NVDA", values }] }],
+    });
+    const spec = chartOf(JSON.stringify(pane([null, 61.2])))!;
+    expect(spec.panes![0]!.series[0]!.values).toEqual([null, 61.2]);
+    for (const width of [360, 760])
+      expect(chartFrameHeight(spec, width) - chartFrameHeight(plain, width)).toBeGreaterThanOrEqual(
+        Math.floor(((width - 32) * CHART_PANE_HEIGHT) / 760),
+      );
+    expect(chartOf(JSON.stringify(pane([61.2])))).toBeUndefined();
+    expect(chartOf(JSON.stringify(pane([null, 101])))).toBeUndefined();
+    // A panel of a later build: the whole chart is a notice, never a chart without it.
+    expect(
+      chartOf(JSON.stringify({ ...plain, panes: [{ kind: "macd", label: "MACD", series: [] }] })),
+    ).toBeUndefined();
   });
 });
 

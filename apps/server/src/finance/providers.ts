@@ -215,39 +215,65 @@ function krRowTrade(
   return naverTrade(b);
 }
 
+/** The rows a Korean history asks for, and the pages they take. */
+const krDays = (i: Obj) => Number(i.days ?? 20) + Number(i.historyRows ?? 0);
+const krPages = (i: Obj) => Math.ceil(krDays(i) / KR_PAGE);
+
+/**
+ * `historyRows` (#402) is `finance_chart`'s own input, never a model's (the public schemas are strict and have no such
+ * field): the Korean history asks this many rows before its `days` and hands the other days it got back as `earlier`
+ * (each date's first row with a close), the `rows` staying what they are without it, and fails when any page does; the
+ * US history keeps up to this many rows instead of `HISTORY_ROWS`, and its symbol and currency are exactly what the
+ * source gave — null when it gave none, or one that would be cut or cleaned — so two answers can be compared.
+ */
 const krHistory: ToolImpl = {
   plan: (i) => {
-    const days = Number(i.days ?? 20);
+    const days = krDays(i);
     // Up to 60 a page in one request; longer histories (the 6-month chart, #31) page by 60.
     if (days <= KR_PAGE)
       return { steps: [{ url: `${NAVER_API}/stock/${String(i.code)}/price?pageSize=${days}&page=1` }] };
     return {
-      steps: Array.from({ length: Math.ceil(days / KR_PAGE) }, (_, k) => ({
+      steps: Array.from({ length: krPages(i) }, (_, k) => ({
         url: `${NAVER_API}/stock/${String(i.code)}/price?pageSize=${KR_PAGE}&page=${k + 1}`,
       })),
     };
   },
   parse: (rounds, i, ctx) => {
-    const pages: unknown[] = [];
+    const pages: unknown[][] = [];
     for (const r of rounds[0] ?? []) {
       const j = json(r);
       if (!j.ok) return fail(j.code);
       if (!Array.isArray(j.v)) return fail("finance_bad_response");
-      pages.push(...j.v);
-      if (j.v.length < KR_PAGE) break; // the last page
+      pages.push(j.v);
+      if (!i.historyRows && j.v.length < KR_PAGE) break; // the last page
     }
-    if (!pages.length) return fail("finance_not_found");
+    // With the history before the rows shown (#402), every page asked for must have come: never a shorter one instead.
+    if (i.historyRows && pages.length < krPages(i)) return fail("finance_bad_response");
+    /** The rows up to and with the first page of fewer than `n`. */
+    const until = (n: number) => {
+      const last = pages.findIndex((p) => p.length < n);
+      return pages.slice(0, last < 0 ? pages.length : last + 1).flat();
+    };
+    const shown = until(KR_PAGE).slice(0, Number(i.days ?? 20));
+    if (!shown.length) return fail("finance_not_found");
     const code = String(i.code);
-    const seen = new Set<string>();
-    const found = pages.slice(0, Number(i.days ?? 20)).flatMap((x) => {
-      const o = obj(x);
-      const day = typeof o?.localTradedAt === "string" ? o.localTradedAt.slice(0, 10) : "";
-      // A row whose date is no calendar date (`2026-06-31`) of the source years (`0099-12-11` would be read as 1999)
-      // is left out, as one without a date (#310 review rounds 1–2).
-      if (!o || !isSourceDate(day) || seen.has(day)) return [];
-      seen.add(day);
-      return [{ day, o }];
-    });
+    const daysOf = (part: unknown[], seen: Set<string>, usable: (o: Obj) => boolean = () => true) =>
+      part.flatMap((x) => {
+        const o = obj(x);
+        const day = typeof o?.localTradedAt === "string" ? o.localTradedAt.slice(0, 10) : "";
+        // A row whose date is no calendar date (`2026-06-31`) of the source years (`0099-12-11` would be read as 1999)
+        // is left out, as one without a date (#310 review rounds 1–2).
+        if (!o || !isSourceDate(day) || !usable(o) || seen.has(day)) return [];
+        seen.add(day);
+        return [{ day, o }];
+      });
+    const found = daysOf(shown, new Set());
+    // Before the dates are made one (#402): a row without a finite close is no row of its day, here or among the rows
+    // shown. (A stamp is by date alone, the same for every row of a day.) The history ends at an empty page.
+    const priced = (o: Obj) => Number.isFinite(num(o.closePrice));
+    const earlier = i.historyRows
+      ? daysOf(until(1), new Set(found.filter((f) => priced(f.o)).map((f) => f.day)), priced)
+      : undefined;
     // The price pages give a date per row, no time (#310): the latest trading day's row is judged by the trade time of
     // the quote answer (`basic`, same host) — asked in a second, optional round: without it the history still comes.
     const latest = latestTradingDay("KRX", ctx.now);
@@ -255,7 +281,7 @@ const krHistory: ToolImpl = {
     if (latestRow && rounds.length === 1)
       return { next: { steps: [{ url: `${NAVER_API}/stock/${code}/basic` }], optional: true } };
     const trade = latestRow && krRowTrade(rounds[1]?.[0], code, num(latestRow.o.closePrice));
-    const rows = found.map(({ day, o }) => {
+    const rowOf = ({ day, o }: { day: string; o: Obj }) => {
       const s = historyRowStamp({ market: "KRX", day, now: ctx.now, source: NAVER, trade });
       const meta = rowMeta(s);
       return {
@@ -269,8 +295,18 @@ const krHistory: ToolImpl = {
         volume: num(o.accumulatedTradingVolume),
         ...meta,
       };
-    });
-    return { ok: true, data: { market: "KRX", code, currency: "KRW", unit: "KRW", rows } };
+    };
+    return {
+      ok: true,
+      data: {
+        market: "KRX",
+        code,
+        currency: "KRW",
+        unit: "KRW",
+        rows: found.map(rowOf),
+        ...(earlier ? { earlier: earlier.map(rowOf) } : {}),
+      },
+    };
   },
 };
 
@@ -565,7 +601,8 @@ function fxRows(c: Chart, latest: Stamp, ctx: FinanceCtx): Obj[] {
   return rows;
 }
 
-const HISTORY_ROWS = 260;
+/** The most rows a public US history or rate has. */
+export const HISTORY_ROWS = 260;
 
 const usHistory: ToolImpl = {
   plan: (i) => ({
@@ -578,8 +615,13 @@ const usHistory: ToolImpl = {
     const tz = SESSIONS.US.timeZone;
     const interval = String(i.interval ?? "1d");
     const last = yahooTime(meta.regularMarketTime);
+    const max = Number(i.historyRows ?? HISTORY_ROWS);
+    const given = (v: unknown, length: number) => {
+      const t = txt(v, length);
+      return i.historyRows && t !== v ? undefined : t;
+    };
     const rows: Obj[] = [];
-    for (let k = timestamps.length - 1; k >= 0 && rows.length < HISTORY_ROWS; k--) {
+    for (let k = timestamps.length - 1; k >= 0 && rows.length < max; k--) {
       const close = num(quote.close[k]);
       const t = timestamps[k];
       // A bar without a close, or without a valid time (no day to put it on — #310 review), is left out.
@@ -629,11 +671,11 @@ const usHistory: ToolImpl = {
       ok: true,
       data: {
         market: "US",
-        symbol: txt(meta.symbol, 12) ?? String(i.symbol),
-        currency: txt(meta.currency, 6) ?? null,
+        symbol: given(meta.symbol, 12) ?? (i.historyRows ? null : String(i.symbol)),
+        currency: given(meta.currency, 6) ?? null,
         interval,
         rows,
-        ...(timestamps.length > HISTORY_ROWS ? { truncated: true } : {}),
+        ...(timestamps.length > max ? { truncated: true } : {}),
       },
     };
   },
@@ -648,8 +690,8 @@ function emaSeries(xs: number[], n: number): number[] {
   xs.forEach((x, idx) => out.push(idx === 0 ? x : x * k + out[idx - 1]! * (1 - k)));
   return out;
 }
-/** Wilder's RSI. */
-function rsi(xs: number[], n = 14): number | null {
+/** Wilder's RSI — also the chart's panel, day by day (#402). */
+export function rsi(xs: number[], n = 14): number | null {
   if (xs.length <= n) return null;
   let gain = 0;
   let loss = 0;

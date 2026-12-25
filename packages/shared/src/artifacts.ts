@@ -93,19 +93,54 @@ export const ChartSpec = z.strictObject({
 export type ChartSpec = z.infer<typeof ChartSpec>;
 
 /**
+ * A panel under the price of a finance chart (#402): RSI on its own 0–100 axis, over the chart's labels — null where
+ * the history is too short for a value (and where a known secret was masked). The same in every basis.
+ */
+export const ChartPane = z.strictObject({
+  kind: z.literal("rsi"),
+  label: label(40).min(1),
+  series: z
+    .array(
+      z.strictObject({
+        name: label(100),
+        values: z.array(z.number().min(0).max(100).nullable()).max(ARTIFACT_LIMITS.chartLabels),
+        /** As a price series': the as-of label of a value that is not that day's final close. */
+        asOf: z.array(label(100).nullable()).max(ARTIFACT_LIMITS.chartLabels).optional(),
+      }),
+    )
+    .min(1)
+    .max(ARTIFACT_LIMITS.chartSeries),
+});
+export type ChartPane = z.infer<typeof ChartPane>;
+/** Height of one panel in the drawing's units (the price drawing is 760×420): the server draws it, the app's frame adds it. */
+export const CHART_PANE_HEIGHT = 140;
+
+/**
+ * What `finance_chart` stores (#402): a chart and its panels. Only the server writes them — `ChartSpec`, which a model
+ * may write (`artifact_create`, `artifact_update`), has no `panes` and refuses them (D4: indicators are computed here).
+ */
+export const FinanceChartSpec = ChartSpec.extend({ panes: z.array(ChartPane).min(1).max(1).optional() });
+export type FinanceChartSpec = z.infer<typeof FinanceChartSpec>;
+
+/**
  * Every series of a chart (its own and its views') has one value per label, a candle chart's an OHLC per label —
  * what the schema cannot say on its own. Volumes (#306) belong to candles only, one per label; as-of labels one per
- * label.
+ * label. A panel's series (#402) likewise.
  */
-export function chartShapeOk(c: ChartSpec): boolean {
+export function chartShapeOk(c: FinanceChartSpec): boolean {
   const all = [...c.series, ...(c.views ?? []).flatMap((v) => v.series)];
   const n = c.labels.length;
-  return all.every(
-    (s) =>
-      s.values.length === n &&
-      (c.type === "candle" ? s.ohlc?.length === n : s.ohlc === undefined) &&
-      (s.volume === undefined || (c.type === "candle" && s.volume.length === n)) &&
-      (s.asOf === undefined || s.asOf.length === n),
+  return (
+    all.every(
+      (s) =>
+        s.values.length === n &&
+        (c.type === "candle" ? s.ohlc?.length === n : s.ohlc === undefined) &&
+        (s.volume === undefined || (c.type === "candle" && s.volume.length === n)) &&
+        (s.asOf === undefined || s.asOf.length === n),
+    ) &&
+    (c.panes ?? [])
+      .flatMap((p) => p.series)
+      .every((s) => s.values.length === n && (s.asOf === undefined || s.asOf.length === n))
   );
 }
 

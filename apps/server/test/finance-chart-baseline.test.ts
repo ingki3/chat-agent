@@ -1,0 +1,170 @@
+import crypto from "node:crypto";
+import { afterEach, describe, expect, it } from "vitest";
+import type { ChartSpec } from "@agentlee/shared";
+import { FINANCE_TOOLS } from "@agentlee/mcp-tools/finance";
+import { SELFTEST_SKILL } from "@agentlee/mcp-tools/skills";
+import { buildApp } from "../src/app.js";
+import { loadConfig } from "../src/config.js";
+import { createTestDb } from "../src/db/client.js";
+import { chartPage, chartSvg, serveVersion } from "../src/artifacts/serve.js";
+import { FinanceService, type FinanceWorker } from "../src/finance/service.js";
+import { RuntimeRegistry } from "../src/runtime/adapter.js";
+import { fixtureFinanceWorker } from "../src/runtime/fake-finance.js";
+import { createFamily } from "./helpers/permission-matrix.js";
+
+/**
+ * The finance charts as they were before #402 (indicators): price lines, comparison, candles, financials bars — the
+ * tool result (its `shown` text too), the table, the stored chart and its drawing, byte for byte. The snapshot files
+ * were written from the code before #402 and are never regenerated for it. One month in full (a difference can be
+ * read), six months by hash (the zoom windows). Synthetic data only.
+ */
+
+const SATURDAY = Date.parse("2026-11-14T10:00:00+09:00");
+const DIR = "__snapshots__/finance-chart";
+const closers: (() => Promise<unknown> | unknown)[] = [];
+afterEach(async () => {
+  while (closers.length) await closers.pop()!();
+});
+
+/** The synthetic worker, plus one synthetic Yahoo fundamentals answer (financials, never real numbers). */
+const worker: FinanceWorker = async (job, proxy) => {
+  if (!job.steps.some((s) => !s.mode && /fundamentals-timeseries/.test(s.url)))
+    return fixtureFinanceWorker(() => SATURDAY)(job, proxy);
+  const point = (asOfDate: string, raw: number) => ({
+    asOfDate,
+    currencyCode: "USD",
+    periodType: "12M",
+    reportedValue: { raw },
+  });
+  const body = {
+    timeseries: {
+      result: [
+        {
+          meta: { type: ["annualDilutedEPS"] },
+          annualDilutedEPS: [point("2023-09-30", -1.2), point("2024-09-28", 6.1), point("2025-09-27", 7.5)],
+        },
+      ],
+    },
+  };
+  return {
+    ok: true,
+    responses: [{ status: 200, contentType: "application/json", body: JSON.stringify(body) }],
+  };
+};
+
+const KINDS = {
+  line: { symbols: ["AAPL"], chart: "line" },
+  compare: { symbols: ["AAPL", "005930"], chart: "compare" },
+  candle: { symbols: ["NVDA"], chart: "candle", currency: "KRW" },
+  financials: { symbols: ["AAPL"], chart: "financials", metric: "dilutedEps" },
+} as const;
+
+async function charts() {
+  const app = await buildApp(loadConfig({ NODE_ENV: "test" }), {
+    db: createTestDb(),
+    logger: false,
+    runtimes: new RuntimeRegistry(),
+    mcp: {
+      skills: [SELFTEST_SKILL],
+      egress: () => ({
+        endpoint: async () => ({ port: 9, url: "http://127.0.0.1:9", close: async () => {} }),
+        close: async () => {},
+      }),
+      finance: { worker, now: () => SATURDAY },
+    },
+  });
+  closers.push(() => app.close());
+  const f = await createFamily(app);
+  const host = (
+    app.mcp! as unknown as {
+      host(): {
+        runTool(
+          n: string,
+          i: unknown,
+          s: unknown,
+        ): Promise<{
+          ok: boolean;
+          output: { table: { artifactId: string }; chartArtifact: { artifactId: string } };
+        }>;
+      };
+    }
+  ).host();
+  return async (input: Record<string, unknown>) => {
+    const c = app.conversations!.create(f.users.owner.id);
+    const r = await host.runTool("finance_chart", input, {
+      userId: f.users.owner.id,
+      conversationId: c.id,
+      runId: crypto.randomUUID(),
+    });
+    expect(r.ok, JSON.stringify(r)).toBe(true);
+    const chart = app.artifacts!.version(r.output.chartArtifact.artifactId, 1)!;
+    const spec = JSON.parse(chart.content) as ChartSpec;
+    return {
+      // The artifacts' random ids are the only thing that differs from run to run.
+      "result.json": JSON.stringify(r, null, 1).replace(/[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}/g, "<id>"),
+      "table.json": app.artifacts!.version(r.output.table.artifactId, 1)!.content,
+      "chart.json": chart.content,
+      "page.html": chartPage(chart.title, spec),
+      "served.html": serveVersion("chart", chart.title, chart.content, { escapeBridge: true })!.body,
+      "download.svg": chartSvg(spec),
+    };
+  };
+}
+
+describe("the finance charts of before #402 are unchanged (C5, C7)", () => {
+  it("four kinds over one month: result, table, chart and drawing, byte for byte", async () => {
+    const make = await charts();
+    for (const [kind, input] of Object.entries(KINDS)) {
+      const files = await make({ ...input, ...(kind === "financials" ? {} : { range: "1mo" }) });
+      for (const [name, text] of Object.entries(files))
+        if (name !== "served.html")
+          await expect(text + "\n", `${kind} ${name}`).toMatchFileSnapshot(
+            `${DIR}/before-402-${kind}-${name}`,
+          );
+    }
+  });
+
+  it("four kinds over six months (zoom windows, the served page): the same bytes by hash", async () => {
+    const make = await charts();
+    const hashes: Record<string, Record<string, string>> = {};
+    for (const [kind, input] of Object.entries(KINDS))
+      hashes[kind] = Object.fromEntries(
+        Object.entries(await make(input)).map(([name, text]) => [
+          name,
+          crypto.createHash("sha256").update(text).digest("hex"),
+        ]),
+      );
+    await expect(JSON.stringify(hashes, null, 1) + "\n").toMatchFileSnapshot(
+      `${DIR}/before-402-6mo-hashes.json`,
+    );
+  });
+
+  it("the public histories keep their own rows and their 260-row limit (C3)", async () => {
+    const svc = new FinanceService(worker, async () => ({ url: "http://127.0.0.1:9", port: 9 }), {
+      now: () => SATURDAY,
+    });
+    const out: Record<string, unknown> = {};
+    for (const [tool, input] of [
+      ["us_history", { symbol: "AAPL", range: "2y" }],
+      ["us_history", { symbol: "AAPL", range: "1y" }],
+      ["fx_usdkrw", { range: "1y" }],
+      ["kr_history", { code: "005930", days: 260 }],
+    ] as const) {
+      const r = await svc.run(
+        FINANCE_TOOLS.find((t) => t.name === tool)!,
+        input,
+      );
+      if (!r.ok) throw new Error(r.code);
+      const data = r.output as { rows: { date: string }[]; truncated?: boolean };
+      out[`${tool} ${JSON.stringify(input)}`] = {
+        keys: Object.keys(data),
+        rows: data.rows.length,
+        truncated: data.truncated ?? null,
+        first: data.rows[0],
+        last: data.rows.at(-1),
+        sha256: crypto.createHash("sha256").update(JSON.stringify(r.output)).digest("hex"),
+      };
+    }
+    await expect(JSON.stringify(out, null, 1) + "\n").toMatchFileSnapshot(`${DIR}/before-402-histories.json`);
+  });
+});

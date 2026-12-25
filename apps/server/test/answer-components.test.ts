@@ -140,11 +140,18 @@ describe("the earlier components' instructions are unchanged (#367 C8, #362 C17)
     );
   });
 
-  it("finance.md: the two chart lines (the finance chart) — finance@8", () => {
+  it("finance.md: the chart lines (the finance chart; #402 added RSI and what cannot be drawn yet) — finance@9", () => {
     const t = read("apps/server/instructions/finance.md");
-    expect(versionOf(t)).toBe("8");
-    const lines = [lineStarting(t, "- 주식·ETF의 기간·추세"), lineStarting(t, "- `finance_chart`의 가격 선")];
-    expect(sha(lines.join("\n"))).toBe("59ce5915bf1461f89a5d8ab7bf529ff0e18189234f49ae78564fd4c453ae5da5");
+    expect(versionOf(t)).toBe("9");
+    const lines = [
+      lineStarting(t, "- 주식·ETF의 기간·추세"),
+      lineStarting(t, "- RSI를 차트로"),
+      lineStarting(t, "- 이동평균·MACD"),
+      lineStarting(t, "- `finance_chart`의 가격 선"),
+    ];
+    // #306's second line is as it was.
+    expect(sha(lines[3]!)).toBe("11b4a08fb0d6d88b92e02d675fb4ff712bb15164a389023366128821d89dad3c");
+    expect(sha(lines.join("\n"))).toBe("36f7ff67d5cff95c4e1e41b5217cb3c44ad1b8a62377b3312582aad46b9a6d0c");
   });
 
   it("pictures.md: the whole file, its front matter too (answer pictures) — pictures@1", () => {
