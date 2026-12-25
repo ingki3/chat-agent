@@ -498,6 +498,8 @@ test("C5 — the notice over the top bar takes no press: the button under it sti
   await page.goto(`/c/${c.id}/files/${id}`);
   const back = page.getByTestId("file-view-back");
   await expect(back).toBeVisible();
+  // The file's info puts "원본 내려받기" beside it, which moves the button: measured once it is there (#325).
+  await expect(page.getByRole("link", { name: "원본 내려받기" })).toBeVisible();
   const r = await dropOn(
     page.locator("main.main"),
     await filesTransfer(page, [{ name: "엉뚱한곳.txt", text: "x" }]),
