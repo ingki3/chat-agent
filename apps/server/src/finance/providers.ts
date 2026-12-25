@@ -693,7 +693,8 @@ export const sma = (xs: number[], n: number) =>
 export function deviation(xs: number[], n: number): number | null {
   if (xs.length < n) return null;
   const last = xs.slice(-n);
-  const unit = 2 ** Math.floor(Math.log2(Math.max(...last.map(Math.abs)) || 1));
+  // (The logarithm of the largest number there is rounds up to 1024, whose power is not a number.)
+  const unit = 2 ** Math.min(1023, Math.floor(Math.log2(Math.max(...last.map(Math.abs)) || 1)));
   const from = last.map((x) => x / unit - last[0]! / unit);
   const mean = sma(from, n)!;
   const squares = from.map((x) => (x - mean) ** 2);

@@ -518,14 +518,14 @@ function dayIndicators(d: SymbolData, asked: readonly string[] = []): DayIndicat
 }
 
 /**
- * What the model is told the chart has of the indicators asked for (#402): the ones drawn — one with too few closes
- * is not, its values are null and the chart's note says so. "" when none is. A call with neither the bands nor MACD
- * keeps the words it has always had.
+ * What the model is told the chart has of the indicators asked for (#402): the ones drawn, in any basis — one with too
+ * few closes is not, its values are null and the chart's note says so. "" when none is. A call with neither the bands
+ * nor MACD keeps the words it has always had.
  */
 export function indicatorsTold(asked: readonly string[], spec: FinanceChartSpec): string {
   if (!asked.includes("bollinger") && !asked.includes("macd"))
     return "moving averages over the price, RSI(14) under it";
-  const lines = spec.overlays ?? [];
+  const lines = [spec, ...(spec.views ?? [])].flatMap((v) => v.overlays ?? []);
   const over = [
     ...(lines.some((o) => !o.band) ? ["moving averages"] : []),
     ...(lines.some((o) => o.band) ? ["Bollinger bands (20, 2σ)"] : []),

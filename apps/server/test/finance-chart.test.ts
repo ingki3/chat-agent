@@ -19,6 +19,7 @@ import {
   buildFinanceArtifacts,
   fetchDataset,
   fxOn,
+  indicatorsTold,
   rangeStart,
   type BuiltArtifacts,
   type ChartInput,
@@ -1201,7 +1202,7 @@ describe("indicators on the price line and the candles (#402)", () => {
 
   it("C2, C15: a close so large that its square is no number: the band has its values, the middle those of the 20-day average, and no history is called short", () => {
     const usual = [...Array(24)].map((_, i) => 100 + ((i * 3) % 7));
-    for (const big of [1e155, 1e200, 1.7e308]) {
+    for (const big of [1e155, 1e200, 1.7e308, Number.MAX_VALUE]) {
       const b = buildFinanceArtifacts(lineOf([...usual, big], 0, ["bollinger", "sma20"]));
       expect(column(b, "볼린저 가운데")).toEqual(column(b, "20일 이동평균"));
       expect(bandLine(b)).toEqual(bandCells(b));
@@ -1222,6 +1223,21 @@ describe("indicators on the price line and the candles (#402)", () => {
     }
   });
 
+  it("C10, C19: a line drawn in one basis only — every close before the first exchange rate — is told to the model", () => {
+    const closes = [...Array(30)].map((_, i) => 100 + ((i * 3) % 7));
+    const ds = lineOf(closes, 0, ["bollinger", "sma20", "macd"]) as FinanceDataset & { kind: "line" };
+    const late = day(closes.length);
+    const spec = buildFinanceArtifacts({
+      ...ds,
+      currency: "KRW",
+      fx: [{ date: late, close: 1400, meta: closeMeta(late) }],
+    }).chart.spec;
+    expect([spec.overlays, spec.views![0]!.overlays?.length]).toEqual([undefined, 2]);
+    expect(indicatorsTold(ds.indicators!, spec)).toBe(
+      "moving averages and Bollinger bands (20, 2σ) over the price, MACD(12, 26, 9) under it",
+    );
+  });
+
   it("C1, C4: the deviation of usual closes is, to the last bit, the root of the mean square; equal closes are 0 apart, whatever their size", () => {
     const plain = (xs: number[]) => {
       const from = xs.map((x) => x - xs[0]!);
@@ -1235,7 +1251,7 @@ describe("indicators on the price line and the candles (#402)", () => {
         const closes = [...Array(20)].map(() => Number((price * (0.8 + 0.4 * next())).toFixed(4)));
         expect(deviation([1, ...closes], 20)).toBe(plain(closes));
       }
-    for (const same of [0, 0.1, 111, 1e155, 1.7e308])
+    for (const same of [0, 0.1, 111, 1e155, 1.7e308, Number.MAX_VALUE])
       expect(deviation(Array<number>(20).fill(same), 20)).toBe(0);
     expect(deviation(Array<number>(19).fill(1), 20)).toBeNull();
   });
