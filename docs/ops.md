@@ -3097,9 +3097,11 @@ Enter(또는 보내기)를 누르면 입력창이 **바로** 비고, 메시지�
 | `changes` | dev 대상의 문서만 바꾼 PR인지 |
 | `lint`·`typecheck` | 지금과 같음 |
 | `build` | `pnpm build` 한 번. 산출물 `e2e-build`(30일 — GitHub가 실패한 작업을 다시 돌릴 수 있는 기간)에 실행 번호와 커밋(`build-info.txt`)을 함께 둠 |
-| `test shard 1-of-3`~`3-of-3` | 태그 없는 vitest 시험(`--tags-filter '!slow && !browser'`), 파일 단위 3등분. 경로로 빼는 파일: `artifact-export.test.ts`(CI에서는 셸 없이 불러오기도 못 함 — tagged에서 돎), `file-tools.test.ts`(혼자 5~6분이라 따로 — T5) |
-| `test shard file-tools` | `apps/server/test/file-tools.test.ts` 하나(태그 없는 시험) |
-| `test shard tagged` | 태그 `slow`(20초 넘는 시험)와 `browser`(실제 Chrome Headless Shell이 필요한 시험 — `artifact-export.test.ts` 머리의 `// @module-tag browser`). 셸은 이 작업만 설치 |
+| `test shard 1-of-4`~`4-of-4` | 태그 없는 vitest 시험(`--tags-filter '!slow && !browser'`), 파일 단위 4등분. 경로로 빼는 파일: `artifact-export.test.ts`(CI에서는 셸 없이 불러오기도 못 함 — tagged에서 돎), 아래 두 묶음의 파일(T5) |
+| `test shard file-tools` | `apps/server/test/file-tools.test.ts` 하나(태그 없는 시험 — 혼자 4~6분) |
+| `test shard markdown` | Markdown 판독기를 렌더러의 페이지와 견주는 두 파일(`public-links-location-pieces.test.ts`·`public-links-location-combos.test.ts`, #362 — 태그 없는 시험, 시험마다 20초 안) |
+| `test shard tagged` | 태그 `slow`(20초 넘는 시험)와 `browser`(실제 Chrome Headless Shell이 필요한 시험 — `artifact-export.test.ts` 머리의 `// @module-tag browser`). 셸은 이 작업만 설치. 아래 묶음의 두 파일은 뺀다 |
+| `test shard tagged-markdown` | `public-links-location.test.ts`·`public-links-location-growth.test.ts`의 `slow` 시험(판독 시간의 증가율, #362). 두 파일의 태그 없는 시험은 `n-of-4`에서 돎 |
 | `e2e shard <n>-of-6` | desktop·mobile의 `@slow`가 아닌 시험, 시험 개수로 6등분 |
 | `e2e shard slow` | desktop·mobile의 `@slow` 시험(시험마다 `test.setTimeout`) — 늘어 7:00을 넘으면 `--shard`로 나눔 |
 | `e2e shard heavy`·`meeting-tab` | 지금처럼 자기 서버에서(`@heavy` #150, 탭 녹음 #277) |
@@ -3110,9 +3112,10 @@ Enter(또는 보내기)를 누르면 입력창이 **바로** 비고, 메시지�
 - e2e 묶음은 빌드하지 않고 `build`의 산출물을 받아, 실행 번호와 커밋이 자기 것인지 확인한 뒤 시험한다. 실패한 작업만 다시 돌리면 같은 실행·같은 커밋의 빌드를 다시 쓴다.
 - **묶음을 더할 때**(예: #376의 `big-upload`): `test-shard`나 `e2e-shard` 행렬의 `include`에 `id`가 있는 줄을 하나 더한다(예: `id: big-upload`, `args: "…"`, `heavy_alone: "1"`). 작업 이름(`e2e shard big-upload`)·시간 표·경고(T5)·시험별 시간 로그·결과 올리기(`results-e2e-big-upload`)는 행렬을 따라 저절로 붙는다. 지킬 것:
   - 한 시험은 한 묶음에서만 돈다 — 새 줄이 가져가는 시험은 원래 돌던 줄에서 뺀다(예: `heavy` 줄에 `--grep-invert @big-upload`). 아니면 요약의 '시험 수'가 '두 번 돎'으로 적는다.
+    vitest 파일을 자기 줄로 옮길 때는 태그 없는 시험이면 `n-of-4` 네 줄 모두에, `slow`·`browser` 시험이면 `tagged` 줄에 `--exclude <경로>`를 더한다(`ci-rules.test.ts`가 짝을 맞춘다).
   - 20초 넘는 시험은 표시(`@slow`, 또는 따로 도는 `@heavy`)와 시험마다 시간 제한을 단다(T6). 재시도는 켜지 않는다(T7 — `retries: 0`·`--retries=0`은 써도 되고, 1 이상은 규칙 시험이 막는다).
   - 묶음도 작업 7:00 안이다(T5). 작업의 멈춤 방지 상한(`timeout-minutes`)은 예산과 별개라 줄마다 둬도 된다.
-  - 요약은 `results-e2e-<id>`를 Playwright 결과로, `results-test-<id>`를 vitest 결과로 읽는다(vitest는 `tagged`가 아니면 일반 묶음으로 친다). e2e 줄에서 vitest도 돌리면(예: 500MB 서버 시험) 시험별 시간은 그 단계 뒤 `node scripts/ci/timing.mjs tests vitest vitest-results.json`으로 로그에만 찍고 `results-test-*`로 올리지 않는다 — 올리면 요약이 일반 묶음의 20초 넘음으로 적는다. 그 시험은 다른 vitest 묶음에서 조건(환경 변수)으로 건너뛰게 두면 시험 수에 '원래 건너뜀'으로 잡힌다.
+  - 요약은 `results-e2e-<id>`를 Playwright 결과로, `results-test-<id>`를 vitest 결과로 읽는다(vitest는 `id`가 `tagged`이거나 `tagged-`로 시작하면 태그 묶음, 아니면 일반 묶음으로 친다 — `timing.mjs`의 `shardKind`. 그래서 `slow`·`browser` 시험만 도는 새 줄의 이름은 `tagged-`로 시작한다). e2e 줄에서 vitest도 돌리면(예: 500MB 서버 시험) 시험별 시간은 그 단계 뒤 `node scripts/ci/timing.mjs tests vitest vitest-results.json`으로 로그에만 찍고 `results-test-*`로 올리지 않는다 — 올리면 요약이 일반 묶음의 20초 넘음으로 적는다. 그 시험은 다른 vitest 묶음에서 조건(환경 변수)으로 건너뛰게 두면 시험 수에 '원래 건너뜀'으로 잡힌다.
 
 ### 57.3 시간 예산과 실행 요약 (T5)
 - 작업마다 7:00, 실행 10:00이다. 작업 시간은 GitHub의 작업 시간(시작~끝, 러너를 기다린 시간 제외)이고, 실행 시간은 이번 시도의 첫 작업 시작~마지막 작업 끝이다(`summary` 작업은 뺌).
@@ -3131,7 +3134,7 @@ Enter(또는 보내기)를 누르면 입력창이 **바로** 비고, 메시지�
 - 설치 단계의 내려받기 재시도(apt 미러)는 시험 재시도가 아니다.
 
 ### 57.6 시험 수 — 묶음이 시험을 빠뜨리거나 두 번 돌리지 않는지
-- 요약의 '시험 수' 표가 센다. vitest는 결과의 태그로 시험이 가야 할 묶음(일반·tagged)을 알고, 돎·원래 건너뜀·필터로 뺌·빠짐·두 번 돎·다른 묶음에서 돎을 가른다(tagged 묶음이 모든 파일을 불러오므로 시험 목록 전체가 결과에 있다). e2e는 setup을 따로 세고(묶음마다 돎), 빠짐은 `playwright test --list --reporter=json`과 대조한다.
+- 요약의 '시험 수' 표가 센다. vitest는 결과의 태그로 시험이 가야 할 묶음(일반·태그 — `tagged`와 `tagged-…`)을 알고, 돎·원래 건너뜀·필터로 뺌·빠짐·두 번 돎·다른 묶음에서 돎을 가른다. 태그로 거른 시험도 파일을 불러온 묶음의 결과에 남으므로, 파일마다 적어도 한 묶음이 불러오면 시험 목록 전체가 결과에 있다: `tagged`가 `tagged-markdown`의 두 파일을 뺀 모두를 불러온다. 어느 묶음도 불러오지 않는 파일은 이 표에 보이지 않으므로, 빼는 경로와 가져가는 경로의 짝은 `ci-rules.test.ts`가 본다. e2e는 setup을 따로 세고(묶음마다 돎), 빠짐은 `playwright test --list --reporter=json`과 대조한다.
 
 ### 57.7 캐시 (`cache.yml`)
 - PR 실행이 저장한 캐시는 그 PR만 쓴다. 여러 PR이 함께 받는 캐시(pnpm 저장소·헤드리스 셸·정식 Chromium)는 `cache.yml`이 시험 없이 만든다.
@@ -3147,7 +3150,8 @@ Enter(또는 보내기)를 누르면 입력창이 **바로** 비고, 메시지�
 
 ### 57.10 묶음 수의 근거 (2026-12-18, #377의 PR 실행)
 - 첫 측정(재시도 없음, e2e 5등분·vitest 4등분): e2e 일반 묶음 4:45~6:37, vitest 4-of-4 6:25(`file-tools.test.ts` 한 파일이 355초). 20초 넘은 e2e 시험은 회의 라이브 패널(52초)과 스레드 따라가기 C1·C2a·C3·스크롤바(20~25초)였다.
-- 지금 구성(e2e 6등분 + slow, vitest 3등분 + file-tools + tagged — 30초에서 한 번 멈춘 r11을 slow로 옮긴 뒤, dev `494db93` 위)의 판정 실행 3번(`374a7d4`·`c28c1fb`·`b405144`의 첫 시도): 가장 긴 작업 5:14~5:36, 실행 6:05~6:58(요약 작업 뺌), 러너 시간 합 54:39~56:31. 20초 넘은 시험은 모두 tagged·slow 묶음에 있었다(일반 묶음 0). 묶음이 7:00에 가까워지면 여기 숫자를 보고 묶음 수를 늘린다.
+- 2026-12-18의 구성(e2e 6등분 + slow, vitest 3등분 + file-tools + tagged — 30초에서 한 번 멈춘 r11을 slow로 옮긴 뒤, dev `494db93` 위)의 판정 실행 3번(`374a7d4`·`c28c1fb`·`b405144`의 첫 시도): 가장 긴 작업 5:14~5:36, 실행 6:05~6:58(요약 작업 뺌), 러너 시간 합 54:39~56:31. 20초 넘은 시험은 모두 tagged·slow 묶음에 있었다(일반 묶음 0). 묶음이 7:00에 가까워지면 여기 숫자를 보고 묶음 수를 늘린다.
+- 2026-12-25 다시 나눔(#362 — Markdown 판독 시험이 늘어 vitest 3-of-3 7:10, tagged 7:30으로 예산을 넘은 실행이 있었고, 같은 구성의 다른 실행은 3-of-3 5:26, tagged 5:37, 가장 긴 1-of-3이 6:40이었다 — 러너에 따라 1.3배쯤 다르다): 일반 vitest 3등분 → 4등분, 렌더러 대조 두 파일은 `markdown`, 증가율 시험 두 파일은 `tagged-markdown`으로. 나눈 뒤의 시간은 PR #395 본문에 적는다. vitest는 파일 단위로 나누므로(경로 해시 순서로 같은 개수씩) 파일이 늘거나 이름이 바뀌면 줄마다의 시간이 달라진다.
 
 ## 58. 답변의 장소 목록과 지도 (#362)
 장소를 묻는 답에 서버가 검사한 장소 목록(번호·이름·분류·주소, 장소마다 '지도에서 보기' — 서버가 만든 Google 지도 링크, 아래 '출처: 네이버 지역 검색 · 기준: <조회 시각>')을 붙이고, 좌표가 있는 장소는 같은 번호의 핀으로 네이버 지도에 보인다. 목록이 먼저이고 지도는 더해지는 것이다 — 지도가 안 되어도 목록과 링크는 남는다. 결정 기록 `docs/decisions/isolation.md` '지도 프레임 (#362)', 규약 항목 `docs/decisions/answer-components.md` '지도 항목', 스킬 `docs/skills.md` `map-places-skill`.
