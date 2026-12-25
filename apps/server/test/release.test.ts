@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import Database from "better-sqlite3";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createBackup, listBackups } from "../src/backup/backup.js";
 import { FileWriteLock } from "../src/backup/lock.js";
 import { verifyBackup } from "../src/backup/restore.js";
@@ -220,6 +220,39 @@ describe("predeployBackup", () => {
         .map((b) => b.id)
         .sort(),
     ).toEqual([first!.id, later!.id].sort());
+  });
+
+  it("holds the same hashes for a file of several pieces, and a failed read leaves nothing (#382)", async () => {
+    const root = tmp();
+    const { dataDir, paths, db } = dataFolder(root);
+    db.$client.close();
+    const file = path.join(paths.files, "u1", "c1", "big.bin");
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, crypto.randomBytes(3 * (1 << 20) + 7), { mode: 0o600 });
+    const key = createMasterKey(path.join(root, "key", "master.key"));
+    const backupDir = path.join(root, "backups");
+    const r = await predeployBackup({ dataDir, backupDir, masterKey: key });
+    const files = () => fs.readdirSync(backupDir).filter((n) => !n.startsWith(".predeploy.lock"));
+    // `verifyBackup` inside predeployBackup already compared every hash with the synchronous one.
+    const manifest = JSON.parse(fs.readFileSync(path.join(r!.dir, "manifest.json"), "utf8")) as {
+      files: unknown[];
+    };
+    expect(manifest.files).toContainEqual({
+      path: "files/u1/c1/big.bin",
+      bytes: 3 * (1 << 20) + 7,
+      sha256: sha(file),
+    });
+    const open = fs.promises.open;
+    const spy = vi.spyOn(fs.promises, "open").mockImplementation(async (f, ...rest) => {
+      const h = await open(f, ...rest);
+      if (String(f).endsWith("big.bin")) h.read = () => Promise.reject(new Error("EIO: i/o error"));
+      return h;
+    });
+    closers.push(() => spy.mockRestore());
+    await expect(predeployBackup({ dataDir, backupDir, masterKey: key })).rejects.toMatchObject({
+      code: "backup_failed",
+    });
+    expect(files()).toEqual([r!.id]);
   });
 
   it("clears staging left by a killed run and keeps the snapshot owner-only under any umask (round 2)", async () => {

@@ -6,7 +6,7 @@ import { spawn } from "node:child_process";
 import { Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { BackupsResponse, CSRF_HEADER } from "@agentlee/shared";
 import { buildApp, type BuildOptions } from "../src/app.js";
 import { initStorage, openServerStorage } from "../src/bootstrap.js";
@@ -2124,5 +2124,114 @@ describe("the backup tab reports what a restore left beside the data folder (#37
     fs.mkdirSync(`${L.dataDir}.restore-rejected-def456`);
     fs.mkdirSync(path.join(L.root, "other.restore-rejected-x"));
     expect(await get()).toEqual({ previous: 1, rejected: 2 });
+  });
+});
+
+describe("hashing the copied files lets the server work (#382)", () => {
+  const MB = 1 << 20;
+  const REL = "files/u/c/big.bin";
+  /** A data folder with one synthetic file of `mb` MB; every MB differs, plus a short last piece. */
+  function withFile(L: ReturnType<typeof layout>, mb: number) {
+    const file = path.join(L.dataDir, REL);
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    const data = Buffer.alloc(mb * MB + 7);
+    for (let i = 0; i <= mb; i++) data.fill(i + 1, i * MB);
+    fs.writeFileSync(file, data, { mode: 0o600 });
+    return crypto.createHash("sha256").update(data).digest("hex");
+  }
+  /** Runs `read` in place of the `n`-th read of the backup's copy of the file; returns the handle's close count. */
+  function onRead(backupDir: string, n: number, read: () => Promise<void>) {
+    const open = fs.promises.open;
+    const seen = { closed: 0 };
+    const spy = vi.spyOn(fs.promises, "open").mockImplementation(async (file, ...rest) => {
+      const h = await open(file, ...rest);
+      if (!String(file).startsWith(backupDir) || !String(file).endsWith(REL)) return h;
+      const [orig, close] = [h.read.bind(h) as (...a: unknown[]) => Promise<unknown>, h.close.bind(h)];
+      let calls = 0;
+      h.read = (async (...a: unknown[]) => {
+        if (++calls === n) await read();
+        return orig(...a);
+      }) as typeof h.read;
+      h.close = () => (seen.closed++, close());
+      return h;
+    });
+    closers.push(() => spy.mockRestore());
+    return seen;
+  }
+
+  it("other work runs between the pieces, and the manifest holds the same hashes as before", async () => {
+    const L = layout();
+    const want = withFile(L, 32);
+    const db = openDb(path.join(L.dataDir, DB_FILE));
+    closers.push(() => db.$client.close());
+    const lock = new FileWriteLock();
+    let done = false;
+    let copying: (() => void) | undefined;
+    const started = new Promise<void>((r) => (copying = r));
+    const made = createBackup({
+      sqlite: db.$client,
+      dataDir: L.dataDir,
+      backupDir: L.backupDir,
+      masterKey: crypto.randomBytes(32),
+      lock,
+      now: Date.now,
+      beforeCopy: async () => copying!(),
+    }).finally(() => (done = true));
+    await started;
+    // A writer gets in once the copy is over: from here on the backup only hashes. Count the turns others get.
+    await lock.write(() => undefined);
+    let turns = 0;
+    while (!done) {
+      await new Promise((r) => setImmediate(r));
+      turns++;
+    }
+    const dir = path.join(L.backupDir, (await made).id);
+    expect(turns).toBeGreaterThan(16);
+    const m = JSON.parse(fs.readFileSync(path.join(dir, MANIFEST_FILE), "utf8")) as Manifest;
+    expect(m.files).toEqual([{ path: REL, bytes: 32 * MB + 7, sha256: want }]);
+    const dbFile = path.join(dir, DB_FILE);
+    expect(m.db).toEqual({ file: DB_FILE, bytes: fs.statSync(dbFile).size, sha256: sha256File(dbFile) });
+  });
+
+  it("while it hashes: requests are answered, a second backup is 409, and a shutdown waits for the first", async () => {
+    const L = layout();
+    createMasterKey(L.keyPath);
+    withFile(L, 2);
+    const one = await start(L);
+    const f = await createFamily(one.app);
+    let go: (() => void) | undefined;
+    const held = new Promise<void>((r) => (go = r));
+    closers.push(() => go!());
+    let reached: (() => void) | undefined;
+    const reading = new Promise<void>((r) => (reached = r));
+    onRead(L.backupDir, 2, () => (reached!(), held));
+    const first = one.app.backups!.run("manual");
+    await reading;
+    const list = await send(one.app, f.cookies.admin, "GET", "/api/admin/backups");
+    expect(BackupsResponse.parse(list.json())).toMatchObject({ running: true, items: [] });
+    expect((await send(one.app, f.cookies.admin, "POST", "/api/admin/backups")).statusCode).toBe(409);
+    let stopped = false;
+    const stop = one.app.backups!.stop().then(() => (stopped = true));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(stopped).toBe(false);
+    go!();
+    const r = await first;
+    await stop;
+    expect(r.ok).toBe(true);
+    expect(fs.readdirSync(L.backupDir)).toEqual([r.ok && r.item.id]);
+  });
+
+  it("a read that fails half-way fails the backup: file closed, nothing listed, nothing left", async () => {
+    const L = layout();
+    createMasterKey(L.keyPath);
+    withFile(L, 2);
+    const one = await start(L);
+    const seen = onRead(L.backupDir, 2, () =>
+      Promise.reject(Object.assign(new Error("EIO: i/o error"), { code: "EIO" })),
+    );
+    expect(await one.app.backups!.run("manual")).toEqual({ ok: false, code: "backup_failed" });
+    expect(seen.closed).toBe(1);
+    expect(fs.readdirSync(L.backupDir)).toEqual([]);
+    expect(one.app.backups!.status()).toMatchObject({ running: false, last: { code: "backup_failed" } });
   });
 });
