@@ -486,13 +486,16 @@ export class BigUploads {
       // same step: its hash, count and time.
       const done = got as { sha256: string; bytes: number };
       const no = await this.space(() => {
-        const v = this.verdict(s, () => this.free() >= this.limits.freeMargin + this.toCome(p));
+        // One reading of the clock for both: its hour is from the time it was judged by (the look at the free space
+        // between the two takes time — integration review 3).
+        const t = this.now();
+        const v = this.verdict(s, () => this.free() >= this.limits.freeMargin + this.toCome(p), t);
         if (v) return v;
         taken = true;
         s.hash = hash;
         s.shas.push(done.sha256);
         s.received += done.bytes;
-        s.lastAt = this.now();
+        s.lastAt = t;
         return undefined;
       });
       if (no) return this.answerOf(s, no);
@@ -731,8 +734,7 @@ export class BigUploads {
     else this.endedBy.delete(e.userId);
   }
 
-  private expired(s: Session): boolean {
-    const t = this.now();
+  private expired(s: Session, t = this.now()): boolean {
     return t - s.lastAt > this.limits.idleMs || t - s.createdAt > this.limits.maxAgeMs;
   }
 
@@ -743,12 +745,12 @@ export class BigUploads {
 
   /**
    * The one verdict after a wait (U2 — docs/ops.md §24.1): ended meanwhile, then past its time (410), then — a piece,
-   * given its `room` — the volume short (507); `undefined`: it goes on. Synchronous, and it ends nothing (`answerOf`
-   * does, at the finish outside the file-write lock).
+   * given its `room` — the volume short (507); `undefined`: it goes on. Judged by the time `t`. Synchronous, and it ends
+   * nothing (`answerOf` does, at the finish outside the file-write lock).
    */
-  private verdict(s: Session, room?: () => boolean): Verdict | undefined {
+  private verdict(s: Session, room?: () => boolean, t = this.now()): Verdict | undefined {
     if (s.ended) return "ended";
-    if (this.expired(s)) return "upload_expired";
+    if (this.expired(s, t)) return "upload_expired";
     if (room && !room()) return "upload_disk_full";
     return undefined;
   }
