@@ -2,7 +2,7 @@ import { useEffect, useEffectEvent, useRef } from "react";
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router";
 import { ARTIFACT_ESCAPE_MESSAGE } from "@agentlee/shared";
 import { TopBar } from "../Shell.js";
-import { KIND_ICON, KIND_LABEL, ViewerBody, useArtifactViewer } from "../artifacts/viewer.js";
+import { isReportVersion, KIND_ICON, kindLabel, ViewerBody, useArtifactViewer } from "../artifacts/viewer.js";
 import {
   CARD_VERSION_PARAM,
   VERSION_PARAM,
@@ -135,7 +135,7 @@ export function ArtifactPage({ id }: { id: string }) {
       >
         {data && !v.revoked && (
           <span className="badge" data-testid="artifact-kind">
-            {KIND_LABEL[data.kind]}
+            {kindLabel(data.kind, isReportVersion(v))}
           </span>
         )}
         {backLink}

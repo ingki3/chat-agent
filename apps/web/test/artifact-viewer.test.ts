@@ -14,6 +14,7 @@ import {
   useArtifactViewer,
 } from "../src/artifacts/viewer.js";
 import { splitBlocks } from "../src/chat/blocks.js";
+import { loadRenderer } from "../src/chat/RichText.js";
 import { AFTER_RUN_LIMITS, afterSize, clearAfter, keepAfter, takeAfter } from "../src/chat/after-run.js";
 import { recoverLost, retryUntil } from "../src/artifacts/follow-run.js";
 import {
@@ -668,5 +669,71 @@ describe("a document artifact before the detail is confirmed again (#306 review)
         old,
       ),
     ).not.toContain("옛-이름");
+  });
+});
+
+describe("a 깊이 조사 report: its name and its frame (#386)", () => {
+  const ver = (version: number, over: Record<string, unknown> = {}) => ({
+    version,
+    contentHash: `h${version}`,
+    bytes: 1,
+    title: "조사",
+    language: null,
+    runId: null,
+    revertedFrom: null,
+    createdAt: 1,
+    ...over,
+  });
+  // As the server says it: the job's version, a model's edit, a revert to the first.
+  const data = {
+    id: "r1",
+    conversationId: "c1",
+    messageId: null,
+    runId: "research:j1",
+    kind: "markdown" as const,
+    title: "조사",
+    language: null,
+    latestVersion: 3,
+    createdAt: 1,
+    updatedAt: 1,
+    versions: [ver(1, { report: true as const }), ver(2), ver(3, { report: true as const, revertedFrom: 1 })],
+  };
+  const text =
+    "# `조사`\n\n> 깊이 조사 보고서 · 하위 질문 2개\n\n본문[1] [링크](https://example.org/a)\n\n## 출처\n\n1. 가\n\n## 한계\n\n- 나";
+  const body = (version: number) => {
+    const qc = new QueryClient();
+    qc.setQueryData([...artifactKey("r1"), "v", version, `h${version}`], {
+      version,
+      kind: "markdown",
+      content: text,
+    });
+    const revert = { isPending: false, isError: false };
+    return render({ data, version, title: "조사", confirmed: true, owner: false, revert } as never, qc);
+  };
+  const doc = (html: string) => html.slice(html.indexOf('data-testid="artifact-text"'));
+
+  it("only a report's version has the frame's class; what is inside is the same, and both have the HTML file", async () => {
+    await loadRenderer();
+    const [report, edited] = [body(1), body(2)];
+    expect(report).toContain('class="artifact-doc report"');
+    expect(edited).toContain('class="artifact-doc"');
+    expect(doc(report)).toContain("<h1><code>조사</code></h1>");
+    expect(doc(report)).toContain('target="_blank"');
+    expect(doc(report)).toBe(doc(edited).replace('data-version="2"', 'data-version="1"'));
+    for (const v of [1, 2, 3]) expect(body(v)).toContain(`/a/r1/v/${v}/download?format=html`);
+  });
+
+  it("the card is named by its own version", () => {
+    const card = (version: number) => {
+      const qc = new QueryClient();
+      qc.setQueryData(artifactKey("r1"), data);
+      const el = createElement(ArtifactCard, { id: "r1", version });
+      return renderToStaticMarkup(
+        createElement(QueryClientProvider, { client: qc }, createElement(MemoryRouter, null, el)),
+      );
+    };
+    expect(card(1)).toContain(">깊이 조사 보고서 · v1 만듦<");
+    expect(card(2)).toContain(">마크다운 아티팩트 · v2 새 버전<");
+    expect(card(3)).toContain(">깊이 조사 보고서 · v3 복원<");
   });
 });
