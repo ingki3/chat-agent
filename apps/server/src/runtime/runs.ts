@@ -719,6 +719,7 @@ export class RunManager {
               user: prev.userMessageId ? (this.conversations.messageById(prev.userMessageId) ?? null) : null,
               assistant: this.conversations.messageById(prev.assistantMessageId)!,
               reused: true,
+              unusable: undefined,
             };
           }
         }
@@ -832,16 +833,25 @@ export class RunManager {
             effort: run.effort,
             connectionId: run.connectionId,
           });
-        // Nothing to run it with: fail right here, so the conversation is free again at once.
-        if (!adapter) this.finish(run, "failed", "no_runtime");
-        else if (adapter.capabilities().needsConnection && this.opts.connections && !run.connectionId)
-          this.finish(run, "failed", "no_connection");
-        return { run, user, assistant, reused: false };
+        const unusable = !adapter
+          ? "no_runtime"
+          : adapter.capabilities().needsConnection && this.opts.connections && !run.connectionId
+            ? "no_connection"
+            : undefined;
+        return { run, user, assistant, reused: false, unusable };
       })
       .immediate();
-    // The persisted status decides: a run that already failed inside the transaction (no runtime) is not started.
+    // Nothing to run it with: failed right here, so the conversation is free again at once — after the commit (#280):
+    // an end that cannot be written never takes the question with it, and is judged as any other.
+    if (created.unusable)
+      try {
+        this.finish(created.run, "failed", created.unusable);
+      } catch (e) {
+        logEvent(this.opts.log, "warn", "run.settle_failed", { runId: created.run.id, err: e });
+        this.closeLeft(created.run.id);
+      }
     const run = this.get(created.run.id)!;
-    if (!created.reused && run.status === "queued") {
+    if (!created.reused && !created.unusable && run.status === "queued") {
       let executed!: () => void;
       this.live.set(run.id, {
         conversationId: run.conversationId,
@@ -902,7 +912,7 @@ export class RunManager {
           .finally(executed);
       });
     }
-    return { ...created, run };
+    return { run, user: created.user, assistant: created.assistant, reused: created.reused };
   }
 
   /**
@@ -2244,6 +2254,7 @@ export class RunManager {
       status: "done",
       code: null,
     };
+    let advanced: string | undefined; // the session whose checkpoint is this reply
     try {
       // The instructions and documents a fresh session gets (#20, #144): their size comes off #45's budget.
       const prepared = this.instructionsFor({ ...run, skills: live.skills });
@@ -2343,8 +2354,10 @@ export class RunManager {
       this.releaseHeld(run, live);
       if (live.interruptRequested) outcome = { status: "interrupted", code: null };
       // The session now reflects this reply as well; otherwise it must not be resumed.
-      if (outcome.status === "done") this.conversations.touchSession(sessionRowId, messageId, revision);
-      else this.conversations.invalidateSession(sessionRowId);
+      if (outcome.status === "done") {
+        this.conversations.touchSession(sessionRowId, messageId, revision);
+        advanced = sessionRowId;
+      } else this.conversations.invalidateSession(sessionRowId);
     } catch (e) {
       // Only interrupts we asked for count as "stopped"; any other error is a failure (spike #39). The error's
       // text is never kept: a fixed code goes to the browser, the log keeps the class name and code only.
@@ -2372,6 +2385,8 @@ export class RunManager {
     if (outcome.status === "done" && run.connectionId && !live.settled)
       this.opts.connections?.runSucceeded?.(run);
     this.settle(runId, outcome.status, outcome.code);
+    // #280: its end could not be written, so the session may know text the stored answer lacks: never resumed.
+    if (advanced && this.get(runId)?.status !== "done") this.conversations.invalidateSession(advanced);
   }
 }
 

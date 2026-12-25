@@ -245,7 +245,10 @@ export class RuntimeScheduleHandler implements ScheduleHandler {
     if (ended === "timeout") {
       await runs.interrupt(chat.id);
       await this.waitEnd(chat.id, ctx.signal, 10_000);
-      return { ok: false, code: "timeout", outputRef };
+      // #280: its end could not be written — the conversation run says `runtime_error`, and so does the schedule.
+      const late = runs.get(chat.id);
+      const refused = late?.status === "failed" && late.errorCode === "runtime_error";
+      return { ok: false, code: refused ? scheduleCodeOf(late.errorCode) : "timeout", outputRef };
     }
     const done = runs.get(chat.id);
     // Ended without an outcome: the run manager is shutting down (its runs are recovered at the next start). The

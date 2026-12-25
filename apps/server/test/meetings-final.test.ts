@@ -577,6 +577,23 @@ describe("the minutes run (locks L4–L6, reviews R1, R2, R9, R13)", () => {
     expect((await t.settle(id))?.status).toBe("done");
   });
 
+  it("#280: minutes with no connection, that end refused once → the run stays linked, failed and notified once", async () => {
+    const t = await start({ runtime: new FakeRuntime({ runTools: true, needsConnection: true }) });
+    const end = refuseEnd(t.app, t.db);
+    end.left.set("run", 1); // before the recording ends: the minutes fail in the same step
+    const m = await recorded(t, [1]);
+    const id = m.conversation.id;
+    const ended = await t.settle(id);
+    expect(ended).toMatchObject({ status: "failed", errorCode: "meeting_minutes_failed" });
+    expect(end.refused).toEqual(["run"]);
+    expect(t.app.runs!.get(ended!.minutesRunId!)).toMatchObject({
+      status: "failed",
+      errorCode: "runtime_error",
+    });
+    expect(t.db.$client.prepare("select id from runs where conversation_id = ?").all(id)).toHaveLength(1);
+    expect(notes(t, "meeting_failed")).toHaveLength(1);
+  });
+
   it("R10: 회의록 다시 만들기 — the failed attempt seen starts the next (its own key); twice is safe; done and stopped refuse", async () => {
     const t = await start({ runtime: runtimeWith((n) => (n === 1 ? [{ fail: "boom" }] : [md("회의록")])) });
     const m = await recorded(t, [1]);

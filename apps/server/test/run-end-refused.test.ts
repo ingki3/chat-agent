@@ -63,10 +63,12 @@ async function until(ok: () => boolean) {
 const types = (p: readonly { type: string }[]) => p.map((x) => x.type);
 const count = (p: readonly { type: string }[], t: string) => p.filter((x) => x.type === t).length;
 
-async function start(o: { adapter?: RuntimeAdapter; flushMs?: number; how?: "abort" | "rollback" } = {}) {
+async function start(
+  o: { adapter?: RuntimeAdapter | null; flushMs?: number; how?: "abort" | "rollback" } = {},
+) {
   const db = createTestDb();
   const runtimes = new RuntimeRegistry();
-  runtimes.register(o.adapter ?? new FakeRuntime({ script: both }));
+  if (o.adapter !== null) runtimes.register(o.adapter ?? new FakeRuntime({ script: both }));
   const lines: string[] = [];
   const app = await buildApp(loadConfig({ NODE_ENV: "test" }), {
     db,
@@ -243,6 +245,86 @@ describe("a write at the run's end refused once", () => {
     const r = await t.owner.research();
     expect(r.statusCode, r.body).toBe(201);
   });
+});
+
+describe("a run with nothing to run it with (PR #447 review 1)", () => {
+  const without = {
+    no_runtime: () => null,
+    no_connection: () => new FakeRuntime({ needsConnection: true }),
+  };
+  for (const [code, adapter] of Object.entries(without)) {
+    for (const how of ["abort", "rollback"] as const) {
+      for (const k of ["status", "error", "done", "run"] as const)
+        it(`${code}, ${k} refused once (${how}): the question and its failed answer stay`, async () => {
+          const t = await start({ adapter: adapter(), how });
+          t.end.left.set(k, 1);
+          const key = { "idempotency-key": "k-12345678" };
+          const sent = await t.owner.send({ text: "질문" }, key);
+          expect(sent.statusCode, sent.body).toBe(201);
+          expect(t.end.refused).toEqual([k]);
+          const run = sent.json<{ run: Run }>().run;
+          expect(run).toMatchObject({ status: "failed", errorCode: "runtime_error" });
+          expect(sent.json().assistant).toMatchObject({ status: "error" });
+          expect(t.state(run)).toEqual(FAILED);
+          expect(t.events(run)).toMatchObject([
+            { type: "error", code: "runtime_error" },
+            { type: "done", status: "error" },
+          ]);
+          expect(t.logged()).toHaveLength(1);
+          // The same key: that run again, nothing written twice. Another question: a run of its own.
+          const again = await t.owner.send({ text: "질문" }, key);
+          expect([again.statusCode, again.json().run.id]).toEqual([200, run.id]);
+          expect(t.app.conversations!.messages(t.id, {})).toHaveLength(2);
+          expect(t.state(await t.ask("다음"))).toEqual(["error", "failed", code]);
+        });
+
+      it(`${code}, refused on and on (${how}): never started, 409, then the owner's poll ends it`, async () => {
+        const t = await start({ adapter: adapter(), how });
+        t.end.left.set("run", Infinity);
+        const run = await t.ask("질문");
+        await new Promise((r) => setTimeout(r, 20));
+        expect(t.state(run)).toEqual(["pending", "queued", null]);
+        expect(t.runs.liveCount()).toBe(0);
+        expect((await t.owner.send({ text: "다음" })).statusCode).toBe(409);
+        t.end.left.clear();
+        expect((await t.owner.poll()).json().run).toBeNull();
+        expect(t.state(run)).toEqual(FAILED);
+      });
+    }
+
+    it(`${code}: a server that died before the end was written — the next start fails it (server_restart)`, async () => {
+      const t = await start({ adapter: adapter() });
+      t.end.left.set("run", Infinity);
+      const run = await t.ask("질문");
+      t.end.left.clear();
+      new RunManager(t.db, t.app.conversations!, new RuntimeRegistry(), t.app.appEvents).recover();
+      expect(t.state(run)).toEqual(["error", "failed", "server_restart"]);
+    });
+  }
+});
+
+describe("the runtime's session after a refused end (PR #447 review 1)", () => {
+  for (const k of ["parts", "run"] as const)
+    it(`${k}: not resumed — the next question starts from the stored history`, async () => {
+      const adapter = new FakeRuntime({ script: () => [{ text: "저장되지 않은 답" }] });
+      const t = await start({ adapter, flushMs: 1e9 });
+      t.end.left.set(k, 1);
+      const run = await t.ask("하나");
+      await t.idle();
+      expect(t.state(run)).toEqual(FAILED);
+      const stored = types(t.parts(run)).includes("text");
+      expect(stored).toBe(k === "run");
+      await t.ask("둘");
+      await t.idle();
+      expect(adapter.resumed).toBe(0);
+      expect(adapter.turnLog[1]!.before.map((m) => m.text)).toEqual(
+        stored ? ["하나", "저장되지 않은 답"] : ["하나"],
+      );
+      // An answer stored as usual: its session goes on.
+      await t.ask("셋");
+      await t.idle();
+      expect(adapter.resumed).toBe(1);
+    });
 });
 
 describe("the end as a client sees it", () => {
