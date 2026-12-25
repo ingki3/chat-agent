@@ -30,7 +30,9 @@ export type MatrixRow = {
   /**
    * Creates a fresh resource owned by `f.users.owner` and shared with `f.users.shared`; returns its id
    * (and values for other path params, e.g. `{ id, params: { messageId } }`).
-   * Called before every single request, so one caller's delete or change never affects the next caller.
+   * Called once per row, and once more for every caller whose write succeeds (`runMatrix`). The rest share the row's
+   * one: a request refused by the resource check never reaches the handler, and a handler that refuses, or a GET,
+   * must leave the resource, its owner and its shares as they were — check that when adding a row.
    */
   fixture: (f: Family) => Fixture | Promise<Fixture>;
   /** Request body for non-GET routes. */
@@ -1070,7 +1072,10 @@ export async function createFamily(app: FastifyInstance): Promise<Family> {
   return { app, users, cookies };
 }
 
-/** Runs every row for every caller (fresh fixture each time) plus missing-id checks. Returns the mismatches. */
+/**
+ * Runs every row for every caller plus missing-id checks. Returns the mismatches. One fixture per row, and a fresh one
+ * for each successful write (a non-GET expected to answer 2xx), so a delete or change never affects the next caller.
+ */
 export async function runMatrix(f: Family, rows: MatrixRow[]): Promise<string[]> {
   const failures: string[] = [];
   for (const row of rows) {
@@ -1108,8 +1113,10 @@ export async function runMatrix(f: Family, rows: MatrixRow[]): Promise<string[]>
         ...(safe ? {} : { payload: body as object }),
       });
     };
+    const shared = await row.fixture(f);
     for (const who of Object.keys(row.expect) as Who[]) {
-      const res = await send(who, await row.fixture(f));
+      const writes = !safe && row.expect[who] >= 200 && row.expect[who] < 300;
+      const res = await send(who, writes ? await row.fixture(f) : shared);
       const got = res.statusCode;
       if (got !== row.expect[who])
         failures.push(`${row.route} as ${who}: expected ${row.expect[who]}, got ${got}`);
@@ -1132,9 +1139,8 @@ export async function runMatrix(f: Family, rows: MatrixRow[]): Promise<string[]>
       ["anon", 401],
     ] as const) {
       // Keep the fixture's other params real, so only the resource id is missing.
-      const fx = await row.fixture(f);
-      const got = (await send(who, typeof fx === "string" ? "missing-id" : { ...fx, id: "missing-id" }))
-        .statusCode;
+      const missing = typeof shared === "string" ? "missing-id" : { ...shared, id: "missing-id" };
+      const got = (await send(who, missing)).statusCode;
       if (got !== want) failures.push(`${row.route} missing id as ${who}: expected ${want}, got ${got}`);
     }
   }
