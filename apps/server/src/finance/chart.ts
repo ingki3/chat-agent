@@ -2,10 +2,12 @@ import {
   FinanceMeta,
   financeLabel,
   marketOf,
+  type ChartOverlay,
+  type ChartPane,
   type ChartSeries,
   type ChartSpec,
-  type ChartView,
   type FinanceChartSpec,
+  type FinanceChartView,
   type TableData,
   type StockMarket,
 } from "@agentlee/shared";
@@ -13,7 +15,7 @@ import type { SkillResult } from "@agentlee/mcp-tools";
 import { z } from "zod";
 import { localDate } from "./calendar.js";
 import { round, val, type Stamp } from "./records.js";
-import { HISTORY_ROWS, rsi, type FinanceCode } from "./providers.js";
+import { HISTORY_ROWS, rsi, sma, type FinanceCode } from "./providers.js";
 
 /**
  * Finance table and chart from one data set (#31, PRD FR-7.5·7.6, 수용 기준 4). `finance_chart` fetches the prices
@@ -38,7 +40,7 @@ export type ChartInput = {
   currency?: Currency;
   metric?: Metric;
   period?: "annual" | "quarterly";
-  /** Indicators under the price line of one symbol (#402): only `INDICATORS`, anything else is refused. */
+  /** Indicators on the price line or the candles of one symbol (#402): only `INDICATORS`, anything else is refused. */
   indicators?: string[];
   title?: string;
 };
@@ -65,7 +67,7 @@ export type SymbolData = {
   market: StockMarket;
   currency: string;
   rows: PriceRow[];
-  /** RSI(14) is asked for (#402): the rows before `rows` it is computed with, oldest first — never shown. */
+  /** Indicators are asked for (#402): the rows before `rows` they are computed with, oldest first — never shown. */
   earlier?: PriceRow[];
 };
 export type FxRow = { date: string; close: number; meta: Meta };
@@ -81,6 +83,8 @@ export type FinanceDataset =
       symbols: SymbolData[];
       /** Oldest first; present when values are converted. */
       fx: FxRow[] | undefined;
+      /** The indicators asked for (#402), one symbol's only; drawn in the order of `INDICATORS`. */
+      indicators?: readonly string[];
     }
   | {
       kind: "financials";
@@ -93,8 +97,6 @@ const RANGE_MONTHS: Record<Range, number> = { "1mo": 1, "3mo": 3, "6mo": 6, "1y"
 const RANGE_LABEL: Record<Range, string> = { "1mo": "1개월", "3mo": "3개월", "6mo": "6개월", "1y": "1년" };
 /** Trading days asked of Naver per range (a few more than the range has; the cut-off trims them). */
 const KR_DAYS: Record<Range, number> = { "1mo": 25, "3mo": 70, "6mo": 135, "1y": 260 };
-/** The indicators a price line may carry (#402). */
-const INDICATORS: ReadonlySet<string> = new Set(["rsi14"]);
 /** Rows before the first one shown that every indicator is computed with (#402: the longest window, SMA 200). */
 const EARLIER_ROWS = 200;
 /** The US range that has them, and the most rows it may bring (`us_history` itself stops at 260). */
@@ -187,11 +189,14 @@ export async function fetchDataset(
   const skillOf = (m: StockMarket) => (m === "KR" ? "kr-stock-skill" : "us-stock-skill");
   if (markets.some((m) => !allows(skillOf(m!)))) return fail("finance_not_allowed");
   const kind: ChartKind = input.chart ?? (symbols.length > 1 ? "compare" : "line");
-  // Indicators (#402): the price line of one symbol only, and only the known ones — before any provider request.
+  // Indicators (#402): the price line or the candles of one symbol only, and only the known ones — before any
+  // provider request.
   const indicators = !!input.indicators?.length;
   if (
     indicators &&
-    (kind !== "line" || symbols.length !== 1 || !input.indicators!.every((x) => INDICATORS.has(x)))
+    ((kind !== "line" && kind !== "candle") ||
+      symbols.length !== 1 ||
+      !input.indicators!.every((x) => INDICATORS.some((d) => d.id === x)))
   )
     return fail("finance_bad_input");
   const get = async (tool: string, args: Record<string, unknown>) => {
@@ -300,7 +305,17 @@ export async function fetchDataset(
   const currency: Currency | undefined = needFx
     ? (input.currency ?? (data.some((d) => d.currency === "KRW") ? "KRW" : "USD"))
     : undefined;
-  return { ok: true, data: { kind, range, currency, symbols: data, fx } };
+  return {
+    ok: true,
+    data: {
+      kind,
+      range,
+      currency,
+      symbols: data,
+      fx,
+      ...(indicators ? { indicators: input.indicators! } : {}),
+    },
+  };
 }
 
 // ---- one computation for the table and the chart ----------------------------------------------------------
@@ -381,17 +396,70 @@ function shownRsi(closes: readonly number[]): number | null {
   return round(rsi(closes.slice(0, n)), 2);
 }
 
+/** One value a day of an indicator: a table column, a line of the drawing and a value of the summary. */
+type IndicatorLine = {
+  /** Its name in the summary (as `us_technicals` calls it). */
+  key: string;
+  /** Its table column, legend and tooltip. */
+  label: string;
+  /** The value of every day of `closes` (oldest first), null where there are too few before it. */
+  values: (closes: number[]) => (number | null)[];
+  /** The look of a line over the price: its own, whatever else is drawn. */
+  style?: ChartOverlay["style"];
+};
 /**
- * RSI(14) of each day shown (#402), over the closes up to that day — the rows before the first one shown, then one row
- * per date (the one the price line draws), each at the close its table row has.
+ * An indicator (#402 C21): adding one is one entry here — and a new way to draw when it needs one. `place`: over the
+ * price (in the price's unit and basis) or in a panel under it.
  */
-function rsiByDate(d: SymbolData): Map<string, number | null> {
-  const shown = new Map(d.rows.map((r) => [r.date, r]));
-  const closes = (d.earlier ?? []).map((r) => r.close);
-  return new Map(
-    [...shown].map(([date, r]) => {
-      closes.push(r.close);
-      return [date, shownRsi(closes)];
+type Indicator = {
+  id: string;
+  /** Its name in the chart's title, and how it is computed (the note under the chart). */
+  name: string;
+  method: string;
+  place: "price" | "rsi";
+  lines: IndicatorLine[];
+};
+const daily = (last: (closes: number[]) => number | null) => (closes: number[]) =>
+  closes.map((_, i) => last(closes.slice(0, i + 1)));
+const movingAverage = (n: number, style: ChartOverlay["style"]): Indicator => ({
+  id: `sma${n}`,
+  name: "이동평균",
+  method: "단순 평균, 소수점 아래 4자리",
+  place: "price",
+  lines: [
+    { key: `sma${n}`, label: `${n}일 이동평균`, values: daily((closes) => round(sma(closes, n))), style },
+  ],
+});
+/** In the order they are drawn, whatever order they are asked in. */
+const INDICATORS: readonly Indicator[] = [
+  movingAverage(20, "solid"),
+  movingAverage(50, "dash"),
+  movingAverage(200, "dot"),
+  {
+    id: "rsi14",
+    name: "RSI",
+    method: "와일더 방식, 소수점 아래 2자리",
+    place: "rsi",
+    lines: [{ key: "rsi14", label: "RSI(14)", values: daily(shownRsi) }],
+  },
+];
+
+/** An indicator's line with its value of each day shown, in the symbol's own currency. */
+type DayLine = IndicatorLine &
+  Pick<Indicator, "name" | "method" | "place"> & { byDate: Map<string, number | null> };
+
+/**
+ * The asked indicators of one symbol, for each day shown (#402): over the closes up to that day — the rows before the
+ * first one shown, then one row per date (the one the price line draws), each at the close its table row has.
+ */
+function indicatorLines(d: SymbolData, asked: readonly string[] = []): DayLine[] {
+  const shown = new Map(d.rows.map((r) => [r.date, r.close]));
+  const earlier = (d.earlier ?? []).map((r) => r.close);
+  const closes = [...earlier, ...shown.values()];
+  return INDICATORS.filter((x) => asked.includes(x.id)).flatMap(({ name, method, place, lines }) =>
+    lines.map((l) => {
+      const values = l.values(closes).slice(earlier.length);
+      return { ...l, name, method, place, byDate: new Map([...shown.keys()].map((k, i) => [k, values[i]!])) };
     }),
   );
 }
@@ -426,11 +494,18 @@ function buildPrices(
 ) {
   const names = ds.symbols.map((s) => s.symbol).join(", ");
   const span = RANGE_LABEL[ds.range];
-  // RSI(14) by day (#402): asked for one symbol's price line only (`fetchDataset`).
+  // Indicators by day (#402): asked for one symbol's price line or candles only (`fetchDataset`).
   const one = ds.symbols[0]!;
-  const rsi14 = one.earlier ? rsiByDate(one) : undefined;
+  const lines = indicatorLines(one, ds.indicators);
+  const indicatorNames = [...new Set(lines.map((l) => l.name))];
   const what =
-    ds.kind === "compare" ? "수익률 비교" : ds.kind === "candle" ? "캔들 차트" : rsi14 ? "가격·RSI" : "가격";
+    ds.kind === "compare"
+      ? "수익률 비교"
+      : indicatorNames.length
+        ? [ds.kind === "candle" ? "캔들" : "가격", ...indicatorNames].join("·")
+        : ds.kind === "candle"
+          ? "캔들 차트"
+          : "가격";
   const chartTitle = titleHint ?? `${names} ${span} ${what}`;
   const computed = ds.symbols.map((s) => ({ s, rows: compute(s, ds.fx) }));
   const fx = !!ds.fx;
@@ -451,7 +526,13 @@ function buildPrices(
       "수익률 달러 기준(%)",
       "환율 출처·기준 시각",
     );
-  if (rsi14) columns.push("RSI(14)");
+  // An indicator's column, and for one in the price's unit another in each basis it is converted to (#402): the same
+  // conversion as the day's close.
+  const converted = (["KRW", "USD"] as const).filter((c) => fx && c !== one.currency);
+  const inBasis = (l: DayLine, c: Computed | undefined, b: string) =>
+    c && convert(l.byDate.get(c.date) ?? null, one.currency, b as Currency, c.fx?.close);
+  for (const l of lines)
+    columns.push(l.label, ...(l.place === "price" ? converted.map((b) => `${l.label}(${b})`) : []));
   columns.push("출처", "기준 시각");
   const rows: TableData["rows"] = [];
   const all = computed
@@ -484,7 +565,11 @@ function buildPrices(
         c.ret.USD ?? null,
         c.fx?.meta.label ?? null,
       );
-    if (rsi14) cells.push(rsi14.get(c.date) ?? null);
+    for (const l of lines)
+      cells.push(
+        l.byDate.get(c.date) ?? null,
+        ...(l.place === "price" ? converted.map((b) => inBasis(l, c, b) ?? null) : []),
+      );
     cells.push(r.meta.source, whenOf(r.meta));
     rows.push(cells);
   }
@@ -520,13 +605,24 @@ function buildPrices(
       : `가격 (${unitOf(basis)})`;
   const first = ds.currency;
   const other = first ? (first === "KRW" ? "USD" : "KRW") : undefined;
-  const views: ChartView[] = other
+  /** The lines over the price in one basis (#402): cells of the table; one without any value is not drawn. */
+  const overlaysFor = (basis: string | undefined): { overlays?: ChartOverlay[] } => {
+    const byDate = new Map(computed[0]!.rows.map((c) => [c.date, c]));
+    const overlays = lines.flatMap((l): ChartOverlay[] => {
+      if (l.place !== "price") return [];
+      const values = labels.map((d) => inBasis(l, byDate.get(d), basis ?? one.currency) ?? null);
+      return values.some((v) => v !== null) ? [{ name: l.label, style: l.style!, values }] : [];
+    });
+    return overlays.length ? { overlays } : {};
+  };
+  const views: FinanceChartView[] = other
     ? [
         {
           label: CURRENCY_LABEL[other],
           yLabel: yLabelOf(other),
           unit: unitOf(other),
           series: seriesFor(other),
+          ...overlaysFor(other),
         },
       ]
     : [];
@@ -548,17 +644,36 @@ function buildPrices(
     seriesFor(first).some((x) => x.ohlc?.some((q, i) => q === null && x.values[i] !== null))
   )
     notes.push("시가·고가·저가가 없는 날은 캔들 없이 종가만 있어요(툴팁에 표시).");
-  // The RSI panel (#402): the table's column over the same labels, whatever the basis. No value at all: no panel.
-  const rsiValues = rsi14 ? labels.map((d) => rsi14.get(d) ?? null) : [];
-  const blank = rsiValues.filter((v) => v === null).length;
-  const hasRsi = blank < rsiValues.length;
-  if (hasRsi)
+  // How the indicators drawn were computed (#402), and each that has days without a value.
+  const blanks = (l: DayLine) => labels.filter((d) => (l.byDate.get(d) ?? null) === null).length;
+  const drawn = lines.filter((l) => blanks(l) < labels.length);
+  if (drawn.length) {
+    const methods = new Map(drawn.map((l) => [l.name, l.method]));
+    const how =
+      methods.size === 1 ? drawn[0]!.method : [...methods].map(([name, m]) => `${name}: ${m}`).join("; ");
     notes.push(
-      `RSI(14): 서버가 일봉 종가로 계산(와일더 방식, 소수점 아래 2자리) — 계산에 쓴 이력 ${(one.earlier![0] ?? one.rows[0]!).date}부터.`,
+      `${drawn.map((l) => l.label).join("·")}: 서버가 일봉 종가로 계산(${how}) — 계산에 쓴 이력 ${(one.earlier?.[0] ?? one.rows[0]!).date}부터.`,
     );
-  if (blank)
-    notes.push(`RSI(14)를 계산할 이력이 모자라요.${hasRsi ? ` 앞쪽 ${blank}거래일은 빈칸이에요.` : ""}`);
+  }
+  for (const l of lines) {
+    const blank = blanks(l);
+    // 을 after a final consonant, 를 otherwise ("이동평균을", "RSI(14)를").
+    const last = l.label.charCodeAt(l.label.length - 1) - 0xac00;
+    const object = last >= 0 && last % 28 ? "을" : "를";
+    if (blank)
+      notes.push(
+        `${l.label}${object} 계산할 이력이 모자라요.${drawn.includes(l) ? ` 앞쪽 ${blank}거래일은 빈칸이에요.` : ""}`,
+      );
+  }
+  // The panels (#402): the table's column over the same labels, whatever the basis.
   const asOf = seriesFor(first)[0]!.asOf;
+  const panes = drawn.flatMap((l): ChartPane[] => {
+    if (l.place === "price") return [];
+    const values = labels.map((d) => l.byDate.get(d) ?? null);
+    return [
+      { kind: l.place, label: l.label, series: [{ name: one.symbol, values, ...(asOf ? { asOf } : {}) }] },
+    ];
+  });
   const spec: FinanceChartSpec = {
     type: ds.kind === "candle" ? "candle" : "line",
     title: chartTitle,
@@ -567,20 +682,11 @@ function buildPrices(
     unit: unitOf(first),
     labels,
     series: seriesFor(first),
+    ...overlaysFor(first),
     ...(views.length ? { seriesLabel: CURRENCY_LABEL[first!], views } : {}),
     sources,
     ...(notes.length ? { notes } : {}),
-    ...(hasRsi
-      ? {
-          panes: [
-            {
-              kind: "rsi",
-              label: "RSI(14)",
-              series: [{ name: one.symbol, values: rsiValues, ...(asOf ? { asOf } : {}) }],
-            },
-          ],
-        }
-      : {}),
+    ...(panes.length ? { panes } : {}),
   };
 
   // ---- summary for the model: stamped first/last closes and returns (the checker reads these stamps)
@@ -606,15 +712,16 @@ function buildPrices(
           }
         : {}),
       // Computed here, as `us_technicals` marks its own (#402).
-      ...(rsi14
-        ? {
-            rsi14: val(rsi14.get(z.date), {
-              ...st,
-              source: `${st.source} (Agent Lee 계산)`,
-              kind: "computed",
-            }),
-          }
-        : {}),
+      ...Object.fromEntries(
+        lines.map((l) => [
+          l.key,
+          val(
+            l.byDate.get(z.date),
+            { ...st, source: `${st.source} (Agent Lee 계산)`, kind: "computed" },
+            l.place === "price" ? s.currency : undefined,
+          ),
+        ]),
+      ),
     };
   });
   const lastFx = ds.fx?.at(-1);

@@ -142,6 +142,25 @@ describe("the chart above the finance table (#306)", () => {
     expect(chartFrameHeight(more, 360)).toBeGreaterThan(narrow + 18 * 3);
   });
 
+  it("lines over the price (#402) are read and take no height; one that does not fit is a notice", () => {
+    const plain: ChartSpec = {
+      ...SPEC,
+      type: "line",
+      series: [{ name: SPEC.series[0]!.name, values: SPEC.series[0]!.values }],
+    };
+    const over = (o: object) =>
+      chartOf(
+        JSON.stringify({
+          ...plain,
+          overlays: [{ name: "20일 이동평균", style: "solid", values: [null, 5], ...o }],
+        }),
+      );
+    for (const width of [360, 760])
+      expect(chartFrameHeight(over({})!, width)).toBe(chartFrameHeight(plain, width));
+    expect(over({ values: [5] })).toBeUndefined();
+    expect(over({ style: "later" })).toBeUndefined();
+  });
+
   it("a chart with an RSI panel (#402) is read, its frame taller by the panel; one that does not fit is a notice", () => {
     const line = { name: SPEC.series[0]!.name, values: SPEC.series[0]!.values };
     const plain: ChartSpec = { ...SPEC, type: "line", series: [line] };
