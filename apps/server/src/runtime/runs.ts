@@ -621,30 +621,51 @@ export class RunManager {
       .from(runs)
       .where(inArray(runs.status, ["queued", "running"]))
       .all();
-    for (const r of stale) {
-      // The partial answer kept from before the restart gets its source note (#185: finance #30, citations #25) too.
-      const msg = this.conversations.messageById(r.assistantMessageId);
-      if (msg) {
-        // Scrubbed again: a secret registered since it was stored (updateMessage scrubs too) — a place list by its one
-        // judgement (#362 round 4: never a coordinate turned into the mask's text, which its schema refuses), as the
-        // answer it now is (round 5: its real updates, its status "error"), committed as the live answer's are (design
-        // v5 2.4: the judgement and storage to their common fixed point — from what was stored: a list hidden while it
-        // ran stays hidden, its list as made is gone); the run's stored updates follow it.
-        const parts = msg.parts as MessagePart[];
-        this.attachNoteTo(r, parts);
-        const fin = parts.some(isPlaceList)
-          ? placesStored(parts, messageShell({ ...msg, status: "error" }), {
-              events: () => replayableUpdates(this.db, msg, this.now()),
-            })
-          : undefined;
-        if (fin?.capped) logEvent(this.opts.log, "warn", "places.judge_capped", { runId: r.id });
-        if (!fin) this.conversations.updateMessage(msg.id, { parts });
-        else if (fin.ok) this.conversations.writeStoredParts(msg.id, fin.value);
-        this.storePlaceUpdates(r);
-      }
-      this.finish(r, "failed", "server_restart");
-    }
+    for (const r of stale) this.failLeft(r, "server_restart");
     return stale.length;
+  }
+
+  /** Fails a run no process executes any more; the partial answer stored so far is kept. */
+  private failLeft(r: RunRow, code: string): void {
+    // The partial answer kept from before the restart gets its source note (#185: finance #30, citations #25) too.
+    const msg = this.conversations.messageById(r.assistantMessageId);
+    if (msg) {
+      // Scrubbed again: a secret registered since it was stored (updateMessage scrubs too) — a place list by its one
+      // judgement (#362 round 4: never a coordinate turned into the mask's text, which its schema refuses), as the
+      // answer it now is (round 5: its real updates, its status "error"), committed as the live answer's are (design
+      // v5 2.4: the judgement and storage to their common fixed point — from what was stored: a list hidden while it
+      // ran stays hidden, its list as made is gone); the run's stored updates follow it.
+      const parts = msg.parts as MessagePart[];
+      this.attachNoteTo(r, parts);
+      const fin = parts.some(isPlaceList)
+        ? placesStored(parts, messageShell({ ...msg, status: "error" }), {
+            events: () => replayableUpdates(this.db, msg, this.now()),
+          })
+        : undefined;
+      if (fin?.capped) logEvent(this.opts.log, "warn", "places.judge_capped", { runId: r.id });
+      if (!fin) this.conversations.updateMessage(msg.id, { parts });
+      else if (fin.ok) this.conversations.writeStoredParts(msg.id, fin.value);
+      this.storePlaceUpdates(r);
+    }
+    this.finish(r, "failed", code);
+  }
+
+  /**
+   * #280: a run still open in storage that this process no longer executes (its end could not be written) is failed
+   * now, the way `recover` does. Only for its owner's requests (or the server's own stop) — never from a plain read, so
+   * nobody else's request changes it. Never throws: storage may still refuse, then the next such request tries again.
+   */
+  closeLeft(id: string): void {
+    if (this.stopping || this.live.has(id)) return;
+    this.noPartEvents = true;
+    try {
+      const r = this.get(id);
+      if (r && r.endedAt === null) this.failLeft(r, "runtime_error");
+    } catch (e) {
+      logEvent(this.opts.log, "warn", "run.settle_failed", { runId: id, err: e });
+    } finally {
+      this.noPartEvents = false;
+    }
   }
 
   /**
@@ -683,6 +704,9 @@ export class RunManager {
     onCreated?: ((run: RunRow) => void) | undefined;
   }): { run: RunRow; user: MessageRow | null; assistant: MessageRow; reused: boolean } {
     if (this.stopping) throw new ShuttingDownError();
+    // #280: a run whose end could not be written. Before the transaction below, so a refused request does not undo it.
+    const left = this.active(input.conversationId);
+    if (left?.userId === input.userId) this.closeLeft(left.id);
     const decided: { plan?: NonNullable<Live["summaryPlan"]> } = {};
     const created = this.db.$client
       .transaction(() => {
@@ -904,10 +928,7 @@ export class RunManager {
       if (!live.session) live.abort.abort();
       // Not awaited: the request returns at once; the grace timer ends the run if the runtime never stops.
       fireInterrupt(live);
-    } else if (!live) {
-      const r = this.get(id);
-      if (r && (r.status === "queued" || r.status === "running")) this.finish(r, "interrupted", null);
-    }
+    } else if (!live) this.closeLeft(id);
     return this.get(id);
   }
 
@@ -1034,7 +1055,21 @@ export class RunManager {
 
   // ---- internals ----
 
+  /**
+   * True only while `closeLeft` judges: what it adds (source notes, cards, file chips) goes into the stored answer, with
+   * no `part_update` — it may have been streamed already, and a judgement that keeps failing would add one each time.
+   */
+  private noPartEvents = false;
+
   private emit(runId: string, event: StreamEvent): boolean {
+    if (this.noPartEvents && event.type === "part_update") return false;
+    const e = this.store(runId, event);
+    if (e) this.live.get(runId)?.emitter.emit("event", e.seq, e.data);
+    return e !== undefined;
+  }
+
+  /** Stores an event without streaming it; undefined when it was left out or the run is gone. */
+  private store(runId: string, event: StreamEvent): { seq: number; data: StreamEvent } | undefined {
     // Last net for every event stored and streamed (review round 23): no known secret, whatever produced it.
     // Text deltas were scrubbed with their holdback already; `tail: false` keeps them as they are. #297: and none in the
     // event's JSON text as it is stored and streamed — one that cannot be taken out leaves the event out.
@@ -1042,7 +1077,7 @@ export class RunManager {
     const checked = storedJson(StreamEvent.parse(event), { column: "run_events.data", tail: false });
     if (!checked.ok) {
       logEvent(this.opts.log, "warn", "secrets.payload_blocked", { runId, errorCode: SECRET_BLOCKED });
-      return false;
+      return undefined;
     }
     const data = checked.value;
     const seq = this.db.$client
@@ -1059,8 +1094,7 @@ export class RunManager {
         return s;
       })
       .immediate();
-    if (seq !== undefined) this.live.get(runId)?.emitter.emit("event", seq, data);
-    return seq !== undefined;
+    return seq === undefined ? undefined : { seq, data };
   }
 
   /** Ends a live run exactly once: saves the reply so far and records the outcome. Later calls do nothing. */
@@ -1071,6 +1105,22 @@ export class RunManager {
     clearTimeout(live.graceTimer);
     // Ended while its session was still opening (the grace period ran out): that open is cancelled.
     if (!live.session) live.abort.abort();
+    try {
+      this.writeEnd(runId, live, status, code);
+    } catch (e) {
+      // #280: let go first (`closeLeft` leaves a live run alone), then failed as a run left by a restart is.
+      logEvent(this.opts.log, "warn", "run.settle_failed", { runId, err: e });
+      this.drop(runId, live);
+      this.closeLeft(runId);
+    }
+  }
+
+  private writeEnd(
+    runId: string,
+    live: Live,
+    status: "done" | "interrupted" | "failed",
+    code: string | null,
+  ): void {
     const row = this.get(runId);
     if (!row) return this.drop(runId, live);
     this.releaseHeld(row, live);
@@ -1561,22 +1611,31 @@ export class RunManager {
   }
 
   private finish(r: RunRow, status: "done" | "interrupted" | "failed", errorCode: string | null): void {
-    // However the run ended (failed at once, stopped before or during its summary, recovered after a restart): a
-    // summary divider whose summary was never stored leaves the history (#45).
-    if (r.summaryDividerId && !this.summaries.ofRun(r.conversationId, r.id))
-      this.conversations.deactivate(r.conversationId, r.summaryDividerId);
-    const messageStatus = MESSAGE_STATUS[status];
-    this.conversations.updateMessage(r.assistantMessageId, { status: messageStatus });
-    if (status === "failed") {
-      const code = errorCode ?? "runtime_error";
-      this.emit(r.id, { type: "error", code, message: FAILURE_TEXT[code] ?? FAILURE_TEXT.runtime_error! });
-    }
-    this.emit(r.id, { type: "done", messageId: r.assistantMessageId, status: messageStatus });
+    // The message's status, the last events and the run's row are one write; they are streamed once it is committed.
+    const last = this.db.$client
+      .transaction(() => {
+        // However the run ended (failed at once, stopped before or during its summary, recovered after a restart): a
+        // summary divider whose summary was never stored leaves the history (#45).
+        if (r.summaryDividerId && !this.summaries.ofRun(r.conversationId, r.id))
+          this.conversations.deactivate(r.conversationId, r.summaryDividerId);
+        const messageStatus = MESSAGE_STATUS[status];
+        this.conversations.updateMessage(r.assistantMessageId, { status: messageStatus });
+        const out: ReturnType<RunManager["store"]>[] = [];
+        if (status === "failed") {
+          const code = errorCode ?? "runtime_error";
+          const message = FAILURE_TEXT[code] ?? FAILURE_TEXT.runtime_error!;
+          out.push(this.store(r.id, { type: "error", code, message }));
+        }
+        out.push(this.store(r.id, { type: "done", messageId: r.assistantMessageId, status: messageStatus }));
+        this.db.update(runs).set({ status, errorCode, endedAt: this.now() }).where(eq(runs.id, r.id)).run();
+        return out;
+      })
+      .immediate();
+    const live = this.live.get(r.id);
+    for (const e of last) if (e) live?.emitter.emit("event", e.seq, e.data);
     this.mcpTokens.revokeRun(r.id);
     // Its place lists are in the answer by now (`attachNoteTo`), or never will be (#362).
     this.opts.placeLists?.release(r.id);
-    this.db.update(runs).set({ status, errorCode, endedAt: this.now() }).where(eq(runs.id, r.id)).run();
-    const live = this.live.get(r.id);
     this.live.delete(r.id);
     this.record(r, status, errorCode, live);
     live?.emitter.emit("end");

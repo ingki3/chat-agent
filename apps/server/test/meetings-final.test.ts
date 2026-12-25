@@ -31,6 +31,7 @@ import {
   WRITE,
   type Script,
 } from "./helpers/meeting-app.js";
+import { refuseEnd } from "./helpers/refuse-end.js";
 
 vi.setConfig({ testTimeout: 60_000 });
 afterEach(async () => {
@@ -560,6 +561,20 @@ describe("the minutes run (locks L4–L6, reviews R1, R2, R9, R13)", () => {
     ]);
     expect(msgs.filter((x) => x.role === "assistant")).toHaveLength(1);
     expect(t.log.join("")).toContain('"msg":"meeting.step_failed"');
+  });
+
+  it("#280: the run's end refused once → failed (meeting_minutes_failed), notified once; 다시 만들기 makes them", async () => {
+    const t = await start();
+    const m = await recorded(t, [1]);
+    const id = m.conversation.id;
+    const end = refuseEnd(t.app, t.db);
+    end.left.set("run", 1);
+    expect(await t.settle(id)).toMatchObject({ status: "failed", errorCode: "meeting_minutes_failed" });
+    expect(end.refused).toEqual(["run"]);
+    expect(notes(t, "meeting_failed")).toHaveLength(1);
+    const again = await t.api(t.f.cookies.owner, "POST", `/api/meetings/${id}/minutes`, { attempt: 0 });
+    expect(again.statusCode).toBe(200);
+    expect((await t.settle(id))?.status).toBe("done");
   });
 
   it("R10: 회의록 다시 만들기 — the failed attempt seen starts the next (its own key); twice is safe; done and stopped refuse", async () => {

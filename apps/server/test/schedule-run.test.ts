@@ -33,6 +33,7 @@ import { RuntimeScheduleHandler } from "../src/schedules/handler.js";
 import { clock } from "../src/notifications/compose.js";
 import { knownSecrets } from "../src/secrets/known.js";
 import { createFamily, type Family } from "./helpers/permission-matrix.js";
+import { refuseEnd } from "./helpers/refuse-end.js";
 
 /**
  * #56: a schedule run is a turn of the schedule's own result conversation, run by the RunManager on the FakeRuntime —
@@ -441,6 +442,34 @@ describe("schedule runs in the result conversation (#56)", () => {
       ["schedule_succeeded", "두 번째에 됐어요"],
     ]);
   });
+
+  for (const n of [1, 2])
+    it(`#280: the conversation run's end refused ${n === 1 ? "once: the retry's reply is the result" : "at both attempts: run_failed"}`, async () => {
+      const box: { end?: ReturnType<typeof refuseEnd> } = {};
+      let turns = 0;
+      const t = await world({
+        script: () => {
+          if (++turns <= n) box.end!.left.set("run", 1); // this attempt's end, once
+          return reply("요약");
+        },
+      });
+      const end = (box.end = refuseEnd(t.app, t.db));
+      const { s, run } = await runNow(t);
+      await until(() => t.finished(run.id) && t.runRow(run.id).notified_at !== null);
+      expect(end.refused).toHaveLength(n);
+      expect(t.runRow(run.id)).toMatchObject({
+        attempts: 2,
+        ...(n === 1
+          ? { status: "succeeded", error_code: null }
+          : { status: "failed", error_code: "run_failed" }),
+      });
+      const convId = t.app.schedules!.store.byId(s.id)!.conversation_id!;
+      expect(t.chatRuns(convId).map((r) => [r.status, r.error_code])).toEqual([
+        ["failed", "runtime_error"],
+        n === 1 ? ["done", null] : ["failed", "runtime_error"],
+      ]);
+      expect(t.notes(t.f!.users.owner.id)).toHaveLength(1);
+    });
 
   it("runs with the owner's permissions only: a model taken away fails `not_allowed`, nothing is run", async () => {
     const t = await world({ script: () => reply("x") });
