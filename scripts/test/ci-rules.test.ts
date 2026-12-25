@@ -243,6 +243,17 @@ describe("ci.yml (#377)", () => {
     expect(job("summary")).toContain("if: ${{ !cancelled() }}");
   });
 
+  it("#394: the summary reads this attempt's record ({} when it cannot), logs it and hands it to timing.mjs", () => {
+    const summary = job("summary");
+    expect(summary).toContain(
+      `gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$RUN_ATTEMPT" --jq '{run_attempt, run_started_at}' > attempt.json || echo '{}' > attempt.json\n`,
+    );
+    expect(summary).toContain("\n          cat attempt.json\n");
+    expect(summary).toContain(
+      "\n          node scripts/ci/timing.mjs summary jobs.json results attempt.json\n",
+    );
+  });
+
   it("S3: the synthetic keys come from EXTERNAL_KEY_NAMES, not a copy of them", () => {
     for (const name of EXTERNAL_KEY_NAMES) expect(ci).not.toContain(`${name}:`);
     expect(ci.match(/pnpm exec tsx scripts\/ci\/synthetic-keys\.ts >> "\$GITHUB_ENV"/g)).toHaveLength(2);
@@ -443,10 +454,11 @@ describe("the test configs (#377)", () => {
       expect(limited, f).toBe(all);
       for (let n = 0; n < all; n++) tagged.push(f);
     }
-    // meeting's live panel; thread-follow's C1, C2a and C3 (and its scrollbar case); optimistic-send's r11 that once
-    // stopped at 30 s (#325); the map's minute of loading nothing more (#362 C2).
+    // meeting's live panel; thread-follow's C1, C2a and C3 (and its scrollbar case); optimistic-send's two that once
+    // stopped at 30 s (#325: the lost answer, r11); the map's minute of loading nothing more (#362 C2).
     expect(tagged.sort()).toEqual([
       "e2e/meeting.spec.ts",
+      "e2e/optimistic-send.spec.ts",
       "e2e/optimistic-send.spec.ts",
       "e2e/places.spec.ts",
       "e2e/thread-follow-scrollbar.spec.ts",

@@ -209,58 +209,62 @@ test("no answer and nothing written: '전송 여부를 확인하지 못했어요
   await page.unrouteAll({ behavior: "ignoreErrors" });
 });
 
-test("written, its answer lost and the list read failing: 다시 보내기 gets the same message back (200) — once", async ({
-  page,
-  baseURL,
-}) => {
-  const c = await openChat(page, baseURL!, "응답 유실");
-  const statuses: number[] = [];
-  let lose = true;
-  // The reads after "no answer" fail too (the list, the run): nothing tells the page it was written.
-  let failReads = false;
-  const failing = async (route: Route) =>
-    failReads ? route.fulfill({ status: 500, json: { error: "internal" } }) : route.fallback();
-  await page.route(`**/api/conversations/${c.id}/active-run`, failing);
-  // (A list read has a query string: matched by its path.)
-  await page.route(
-    (u) => u.pathname === `/api/conversations/${c.id}/messages`,
-    async (route) => {
-      if (route.request().method() === "GET") return failing(route);
-      // 다시 보내기: the reads work again from here on.
-      if (!lose) failReads = false;
-      const response = await route.fetch();
-      statuses.push(response.status());
-      if (lose) {
-        lose = false;
-        failReads = true;
-        return route.abort("connectionreset");
-      }
-      return route.fulfill({ response });
-    },
-  );
-  await box(page).fill("저장된 질문 참외");
-  await box(page).press("Enter");
-  const unknown = page.getByTestId("send-unknown");
-  await expect(unknown).toBeVisible();
-  // Its reply is written all the same (the run is real): let it end before asking again.
-  await expect
-    .poll(async () => {
-      const r = (await (await page.request.get(`/api/conversations/${c.id}/active-run`)).json()) as {
-        run: unknown;
-      };
-      return r.run;
-    })
-    .toBeNull();
-  await expect(unknown).toBeVisible();
-  await unknown.getByRole("button", { name: "다시 보내기" }).click();
-  await expect(pendingRows(page)).toHaveCount(0);
-  await expect(users(page)).toHaveCount(1);
-  await expect(page.getByTestId("assistant")).toHaveCount(1);
-  await expect(reply(page)).toHaveAttribute("data-status", "complete");
-  await expect(reply(page)).toContainText("저장된 질문 참외");
-  expect(statuses).toEqual([201, 200]);
-  await page.unrouteAll({ behavior: "ignoreErrors" });
-});
+test(
+  "written, its answer lost and the list read failing: 다시 보내기 gets the same message back (200) — once",
+  { tag: "@slow" },
+  async ({ page, baseURL }) => {
+    // Normally quick, but once it stopped at the 30 s limit (a mobile run — #325): with the slow ones, within a limit of
+    // its own, like r11 below (T6, #377).
+    test.setTimeout(30_000);
+    const c = await openChat(page, baseURL!, "응답 유실");
+    const statuses: number[] = [];
+    let lose = true;
+    // The reads after "no answer" fail too (the list, the run): nothing tells the page it was written.
+    let failReads = false;
+    const failing = async (route: Route) =>
+      failReads ? route.fulfill({ status: 500, json: { error: "internal" } }) : route.fallback();
+    await page.route(`**/api/conversations/${c.id}/active-run`, failing);
+    // (A list read has a query string: matched by its path.)
+    await page.route(
+      (u) => u.pathname === `/api/conversations/${c.id}/messages`,
+      async (route) => {
+        if (route.request().method() === "GET") return failing(route);
+        // 다시 보내기: the reads work again from here on.
+        if (!lose) failReads = false;
+        const response = await route.fetch();
+        statuses.push(response.status());
+        if (lose) {
+          lose = false;
+          failReads = true;
+          return route.abort("connectionreset");
+        }
+        return route.fulfill({ response });
+      },
+    );
+    await box(page).fill("저장된 질문 참외");
+    await box(page).press("Enter");
+    const unknown = page.getByTestId("send-unknown");
+    await expect(unknown).toBeVisible();
+    // Its reply is written all the same (the run is real): let it end before asking again.
+    await expect
+      .poll(async () => {
+        const r = (await (await page.request.get(`/api/conversations/${c.id}/active-run`)).json()) as {
+          run: unknown;
+        };
+        return r.run;
+      })
+      .toBeNull();
+    await expect(unknown).toBeVisible();
+    await unknown.getByRole("button", { name: "다시 보내기" }).click();
+    await expect(pendingRows(page)).toHaveCount(0);
+    await expect(users(page)).toHaveCount(1);
+    await expect(page.getByTestId("assistant")).toHaveCount(1);
+    await expect(reply(page)).toHaveAttribute("data-status", "complete");
+    await expect(reply(page)).toContainText("저장된 질문 참외");
+    expect(statuses).toEqual([201, 200]);
+    await page.unrouteAll({ behavior: "ignoreErrors" });
+  },
+);
 
 test("new chat: the first message shows at once, then moves to its conversation as soon as it is made — before its answer", async ({
   page,
