@@ -225,6 +225,12 @@ test("C1: a place list — numbered rows, the server's Google Maps links, the so
   expect(html).not.toContain("provider-home");
   // One map, the places with coordinates as pins 1 and 2; its frame named for them.
   const frame = await drawnMap(list);
+  // The map fills its frame, whatever inline position the map script gave its box (#419: it was 0 high).
+  const height = await frame
+    .getByTestId("fake-map")
+    .evaluate((el) => ({ map: el.getBoundingClientRect().height, frame: window.innerHeight }));
+  expect(height.map).toBeGreaterThan(0);
+  expect(height.map).toBe(height.frame);
   await expect(list.getByTestId("place-map-frame")).toHaveAttribute("title", "지도: 장소 2곳");
   expect(await pins(frame)).toEqual(["1", "2"]);
   await expect(page.getByTestId("place-map-frame")).toHaveCount(1);
