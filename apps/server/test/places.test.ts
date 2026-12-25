@@ -34,7 +34,7 @@ import { SkillSwitches } from "../src/mcp/switches.js";
 import { ErrorLog } from "../src/observability/errors.js";
 import { SKILL_CODES } from "../src/observability/policy.js";
 import type { EventLogger } from "../src/logging.js";
-import { PlaceLists } from "../src/places/lists.js";
+import { PlaceLists, RUNS_MAX } from "../src/places/lists.js";
 import { fixturePlaceOutput, fixturePlacesSkill, FIXTURE_PLACES } from "../src/runtime/fake-places.js";
 import { callOurTool } from "./helpers/live-mcp.js";
 
@@ -46,6 +46,15 @@ import { callOurTool } from "./helpers/live-mcp.js";
  */
 
 const SKILL = "skill_map-places-skill";
+/** A checked place, for another answer's search. */
+const FIXTURE_AT = {
+  name: "합성 가게",
+  category: "",
+  address: "주소",
+  roadAddress: "",
+  lat: null,
+  lng: null,
+};
 const places: BundledSkill = {
   ...MAP_PLACES_SKILL,
   dir: "/nonexistent",
@@ -270,7 +279,9 @@ describe("McpService: the place search tool (#362)", () => {
       return { ok: true, output: structuredClone(o.output ? o.output(q) : fixturePlaceOutput(q)) };
     };
     const tokens = new McpTokens();
-    const lists = new PlaceLists();
+    // The random part of the ids is a count here: "000001", "000002", … — a made-up id is never one of them.
+    let tag = 0;
+    const lists = new PlaceLists(() => String(++tag).padStart(6, "0"));
     const svc = new McpService(tokens, users, {
       skills: [SELFTEST_SKILL, places],
       python: { exe: "/opt/py/bin/python3.12", root: "/opt/py" },
@@ -619,6 +630,62 @@ describe("McpService: the place search tool (#362)", () => {
     ]);
   });
 
+  it("#429 C1: one place chosen by its ids of two searches — once, its time the earlier search's, in either order", async () => {
+    for (const laterFirst of [true, false]) {
+      let minute = 0;
+      const { call, search, lists, scope } = setup({
+        now: () => new Date(Date.UTC(2026, 11, 19, 1, minute)),
+      });
+      const early = await search();
+      minute = 5;
+      const late = await search();
+      const show = laterFirst ? [late[0]!, early[0]!] : [early[0]!, late[0]!];
+      expect((await call({ show })).out.places).toEqual([{ n: 1, id: show[0] }]);
+      expect(lists.take(scope.runId).map((l) => [l.asOf, l.places.length])).toEqual([
+        ["2026-12-19 10:00 KST", 1],
+      ]);
+    }
+  });
+
+  it.each([RUNS_MAX - 1, RUNS_MAX])(
+    "#429 C4: %i other answers searched since — a later search and choice are answered with the first choice, one list",
+    async (others) => {
+      const { call, search, lists, scope } = setup();
+      const ids = await search();
+      await call({ show: [ids[1]!] });
+      const chosen = [{ n: 1, id: ids[1] }];
+      for (let i = 0; i < others; i++) lists.found(`other-${i}`, "t", [FIXTURE_AT]);
+      expect(lists.size).toBe(RUNS_MAX);
+      const again = await call({ query: "다른 동네" });
+      expect(again.out).toMatchObject({ count: 2, chosen, shown: PLACES_FIXED });
+      const other = (again.out.places as { id: string }[])[0]!.id;
+      expect((await call({ show: [other] })).out).toMatchObject({ places: chosen, shown: PLACES_FIXED });
+      expect(lists.take(scope.runId).map((l) => l.places.map((p) => p.name))).toEqual([["합성 서점"]]);
+    },
+  );
+
+  it("#429 C2: no room for one more answer — its search is refused by a code and it has no list, until another answer ends", async () => {
+    const { call, search, lists, scope } = setup();
+    for (let i = 0; i < RUNS_MAX; i++) lists.found(`other-${i}`, "t", [FIXTURE_AT]);
+    expect(await call({ query: "서울역" })).toEqual({ isError: true, out: { error: "skill_busy" } });
+    expect(await call({ show: ["000001-1"] })).toEqual(refused);
+    expect(lists.take(scope.runId)).toEqual([]);
+    expect(lists.size).toBe(RUNS_MAX);
+    lists.release("other-0");
+    const [id] = await search();
+    expect((await call({ show: [id!] })).isError).toBe(false);
+    expect(lists.take(scope.runId)).toHaveLength(1);
+  });
+
+  it("#429: a connection test's run keeps no places once it is over (no run manager ends it)", async () => {
+    const { svc, search, lists, scope } = setup();
+    const watch = svc.watch(scope.runId);
+    await search();
+    expect(lists.size).toBe(1);
+    watch.stop();
+    expect(lists.size).toBe(0);
+  });
+
   it("#429 C1: the same place twice — the same name and shown address, the road's or else the lot's — is shown once, where it was first", async () => {
     const at = (o: Record<string, unknown>) => ({ name: "합성 찻집", lat: 37.55, lng: 126.97, ...o });
     const { call, search, lists, scope } = setup({
@@ -656,7 +723,7 @@ describe("McpService: the place search tool (#362)", () => {
   });
 
   it("#429 C3: a refused choice changes nothing — before a choice (one can still be made) and after one", async () => {
-    const { call, search, lists, scope } = setup();
+    const { call, search, lists, scope, logs } = setup();
     const other = { ...scope, runId: crypto.randomUUID() };
     const [theirs] = await search("서울역 근처 카페", other);
     const ids = await search();
@@ -681,8 +748,13 @@ describe("McpService: the place search tool (#362)", () => {
       { show: [ids[0]], url: "https://maps.example/x" },
     ];
     const allRefused = async () => {
+      logs.length = 0;
       for (const [what, args] of bad) expect(await call(args), what).toEqual(refused);
       for (const args of undefinedFields) expect((await call(args)).isError, JSON.stringify(args)).toBe(true);
+      // Logged: the server's own refusals. The schema's never reach it (ops §58.3).
+      expect(logs.map((l) => [l.event, l.fields.skillCode])).toEqual(
+        bad.map(() => ["skill.finished", "skill_bad_input"]),
+      );
       expect(lists.take(scope.runId)).toEqual([]);
     };
     await allRefused();
@@ -879,8 +951,8 @@ describe("PlaceLists (#362 C16, #429)", () => {
   it("#429 C3: a random part this run used already is made again; an id of another run is no candidate", () => {
     const tags = ["aaaaaa", "aaaaaa", "aaaaaa", "bbbbbb", "aaaaaa"];
     const l = new PlaceLists(() => tags.shift()!);
-    const one = l.found("r1", "t1", [at("a")]);
-    const two = l.found("r1", "t2", [at("b"), at("c")]);
+    const one = l.found("r1", "t1", [at("a")])!;
+    const two = l.found("r1", "t2", [at("b"), at("c")])!;
     expect([...one, ...two].map((f) => f.id)).toEqual(["aaaaaa-1", "bbbbbb-1", "bbbbbb-2"]);
     expect(l.choose("r2", ["aaaaaa-1"])).toBeUndefined();
     // The same letters in another run are that run's own place.
@@ -892,7 +964,7 @@ describe("PlaceLists (#362 C16, #429)", () => {
 
   it("#429: a run's candidates and its choice go when it ends", () => {
     const l = new PlaceLists();
-    const [a] = l.found("r1", "t1", [at("a")]);
+    const [a] = l.found("r1", "t1", [at("a")])!;
     expect(l.choose("r1", [a!.id])).toEqual({ again: false, places: [{ n: 1, id: a!.id }] });
     expect(l.take("r1")).toHaveLength(1);
     // Taken by the answer: the choice is still known.
@@ -900,6 +972,21 @@ describe("PlaceLists (#362 C16, #429)", () => {
     expect(l.take("r1")).toEqual([]);
     l.release("r1");
     expect([l.choose("r1", [a!.id]), l.chosen("r1"), l.size]).toEqual([undefined, undefined, 0]);
+  });
+
+  it("#429: full, a run it holds goes on — chosen or not — and a new one is kept only after an end", () => {
+    const l = new PlaceLists();
+    const [a] = l.found("chosen", "t1", [at("a")])!;
+    l.choose("chosen", [a!.id]);
+    const [b] = l.found("searched", "t1", [at("b")])!;
+    for (let i = 2; i < RUNS_MAX; i++) expect(l.found(`r${i}`, "t1", [at("x")]), String(i)).toBeDefined();
+    expect(l.found("new", "t2", [at("c")])).toBeUndefined();
+    expect([l.size, l.chosen("new"), l.take("new")]).toEqual([RUNS_MAX, undefined, []]);
+    expect(l.chosen("chosen")).toEqual([{ n: 1, id: a!.id }]);
+    expect(l.found("chosen", "t2", [at("d")])).toHaveLength(1);
+    expect(l.choose("searched", [b!.id])?.again).toBe(false);
+    l.release("r2");
+    expect(l.found("new", "t2", [at("c")])).toHaveLength(1);
   });
 
   it("each list once, in order; a run's lists go when it ends", () => {

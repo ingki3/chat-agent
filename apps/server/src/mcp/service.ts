@@ -2220,6 +2220,8 @@ export class McpService {
     if (res.kind === "masked") return output([], PLACES_HIDDEN);
     const asOf = placeAsOf((this.opts.now?.() ?? new Date()).getTime());
     const found = this.placeLists.found(scope.runId, asOf, res.places);
+    // No room for one more running answer's places: none can be chosen, so the answer is its text only.
+    if (!found) return { ok: false, code: "skill_busy" };
     return output(
       found.map(({ id, place: p }) => ({
         id,
@@ -2319,7 +2321,14 @@ export class McpService {
   watch(runId: string): { seen: ReadonlySet<string>; stop(): void } {
     const seen = new Set<string>();
     this.watched.set(runId, seen);
-    return { seen, stop: () => void this.watched.delete(runId) };
+    return {
+      seen,
+      stop: () => {
+        this.watched.delete(runId);
+        // Places a tested model searched for (#429): no run manager ends this run.
+        this.placeLists.release(runId);
+      },
+    };
   }
 
   /** Whether a start was requested (tests: runtimes without tools must not open the port). */

@@ -46,6 +46,7 @@ import {
   type FakeScript,
   type FakeStep,
 } from "../src/runtime/fake.js";
+import { RUNS_MAX } from "../src/places/lists.js";
 import { fixturePlaceOutput, fixturePlacesSkill } from "../src/runtime/fake-places.js";
 import { knownSecrets } from "../src/secrets/known.js";
 import { callOurTool } from "./helpers/live-mcp.js";
@@ -411,6 +412,31 @@ describe("one place list per answer, of the places the model chose (#429)", () =
     expect(a.events.filter((e) => (e as { type?: string }).type === "part_update")).toEqual([]);
   });
 
+  it("C2: no room for one more answer's places — no list, the answer's text as it is; an answer done keeps nothing", async () => {
+    const { app, f } = await start();
+    const c = app.conversations!.create(f.users.owner.id);
+    const lists = app.mcp!.placeLists;
+    const at = { name: "합성 가게", category: "", address: "주소", roadAddress: "", lat: null, lng: null };
+    for (let i = 0; i < RUNS_MAX; i++) lists.found(`other-${i}`, "t", [at]);
+    const a = await ask(app, f.cookies.owner, c.id, "/places-only 서울역 근처 카페");
+    expect(a.run.status).toBe("done");
+    expect(tables(a.parts)).toEqual([]);
+    expect(JSON.stringify(toolResult(a.parts)!.output)).toContain("skill_busy");
+    expect(a.parts.at(-1)!.type).toBe("text");
+    lists.release("other-0");
+    const b = await ask(app, f.cookies.owner, c.id, "/places 서울역 근처 카페");
+    expect(tables(b.parts)).toHaveLength(1);
+    expect(lists.size).toBe(RUNS_MAX - 1);
+  });
+
+  it("C5: a conversation deleted while its answer is written keeps no places", async () => {
+    const t = await held([SEARCH, SHOW, { gate: "" }, { text: "끝." }]);
+    expect(t.app.mcp!.placeLists.size).toBe(1);
+    t.app.conversations!.delete(t.c.id);
+    expect(t.app.mcp!.placeLists.size).toBe(0);
+    t.release();
+  });
+
   it("C4: two choices at once — one list, the one both calls were answered with", async () => {
     const t = await held([{ text: "찾는 중. " }, { gate: "" }, { text: "끝." }]);
     const ids = (await t.call({ query: "서울역 근처 카페" })).places.map((p) => p.id);
@@ -464,7 +490,8 @@ describe("one place list per answer, of the places the model chose (#429)", () =
       await t.call({ query: "다른 동네" });
       expect(await t.call({ show: ["aaaaaa-1"] })).toEqual({ error: "skill_not_allowed" });
       expect(tables(t.parts())).toHaveLength(lists);
-      expect(t.app.mcp!.placeLists.take(t.run.id)).toEqual([]);
+      // Nothing of the run is kept (nor after the late calls): its end released it.
+      expect(t.app.mcp!.placeLists.size).toBe(0);
     });
 
     it(`failed: ${lists} list(s)`, async () => {
@@ -474,6 +501,7 @@ describe("one place list per answer, of the places the model chose (#429)", () =
       const a = await waitRun(t.app, t.run.id);
       expect(a.run.status).toBe("failed");
       expect(tables(a.parts)).toHaveLength(lists);
+      expect(t.app.mcp!.placeLists.size).toBe(0);
     });
 
     it(`the server restarted: ${restarted} list(s), the answer failed`, async () => {

@@ -21,8 +21,11 @@ type RunPlaces = {
   lists: PlaceRecord[];
 };
 
-/** Runs kept at most — the oldest goes first should a run's end never come (it always does: `release`). */
-const RUNS_MAX = 1000;
+/**
+ * Runs kept at most. A run kept is never dropped before its end (`release`): its first choice would be forgotten and
+ * the answer could get a second list. With all of them held, a new run's places are not kept — its answer has no list.
+ */
+export const RUNS_MAX = 1000;
 
 /**
  * The places of running answers (#362, #429): kept in memory only while the run is open. A search's places are
@@ -39,22 +42,24 @@ export class PlaceLists {
   /** `newTag`: the random part of a search's ids (tests give their own). */
   constructor(private readonly newTag: () => string = () => crypto.randomBytes(3).toString("hex")) {}
 
-  private of(runId: string): RunPlaces {
+  /** The run's record, made when it has none — undefined when it has none and there is no room (`RUNS_MAX`). */
+  private of(runId: string): RunPlaces | undefined {
     let run = this.runs.get(runId);
-    if (!run) {
+    if (!run && this.runs.size < RUNS_MAX) {
       run = { tags: new Set(), found: new Map(), lists: [] };
       this.runs.set(runId, run);
-      if (this.runs.size > RUNS_MAX) this.runs.delete(this.runs.keys().next().value!);
     }
     return run;
   }
 
   /**
    * A search's places, kept as candidates: each with an id good in this run only — `<six random characters>-<1…5>`, the
-   * random part new for every search, so an id of an earlier answer does not name another place here.
+   * random part new for every search, so an id of an earlier answer does not name another place here. Undefined: no room
+   * for a new run, nothing kept.
    */
-  found(runId: string, asOf: string, places: readonly CheckedPlace[]): FoundPlace[] {
+  found(runId: string, asOf: string, places: readonly CheckedPlace[]): FoundPlace[] | undefined {
     const run = this.of(runId);
+    if (!run) return undefined;
     let tag = this.newTag();
     while (run.tags.has(tag)) tag = this.newTag();
     run.tags.add(tag);
@@ -69,7 +74,7 @@ export class PlaceLists {
    * The model's choice (#429): the ids of the places to show, in order. In this order: (1) one to five ids, each exactly
    * a candidate's of this run — else undefined, nothing changed; (2) a run that chose before keeps its first choice
    * (`again`); (3) else these places are the answer's list, a place chosen twice (the same name and the same address
-   * as shown) once, its time the earliest of their searches.
+   * as shown) once, its time the earliest of the searches of every id given.
    */
   choose(
     runId: string,
@@ -77,20 +82,22 @@ export class PlaceLists {
   ): { again: boolean; places: readonly ChosenPlace[] } | undefined {
     const run = this.runs.get(runId);
     if (!run || ids.length < 1 || ids.length > PLACE_LIMITS.perList) return undefined;
-    const picked: { id: string; asOf: string; place: CheckedPlace }[] = [];
+    const picked: { id: string; place: CheckedPlace }[] = [];
+    const times: string[] = [];
     const seen = new Set<string>();
     for (const id of ids) {
       const f = run.found.get(id);
       if (!f) return undefined;
+      times.push(f.asOf);
       const same = JSON.stringify([f.place.name, f.place.roadAddress || f.place.address]);
       if (seen.has(same)) continue;
       seen.add(same);
-      picked.push({ id, ...f });
+      picked.push({ id, place: f.place });
     }
     if (run.chosen) return { again: true, places: run.chosen };
     run.chosen = picked.map((p, i) => ({ n: i + 1, id: p.id }));
     // `placeAsOf`'s form, one time zone: the earliest is the first in text order.
-    const asOf = picked.map((p) => p.asOf).sort()[0]!;
+    const asOf = times.sort()[0]!;
     this.record(runId, { asOf, places: picked.map((p) => p.place) });
     return { again: false, places: run.chosen };
   }
@@ -100,9 +107,9 @@ export class PlaceLists {
     return this.runs.get(runId)?.chosen;
   }
 
-  /** A list for the answer. */
+  /** A list for the answer (none when there is no room for a new run). */
   record(runId: string, list: PlaceRecord): void {
-    this.of(runId).lists.push(list);
+    this.of(runId)?.lists.push(list);
   }
 
   /** The run's lists not handed out yet, in the order they were made — each only once. */
