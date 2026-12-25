@@ -245,6 +245,7 @@ jobs:
         run: bash scripts/ci/aggregate.sh "$CHANGES" "$DOCS_ONLY" "$SHARDS"
 
   # The run summary (#377): every job's time against the budget (T5), the tests over 20 s (T6), the test counts.
+  # A re-run times and warns about only the jobs that ran in that attempt (#394).
   summary:
     needs: [changes, lint, typecheck, build, test-shard, test, e2e-shard, e2e]
     if: ${{ !cancelled() }}
@@ -264,6 +265,8 @@ jobs:
           SELF_JOB: summary
         run: |
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=latest&per_page=100" > jobs.json || echo '{"jobs":[]}' > jobs.json
-          node scripts/ci/timing.mjs summary jobs.json results
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$RUN_ATTEMPT" --jq '{run_attempt, run_started_at}' > attempt.json || echo '{}' > attempt.json
+          cat attempt.json
+          node scripts/ci/timing.mjs summary jobs.json results attempt.json
           # The same summary in this job's log, which outlives the page and can be read back.
           cat "$GITHUB_STEP_SUMMARY"
