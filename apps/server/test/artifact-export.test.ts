@@ -12,7 +12,7 @@ import os from "node:os";
 import path from "node:path";
 import { type Readable, Writable } from "node:stream";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { ARTIFACT_EXPORTS, FinanceChartSpec, type ArtifactKind } from "@agentlee/shared";
+import { ARTIFACT_EXPORTS, CSRF_HEADER, FinanceChartSpec, type ArtifactKind } from "@agentlee/shared";
 import { buildApp } from "../src/app.js";
 import { loadConfig } from "../src/config.js";
 import { createTestDb } from "../src/db/client.js";
@@ -64,6 +64,7 @@ import {
   type RenderResult,
 } from "../src/artifacts/export.js";
 import { CDN_ALLOW_LIST } from "../src/artifacts/serve.js";
+import { knownSecrets, scrubKnown } from "../src/secrets/known.js";
 import { EXPORT_CODES as LOGGABLE_EXPORT_CODES } from "../src/observability/policy.js";
 import { buildProfile, runIsolated, snapshot } from "../src/isolation/sandbox.js";
 import { REPO_ROOT } from "../src/config.js";
@@ -185,6 +186,24 @@ const ok = (r: RenderResult) => {
   return r.body;
 };
 
+/** A made-up value; once a test registers it as a known secret it is taken out again when the test ends. */
+function syntheticSecret() {
+  const value = `Synthetic${crypto.randomUUID().replaceAll("-", "")}`;
+  closers.push(async () => knownSecrets.remove(value));
+  return value;
+}
+/** The text of a PDF, without white space (a line may be broken anywhere). */
+async function pdfText(pdf: Buffer) {
+  const pdfjs = await import("pdfjs-dist/legacy/build/pdf.mjs");
+  const task = pdfjs.getDocument({ data: new Uint8Array(pdf), isEvalSupported: false, verbosity: 0 });
+  const doc = await task.promise;
+  let text = "";
+  for (let n = 1; n <= doc.numPages; n++)
+    for (const i of (await (await doc.getPage(n)).getTextContent()).items) if ("str" in i) text += i.str;
+  await task.destroy();
+  return text.replace(/\s+/g, "");
+}
+
 /**
  * Every way a document can ask for the app (loopback), the home network, metadata or another host. `outside: false`
  * (the control with every layer off) leaves out the addresses beyond this machine: with nothing in the way those
@@ -289,6 +308,17 @@ describe.skipIf(!BROWSER)("isolated renderer (real headless shell)", SLOW, () =>
     expect(isPng(ok(await r.render(job("svg", svg, "png"))))).toBe(true);
     expect(fs.readdirSync(out).sort()).toEqual(["chart.png", "document.pdf"]);
   }, 180_000); // six real renders: their own budget on a loaded machine (#207)
+
+  it("#292: a registered value is not in the PDF; a document without one is drawn as before, its script too", async () => {
+    const { r } = renderer();
+    const value = syntheticSecret();
+    knownSecrets.add(value);
+    const masked = await pdfText(ok(await r.render(job("markdown", `before ${value} after`, "pdf"))));
+    expect(masked).not.toContain(value);
+    expect(masked).toMatch(/before.*after/);
+    const html = `<!doctype html><p id="s">no script</p><script>document.getElementById("s").textContent = "drawn by script";</script>`;
+    expect(await pdfText(ok(await r.render(job("html", html, "pdf"))))).toContain("drawnbyscript");
+  });
 
   it("#402 C18: the largest chart (one year of candles, two bases, four indicators): stored under the limit, PNG and PDF within the product's time and height", async () => {
     const now = Date.parse("2026-11-14T10:00:00+09:00");
@@ -598,7 +628,7 @@ describe("renderer without a browser or a sandbox", () => {
 // Their own budget (#207): setting up the app and a family (password hashing) took longer than the default 5 s on a
 // loaded machine.
 describe("export routes (#51)", { timeout: 30_000 }, () => {
-  async function setup(render: (j: RenderJob) => Promise<RenderResult>) {
+  async function setup(render: (j: RenderJob) => Promise<RenderResult>, env: Record<string, string> = {}) {
     const lines: Record<string, unknown>[] = [];
     const logStream = new Writable({
       write(chunk, _e, cb) {
@@ -607,7 +637,7 @@ describe("export routes (#51)", { timeout: 30_000 }, () => {
       },
     });
     const jobs: RenderJob[] = [];
-    const a = await buildApp(loadConfig({ NODE_ENV: "test" }), {
+    const a = await buildApp(loadConfig({ NODE_ENV: "test", ...env }), {
       db: createTestDb(),
       logStream,
       renderer: {
@@ -702,6 +732,87 @@ describe("export routes (#51)", { timeout: 30_000 }, () => {
       expect(r.json()).toEqual({ error: code });
       if (code === "export_busy") expect(r.headers["retry-after"]).toBe("5");
     }
+  });
+
+  it("#292: PNG and PDF, the owner's and a public link's, are made from the same masked page the web answers", async () => {
+    const { r } = echoRenderer();
+    const { a, f, jobs, mk } = await setup((j) => r.render(j), { PUBLIC_LINKS_ENABLED: "1" });
+    const secrets: string[] = [];
+    const made = [];
+    for (const kind of ["markdown", "chart"] as const) {
+      const text = syntheticSecret();
+      const id = mk(
+        kind,
+        kind === "chart"
+          ? { title: "표본", chart: { ...JSON.parse(chart), title: text } }
+          : { title: "표본", content: `${text}\n\n둘째 문단` },
+      );
+      const link = await a.inject({
+        method: "POST",
+        url: `/api/artifacts/${id}/public-links`,
+        headers: {
+          host: "localhost:3000",
+          origin: "http://localhost:3000",
+          [CSRF_HEADER]: "1",
+          cookie: f.cookies.owner,
+        },
+        payload: { version: 1, expiresInDays: 7 },
+      });
+      expect(link.statusCode, link.body).toBe(201);
+      // Only the page holds it — the stored text does not, so nothing before the page is made can mask it.
+      const value = `>${text}`;
+      secrets.push(value);
+      closers.push(async () => knownSecrets.remove(value));
+      made.push({ kind, id, value, path: link.json<{ path: string }>().path });
+    }
+    for (const s of secrets) knownSecrets.add(s);
+    for (const { kind, id, value, path: link } of made)
+      for (const [base, cookie] of [
+        [`/a/${id}/v/1`, f.cookies.owner],
+        [link, undefined],
+      ] as const) {
+        const page = await get(a, `${base}/download?format=html`, cookie);
+        expect(page.statusCode).toBe(200);
+        for (const format of ARTIFACT_EXPORTS[kind]) {
+          const at = `${kind} ${format} ${cookie ? "owner" : "public"}`;
+          const file = await get(
+            a,
+            cookie ? `${base}/${format}` : `${base}/download?format=${format}`,
+            cookie,
+          );
+          expect(file.statusCode, at).toBe(200);
+          const handed = file.rawPayload.toString("utf8");
+          expect(jobs.at(-1)!.doc.body.includes(value), at).toBe(true);
+          expect(handed.includes(value), at).toBe(false);
+          expect(handed.includes("[숨김]"), at).toBe(true);
+          expect(handed === scrubKnown(jobs.at(-1)!.doc.body, { tail: false }), at).toBe(true);
+          expect(handed === page.body, at).toBe(true);
+        }
+      }
+  });
+
+  it("#292: a value that leaves the registry while a render waits for its slot is masked all the same", async () => {
+    const { r } = echoRenderer({ concurrent: 1 });
+    const value = syntheticSecret();
+    knownSecrets.add(value);
+    const renders = [1, 2].map(() => r.render(job("markdown", `앞 ${value} 뒤`, "pdf")));
+    knownSecrets.remove(value);
+    for (const result of await Promise.all(renders)) {
+      const handed = ok(result).toString("utf8");
+      expect(handed.includes(value)).toBe(false);
+      expect(handed).toContain("앞 [숨김] 뒤");
+    }
+  });
+
+  it("#292: with nothing to mask the browser gets the very same document, whatever is registered", async () => {
+    const { r } = echoRenderer();
+    knownSecrets.add(syntheticSecret());
+    for (const j of [
+      job("markdown", "# 제목\n\n- 항목", "pdf"),
+      job("chart", chart, "png"),
+      job("html", "<p id=s></p><script>s.textContent = 'x'</script>", "pdf"),
+    ])
+      expect(ok(await r.render(j)).toString("utf8")).toBe(j.doc.body);
   });
 
   it("the test environment has no browser by default: export_unavailable", async () => {
@@ -856,6 +967,21 @@ const FAKE = (base: string[] = []) => [
   "orphan",
   ...base.filter((a) => a.startsWith("--user-data-dir=")),
 ];
+/** The real renderer over a stand-in browser that gives back, as the file, the document it was handed (#292). */
+function echoRenderer(limits: RendererOptions["limits"] = {}) {
+  const r = new Renderer({
+    browser: process.execPath,
+    launcher: (s) => track(unsandboxedLauncher(s)),
+    egress: spyEgress().egress,
+    limits: { timeoutMs: TEST_RENDER_MS, settleMs: 0, ...limits },
+    test: {
+      args: (base) => [FAKE_JS, "echo", ...base.filter((x) => x.startsWith("--user-data-dir="))],
+      probe: async () => [{ pid: 1, rss: 1 }],
+    },
+  });
+  closers.push(() => r.close());
+  return { r };
+}
 const freshRenderDir = () => {
   const d = makeRenderDir(os.tmpdir());
   closers.push(async () => removeRenderDir(d));
