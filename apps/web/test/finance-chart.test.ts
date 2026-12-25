@@ -6,7 +6,9 @@ import { describe, expect, it } from "vitest";
 import {
   ARTIFACT_CHART_READY_MESSAGE,
   CHART_PANE_HEIGHT,
+  textWidth,
   type ChartSpec,
+  type FinanceChartSpec,
   type PublicPart,
 } from "@agentlee/shared";
 import { Parts } from "../src/chat/Parts.js";
@@ -142,7 +144,7 @@ describe("the chart above the finance table (#306)", () => {
     expect(chartFrameHeight(more, 360)).toBeGreaterThan(narrow + 18 * 3);
   });
 
-  it("lines over the price (#402) are read and take no height; one that does not fit is a notice", () => {
+  it("lines over the price (#402) are read and take no height of their own; one that does not fit is a notice", () => {
     const plain: ChartSpec = {
       ...SPEC,
       type: "line",
@@ -155,8 +157,9 @@ describe("the chart above the finance table (#306)", () => {
           overlays: [{ name: "20일 이동평균", style: "solid", values: [null, 5], ...o }],
         }),
       );
+    // … but for its button's row (36px and 8px under it).
     for (const width of [360, 760])
-      expect(chartFrameHeight(over({})!, width)).toBe(chartFrameHeight(plain, width));
+      expect(chartFrameHeight(over({})!, width)).toBe(chartFrameHeight(plain, width) + 44);
     // The note under four indicators on a phone: three lines as estimated, four with a slightly wider system font.
     const note =
       "20일 이동평균·50일 이동평균·200일 이동평균·RSI(14): 서버가 일봉 종가로 계산(이동평균: 단순 평균, 소수점 아래 4자리; RSI: 와일더 방식, 소수점 아래 2자리) — 계산에 쓴 이력 2025-09-08부터.";
@@ -186,6 +189,61 @@ describe("the chart above the finance table (#306)", () => {
     expect(
       chartOf(JSON.stringify({ ...plain, panes: [{ kind: "macd", label: "MACD", series: [] }] })),
     ).toBeUndefined();
+  });
+});
+
+describe("the row of indicator buttons (#402 C22, C7)", () => {
+  /** The height as the builds before the buttons count it (fixed here: `chartFrameHeight` of #436). */
+  function heightBefore(spec: FinanceChartSpec, width: number): number {
+    const lines = (s: string, size: number, w: number) =>
+      Math.max(1, Math.ceil((textWidth(s, size) * 1.08) / Math.max(40, w)));
+    const inner = Math.max(120, width - 32);
+    const switches = !!spec.views?.length || (spec.type !== "bar" && spec.labels.length >= 30);
+    const controls = switches ? (inner < 430 && spec.views?.length ? 68 : 34) : 0;
+    const drawing = Math.ceil((inner * (420 + (spec.panes?.length ?? 0) * 140)) / 760);
+    const sources = spec.sources?.length
+      ? 8 + spec.sources.reduce((n, s) => n + lines(s, 12, inner - 18) * 18, 0)
+      : 0;
+    const notes = (spec.notes ?? []).reduce((n, s) => n + 4 + lines(s, 12, inner) * 18, 0);
+    return 32 + controls + drawing + sources + notes + 12;
+  }
+  const labels = [...Array(120)].map((_, i) => `day ${i}`);
+  const values = labels.map((_, i) => 40 + (i % 9));
+  const plain: FinanceChartSpec = {
+    type: "line",
+    labels,
+    series: [{ name: "AAPL", values }],
+    seriesLabel: "원화 기준",
+    views: [{ label: "달러 기준", series: [{ name: "AAPL", values }] }],
+    sources: ["AAPL: 합성 자료 · 2026-05-14 ~ 2026-11-13 16:00 ET 종가"],
+    notes: ["서버가 일봉 종가로 계산했어요."],
+  };
+  const rsi: FinanceChartSpec = {
+    ...plain,
+    panes: [{ kind: "rsi", label: "RSI(14)", series: [{ name: "AAPL", values }] }],
+  };
+  const four: FinanceChartSpec = {
+    ...rsi,
+    overlays: (["solid", "dash", "dot"] as const).map((style, i) => ({
+      name: `${[20, 50, 200][i]}일 이동평균`,
+      style,
+      values,
+    })),
+  };
+
+  it("the frame is taller than an earlier build's by exactly the row: 44px a line; without indicators the same", () => {
+    const more = (spec: FinanceChartSpec, width: number) =>
+      chartFrameHeight(spec, width) - heightBefore(spec, width);
+    for (const width of [360, 760]) {
+      expect(more(plain, width)).toBe(0);
+      expect(more(rsi, width)).toBe(44);
+    }
+    expect(more(four, 360)).toBe(88);
+    expect(more(four, 760)).toBe(44);
+    // A line only another basis has is counted too, once.
+    const views = [{ ...plain.views![0]!, overlays: four.overlays }];
+    expect(more({ ...plain, views }, 360)).toBe(more({ ...plain, views, overlays: four.overlays }, 360));
+    expect(more({ ...plain, views }, 360)).toBe(88);
   });
 });
 
