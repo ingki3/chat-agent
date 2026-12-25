@@ -8,6 +8,7 @@ import {
   financeLabel,
   financeSourceLines,
   isoLocal,
+  shownPieces,
   type FinanceMissing,
   type MessagePart,
 } from "@agentlee/shared";
@@ -248,11 +249,13 @@ function readMatches(text: string, re: RegExp) {
   }));
 }
 
-/** `text` with each of those places replaced by one space (the last first, so the others stay where they are). */
+/** As many spaces: what is taken out of a text leaves everything after it where it was. */
+const blank = (s: string) => " ".repeat(s.length);
+
+/** `text` with each of those places blanked. */
 function blankOut(text: string, places: readonly { start: number; end: number }[]): string {
   let out = text;
-  for (const p of [...places].sort((a, b) => b.start - a.start))
-    out = `${out.slice(0, p.start)} ${out.slice(p.end)}`;
+  for (const p of places) out = out.slice(0, p.start) + blank(out.slice(p.start, p.end)) + out.slice(p.end);
   return out;
 }
 
@@ -295,10 +298,26 @@ const NOT_FIGURES: RegExp[] = [
  * The indicators' names as the user settled them (#369 C4), and no other spelling or setting: a wider pattern would
  * take a real value for a name.
  */
-const INDICATOR_NAMES = new RegExp(
-  String.raw`\bRSI\(14\)|\bMACD\(12, ?26, ?9\)|볼린저(?: ?밴드)?\(20, ?2σ?\)|${NUM_START}(?:20·50·200|20일·50일·200|20|50|200)일 ?이동평균`,
-  "g",
-);
+const INDICATOR_NAMES =
+  // A comma before a name is a list's (`RSI(14),20일 이동평균`), after a digit the number's own (`1,020일`).
+  /\bRSI\(14\)|\bMACD\(12, ?26, ?9\)|볼린저(?: ?밴드)?\(20, ?2σ?\)|(?<![\d.$₩]|\d,)(?:20·50·200|20일·50일·200|20|50|200)일 ?이동평균/g;
+
+/**
+ * The indicators' names in a sentence as it is written, in order: before anything is taken out of it (a ticker may be
+ * spelled `RSI`). Emphasis in a name is dropped, but only what the screen drops: `RSI(1*4)` shows its `*` and is no name.
+ */
+function indicatorNames(text: string) {
+  const names = readMatches(text, INDICATOR_NAMES);
+  if (!names.some((n) => /[*_~`]/.test(text.slice(n.start, n.end)))) return names;
+  // The places of the marks shown as written. Parsed after a word, so as a line of a paragraph — alone it could read
+  // as a definition or a block, whose text is no piece.
+  const lead = "가 ";
+  const written: number[] = [];
+  for (const p of shownPieces(lead + text))
+    for (let i = p.start - lead.length; i < p.end - lead.length; i++)
+      if (/[*_~`]/.test(text[i] ?? "") && p.value.includes(text[i]!)) written.push(i);
+  return names.filter((n) => !written.some((i) => n.start <= i && i < n.end));
+}
 
 /**
  * A number and an optional magnitude (20.6만, 1.2억, 3.5조, 1.2B, 500K). Korean compound amounts (`20만 6000원`,
@@ -320,14 +339,14 @@ const MAGNITUDE: Record<string, number> = {
 };
 const escapeRe = (t: string) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
-/** A figure: its value (magnitude applied) and how far a value may be from it and still be the same number. */
-export type Figure = { n: number; tolerance: number };
-
 /**
- * The figures of a text, identifiers and non-figure digits taken out. `toCheck` also leaves out those that lie in an
- * indicator's name — only for what `checkAnswer` checks, never for whether a sentence has figures.
+ * A figure: its value (magnitude applied) and how far a value may be from it and still be the same number. `inName`:
+ * it is part of an indicator's name — a figure of its sentence, but not one to check.
  */
-export function figuresOf(text: string, identifiers: readonly string[] = [], toCheck = false): Figure[] {
+export type Figure = { n: number; tolerance: number; inName?: true };
+
+/** The figures of a text, identifiers and non-figure digits taken out — blanked, so each stands where it is written. */
+export function figuresOf(text: string, identifiers: readonly string[] = []): Figure[] {
   let t = text;
   // Longest first, so a code inside a longer identifier goes with it. Only as a whole token, and never when an
   // amount is written: 373220원 (code 373220) or 4달러 (CIK 4) are prices, ₩373220 too.
@@ -337,13 +356,13 @@ export function figuresOf(text: string, identifiers: readonly string[] = [], toC
       String.raw`(?<![A-Za-z0-9,.$₩])${escapeRe(id)}(?![A-Za-z0-9]|[,.]\d|${UNIT_AFTER})`,
       "g",
     );
-    t = t.replace(re, " ");
+    t = t.replace(re, (m) => blank(m));
   }
   // The KST moment of an exchange rate's close label, "2026-11-25 종가 (11-26 07:00 KST)" (#324), as the answer reads
   // it — emphasis in it or not (review round 7): before the time pattern below takes its time and leaves "11-26" as
   // two numbers — a label quoted as a paragraph's header must stay a sentence without figures.
   t = blankOut(t, readMatches(t, FX_LABEL_MOMENT));
-  for (const re of NOT_FIGURES) t = t.replace(re, " ");
+  for (const re of NOT_FIGURES) t = t.replace(re, (m) => blank(m));
   type Part = { n: number; mult: number; korean: boolean; tolerance: number; start: number; end: number };
   const parts: Part[] = [...t.matchAll(FIGURE)].flatMap((m) => {
     const digits = /[+-]?\d[\d,]*(?:\.\d+)?/.exec(m[0])![0].replace(/,/g, "");
@@ -363,9 +382,9 @@ export function figuresOf(text: string, identifiers: readonly string[] = [], toC
       },
     ];
   });
-  // Left out below, not blanked here: the other figures stay exactly as they are read without the names.
-  const names = toCheck ? readMatches(t, INDICATOR_NAMES) : [];
-  const inName = (p: Part) => names.some((n) => n.start <= p.start && p.end <= n.end);
+  // Marked, not blanked: the other figures stay exactly as they are read without the names.
+  const names = parts.length ? indicatorNames(text) : [];
+  let k = 0;
   // Korean compound amounts: 조 → 억 → 만 → (천) → units, each part a smaller unit, only spaces between.
   const out: Figure[] = [];
   for (let i = 0; i < parts.length;) {
@@ -390,7 +409,9 @@ export function figuresOf(text: string, identifiers: readonly string[] = [], toC
       j++;
     }
     // The precision is that of the last written part (20만 6000원: ±0.5).
-    if (!parts.slice(i, j).every(inName)) out.push({ n, tolerance: last.tolerance });
+    while (k < names.length && names[k]!.end < last.end) k++;
+    const inName = k < names.length && names[k]!.start <= head.start;
+    out.push({ n, tolerance: last.tolerance, ...(inName ? { inName } : {}) });
     i = j;
   }
   return out;
@@ -514,7 +535,8 @@ export function checkAnswer(text: string, ev: AnswerEvidence): FinanceMissing[] 
     block.forEach((sentence, i) => {
       if (!figs[i]!.length) return;
       const ctx = `${sentence}\n${shared}`;
-      for (const f of figuresOf(sentence, ev.identifiers, true)) {
+      for (const f of figs[i]!) {
+        if (f.inName) continue;
         const own = ev.values.filter((v) => sameNumber(f, v.n)).map((v) => v.source);
         const candidates = own.length ? own : ev.sources;
         // The source and its as-of must be one stamp's, not one value's source and another's date.

@@ -2784,11 +2784,11 @@ describe("#369 (C4): the numbers in an indicator's name are not checked; every o
     now: T("2026-11-14T09:00:00-05:00"),
     source: "Yahoo Finance",
   });
-  const check = (text: string) =>
+  const check = (text: string, input: Record<string, string> = {}) =>
     checkAnswer(
       text,
       financeEvidence([
-        { type: "tool_call", id: "x", name: "us_quote", input: {} },
+        { type: "tool_call", id: "x", name: "us_quote", input },
         { type: "tool_result", callId: "x", output: finalize("us_quote", { price: val(349.8, stamp) }) },
       ]),
     );
@@ -2824,8 +2824,71 @@ describe("#369 (C4): the numbers in an indicator's name are not checked; every o
     expect(check("RSI(14) 70, 20일 이동평균 340이에요.")).toEqual(BOTH);
   });
 
+  it("a mark the screen shows is no emphasis: it makes no name of another setting (review round 1)", () => {
+    for (const text of [
+      "RSI(1*4)도 더했어요.",
+      "MACD(12, 2*6, 9)도 더했어요.",
+      "RSI(1_4)도 더했어요.",
+      "볼린저 밴드(2`0, 2σ)도 더했어요.",
+      "RSI(1**4)도 더했어요.",
+      "2*0일 이동평균도 더했어요.",
+      "RSI(14*)도 더했어요.",
+      "`RSI(1*4)`도 더했어요.",
+      // Another mark in the sentence, but no pair with it: after a space it closes nothing.
+      "RSI(1*4)도 더했어요 * 참고",
+      "**요약** RSI(1*4)도 더했어요.",
+      // At the start of a line that alone reads as a definition or a block.
+      "[^주]: RSI(1*4)도 더했어요.",
+      "$$ RSI(1*4)도 더했어요.",
+    ])
+      expect(check(text), text).toEqual(BOTH);
+    // Emphasis the screen does draw, around a part of the name or nested, is dropped as before.
+    for (const text of [
+      "***20일*** 이동평균도 더했어요.",
+      "*20일* 이동평균과 __50일__ 이동평균도 더했어요.",
+      "~~20일~~ 이동평균과 `50일` 이동평균도 더했어요.",
+      "RSI(**14**)와 MACD(**12**, *26*, 9)도 더했어요.",
+      "**볼린저 밴드**(20, 2σ)도 더했어요.",
+      "- **20일** 이동평균",
+      "[^주]: **20일** 이동평균",
+      "| **20일** 이동평균 | RSI(14) |",
+    ])
+      expect(check(text), text).toEqual([]);
+    // Each name on its own: a mark in one does not take the other's exemption.
+    expect(
+      figuresOf("RSI(1*4), **20일** 이동평균")
+        .filter((f) => !f.inName)
+        .map((f) => f.n),
+    ).toEqual([1, 4]);
+  });
+
+  it("a name is found before the identifiers are taken out: a ticker spelled like it hides none (review round 1)", () => {
+    for (const symbol of ["RSI", "MACD", "볼린저", "이동평균"])
+      for (const name of NAMES)
+        expect(check(`${name}도 더했어요.`, { symbol }), `${symbol} ${name}`).toEqual([]);
+    expect(check("RSI(14) 70도 봤어요.", { symbol: "RSI" })).toEqual(BOTH);
+    expect(check("RSI(20)도 더했어요.", { symbol: "RSI" })).toEqual(BOTH);
+    expect(check("RSI는 349.8달러예요. RSI(14)도 더했어요.", { symbol: "RSI" })).toEqual(BOTH);
+  });
+
+  it("whole names listed with a comma and no space are names; a comma inside a number is not one (review round 1)", () => {
+    for (const a of NAMES)
+      for (const b of NAMES) expect(check(`${a},${b}을 더했어요.`), `${a},${b}`).toEqual([]);
+    expect(check("RSI(14),**20일 이동평균**을 더했어요.")).toEqual([]);
+    for (const text of [
+      "1,020일 이동평균도 더했어요.",
+      "1,200일 이동평균도 더했어요.",
+      "1,20일 이동평균도 더했어요.",
+      "1,**200일 이동평균**도 더했어요.",
+      "20일,50일 이동평균도 더했어요.",
+      "종가 349.8,20일 이동평균도 더했어요.",
+      "RSI(14),70,20일 이동평균도 더했어요.",
+    ])
+      expect(check(text), text).toEqual(BOTH);
+  });
+
   it("a sentence with a name does not become the paragraph's header: another value still needs its own source", () => {
-    for (const what of ["6개월 차트", ...NAMES])
+    for (const what of ["6개월 차트", "**20일** 이동평균", "RSI(14),20일 이동평균", ...NAMES])
       expect(check(`Yahoo 11월 13일 기준 ${what}는 사용하지 않았어요. AAPL은 349.8달러예요.`), what).toEqual(
         BOTH,
       );
@@ -2856,7 +2919,10 @@ describe("#369 (C4): the numbers in an indicator's name are not checked; every o
   });
 
   it("the figures of a text are read as before: the names only leave the numbers to check", () => {
-    const read = (text: string, checked?: boolean) => figuresOf(text, [], checked).map((f) => f.n);
+    const read = (text: string, checked?: boolean) =>
+      figuresOf(text)
+        .filter((f) => !checked || !f.inName)
+        .map((f) => f.n);
     expect(read("20일 선물 3원")).toEqual([20, 3]);
     expect(read("20일 선물 3원", true)).toEqual([20, 3]);
     expect(read("20일 이동평균 340, RSI(14) 70")).toEqual([20, 340, 14, 70]);
@@ -2865,6 +2931,7 @@ describe("#369 (C4): the numbers in an indicator's name are not checked; every o
     expect(read("20만 RSI(14) 6000원", true)).toEqual([200000, 6000]);
     // It reads "120일": no name of the list, whatever the marks split.
     expect(read("1**20일 이동평균**", true)).toEqual([1, 20]);
+    expect(read("1,**200일 이동평균**", true)).toEqual([1, 200]);
     // A date is taken out first: its day is not a moving average's.
     expect(read("11월 20일 이동평균 340", true)).toEqual([340]);
   });
