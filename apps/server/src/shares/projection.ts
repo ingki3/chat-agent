@@ -11,6 +11,7 @@ import type { UserStore } from "../auth/users.js";
 import type { Db } from "../db/client.js";
 import type { ConversationStore, MessageRow } from "../conversations/store.js";
 import {
+  scrubStored,
   toArtifact,
   type ArtifactRow,
   type ArtifactStore,
@@ -287,11 +288,10 @@ export class SharePolicy {
     // held-back copy names, and a fork's copied files that may be such a document's — all of them when one artifact was
     // forked (it copied that artifact's files only) or when a copied document cannot be read any more (which file it
     // named is not known), else the ones of a document's type (an answer's always has its chip; a video may have none).
-    const heldBack = this.documentNames(
-      conversationId,
-      versions.filter((v) => isCopy(v) && !named(v)),
-    ).files;
-    const unreadable = this.documentNames(conversationId, versions.filter(isCopy)).unreadable;
+    const names = this.documentNames(conversationId);
+    const fileOf = (v: VersionKey) => names.get(`${v.a}:${v.v}`);
+    const heldBack = new Set(versions.filter((v) => isCopy(v) && !named(v)).map(fileOf));
+    const unreadable = versions.some((v) => isCopy(v) && fileOf(v) === null);
     const needsName = (f: (typeof sent)[number]) =>
       heldBack.has(f.id) ||
       (copied.has(f.id) &&
@@ -300,7 +300,10 @@ export class SharePolicy {
     // The files the kept `document` versions name (a restored version's file came with an answer now cut, review
     // #117) — of those versions only, never of every past version.
     const listed = new Set(brought.map((f) => f.id));
-    const files = [...brought, ...this.documentFiles(conversationId, kept).filter((f) => !listed.has(f.id))];
+    const files = [
+      ...brought,
+      ...this.filesOf(conversationId, kept.map(fileOf)).filter((f) => !listed.has(f.id)),
+    ];
     const cites = this.sql
       .prepare(
         `select c.id, c.source_id as s, c.quote, c.snippet, src.body_hash as h from citations c
@@ -359,51 +362,36 @@ export class SharePolicy {
       revision: v.version,
       digest: null,
     }));
-    for (const f of this.documentFiles(
-      conversationId,
-      versions.map((v) => ({ a: artifactId, v: v.version })),
-    ))
+    const isDocument = this.artifacts.get(artifactId)?.kind === "document";
+    for (const f of this.filesOf(conversationId, isDocument ? versions.map((v) => fileNamed(v.content)) : []))
       out.push({ itemType: "file", itemId: f.id, revision: 0, digest: f.sha256 });
     return out;
   }
 
-  /**
-   * The files of the conversation named by these artifact versions — `document` artifacts only (their content is a
-   * `DocumentRef`); other kinds name none.
-   */
-  private documentFiles(conversationId: string, versions: readonly VersionKey[]) {
-    const named = this.documentNames(conversationId, versions).files;
-    if (!named.size) return [];
+  /** The files of the conversation among these ids. */
+  private filesOf(conversationId: string, named: readonly (string | null | undefined)[]) {
+    const idsNamed = new Set(named.filter((id) => typeof id === "string"));
+    if (!idsNamed.size) return [];
     return this.sql
       .prepare(
         "select id, sha256 from files where conversation_id = ? and id in (select value from json_each(?))",
       )
-      .all(conversationId, json(named)) as { id: string; sha256: string }[];
+      .all(conversationId, json(idsNamed)) as { id: string; sha256: string }[];
   }
 
-  /** The file ids these `document` versions name, and whether one of them names none (unreadable: masked since). */
-  private documentNames(conversationId: string, versions: readonly VersionKey[]) {
-    const files = new Set<string>();
-    let unreadable = false;
-    if (!versions.length) return { files, unreadable };
-    const contents = this.sql
+  /**
+   * The file each `document` version of the conversation names (`artifact:version` → file id; other kinds are left
+   * out), or null: it cannot be read. Judged as `ArtifactStore.version` serves it (`scrubStored`): a value registered
+   * since the row was stored counts at once, before the rescrub masks the row.
+   */
+  private documentNames(conversationId: string): Map<string, string | null> {
+    const rows = this.sql
       .prepare(
-        `select v.content as c from artifact_versions v join artifacts x on x.id = v.artifact_id, json_each(?) k
-           where x.kind = 'document' and x.conversation_id = ?
-             and v.artifact_id = json_extract(k.value, '$[0]') and v.version = json_extract(k.value, '$[1]')`,
+        `select v.artifact_id as a, v.version as v, v.content as c from artifact_versions v
+           join artifacts x on x.id = v.artifact_id where x.conversation_id = ? and x.kind = 'document'`,
       )
-      .all(JSON.stringify(versions.map((v) => [v.a, v.v])), conversationId) as { c: string }[];
-    for (const { c } of contents) {
-      let id: unknown;
-      try {
-        id = (JSON.parse(c) as { fileId?: unknown } | null)?.fileId;
-      } catch {
-        // not a document reference
-      }
-      if (typeof id === "string") files.add(id);
-      else unreadable = true;
-    }
-    return { files, unreadable };
+      .all(conversationId) as (VersionKey & { c: string })[];
+    return new Map(rows.map((r) => [`${r.a}:${r.v}`, fileNamed(scrubStored("document", r.c))]));
   }
 
   // ---- combined views (each made of `project` results only) ----
@@ -655,6 +643,16 @@ type NamingPart = {
   artifactVersion?: unknown;
   chart?: { artifactId?: unknown; version?: unknown } | null;
 };
+
+/** The file id a `document` version's content names, as it is read — null: it cannot be read. */
+function fileNamed(content: string): string | null {
+  try {
+    const id = (JSON.parse(content) as { fileId?: unknown } | null)?.fileId;
+    return typeof id === "string" ? id : null;
+  } catch {
+    return null;
+  }
+}
 
 /** A stored `parts` column, parsed (null when it is not JSON). */
 function safeParts(raw: string): unknown[] | null {

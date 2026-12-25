@@ -19,7 +19,7 @@ import { eq } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
 import { inProcessDocRunner, type DocRunner } from "../src/docgen/runner.js";
 import { readDocx } from "./helpers/doc-parse.js";
-import { messages } from "../src/db/schema.js";
+import { artifactVersions, messages } from "../src/db/schema.js";
 import { loadConfig } from "../src/config.js";
 import { createTestDb } from "../src/db/client.js";
 import { RuntimeRegistry } from "../src/runtime/adapter.js";
@@ -1740,11 +1740,26 @@ describe("share of a conversation with copied artifact versions (#439, #360)", (
       w.app.files!.list(conversationId).find((x) => x.sha256 === f.sha256)!.id;
     const chip = (w: World, messageId: string, f: FileMade) =>
       addPart(w, messageId, { type: "file_ref", fileId: f.id, name: f.name });
-    /** Registers `value`, waits for the stored rows to be masked, runs `check`, and takes the value out again. */
+    /**
+     * Runs `check` with `value` registered, twice: while the stored rows still hold it (a `fresh` value starts no
+     * rescrub) and once they are masked. Then the value is taken out again.
+     */
     const masked = async (w: World, value: string, check: () => Promise<void>) => {
-      knownSecrets.add(value);
+      const stored = () =>
+        w.db
+          .select()
+          .from(artifactVersions)
+          .all()
+          .filter((v) => v.content.includes(value)).length;
       try {
+        knownSecrets.add(value, { fresh: true });
+        expect(stored()).toBeGreaterThan(0);
+        await check();
+        expect(stored()).toBeGreaterThan(0);
+        knownSecrets.remove(value);
+        knownSecrets.add(value);
         await w.app.storedRescrub!.idle();
+        expect(stored()).toBe(0);
         await check();
       } finally {
         knownSecrets.remove(value);
@@ -1935,6 +1950,73 @@ describe("share of a conversation with copied artifact versions (#439, #360)", (
         const live = await shareTo(w, "shared", url, "stranger");
         expect(await preview(live)).toEqual([chipped, chippedVideo].map(at).sort());
       });
+    });
+
+    it("a named copy that cannot be read is enough: its file and a picture or video without a chip are out", async () => {
+      const w = await start();
+      const secret = `syn360${crypto.randomUUID().slice(0, 13)}`;
+      const c = w.app.conversations!.create(w.f.users.owner.id);
+      const t = await w.say(c.id, "보고서");
+      const file = await makeFile(w, c.id, t.assistant.id, "보고서");
+      const video = await makeFile(w, c.id, t.assistant.id, "칩이 없는 영상", "mp4");
+      const chipped = await makeFile(w, c.id, t.assistant.id, "칩이 있는 영상", "mp4");
+      chip(w, t.assistant.id, chipped);
+      const a = w.app.artifacts!.create(w.artifactScope(c.id, t.run.id), {
+        kind: "document",
+        title: "보고서",
+        document: ref(file, `application/x-${secret}`),
+      }).artifact.id;
+      card(w, t.assistant.id, a, 1);
+      const f = await fork(w, "shared", await shareTo(w, "owner", `conversations/${c.id}`, "shared"));
+      // The one copy is the one the card names: nothing is held back.
+      const copy = made(w, f.id, "보고서");
+      const opens = async (shown: FileMade[], status: number) => {
+        expect(await versionsOf(w.stranger, copy)).toEqual([1]);
+        expect((await versionStatuses(w.stranger, copy, 1))[0]).toBe(status);
+        expect(await fileList(w.stranger, f.id)).toEqual(shown.map((x) => copyOf(w, f.id, x)).sort());
+        for (const x of [file, video, chipped])
+          expect((await fileStatuses(w.stranger, copyOf(w, f.id, x))).slice(0, 2)).toEqual(
+            all(2, shown.includes(x) ? 200 : 403),
+          );
+      };
+      await bothWays(w, "shared", f, "stranger", () => opens([file, video, chipped], 200));
+      await masked(w, secret, () => bothWays(w, "shared", f, "stranger", () => opens([chipped], 409)));
+    });
+
+    it("a document's file goes with the version that can be read — an artifact share, a restored version", async () => {
+      const w = await start();
+      const secret = `syn360${crypto.randomUUID().slice(0, 13)}`;
+      const c = w.app.conversations!.create(w.f.users.owner.id);
+      const [t1, t2] = [await w.say(c.id, "하나"), await w.say(c.id, "둘")];
+      const [old, now] = [
+        await makeFile(w, c.id, t1.assistant.id, "하나"),
+        await makeFile(w, c.id, t2.assistant.id, "둘"),
+      ];
+      const a = w.app.artifacts!.create(w.artifactScope(c.id, t1.run.id), {
+        kind: "document",
+        title: "보고서",
+        document: ref(old, `application/x-${secret}`),
+      }).artifact.id;
+      w.app.artifacts!.update(w.artifactScope(c.id, t2.run.id), a, { document: ref(now) });
+      w.app.artifacts!.revert(a, 1); // v3, of the answer cut next
+      leaveList(w, t1.assistant.id);
+      const opens = async (shown: FileMade[]) => {
+        const target = { audience: "users", userIds: [w.f.users.stranger.id] };
+        for (const mode of ["live", "snapshot"]) {
+          const r = await w.owner.send("POST", `/api/artifacts/${a}/shares`, { target, mode });
+          expect(r.statusCode).toBe(201);
+          expect(await versionsOf(w.stranger, a)).toEqual([1, 2, 3]);
+          for (const x of [old, now])
+            expect((await fileStatuses(w.stranger, x.id))[0]).toBe(shown.includes(x) ? 200 : 403);
+          await unshare(w, "owner", r.json<Share>().id);
+        }
+        const s = await shareTo(w, "owner", `conversations/${c.id}`, "stranger");
+        expect(await versionsOf(w.stranger, a)).toEqual([2, 3]);
+        expect(await fileList(w.stranger, c.id)).toEqual(ids(shown));
+        await unshare(w, "owner", s);
+      };
+      await opens([old, now]);
+      await masked(w, secret, () => opens([now]));
     });
 
     it.each(["txt", "mp4"] as const)(
