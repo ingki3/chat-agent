@@ -73,6 +73,7 @@ import {
  *                     `@@pause@@` is not sent but waits 1.5 s there (a diagram half-streamed, #182); a line
  *                     `@@tool@@` is a 1.5 s tool call there (the answer's text in two parts, #265)
  *   /secrettool       a tool call whose input and output carry secret-looking fields (#14)
+ *   /places <words>   a real call of our place search (#362; the scripted scenes of fake-places.ts in this mode)
  *   /cite <scenario>   real calls of our web and citation tools on the fixture pages (`fake-citations.ts`:
  *                     conflict, insufficient, partial, advice, reuse, image, shapes …) and the scenario's answer with `[n]`
  *                     markers: the run manager's citation check then adds its note (#25); `shapes` adds three pictures
@@ -643,6 +644,15 @@ export const defaultScript: FakeScript = (input, memory) => {
       { quoteStamp: 0 },
     ];
   }
+  // A place search (#362): a real call of our MCP server's place search with the run's token — in the FakeRuntime mode
+  // the scripted one (fake-places.ts: the scene by the words, e.g. "좌표 없는 장소", "실패 429").
+  const places = /^\/places\s+([\s\S]+)$/.exec(t);
+  if (places)
+    return [
+      { text: "장소를 찾아볼게요. " },
+      { call: "skill_map-places-skill", input: { query: places[1]!.trim() } },
+      { text: "찾은 장소를 정리했어요." },
+    ];
   const image = /^\/image\s+([\s\S]+)$/.exec(t);
   if (image)
     return [

@@ -9,7 +9,7 @@ import type { z } from "zod";
 import { deny } from "../auth/plugin.js";
 import { watchAccess } from "../authz/resources.js";
 import { RunAccessDenied } from "../connections/access.js";
-import { toMessage, type ConversationStore } from "../conversations/store.js";
+import type { ConversationStore } from "../conversations/store.js";
 import { AttachmentError } from "../files/store.js";
 import { sharedWith } from "../shares/projection.js";
 import { openSse } from "../sse.js";
@@ -97,8 +97,8 @@ export function registerResearchRoutes(
         });
         return reply.code(201).send({
           job: view(req, row),
-          message: toMessage(conversations.messageById(user.id) ?? user),
-          assistant: toMessage(conversations.messageById(card.id) ?? card),
+          message: conversations.read(conversations.messageById(user.id) ?? user),
+          assistant: conversations.read(conversations.messageById(card.id) ?? card),
         });
       } catch (e) {
         return refused(reply, e);

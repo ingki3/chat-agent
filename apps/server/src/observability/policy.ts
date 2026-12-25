@@ -134,6 +134,12 @@ export const SKILL_CODES = set([
   "skill_quota",
   // The egress guard refused a networked skill call (#129); the model saw `skill_failed`.
   "skill_secret_blocked",
+  // A place search's own failure (#362, `placeListOf`): the provider refused the keys (401·403), its quota is used up
+  // (429), it could not be reached or answered 5xx, or its answer could not be read.
+  "place_auth",
+  "place_quota",
+  "place_unavailable",
+  "place_bad_response",
 ]);
 /** Connection test outcomes (#17, connections/tester.ts): fixed codes only. */
 export const TEST_CODES = set([

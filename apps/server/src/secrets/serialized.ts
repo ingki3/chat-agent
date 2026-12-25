@@ -1,4 +1,11 @@
-import { ComposeTimeline, FileLocator, MessagePart, ResearchPlan, StreamEvent } from "@agentlee/shared";
+import {
+  ComposeTimeline,
+  FileLocator,
+  INTERNAL_PART_TYPES,
+  MessagePart,
+  ResearchPlan,
+  StreamEvent,
+} from "@agentlee/shared";
 import { z } from "zod";
 import { maskTexts } from "../meetings/redact.js";
 import {
@@ -372,7 +379,15 @@ const PART_FREE = (p: unknown): Free | undefined => {
     case "file_ref":
       return { name: "text", figure: { caption: "text", site: "text", pageUrl: "text" } };
     case "table":
-      return { columns: [{ label: "text", unit: "text" }], rows: ["any"], source: "text", asOf: "text" };
+      // A place list's links (#362) are body text too: a masked one is no link any more (the screen shows only the
+      // server's Google Maps form). Its coordinates are numbers — masking one is a change of structure (`[숨김]`).
+      return {
+        columns: [{ label: "text", unit: "text" }],
+        rows: ["any"],
+        source: "text",
+        asOf: "text",
+        map: { places: [{ url: "text" }] },
+      };
     case "divider":
       return { label: "text" };
     case "finance_note":
@@ -707,43 +722,105 @@ export function itemsTouched(
   return out;
 }
 
+/** The items a fallback left out (`undefined`) taken out: the array as it is stored (`scrubArrayForJson`). */
+const leftOut = <T>(xs: T[]): T[] =>
+  xs.some((x) => x === undefined) ? xs.filter((x) => x !== undefined) : xs;
+
 /**
  * An array column made safe (`scrubForJson`), and when that is refused, each item masked on its own (with `spec`, the
  * spec of one item) and each item a match still touches replaced by `fallback(item)` — the column's approved
  * replacement — again while that changes something (at most `SETTLE_ROUNDS` rounds), the result checked as it will be
  * written. `{ ok: false }`: not even that is clean (the caller refuses the write, or keeps the row for another pass).
+ *
+ * `first` (#362 C15, design v5 2.0 — a message's place lists): items that are never masked in part, only kept or
+ * replaced, and replaced before anything else — a round whose matches touch one replaces only those (a list a mask
+ * changes, too), and checks again; only a round that touches none of them replaces the other items it touches. An
+ * array with no such item: as without it.
+ *
+ * A `fallback` that gives `undefined` leaves the item out (#362 review round 8 — a message's internal part): the array
+ * each later round checks, and the one given back, are without it — never a `null` in its place, a seam no stored text
+ * has.
  */
 export function scrubArrayForJson<T>(
   items: readonly T[],
   fallback: (item: T) => T,
-  opts: CheckOptions = {},
+  opts: CheckOptions & { first?: (item: T) => boolean } = {},
 ): JsonCheck<T[]> {
   const registry = opts.registry ?? knownSecrets;
   const numbers = opts.serverNumbers ? { serverNumbers: opts.serverNumbers } : {};
   const item = opts.spec ?? {};
-  const whole = scrubForJson(items as T[], {
+  const wholeCheck: CheckOptions = {
     registry,
     ...numbers,
     spec: {
       ...(item.schema ? { schema: arrayOf(item.schema) } : {}),
       ...(item.free !== undefined ? { free: [item.free] as const } : {}),
     },
-  });
-  if (whole.ok) return whole;
-  // Each item masked where it can be (keeping its structure), then the items still touched replaced.
-  let cur = items.map((x) => {
+  };
+  const eachOne = (x: T) => {
     const one = scrubForJson(x, { registry, ...numbers, spec: item });
     return one.ok ? one.value : x;
-  });
+  };
+  if (opts.first && items.some(opts.first))
+    return firstReplaced(items, fallback, opts.first, wholeCheck, eachOne, registry, opts.serverNumbers);
+  const whole = scrubForJson(items as T[], wholeCheck);
+  if (whole.ok) return whole;
+  // Each item masked where it can be (keeping its structure), then the items still touched replaced.
+  let cur = items.map(eachOne);
   for (let round = 0; round < SETTLE_ROUNDS; round++) {
     const touched = itemsTouched(cur, registry, opts.serverNumbers);
     if (!touched.size) break;
-    const next = cur.map((x, k) => (touched.has(k) ? fallback(x) : x));
-    if (next.every((x, k) => x === cur[k])) break;
+    const next = leftOut(cur.map((x, k) => (touched.has(k) ? fallback(x) : x)));
+    if (next.length === cur.length && next.every((x, k) => x === cur[k])) break;
     cur = next;
   }
   const json = JSON.stringify(cur);
   return json === undefined || jsonHolds(json, registry, opts.serverNumbers)
+    ? { ok: false }
+    : { ok: true, value: cur };
+}
+
+/**
+ * `scrubArrayForJson` with `first` items in the array: each round masks the array as it does, but a `first` item it
+ * would change (masked as a whole array, on its own, or touched by a match left) is replaced instead — and only those
+ * that round; the other items a match touches are replaced only in a round that touches no `first` item. Each round
+ * replaces at least one item (none is brought back), so it ends.
+ */
+function firstReplaced<T>(
+  items: readonly T[],
+  fallback: (item: T) => T,
+  first: (item: T) => boolean,
+  wholeCheck: CheckOptions,
+  eachOne: (x: T) => T,
+  registry: KnownSecrets,
+  serverNumbers: ReadonlySet<string> | undefined,
+): JsonCheck<T[]> {
+  let cur = [...items];
+  const replaced = (at: readonly number[]) => leftOut(cur.map((x, k) => (at.includes(k) ? fallback(x) : x)));
+  for (let round = 0; round < SETTLE_ROUNDS + items.length; round++) {
+    const whole = scrubForJson(cur, wholeCheck);
+    if (whole.ok) {
+      const changed = cur.flatMap((x, k) =>
+        first(x) && JSON.stringify(whole.value[k]) !== JSON.stringify(x) ? [k] : [],
+      );
+      if (!changed.length) return whole;
+      cur = replaced(changed);
+      continue;
+    }
+    const each = cur.map(eachOne);
+    const changed = cur.flatMap((x, k) => (first(x) && each[k] !== x ? [k] : []));
+    if (changed.length) {
+      cur = replaced(changed);
+      continue;
+    }
+    cur = each;
+    const touched = [...itemsTouched(cur, registry, serverNumbers)];
+    if (!touched.length) break;
+    const lists = touched.filter((k) => first(cur[k]!));
+    cur = replaced(lists.length ? lists : touched);
+  }
+  const json = JSON.stringify(cur);
+  return json === undefined || jsonHolds(json, registry, serverNumbers)
     ? { ok: false }
     : { ok: true, value: cur };
 }
@@ -772,6 +849,10 @@ export function toolResultFinal(
  * its schema (`keptStructure` with `PART_SPEC`) replaced by a `[숨김]` text part, then their JSON text checked whole — with `cache` only from just
  * before where it grew. A value there: masked field by field, a part it still touches replaced the same way
  * (`scrubArrayForJson`). `{ ok: false }`: not even that is clean.
+ *
+ * An internal part (reasoning, never sent) is never replaced by that public part: one that cannot be kept is left out
+ * (#362 review round 7). So storage never adds nor takes away a public part, and each public part's index — the one
+ * the answer was streamed with — is the stored message's: one public index for every reader.
  */
 export function storedParts(
   parts: MessagePart[],
@@ -779,20 +860,82 @@ export function storedParts(
 ): JsonCheck<MessagePart[]> {
   const registry = opts.registry ?? knownSecrets;
   if (!registry.matcher()) return { ok: true, value: parts };
+  const once = storedOnce(parts, { ...opts, registry });
+  // #362 C15 (design v5 2.0): what is stored is what storing it again gives — a result that changed is checked once
+  // more (without the cache: its state follows the text that grows, not this one), until it changes nothing. Parts
+  // that changed nothing are given back as they are: no round more.
+  if (!once.ok || once.value === parts) return once;
+  let cur = once.value;
+  for (let round = 0; round < SETTLE_ROUNDS; round++) {
+    const again = storedOnce(cur, { registry });
+    if (!again.ok) return again;
+    if (again.value === cur || JSON.stringify(again.value) === JSON.stringify(cur))
+      return { ok: true, value: cur };
+    cur = again.value;
+  }
+  return { ok: false };
+}
+
+/**
+ * A message's parts masked value by value as `storedParts` masks them (design v5 2.0, A): `scrubParts` with keys
+ * kept (with `cache` only what changed since the last save), a part whose masking changed more than its body text or
+ * broke its schema replaced by the `[숨김]` text part. What the parts' JSON text is then checked as.
+ */
+export function storedValues(
+  parts: MessagePart[],
+  opts: { cache?: PartsScrubCache; registry?: KnownSecrets } = {},
+): (MessagePart | undefined)[] {
+  const registry = opts.registry ?? knownSecrets;
   const masked = scrubParts(parts, { registry, keys: false, ...(opts.cache ? { cache: opts.cache } : {}) });
-  const kept =
-    masked === parts
-      ? parts
-      : masked.map((p, k) =>
-          p === parts[k] || keptStructure(parts[k], p, PART_SPEC) ? p : replacementPart(),
-        );
+  return masked === parts
+    ? parts
+    : masked.map((p, k) =>
+        p === parts[k] || keptStructure(parts[k], p, PART_SPEC) ? p : partReplaced(parts[k]),
+      );
+}
+
+/** Whether a part is internal (never sent: `publicParts` leaves it out). */
+const isInternal = (p: unknown): boolean =>
+  !!p && typeof p === "object" && INTERNAL_PART_TYPES.has((p as MessagePart).type);
+
+/**
+ * What a part a value touches becomes as stored (#362 review round 7): a public part the `[숨김]` text part, in its
+ * place; an internal one nothing — left out (undefined here: `storedOnce` takes it out), never a public part.
+ */
+const partReplaced = (p: MessagePart | undefined): MessagePart | undefined =>
+  p === undefined || isInternal(p) ? undefined : replacementPart();
+
+/** The parts there are (`storedValues` and `partReplaced` leave an internal part they cannot keep undefined). */
+const present = (parts: readonly (MessagePart | undefined)[]): MessagePart[] =>
+  parts.every((p) => p !== undefined) ? (parts as MessagePart[]) : parts.filter((p) => p !== undefined);
+
+/**
+ * One pass of `storedParts`: `storedValues`, then their JSON text checked whole (B) — a place list replaced first, an
+ * internal part left out (each round checks the array without it, #362 review round 8). A part left out changes what is
+ * next to what: `storedParts` checks the result again.
+ */
+function storedOnce(
+  parts: MessagePart[],
+  opts: { cache?: PartsScrubCache; registry: KnownSecrets },
+): JsonCheck<MessagePart[]> {
+  const { registry } = opts;
+  const kept = present(storedValues(parts, opts));
   const json = JSON.stringify(kept);
   const masks = opts.cache
     ? opts.cache.grownMasks("parts", json, registry, false)
     : finalHits(json, registry);
   if (!masks.length) return { ok: true, value: kept };
-  return scrubArrayForJson(kept, replacementPart, { registry, spec: PART_SPEC });
+  const fin = scrubArrayForJson<MessagePart | undefined>(kept, partReplaced, {
+    registry,
+    spec: PART_SPEC,
+    first: isPlaceList,
+  });
+  return fin.ok ? { ok: true, value: present(fin.value) } : fin;
 }
+
+/** What a place list is (#362): the `table` part with its `map` — kept as it is or replaced whole, never in part. */
+export const isPlaceList = (p: unknown): p is Extract<MessagePart, { type: "table" }> =>
+  !!p && typeof p === "object" && (p as { type?: unknown }).type === "table" && "map" in p;
 
 /**
  * A text column made from masked values (a message's search text, an automatic title): the final text checked as it is

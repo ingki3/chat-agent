@@ -68,6 +68,8 @@ describe("no external key reaches a test (#312)", () => {
         "CLAUDE_API_KEY",
         "CLAUDE_OAUTH_TOKEN",
         "CODEX_API_KEY",
+        // The answer map's browser key (#362).
+        "NCP_MAPS_CLIENT_ID",
         "ANTHROPIC_API_KEY",
         "OPENAI_API_KEY",
       ].sort(),
@@ -78,9 +80,15 @@ describe("no external key reaches a test (#312)", () => {
     expect(Object.keys(all.skillSecrets).sort()).toEqual([...SKILL_SECRET_NAMES].sort());
     expect(all.claude).toEqual({ apiKey: SYNTHETIC, oauthToken: SYNTHETIC });
     expect(all.codex).toEqual({ apiKey: SYNTHETIC });
+    expect(all.mapsClientId).toBe(SYNTHETIC);
     // Empty is "not configured".
     const none = loadConfig({ ...TEST_ENV });
-    expect([none.skillSecrets, none.claude, none.codex]).toEqual([{}, undefined, undefined]);
+    expect([none.skillSecrets, none.claude, none.codex, none.mapsClientId]).toEqual([
+      {},
+      undefined,
+      undefined,
+      undefined,
+    ]);
   });
 
   it("this test process holds none of them, and dotenv may not override a set variable in it", () => {

@@ -12,6 +12,12 @@
 import { applyEdits, literalEdits, mapRegions, structureEdits } from "./json-spans.js";
 
 export const REDACTED = "[숨김]";
+/**
+ * What the skill runner writes in place of a skill's **own** secret in its output (apps/server/src/mcp/service.ts
+ * `redactOutput`) — before the known-secret registry masks anything else with `REDACTED`. A place list (#362) shows
+ * both as `REDACTED` and makes no link from text holding either.
+ */
+export const SKILL_REDACTED = "[redacted]";
 
 /** Field names (lower-case, letters and digits only) whose value is always secret. */
 export const SECRET_NAMES = new Set([

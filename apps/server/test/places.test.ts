@@ -1,0 +1,668 @@
+import crypto from "node:crypto";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  cleanPlaceText,
+  inKorea,
+  isPlaceMapUrl,
+  REDACTED,
+  SKILL_REDACTED,
+  PLACE_LIMITS,
+  placeMapUrl,
+  placeQuery,
+  placeTablePart,
+} from "@agentlee/shared";
+import {
+  MAP_PLACES_DESCRIPTION,
+  MAP_PLACES_SKILL,
+  placeListOf,
+  SELFTEST_SKILL,
+  type BundledSkill,
+} from "@agentlee/mcp-tools/skills";
+import { UserStore } from "../src/auth/users.js";
+import { ConversationStore } from "../src/conversations/store.js";
+import { createTestDb } from "../src/db/client.js";
+import { McpTokens } from "../src/isolation/tokens.js";
+import { McpService, PLACES_HIDDEN, PLACES_SHOWN, type SkillRunner } from "../src/mcp/service.js";
+import { SkillSwitches } from "../src/mcp/switches.js";
+import { ErrorLog } from "../src/observability/errors.js";
+import { SKILL_CODES } from "../src/observability/policy.js";
+import type { EventLogger } from "../src/logging.js";
+import { PlaceLists } from "../src/places/lists.js";
+import { fixturePlaceOutput, fixturePlacesSkill, FIXTURE_PLACES } from "../src/runtime/fake-places.js";
+import { callOurTool } from "./helpers/live-mcp.js";
+
+/**
+ * #362 — the place search as the server takes it: the search words (C9), the skill's output checked again and its
+ * failures as codes (C7·C9), what the model gets and what is kept for the answer's list (C1·C16), who gets the tool
+ * and how many calls (C10). Synthetic outputs only — no python, no key, no network (S3).
+ */
+
+const SKILL = "skill_map-places-skill";
+const places: BundledSkill = {
+  ...MAP_PLACES_SKILL,
+  dir: "/nonexistent",
+  entry: "/nonexistent/map_places.py",
+};
+
+describe("search words (#362 C9): the skill's own rule — spaces folded, no control or format character, 1–100", () => {
+  it("folds spaces and keeps ordinary words", () => {
+    expect(placeQuery("  서울역   근처 카페 ")).toBe("서울역 근처 카페");
+    expect(placeQuery("가".repeat(100))).toBe("가".repeat(100));
+    expect(placeQuery(`${"가".repeat(50)}      ${"나".repeat(49)}`)).toBe(
+      `${"가".repeat(50)} ${"나".repeat(49)}`,
+    );
+  });
+  it("refuses blank, control and format characters, and more than 100 characters after folding", () => {
+    for (const bad of [
+      "",
+      "   ",
+      "\t\n",
+      "카페\u0007",
+      "카페​",
+      "카페‮역",
+      "카\u0085페",
+      "가".repeat(101),
+      7,
+    ])
+      expect(placeQuery(bad), JSON.stringify(bad)).toBeUndefined();
+  });
+  it("the definition refuses them before anything runs (`args` undefined → skill_bad_input)", () => {
+    expect(MAP_PLACES_SKILL.args({ query: "   " })).toBeUndefined();
+    expect(MAP_PLACES_SKILL.args({ query: "카페​" })).toBeUndefined();
+    expect(MAP_PLACES_SKILL.args({ query: " 서울역  카페 ", count: 3, sort: "reviews" })).toEqual([
+      "search",
+      "--query=서울역 카페",
+      "--count=3",
+      "--sort=reviews",
+      "--timeout=10",
+    ]);
+    expect(MAP_PLACES_SKILL.args({ query: "서울역" })).toEqual([
+      "search",
+      "--query=서울역",
+      `--count=${PLACE_LIMITS.perList}`,
+      "--sort=relevance",
+      "--timeout=10",
+    ]);
+  });
+});
+
+describe("the skill's output checked again (#362 C7·C9, `placeListOf`)", () => {
+  it("the skill's own failures are failures, by a fixed code — never a success", () => {
+    const code = (doc: unknown) => placeListOf(doc);
+    expect(code({ ok: false, error: "http_error", status: 401 })).toEqual({
+      kind: "error",
+      code: "place_auth",
+    });
+    expect(code({ ok: false, error: "http_error", status: 403 })).toEqual({
+      kind: "error",
+      code: "place_auth",
+    });
+    expect(code({ ok: false, error: "http_error", status: 429 })).toEqual({
+      kind: "error",
+      code: "place_quota",
+    });
+    expect(code({ ok: false, error: "http_error", status: 503 })).toEqual({
+      kind: "error",
+      code: "place_unavailable",
+    });
+    expect(code({ ok: false, error: "http_error", status: 404 })).toEqual({
+      kind: "error",
+      code: "skill_failed",
+    });
+    expect(code({ ok: false, error: "timeout" })).toEqual({ kind: "error", code: "place_unavailable" });
+    expect(code({ ok: false, error: "network_error" })).toEqual({ kind: "error", code: "place_unavailable" });
+    expect(code({ ok: false, error: "malformed_response" })).toEqual({
+      kind: "error",
+      code: "place_bad_response",
+    });
+    expect(code({ ok: false, error: "missing_credentials" })).toEqual({
+      kind: "error",
+      code: "skill_unconfigured",
+    });
+    expect(code({ ok: false, error: "internal_error" })).toEqual({ kind: "error", code: "skill_failed" });
+    // The skill's word never reaches a property of the code table's prototype.
+    for (const error of ["toString", "__proto__", "constructor", "hasOwnProperty"])
+      expect(code({ ok: false, error }), error).toEqual({ kind: "error", code: "skill_failed" });
+    expect(code({ ok: true })).toEqual({ kind: "error", code: "place_bad_response" });
+    expect(code("text")).toEqual({ kind: "error", code: "place_bad_response" });
+    // Every code is one the log and the admin's failure list keep.
+    for (const c of ["place_auth", "place_quota", "place_unavailable", "place_bad_response"])
+      expect(SKILL_CODES.has(c)).toBe(true);
+  });
+
+  it("none found is empty", () => {
+    expect(placeListOf(fixturePlaceOutput("없는 장소"))).toEqual({ kind: "empty" });
+  });
+
+  it("odd values: cleaned, bounded, coordinates only inside Korea, nameless dropped, five at most", () => {
+    const r = placeListOf(fixturePlaceOutput("이상한 값"));
+    if (r.kind !== "places") throw new Error(r.kind);
+    expect(r.places).toHaveLength(PLACE_LIMITS.perList);
+    const [tagged, long, ...rest] = r.places;
+    // Tags out, references decoded, control and format characters out (a control is a space).
+    expect(tagged!.name).toBe("합성 & 가게 이름");
+    expect(tagged!.category).toBe("음식점>한식");
+    // Outside Korea: no coordinates.
+    expect([tagged!.lat, tagged!.lng]).toEqual([null, null]);
+    expect([...long!.name]).toHaveLength(PLACE_LIMITS.name);
+    expect([...long!.address]).toHaveLength(PLACE_LIMITS.address);
+    // Coordinates that are not numbers: none.
+    expect([long!.lat, long!.lng]).toEqual([null, null]);
+    // The place with neither a name nor an address is not listed; the next five are, up to five in all.
+    expect(rest.map((p) => p.name)).toEqual(["합성 여섯 곳 1", "합성 여섯 곳 2", "합성 여섯 곳 3"]);
+    // The provider's links are not carried at all.
+    expect(JSON.stringify(r)).not.toMatch(/35\.6812|javascript|mapUrl|link/);
+  });
+
+  it("cleanPlaceText: references that spell tags stay text, numeric references decode, bounded first", () => {
+    expect(cleanPlaceText("&lt;b&gt;굵게&lt;/b&gt;", 100)).toBe("<b>굵게</b>");
+    expect(cleanPlaceText("A&#38;B &#x26; C", 100)).toBe("A&B & C");
+    expect(cleanPlaceText("\u0000가\u0001\u0002나", 100)).toBe("가 나");
+    expect(cleanPlaceText(42, 100)).toBe("");
+    expect(cleanPlaceText(`${"가".repeat(5000)}`, 100)).toBe("가".repeat(100));
+  });
+});
+
+describe("links: the server's own (#362 C1·C9, 보충 ②)", () => {
+  it("coordinates when known, else the name and road (else lot) address; none when nothing to search for", () => {
+    expect(placeMapUrl({ lat: 37.5547, lng: 126.9707, name: "카페", address: "", roadAddress: "" })).toBe(
+      "https://www.google.com/maps/search/?api=1&query=37.5547000%2C126.9707000",
+    );
+    const text = placeMapUrl({
+      lat: null,
+      lng: null,
+      name: "합성 빵집",
+      address: "주소 1",
+      roadAddress: "",
+    })!;
+    expect(new URL(text).searchParams.get("query")).toBe("합성 빵집 주소 1");
+    expect(placeMapUrl({ lat: null, lng: null, name: "", address: "", roadAddress: "" })).toBeNull();
+    // Outside Korea counts as no coordinates.
+    const far = placeMapUrl({ lat: 35.6, lng: 139.7, name: "먼 곳", address: "", roadAddress: "" })!;
+    expect(new URL(far).searchParams.get("query")).toBe("먼 곳");
+  });
+  it("round 3: the link's 150 characters are decided first — a mask that starts in them makes no link, one past them leaves it", () => {
+    const at = (k: number, mark: string) => {
+      // Name (2) + space + "주소 " (3): the mask at `k`.
+      const address = `주소 ${"가".repeat(k - 6)}${mark} 1-1`;
+      return placeMapUrl({ lat: null, lng: null, name: "가게", address, roadAddress: "" });
+    };
+    for (const mark of [REDACTED, SKILL_REDACTED]) {
+      expect(at(17, mark), mark).toBeNull();
+      // Its first character the last one of the 150: cut by their end, it still starts in them.
+      expect(at(149, mark), mark).toBeNull();
+      // Just past them: the link searches the 150 characters before it — as it would with the secret unmasked.
+      const url = at(150, mark);
+      expect(url, mark).toBe(at(150, "synthSecretValue"));
+      expect(new URL(url!).searchParams.get("query")).toBe(`가게 주소 ${"가".repeat(144)}`);
+    }
+  });
+  it("the screen shows only that form as a link", () => {
+    expect(isPlaceMapUrl("https://www.google.com/maps/search/?api=1&query=37.5%2C126.9")).toBe(true);
+    for (const bad of [
+      "http://www.google.com/maps/search/?api=1&query=x",
+      "https://maps.google.com/maps/search/?api=1&query=x",
+      "https://www.google.com/maps/place/?api=1&query=x",
+      "https://www.google.com/maps/search/?api=1&query=x&extra=1",
+      "https://www.google.com/maps/search/?api=1&query=",
+      "https://user@www.google.com/maps/search/?api=1&query=x",
+      "https://www.google.com/maps/search/?api=1&query=x#frag",
+      "javascript:alert(1)",
+      "[숨김]",
+    ])
+      expect(isPlaceMapUrl(bad), bad).toBe(false);
+  });
+  it("the table part: rows by number, the map field row by row — whether or not any place has coordinates", () => {
+    const nocoords = placeListOf(fixturePlaceOutput("좌표 없는 장소"));
+    if (nocoords.kind !== "places") throw new Error(nocoords.kind);
+    const part = placeTablePart(nocoords.places, "2026-12-19 10:00 KST");
+    expect(part.rows.map((r) => r.n)).toEqual([1, 2]);
+    expect(part.map.places.every((p) => p.lat === null && isPlaceMapUrl(p.url))).toBe(true);
+    expect(inKorea(37.5, 127)).toBe(true);
+  });
+});
+
+describe("McpService: the place search tool (#362)", () => {
+  const closers: (() => Promise<unknown> | unknown)[] = [];
+  afterEach(async () => {
+    while (closers.length) await closers.pop()!();
+  });
+
+  const setup = (
+    o: { output?: (query: string) => unknown; switches?: SkillSwitches; before?: () => Promise<void> } = {},
+  ) => {
+    const db = createTestDb();
+    /** Every log record the service writes: its level, event name and fields. */
+    const logs: { level: string; event: string; fields: Record<string, unknown> }[] = [];
+    const log = Object.fromEntries(
+      (["info", "warn", "error"] as const).map((level) => [
+        level,
+        (fields: Record<string, unknown>, event: string) => logs.push({ level, event, fields }),
+      ]),
+    ) as unknown as EventLogger;
+    const errors = new ErrorLog(db);
+    const users = new UserStore(db);
+    const adult = users.create({ email: "a@example.com", name: "어른", role: "member", passwordHash: "x" });
+    const teen = users.create({ email: "t@example.com", name: "청소년", role: "member", passwordHash: "x" });
+    users.setYouth(teen.id, true);
+    const listed = users.create({ email: "l@example.com", name: "목록", role: "member", passwordHash: "x" });
+    users.setSkills(listed.id, ["search-google"]);
+    const conversations = new ConversationStore(db);
+    const c = conversations.create(adult.id);
+    const calls: Record<string, unknown>[] = [];
+    const run: SkillRunner = async (_s, input) => {
+      calls.push(input);
+      await o.before?.();
+      const q = placeQuery(input.query) ?? "";
+      return { ok: true, output: structuredClone(o.output ? o.output(q) : fixturePlaceOutput(q)) };
+    };
+    const tokens = new McpTokens();
+    const lists = new PlaceLists();
+    const svc = new McpService(tokens, users, {
+      skills: [SELFTEST_SKILL, places],
+      python: { exe: "/opt/py/bin/python3.12", root: "/opt/py" },
+      runSkill: run,
+      places: lists,
+      log,
+      errors,
+      now: () => new Date("2026-12-19T01:00:00Z"),
+      ...(o.switches ? { switches: o.switches } : {}),
+    });
+    closers.push(() => svc.close());
+    const scope = { userId: adult.id, conversationId: c.id, runId: crypto.randomUUID() };
+    const call = async (args: unknown, s = scope) => {
+      const { url } = await svc.endpoint();
+      const r = await callOurTool(url, tokens.issue(s), SKILL, args);
+      const text = r.content[0]!.text!;
+      let out: Record<string, unknown>;
+      try {
+        out = JSON.parse(text) as Record<string, unknown>;
+      } catch {
+        out = { text };
+      }
+      return { isError: r.isError, out };
+    };
+    return { svc, tokens, lists, scope, call, calls, adult, teen, listed, logs, errors, c };
+  };
+
+  it("places: the model gets numbers, names, categories and addresses only; the list is kept for the answer", async () => {
+    const { call, lists, scope } = setup();
+    const r = await call({ query: "서울역 근처 카페" });
+    expect(r.isError).toBe(false);
+    expect(r.out).toEqual({
+      count: 3,
+      places: [
+        { n: 1, name: "합성 카페 역앞점", category: "카페,디저트", address: "서울특별시 중구 합성대로 1" },
+        { n: 2, name: "합성 서점", category: "서점", address: "서울특별시 용산구 예시로 22" },
+        { n: 3, name: "합성 빵집", category: "베이커리", address: "서울특별시 중구 합성동 3-3" },
+      ],
+      shown: PLACES_SHOWN,
+    });
+    expect(JSON.stringify(r.out)).not.toMatch(/37\.55|126\.97|google|lat|lng/);
+    const kept = lists.take(scope.runId);
+    expect(kept).toHaveLength(1);
+    expect(kept[0]!.asOf).toBe("2026-12-19 10:00 KST");
+    if (!("places" in kept[0]!)) throw new Error("masked");
+    expect(kept[0]!.places.map((p) => [p.lat, p.lng])).toEqual([
+      [37.5547, 126.9707],
+      [37.5512, 126.9688],
+      [null, null],
+    ]);
+    // Handed out once.
+    expect(lists.take(scope.runId)).toEqual([]);
+  });
+
+  it("failures are failures with their codes; none found is the server's own empty result; neither is kept", async () => {
+    const { call, lists, scope } = setup();
+    for (const [words, code] of [
+      ["실패 401", "place_auth"],
+      ["실패 403", "place_auth"],
+      ["실패 429", "place_quota"],
+      ["실패 500", "place_unavailable"],
+      ["실패 시간 초과", "place_unavailable"],
+      ["실패 연결", "place_unavailable"],
+      ["실패 형식", "place_bad_response"],
+    ] as const) {
+      const r = await call({ query: words }, { ...scope, runId: crypto.randomUUID() });
+      expect(r, words).toEqual({ isError: true, out: { error: code } });
+    }
+    const none = await call({ query: "없는 장소" });
+    expect(none).toEqual({ isError: false, out: { count: 0, places: [] } });
+    expect(lists.take(scope.runId)).toEqual([]);
+  });
+
+  it("refused search words never reach the skill", async () => {
+    const { call, calls } = setup();
+    for (const query of ["   ", "카페​", "가".repeat(101)])
+      expect(await call({ query })).toEqual({ isError: true, out: { error: "skill_bad_input" } });
+    expect(calls).toEqual([]);
+  });
+
+  it("a list made before the stop is still handed out; a call that ends after it keeps nothing (C16 b·c)", async () => {
+    let started!: () => void;
+    const begun = new Promise<void>((res) => (started = res));
+    let release!: () => void;
+    const gate = new Promise<void>((res) => (release = res));
+    let hold = false;
+    const { call, lists, scope, tokens } = setup({
+      before: async () => {
+        if (!hold) return;
+        started();
+        await gate;
+      },
+    });
+    // (b) Made before the stop: the run manager still gets it during the grace period.
+    expect((await call({ query: "서울역 근처 카페" })).isError).toBe(false);
+    // (c) The next call is in the skill when the run is stopped, and ends after it.
+    hold = true;
+    const pending = call({ query: "서울역 근처 카페" });
+    await begun;
+    tokens.revokeRun(scope.runId);
+    release();
+    expect((await pending).isError).toBe(true);
+    const kept = lists.take(scope.runId);
+    expect(kept).toHaveLength(1);
+  });
+
+  it("at most 3 calls per answer, then skill_quota; another answer starts over (C10)", async () => {
+    const { call, scope } = setup();
+    for (let i = 0; i < PLACE_LIMITS.perAnswer; i++)
+      expect((await call({ query: "서울역 근처 카페" })).isError).toBe(false);
+    expect(await call({ query: "서울역 근처 카페" })).toEqual({
+      isError: true,
+      out: { error: "skill_quota" },
+    });
+    expect((await call({ query: "서울역" }, { ...scope, runId: crypto.randomUUID() })).isError).toBe(false);
+  });
+
+  it("C9 through MCP: blank, control, format, shell and dash words, and too long after folding are skill_bad_input — never run", async () => {
+    const { call, calls, scope } = setup();
+    for (const query of [
+      "",
+      " ",
+      "\t",
+      "서울역\t카페",
+      "서울역\n카페",
+      "카페\u0007",
+      "카페\u200b",
+      "카페\u202e역",
+      "가".repeat(101),
+      `${"가".repeat(60)}${" ".repeat(500)}${"나".repeat(41)}`,
+      "카페; 서울역",
+      "카페 | 역",
+      "-서울역",
+    ]) {
+      const r = await call({ query }, { ...scope, runId: crypto.randomUUID() });
+      expect(r, JSON.stringify(query).slice(0, 40)).toEqual({
+        isError: true,
+        out: { error: "skill_bad_input" },
+      });
+    }
+    expect(calls).toEqual([]);
+  });
+
+  it("C9 through MCP: long words that fold to 1–100 characters run, folded — whatever their length before folding", async () => {
+    const { call, calls, scope } = setup();
+    const r = await call({ query: `  서울역${" ".repeat(400)}근처   카페  ` });
+    expect(r.isError).toBe(false);
+    const edge = await call(
+      { query: `${"가".repeat(60)}${" ".repeat(500)}${"나".repeat(39)}` },
+      { ...scope, runId: crypto.randomUUID() },
+    );
+    expect(edge.isError).toBe(false);
+    // No length before folding (the approved rule is the folded words'): 20,000 spaces and two words run.
+    const wide = await call(
+      { query: `서울역${" ".repeat(20_000)}카페` },
+      { ...scope, runId: crypto.randomUUID() },
+    );
+    expect(wide.isError).toBe(false);
+    // The skill gets the input as given; its argument (`--query=`) is the folded words.
+    expect(calls).toHaveLength(3);
+    expect(MAP_PLACES_SKILL.args(calls[0]!)).toContain("--query=서울역 근처 카페");
+    expect(MAP_PLACES_SKILL.args(calls[1]!)).toContain(`--query=${"가".repeat(60)} ${"나".repeat(39)}`);
+    expect(MAP_PLACES_SKILL.args(calls[2]!)).toContain("--query=서울역 카페");
+  });
+
+  it("C9 / C15 round 2: only the places that are shown decide — a masked coordinate in a nameless or sixth place masks nothing", () => {
+    const place = (name: string, lat: unknown = 37.55, lng: unknown = 126.97) => ({
+      name,
+      address: "주소",
+      lat,
+      lng,
+    });
+    // A place with neither a name nor an address is never shown: its masked coordinate changes nothing.
+    const nameless = placeListOf({
+      ok: true,
+      places: [place("가"), { name: "", address: "", roadAddress: "", lat: REDACTED, lng: 126.97 }],
+    });
+    expect(nameless.kind).toBe("places");
+    if (nameless.kind === "places") expect(nameless.places.map((p) => p.name)).toEqual(["가"]);
+    // Nor does one after the fifth shown place.
+    const sixth = placeListOf({
+      ok: true,
+      places: [place("1"), place("2"), place("3"), place("4"), place("5"), place("6", REDACTED)],
+    });
+    expect(sixth.kind).toBe("places");
+    if (sixth.kind === "places") expect(sixth.places).toHaveLength(5);
+    // The fifth shown place counts — even after a nameless one was dropped before it.
+    expect(
+      placeListOf({
+        ok: true,
+        places: [
+          { name: "", address: "" },
+          place("1"),
+          place("2"),
+          place("3"),
+          place("4"),
+          place("5", 37.5, SKILL_REDACTED),
+        ],
+      }),
+    ).toEqual({ kind: "masked" });
+  });
+
+  it("C7: every failure is logged as a failure by its code alone, and counted in the admin's failure list", async () => {
+    const { call, scope, logs, errors } = setup();
+    const cases = [
+      ["실패 401", "place_auth"],
+      ["실패 429", "place_quota"],
+      ["실패 시간 초과", "place_unavailable"],
+      ["실패 형식", "place_bad_response"],
+      ["실패 키 없음", "skill_unconfigured"],
+    ] as const;
+    for (const [words] of cases) await call({ query: words }, { ...scope, runId: crypto.randomUUID() });
+    await call({ query: "서울역 근처 카페" }, { ...scope, runId: crypto.randomUUID() });
+    const finished = logs.filter((l) => l.event === "skill.finished");
+    expect(finished.map((l) => [l.level, l.fields.status, l.fields.skillCode])).toEqual([
+      ...cases.map(([, code]) => ["warn", "error", code]),
+      ["info", "ok", undefined],
+    ]);
+    // Only who, which tool, how long and the code: no search words, no provider message, no place.
+    for (const l of finished)
+      expect(Object.keys(l.fields).sort()).toEqual(
+        [
+          "conversationId",
+          "durationMs",
+          "runId",
+          "status",
+          "tool",
+          "userId",
+          ...(l.fields.skillCode ? ["skillCode"] : []),
+        ].sort(),
+      );
+    expect(JSON.stringify(logs)).not.toMatch(/실패|합성|서울역|카페/);
+    // The admin's "스킬 실행 실패": by tool and code, one each; the success is not there.
+    expect(
+      errors
+        .skillFailures()
+        .map((f) => [f.tool, f.code, f.count])
+        .sort(),
+    ).toEqual(cases.map(([, code]) => [SKILL, code, 1]).sort());
+  });
+
+  it("C15: a mask where a coordinate was — the list is the mask; the runner's own mask is shown as the registry's", async () => {
+    const masked = (lat: unknown, lng: unknown) =>
+      placeListOf({
+        ok: true,
+        places: [
+          { name: "가", address: "주소", lat: 37.55, lng: 126.97 },
+          { name: "나", address: "주소", lat, lng },
+        ],
+      });
+    expect(masked(REDACTED, 126.97)).toEqual({ kind: "masked" });
+    expect(masked(37.55, `${SKILL_REDACTED}`)).toEqual({ kind: "masked" });
+    expect(masked("1.5", 126.97).kind).toBe("places");
+    // Text: one marker on screen, and no link from masked words — whichever mask it was.
+    const list = placeListOf({
+      ok: true,
+      places: [
+        { name: `합성 ${SKILL_REDACTED} 가게`, address: "서울특별시 중구 합성동 1-1" },
+        { name: "합성 서점", address: `서울 ${REDACTED} 2-2` },
+        { name: `합성 ${SKILL_REDACTED}`, address: "주소", lat: 37.5547, lng: 126.9707 },
+      ],
+    });
+    if (list.kind !== "places") throw new Error(list.kind);
+    expect(list.places.map((p) => p.name)).toEqual([
+      `합성 ${REDACTED} 가게`,
+      "합성 서점",
+      `합성 ${REDACTED}`,
+    ]);
+    expect(list.places.map((p) => placeMapUrl(p))).toEqual([
+      null,
+      null,
+      "https://www.google.com/maps/search/?api=1&query=37.5547000%2C126.9707000",
+    ]);
+    for (const mark of [REDACTED, SKILL_REDACTED])
+      expect(
+        isPlaceMapUrl(
+          `https://www.google.com/maps/search/?${new URLSearchParams({ api: "1", query: `가 ${mark}` })}`,
+        ),
+      ).toBe(false);
+  });
+
+  it("C15 at the service: a masked coordinate keeps a masked record; the model is told the list could not be shown", async () => {
+    const { call, lists, scope } = setup({
+      output: () => ({ ok: true, places: [{ name: "가", address: "주소", lat: REDACTED, lng: 126.97 }] }),
+    });
+    const r = await call({ query: "서울역" });
+    expect(r).toEqual({ isError: false, out: { count: 0, places: [], shown: PLACES_HIDDEN } });
+    expect(lists.take(scope.runId)).toEqual([{ asOf: "2026-12-19 10:00 KST", masked: true }]);
+  });
+
+  it("C10 calls: allowed for an adult, a youth account and a schedule that picked it; refused otherwise — never run", async () => {
+    const { tokens, svc, adult, teen, listed, calls, c } = setup();
+    const callAs = async (userId: string, skills?: string[]) => {
+      const { url } = await svc.endpoint();
+      const scope = {
+        userId,
+        conversationId: c.id,
+        runId: crypto.randomUUID(),
+        ...(skills ? { skills } : {}),
+      };
+      const r = await callOurTool(url, tokens.issue(scope), SKILL, { query: "서울역 근처 카페" });
+      return r.isError;
+    };
+    expect(await callAs(adult.id)).toBe(false);
+    expect(await callAs(teen.id)).toBe(false);
+    expect(await callAs(adult.id, ["map-places-skill"])).toBe(false);
+    expect(calls).toHaveLength(3);
+    expect(await callAs(listed.id)).toBe(true);
+    expect(await callAs(adult.id, ["search-google"])).toBe(true);
+    expect(calls).toHaveLength(3);
+    const off = new SkillSwitches();
+    off.set("map-places-skill", false);
+    const switched = setup({ switches: off });
+    const { url } = await switched.svc.endpoint();
+    const r = await callOurTool(
+      url,
+      switched.tokens.issue({
+        userId: switched.adult.id,
+        conversationId: switched.c.id,
+        runId: crypto.randomUUID(),
+      }),
+      SKILL,
+      { query: "서울역" },
+    );
+    expect(r.isError).toBe(true);
+    expect(switched.calls).toEqual([]);
+  });
+
+  it("who gets it (C10): an adult and a youth account under 'all'; not a list without it, not when switched off", () => {
+    const { svc, adult, teen, listed } = setup();
+    expect(svc.toolNamesFor(adult.id)).toContain(SKILL);
+    expect(svc.toolNamesFor(teen.id)).toContain(SKILL);
+    expect(svc.toolNamesFor(listed.id)).not.toContain(SKILL);
+    // A scheduled run: only when its schedule picked it.
+    expect(svc.toolNamesFor(adult.id, ["search-google"])).not.toContain(SKILL);
+    expect(svc.toolNamesFor(adult.id, ["map-places-skill"])).toContain(SKILL);
+    const off = new SkillSwitches();
+    off.set("map-places-skill", false);
+    const switched = setup({ switches: off });
+    expect(switched.svc.toolNamesFor(switched.adult.id)).not.toContain(SKILL);
+  });
+
+  it("the tool description says when, how many, whose values and what to say on failure (G2)", () => {
+    expect(MAP_PLACES_SKILL.description).toBe(MAP_PLACES_DESCRIPTION);
+    expect(MAP_PLACES_DESCRIPTION).toMatch(/Use it when .* not for routes/);
+    expect(MAP_PLACES_DESCRIPTION).toContain(`At most ${PLACE_LIMITS.perAnswer} searches per answer`);
+    expect(MAP_PLACES_DESCRIPTION).toMatch(/do not write their coordinates or links/);
+    expect(MAP_PLACES_DESCRIPTION).toMatch(/If the search fails or finds nothing, say so briefly/);
+  });
+});
+
+describe("the FakeRuntime's scripted place search (#362 plan review)", () => {
+  it("is the real definition without a process: no files, hosts or secrets; the scenes are synthetic", async () => {
+    const { skill, run } = fixturePlacesSkill();
+    expect(skill.name).toBe(MAP_PLACES_SKILL.name);
+    expect(skill.description).toBe(MAP_PLACES_SKILL.description);
+    expect([skill.kind, skill.files, skill.hosts, skill.secrets]).toEqual(["node", [], [], []]);
+    expect(skill.placeList).toBe(MAP_PLACES_SKILL.placeList);
+    const r = await run(skill, { query: "서울역  근처" }, { userId: "u", conversationId: "c", runId: "r" });
+    expect(r).toEqual({
+      ok: true,
+      output: expect.objectContaining({ ok: true, count: FIXTURE_PLACES.length }),
+    });
+  });
+  it("a run that is not the place search keeps its own runner", async () => {
+    const seen: string[] = [];
+    const base: SkillRunner = async (s) => {
+      seen.push(s.name);
+      return { ok: true, output: { ok: true } };
+    };
+    const { skill, run } = fixturePlacesSkill();
+    const db = createTestDb();
+    const users = new UserStore(db);
+    const u = users.create({ email: "a@example.com", name: "어른", role: "member", passwordHash: "x" });
+    const c = new ConversationStore(db).create(u.id);
+    const tokens = new McpTokens();
+    const svc = new McpService(tokens, users, {
+      skills: [SELFTEST_SKILL, skill],
+      runSkill: base,
+      fixtureSkills: { names: new Set([skill.name]), run },
+    });
+    try {
+      const { url } = await svc.endpoint();
+      const scope = { userId: u.id, conversationId: c.id, runId: crypto.randomUUID() };
+      await callOurTool(url, tokens.issue(scope), "skill_selftest", { text: "x" });
+      const r = await callOurTool(url, tokens.issue(scope), SKILL, { query: "서울역" });
+      expect(r.isError).toBe(false);
+      expect(seen).toEqual(["selftest"]);
+    } finally {
+      await svc.close();
+    }
+  });
+});
+
+describe("PlaceLists (#362 C16)", () => {
+  it("each list once, in order; a run's lists go when it ends", () => {
+    const l = new PlaceLists();
+    const p = [{ name: "a", category: "", address: "", roadAddress: "", lat: null, lng: null }];
+    l.record("r1", { asOf: "t1", places: p });
+    l.record("r1", { asOf: "t2", masked: true });
+    expect(l.take("r1").map((x) => x.asOf)).toEqual(["t1", "t2"]);
+    expect(l.take("r1")).toEqual([]);
+    l.record("r1", { asOf: "t3", places: p });
+    l.release("r1");
+    expect(l.take("r1")).toEqual([]);
+    expect(l.size).toBe(0);
+  });
+});

@@ -3918,7 +3918,7 @@ describe("#243: an owner's action that cannot be saved is refused, nothing chang
     await statusIs(t.app, job.id, "done");
     expect(failedNotices(t)).toBe(0);
     expect(logs.lines.filter((l) => l.msg === "research.stopped")).toHaveLength(0);
-  });
+  }, 20_000); // 3.0–5.3 s on the CI's runners (5 s was the default): the cause stays with #325
 
   it("C7 · while planning too: refused, still planning — and the plan arrives", async () => {
     const logs = logCapture();

@@ -6,6 +6,7 @@ import { storagePaths } from "../storage/paths.js";
 import { loadInstalledSkills } from "./install.js";
 import { pythonRuntime } from "./python.js";
 import { BUNDLED_SKILLS, type McpService, type McpServiceOptions } from "./service.js";
+import { fixturePlacesSkill } from "../runtime/fake-places.js";
 
 /**
  * MCP service settings from the configuration (#21): the bundled skill, the installed allow-listed skills in
@@ -16,11 +17,19 @@ export function mcpOptionsFromConfig(config: Config): McpServiceOptions {
   if (config.env === "test") return {};
   const { skills, states } = loadInstalledSkills(storagePaths(config.dataDir).skills, SKILL_SPECS);
   const py = pythonRuntime(config.skillPython);
+  // The FakeRuntime mode (e2e, local tries): the place search answers from its scripted scenes (#362) — no python, no
+  // key, no network — in place of an installed copy. Every other skill keeps its own runner.
+  const places = config.fakeRuntime ? fixturePlacesSkill() : undefined;
   return {
-    skills: [...BUNDLED_SKILLS, ...skills],
+    skills: [
+      ...BUNDLED_SKILLS,
+      ...skills.filter((s) => s.name !== places?.skill.name),
+      ...(places ? [places.skill] : []),
+    ],
     installed: states,
     python: py.ok ? py.runtime : undefined,
     secrets: config.skillSecrets,
+    ...(places ? { fixtureSkills: { names: new Set([places.skill.name]), run: places.run } } : {}),
   };
 }
 

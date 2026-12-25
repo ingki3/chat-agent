@@ -1377,14 +1377,40 @@ function piecesOf(texts: string[], joined: string, masks: [number, number][]): s
 }
 
 /**
+ * #362 C15 (design v5 2.0): texts read one after another with `masks` (of their joined text) applied — then masked
+ * again while that changes their joined text, by `settled`'s rule: a mask can complete another value with what is
+ * around it, in its piece or across pieces (`a[숨김]b` registered too). Past `SETTLE_ROUNDS` rounds, `settled`'s cap
+ * in pieces: the first one the mask (or nothing, when even that is a value), the others empty. So the result, masked
+ * again, is itself.
+ */
+function settledPieces(
+  texts: string[],
+  joined: string,
+  masks: [number, number][],
+  opts: { registry?: KnownSecrets },
+): string[] {
+  if (!masks.length) return texts;
+  let cur = piecesOf(texts, joined, masks);
+  for (let round = 0; round < SETTLE_ROUNDS; round++) {
+    const again = cur.join("");
+    const r = knownMasks(again, opts);
+    if (!r.length) return cur;
+    cur = piecesOf(cur, again, r);
+  }
+  if (!knownMasks(cur.join(""), opts).length) return cur;
+  const cap = knownMasks(KNOWN_PLACEHOLDER, opts).length ? "" : KNOWN_PLACEHOLDER;
+  return cur.map((_, k) => (k ? "" : cap));
+}
+
+/**
  * Texts that are read one after another (the text parts of a message, around its tool calls) scrubbed as one
  * text (round 26): a secret split across them is found, and masked in each piece it touches — the marker goes
- * where it starts.
+ * where it starts; masked again while that changes them (#362 C15, `settledPieces`).
  */
 export function scrubJoined(texts: string[], opts: { registry?: KnownSecrets } = {}): string[] {
   if (texts.length < 2) return texts.map((t) => scrubKnown(t, opts));
   const joined = texts.join("");
-  return piecesOf(texts, joined, knownMasks(joined, opts));
+  return settledPieces(texts, joined, knownMasks(joined, opts), opts);
 }
 
 /**
@@ -1471,13 +1497,21 @@ export class PartsScrubCache {
    * one: the longest prefix of this text whose end is stable (`stableTail`), at most `RESCAN_BACK` before its end — a
    * text written again with its end changed (a JSON text's closing brackets after a grown text part, a part added)
    * still starts with it. Only for a text where nothing was found (the state of one with a hit is not kept).
+   * `fixedTail` (#362 design v4 2.4): that many characters at its end are not part of the prefix either — a text that
+   * grows before a fixed end (a message as the API sends it: its fields after its parts). 0: none.
    */
-  grownMasks(name: string, text: string, registry: KnownSecrets, tail: boolean): [number, number][] {
+  grownMasks(
+    name: string,
+    text: string,
+    registry: KnownSecrets,
+    tail: boolean,
+    fixedTail = 0,
+  ): [number, number][] {
     this.reset(registry);
     const prev = this.finals.get(name);
     // Not the closing brackets and quotes at its end: they move when the text before them grows (a JSON array's `]`
     // becomes `,{…}]`, a grown last string's `"}]` moves on).
-    let cut = text.length;
+    let cut = Math.max(0, text.length - fixedTail);
     while (cut > 0 && /["\]}]/.test(text[cut - 1]!)) cut--;
     const floor = Math.max(0, cut - RESCAN_BACK);
     while (cut > floor && !stableTail(text.slice(0, cut))) cut--;
@@ -1557,7 +1591,8 @@ export class PartsScrubCache {
       true,
     );
     this.joined.set(type, { texts: [...texts], joined, scan: state });
-    return piecesOf(texts, joined, masks);
+    // Its first round from where it grew; the rounds after it (only when it masked something) whole, as without it.
+    return settledPieces(texts, joined, masks, { registry });
   }
 }
 

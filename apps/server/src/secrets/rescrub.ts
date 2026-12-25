@@ -1,5 +1,16 @@
 import crypto from "node:crypto";
-import type { MessagePart } from "@agentlee/shared";
+import { eq, sql as dsql } from "drizzle-orm";
+import { MessagePart, publicParts, type PublicPart, type StreamEvent } from "@agentlee/shared";
+import { messageShell, replayableUpdates } from "../conversations/store.js";
+import {
+  isPartUpdate,
+  isPlaceSlot,
+  judgedUpdatePart,
+  judgePlaceLists,
+  PLACE_LIST_MARK,
+  placeUpdateAsStored,
+} from "../conversations/place-lists.js";
+import { messages } from "../db/schema.js";
 import { snippetKey } from "../citations/store.js";
 import { checkStructured } from "../artifacts/store.js";
 import type { ArtifactKind } from "@agentlee/shared";
@@ -36,6 +47,7 @@ import {
   SEGMENT_NUMBERS,
   storedJson,
   storedOrReplaced,
+  isPlaceList,
   storedParts,
   storedSegments,
   type ReplacedColumn,
@@ -246,6 +258,8 @@ function researchCardsLost(
 }
 
 const CHUNK = 200;
+/** #362 round 5: a chunk's rows are written and the event loop let go once this long went by (a row is never split). */
+const SLICE_MS = 20;
 const tick = () => new Promise<void>((r) => setImmediate(r));
 
 /**
@@ -265,6 +279,19 @@ const isReplaced = (column: string | undefined): column is ReplacedColumn =>
   column !== undefined && (REPLACED_COLUMNS as readonly string[]).includes(column);
 
 /** Whether a value as it is stored still holds a known value (the final string — #297). */
+/**
+ * A message's place lists as its parts' JSON text has them: each with its public index (#362 review round 8 — what its
+ * run's updates follow). Unreadable: none.
+ */
+function placeListsIn(json: string | null): string {
+  try {
+    const shown = publicParts(MessagePart.array().parse(JSON.parse(json ?? "[]")));
+    return JSON.stringify(shown.flatMap((p, k) => (isPlaceList(p) ? [[k, p]] : [])));
+  } catch {
+    return "[]";
+  }
+}
+
 function storedHolds(v: string | null, kind: RescrubKind, registry: KnownSecrets): boolean {
   if (v === null) return false;
   return kind === "text" || kind === "name" || kind === "content"
@@ -282,6 +309,7 @@ function rescrubValue(
   kind: RescrubKind,
   registry: KnownSecrets,
   column?: string,
+  judged?: MessagePart[],
 ): { value: string | null; fixed: boolean } {
   let next: string | null;
   if (kind === "text") next = scrubKnown(v, { registry });
@@ -289,13 +317,18 @@ function rescrubValue(
   else if (kind === "content") next = scrubContent(v, { registry });
   else
     try {
-      const parsed = JSON.parse(v) as unknown;
+      // A message's parts whose place lists were judged first (#362 round 4, `judgePlaceLists`): from there.
+      const parsed = judged ?? (JSON.parse(v) as unknown);
       // Masked by value with its structure kept (PR #346 r1 P1-1: keys as they are, the column's schema), then checked
       // as stored; a value that cannot keep both: the column's approved replacement — through the very functions its new
       // writes store through (PR #346 r5: `storedParts`, `storedOrReplaced`), so the two never differ.
       if (kind === "parts" && Array.isArray(parsed)) {
         const fin = storedParts(parsed as MessagePart[], { registry });
-        next = !fin.ok ? neutralOf(kind, column) : fin.value === parsed ? v : JSON.stringify(fin.value);
+        next = !fin.ok
+          ? neutralOf(kind, column)
+          : fin.value === parsed && !judged
+            ? v
+            : JSON.stringify(fin.value);
       } else if (isReplaced(column)) next = storedOrReplaced(column, parsed, { registry, text: v });
       else {
         const fin = storedJson(parsed, { registry });
@@ -335,6 +368,9 @@ export class StoredRescrub {
   private closed = false;
   /** Values not yet looked for in the stored rows: a pass looks for these only (the rest were looked for before). */
   private pending = new Set<string>();
+  /** #362 round 5: `pending` as a registry (`unsettled`), made again only when `pending` changed (`pendingVersion`). */
+  private pendingLook: { version: number; look: KnownSecrets } | undefined;
+  private pendingVersion = 0;
   private failures = 0;
   /**
    * A pass changed or removed rows and the files are not clean yet: the old values may still be in WAL frames or
@@ -364,6 +400,7 @@ export class StoredRescrub {
     this.maxCompactRetryMs = opts.maxCompactRetryMs ?? 3_600_000;
     this.off = this.registry.onRegistered((values) => {
       for (const v of values) this.pending.add(v);
+      this.pendingVersion++;
       this.schedule();
     });
     // A clean-up left unfinished before a restart (the checkpoint was blocked): resumed.
@@ -387,6 +424,21 @@ export class StoredRescrub {
     this.schedule();
   }
 
+  /**
+   * #362 round 5: the values not yet applied to every stored row — registered, their pass not done (`pending` is cleared
+   * only after a pass that left nothing unfixed). None: the stored rows are what every value makes them, so a reader
+   * reads a message's place lists as stored (`ConversationStore.read`).
+   */
+  unsettled(): KnownSecrets | undefined {
+    if (!this.pending.size) return undefined;
+    if (this.pendingLook?.version !== this.pendingVersion) {
+      const look = new KnownSecrets();
+      for (const v of this.pending) look.add(v, { fresh: true });
+      this.pendingLook = { version: this.pendingVersion, look };
+    }
+    return this.pendingLook.look;
+  }
+
   /** Failed passes so far (tests, the admin's health view). */
   failed(): number {
     return this.failures;
@@ -397,7 +449,10 @@ export class StoredRescrub {
    */
   schedule(opts: { all?: boolean } = {}, delay = this.delayMs): void {
     if (this.closed) return;
-    if (opts.all) for (const v of this.registry.list()) this.pending.add(v);
+    if (opts.all) {
+      for (const v of this.registry.list()) this.pending.add(v);
+      this.pendingVersion++;
+    }
     if (this.running || this.timer) return;
     this.timer = setTimeout(() => {
       this.timer = undefined;
@@ -431,6 +486,7 @@ export class StoredRescrub {
           }
           // Only now are these values done; ones registered meanwhile stay pending for the next round.
           for (const v of values) this.pending.delete(v);
+          this.pendingVersion++;
           this.failures = 0;
         } catch (e) {
           this.failures++;
@@ -735,6 +791,60 @@ export class StoredRescrub {
   }
 
   /**
+   * #362 rounds 4–5: a stored message's place lists by their one judgement (`judgePlaceLists`) — its real units only
+   * (an update a replay can still send: `replayableUpdates`), looked at with this pass's values first (`look`: the
+   * stored lists are judged already; with every value only when those change something): its parts so judged, and
+   * whether that changed any list (then it is rescrubbed — and its run's updates follow). Undefined: not a message's
+   * readable parts.
+   */
+  private placeListsOf(
+    rowid: number,
+    v: string,
+    look: KnownSecrets,
+  ): { id: string; parts: MessagePart[]; changed: boolean } | undefined {
+    const row = this.db
+      .select()
+      .from(messages)
+      .where(dsql`rowid = ${rowid}`)
+      .get();
+    if (!row) return undefined;
+    let parts: MessagePart[];
+    try {
+      parts = MessagePart.array().parse(JSON.parse(v));
+    } catch {
+      return undefined;
+    }
+    const events = replayableUpdates(this.db, row, Date.now());
+    const judged = judgePlaceLists(parts, messageShell(row), { registry: this.registry, events, look });
+    return { id: row.id, parts: judged.stored, changed: judged.changed };
+  }
+
+  /**
+   * The part a place list's update is stored with (#362 rounds 4–5, design v3 2.2): for an update of a place list's
+   * slot (`isPlaceSlot`: its part a list, or its message's part there as stored), the part its message holds at that
+   * index — as stored, judged (the pass above stored it so); a list's update whose message does not hold that index:
+   * the list judged in its update alone. Undefined: an update of another part. One message read per message.
+   */
+  private placeListShown(): (e: Extract<StreamEvent, { type: "part_update" }>) => MessagePart | undefined {
+    const read = new Map<string, PublicPart[] | undefined>();
+    return (e) => {
+      if (!read.has(e.messageId)) {
+        const m = this.db.select().from(messages).where(eq(messages.id, e.messageId)).get();
+        let shown: PublicPart[] | undefined;
+        try {
+          shown = m ? publicParts(MessagePart.array().parse(m.parts)) : undefined;
+        } catch {
+          shown = undefined;
+        }
+        read.set(e.messageId, shown);
+      }
+      const shown = read.get(e.messageId);
+      if (!isPlaceSlot(e, shown)) return undefined;
+      return shown?.[e.partIndex] ?? judgedUpdatePart(e, this.registry);
+    };
+  }
+
+  /**
    * One pass: a row is looked at with the new values only (`look`, cheap: most rows are untouched and never
    * parsed); a row with a hit is scrubbed with everything the registry knows. Any failure throws (retried).
    */
@@ -747,6 +857,8 @@ export class StoredRescrub {
     const sql = this.db.$client;
     let unfixed = 0;
     const lost: string[] = [];
+    // #362 round 4: messages whose place lists this pass judged anew — their runs' updates follow them below.
+    const placeChanged = new Set<string>();
     for (const t of RESCRUB_TABLES) {
       // A parts column is also looked at as its text parts joined, and its reasoning parts joined (round 27: a
       // secret split around a tool call is in neither part on its own) — computed in SQL, nothing parsed here.
@@ -769,15 +881,38 @@ export class StoredRescrub {
         if (!rows.length) break;
         const changes: { rowid: number; set: Record<string, unknown>; before: Record<string, unknown> }[] =
           [];
+        // #362 round 5: rows are looked at until `SLICE_MS` went by; what was looked at is written, the event loop let go,
+        // and the next chunk starts after the last row looked at.
+        const sliceFrom = performance.now();
+        let last = after;
         for (const row of rows) {
+          if (performance.now() - sliceFrom > SLICE_MS && last !== after) break;
+          last = row._rowid as number;
           const set: Record<string, unknown> = {};
           for (const c of t.columns) {
             const v = row[c.name];
             if (typeof v !== "string") continue;
             const joined = [row[`_j_text_${c.name}`], row[`_j_reasoning_${c.name}`]];
+            // #362 round 4: a message's place lists by their one judgement, in every unit they are written in — one
+            // it changes is rescrubbed even when the value is not in this column (in its update, or a view of it).
+            const place =
+              t.table === "messages" && c.kind === "parts" && v.includes(PLACE_LIST_MARK)
+                ? this.placeListsOf(row._rowid as number, v, look)
+                : undefined;
             const found = c.kind === "name" ? nameHit(v) : hit(v);
-            if (!found && !joined.some((j) => typeof j === "string" && hit(j))) continue;
-            const next = rescrubValue(v, c.kind, this.registry, `${t.table}.${c.name}`);
+            if (!found && !joined.some((j) => typeof j === "string" && hit(j)) && !place?.changed) continue;
+            if (place?.changed) placeChanged.add(place.id);
+            const next = rescrubValue(v, c.kind, this.registry, `${t.table}.${c.name}`, place?.parts);
+            // #362 review round 8: the lists as stored — one storing changed (not only one the judgement changed) has
+            // its run's updates follow it too.
+            if (
+              place &&
+              !place.changed &&
+              next.fixed &&
+              next.value !== v &&
+              placeListsIn(v) !== placeListsIn(next.value)
+            )
+              placeChanged.add(place.id);
             if (!next.fixed) unfixed++;
             else if (next.value !== v) set[c.name] = next.value;
           }
@@ -836,7 +971,7 @@ export class StoredRescrub {
             logEvent(this.opts.log, "warn", "error", { err: e });
           }
         }
-        after = rows.at(-1)!._rowid as number;
+        after = last;
         await tick();
       }
     }
@@ -863,14 +998,34 @@ export class StoredRescrub {
             )
             .get(run_id) as { j: string | null }
         ).j;
-        if (!hit(rows.map((r) => r.data).join("\n")) && !(joined && hit(joined))) continue;
+        // A run whose answer's place lists were judged anew above follows them (#362 round 4), value in it or not.
+        const answer = (
+          sql.prepare("select assistant_message_id as id from runs where id = ?").get(run_id) as
+            { id: string } | undefined
+        )?.id;
+        if (
+          !hit(rows.map((r) => r.data).join("\n")) &&
+          !(joined && hit(joined)) &&
+          !(answer && placeChanged.has(answer))
+        )
+          continue;
         const events = rows.map((e) => ({ seq: e.seq, raw: e.data, data: JSON.parse(e.data) as unknown }));
         const scrubbed = scrubEventSequence(events, this.registry);
+        const shown = this.placeListShown();
         this.dirty = true;
         sql.transaction(() => {
           markPending(sql);
           for (const [k, e] of scrubbed.entries()) {
-            const next = eventAsStored(events[k]!.data, e.data, this.registry);
+            // A place list's update holds the part its message holds as read (#362 round 4: the one judgement).
+            const before = events[k]!.data;
+            const place = isPartUpdate(before) ? shown(before) : undefined;
+            const next = place
+              ? placeUpdateAsStored(
+                  e.data as Extract<StreamEvent, { type: "part_update" }>,
+                  place,
+                  this.registry,
+                )
+              : eventAsStored(before, e.data, this.registry);
             if (next === null)
               sql.prepare(`delete from run_events where run_id = ? and seq = ?`).run(run_id, e.seq);
             else if (next !== e.raw)
