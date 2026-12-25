@@ -123,6 +123,8 @@
   display: inline-flex;
   align-items: center;
   gap: 4px;
+  min-width: 24px;
+  min-height: 24px;
   border: 0;
   background: none;
   padding: 2px 0;
@@ -180,6 +182,10 @@ a.cite-title:hover {
 }
 .source-data .cite-meta {
   color: var(--muted);
+}
+/* A merged line (#400) is one running text, not the name over its as-of time. */
+.source-data .cite-body.merged {
+  display: block;
 }
 .source-disclaimer {
   margin: 8px 0 0;

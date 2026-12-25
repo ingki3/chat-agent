@@ -106,6 +106,51 @@ export function financeAsOfLabel(m: FinanceMeta): string {
   return `${when} ${m.queried ? "조회 기준 " : ""}${kind}`;
 }
 
+/** The as-of part of a source's stored label (what the server wrote), or the same text made from its fields. */
+export function financeSourceAsOf(s: FinanceSource): string {
+  const prefix = `${s.source} · `;
+  return s.label.startsWith(prefix) ? s.label.slice(prefix.length) : financeAsOfLabel(s);
+}
+
+/** This many sources that differ only in their date and time read as one line (#400). */
+export const FINANCE_LINE_MERGE_MIN = 3;
+
+/** What makes two sources the same one: everything but the date and time. */
+const lineKey = (s: FinanceSource) =>
+  JSON.stringify([s.source, s.kind, s.delayed, s.timeZone, s.market ?? null, s.queried ?? null]);
+
+/**
+ * The lines an answer's data sources read as (#400, docs/decisions/sources.md 13절). Fewer than
+ * `FINANCE_LINE_MERGE_MIN` of the same source stay as they are, in place. More become one line where the first of
+ * them stood: the latest one's fields, labelled "Yahoo Finance · 2026-12-03 ~ 2026-12-18 16:00 ET 종가 (12개)".
+ * Pure, and the same again on its own result.
+ */
+export function financeSourceLines(sources: readonly FinanceSource[]): FinanceSource[] {
+  const groups = new Map<string, FinanceSource[]>();
+  for (const s of sources) {
+    const group = groups.get(lineKey(s));
+    if (group) group.push(s);
+    else groups.set(lineKey(s), [s]);
+  }
+  const merged = new Set<string>();
+  return sources.flatMap((s) => {
+    const key = lineKey(s);
+    const group = groups.get(key)!;
+    if (group.length < FINANCE_LINE_MERGE_MIN) return [s];
+    if (merged.has(key)) return [];
+    merged.add(key);
+    let earliest = s;
+    let latest = s;
+    for (const g of group) {
+      if (Date.parse(g.asOf) < Date.parse(earliest.asOf)) earliest = g;
+      if (Date.parse(g.asOf) > Date.parse(latest.asOf)) latest = g;
+    }
+    const from = financeSourceAsOf(earliest).slice(0, 10);
+    const label = `${s.source} · ${from} ~ ${financeSourceAsOf(latest)} (${group.length}개)`;
+    return [{ ...latest, label }];
+  });
+}
+
 // ---- Stock symbols (#31) --------------------------------------------------------------------------------------
 
 /** KR = KOSPI/KOSDAQ (6-digit KRX code), US = a US ticker. */
