@@ -95,7 +95,7 @@ import type { ErrorLog } from "../observability/errors.js";
 import type { SkillSwitches } from "./switches.js";
 import type { PythonRuntime } from "./python.js";
 import type { SourceStore } from "../web/sources.js";
-import { scrubKnown, scrubKnownDeep } from "../secrets/known.js";
+import { KNOWN_PLACEHOLDER, scrubKnown, scrubKnownDeep } from "../secrets/known.js";
 import { blockedResult, fixedText, toolResultFinal } from "../secrets/serialized.js";
 import {
   DUCKDUCKGO_HOSTS,
@@ -1682,6 +1682,8 @@ export class McpService {
     };
     try {
       if (tool.name === ARTIFACT_READ_TOOL.name) return artifactRead(store, scope, data);
+      if (store.callShowsKnown(scope, scrubKnownDeep(data)))
+        return { ok: false, code: "artifact_redacted", hint: ARTIFACT_SECRET_HINT };
       const { artifact, version } =
         tool.name === ARTIFACT_CREATE_TOOL.name
           ? store.create(scope, { ...data, kind: data.kind!, title: data.title })
@@ -2358,6 +2360,9 @@ export class McpService {
     await this.web?.close();
   }
 }
+
+/** What the model is told of a document not saved because it would show a known value (#423): never which one. */
+const ARTIFACT_SECRET_HINT = `Not saved: the document shows a secret value this server protects, written with character references or backslash escapes. Write ${KNOWN_PLACEHOLDER} in place of that value and call the tool again with the whole document. Do not write the value in any other form, and do not repeat it in your answer. If you cannot tell which value it is, tell the user why the document could not be saved.`;
 
 /**
  * `artifact_read` (#53, FR-3.5): one version of an artifact of the token's own conversation — the store checks that
