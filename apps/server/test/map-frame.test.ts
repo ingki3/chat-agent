@@ -239,7 +239,7 @@ function runFrame(sdk: string | null) {
   const made = {
     maps: [] as { o: Record<string, unknown> }[],
     markers: [] as Record<string, unknown>[],
-    fit: 0,
+    fit: [] as unknown[],
   };
   return {
     g,
@@ -269,7 +269,7 @@ function runFrame(sdk: string | null) {
           ) {
             this.o = { ...o };
             this.setOptions = (x: Record<string, unknown>) => Object.assign(this.o, x);
-            this.fitBounds = () => made.fit++;
+            this.fitBounds = (_bounds: unknown, margin: unknown) => made.fit.push(margin);
             made.maps.push(this);
           },
           LatLng: function (this: { lat: number; lng: number }, lat: number, lng: number) {
@@ -336,7 +336,8 @@ describe("the frame's boot script (C4, C8)", () => {
       '<div class="pin">1</div>',
       '<div class="pin">2</div>',
     ]);
-    expect(f.made.fit).toBe(1);
+    // Once, with room for a pin at every edge (#429 C8).
+    expect(f.made.fit).toEqual([{ top: 48, right: 48, bottom: 48, left: 48 }]);
     expect(f.made.maps[0]!.o).toMatchObject({
       scrollWheel: false,
       draggable: true,

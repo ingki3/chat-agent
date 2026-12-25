@@ -391,7 +391,11 @@ const PART_FREE = (p: unknown): Free | undefined => {
     case "divider":
       return { label: "text" };
     case "finance_note":
-      return { sources: [{ source: "text", label: "text" }], disclaimer: "text" };
+      return {
+        sources: [{ source: "text", label: "text" }],
+        more: [{ source: "text", label: "text" }],
+        disclaimer: "text",
+      };
     case "citation_note":
       return {
         citations: [

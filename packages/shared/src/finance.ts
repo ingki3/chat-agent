@@ -51,6 +51,7 @@ export const FINANCE_DISCLAIMER =
 export const FinanceMissing = z.enum(["source", "as_of", "tool_meta"]);
 export type FinanceMissing = z.infer<typeof FinanceMissing>;
 
+/** How many lines a note's `sources` holds; the ones after them are in its `more` (#400) — none is left out. */
 export const FINANCE_NOTE_MAX_SOURCES = 12;
 
 const KIND_LABEL: Record<FinanceKind, string> = {

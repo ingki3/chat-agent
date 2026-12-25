@@ -1190,7 +1190,7 @@ describe("artifact panel, cards and list (#28)", () => {
     expect((await get(app, "/api/artifacts?limit=1000", f.cookies.owner)).statusCode).toBe(400);
   });
 
-  it("download ?format=html: a chart's or table's page as an attachment; other kinds and formats 404; owner only", async () => {
+  it("download ?format=html: a chart's, table's or markdown's (#386) page as an attachment; other kinds and formats 404; owner only", async () => {
     const { app, f } = await newApp();
     const cv = app.conversations!.create(f.users.owner.id);
     const scope = { userId: f.users.owner.id, conversationId: cv.id, runId: "r" };
@@ -1206,7 +1206,10 @@ describe("artifact panel, cards and list (#28)", () => {
       table: { columns: ["a"], rows: [["<b>"]] },
     }).artifact.id;
     const html = store.create(scope, { kind: "html", title: "h", content: "<p>h</p>" }).artifact.id;
-    for (const id of [chart, table]) {
+    const code = store.create(scope, { kind: "code", title: "c", content: "x" }).artifact.id;
+    const md = store.create(scope, { kind: "markdown", title: "회의록", content: "# 회의\n\n<b>" }).artifact
+      .id;
+    for (const id of [chart, table, md]) {
       const r = await get(app, `/a/${id}/v/1/download?format=html`, f.cookies.owner);
       expect(r.statusCode).toBe(200);
       expect(r.headers["content-type"]).toBe("text/html; charset=utf-8");
@@ -1221,7 +1224,12 @@ describe("artifact panel, cards and list (#28)", () => {
     expect((await get(app, `/a/${table}/v/1/download?format=html`, f.cookies.owner)).body).toContain(
       "&lt;b&gt;",
     );
-    expect((await get(app, `/a/${html}/v/1/download?format=html`, f.cookies.owner)).statusCode).toBe(404);
+    // Markdown: the page its original is, without the app's script.
+    expect((await get(app, `/a/${md}/v/1/raw`, f.cookies.owner)).body).toBe(
+      (await get(app, `/a/${md}/v/1/download?format=html`, f.cookies.owner)).body + ESCAPE_BRIDGE,
+    );
+    for (const id of [html, code])
+      expect((await get(app, `/a/${id}/v/1/download?format=html`, f.cookies.owner)).statusCode).toBe(404);
     expect((await get(app, `/a/${chart}/v/1/download?format=pdf`, f.cookies.owner)).statusCode).toBe(404);
     expect((await get(app, `/a/${chart}/v/9/download?format=html`, f.cookies.owner)).statusCode).toBe(404);
     // Without a format the original as before.

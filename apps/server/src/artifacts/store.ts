@@ -640,6 +640,31 @@ export class ArtifactStore {
       .map((v) => scrubVersion(v, kind));
   }
 
+  /** The versions as the API lists them (no content), a report's marked (`isReport`). */
+  versionInfos(id: string): ArtifactVersionInfo[] {
+    return this.versions(id).map((v) => ({
+      ...toVersionInfo(v),
+      ...(this.isReport(id, v.version) ? { report: true as const } : {}),
+    }));
+  }
+
+  /**
+   * Whether a version is a 깊이 조사 report as the server wrote it (#386): made by a research job's end
+   * (`research:<job>` — never a step's `research:<job>:<step>`), or a copy of such a version (a revert names an
+   * earlier one, so this ends). A version a model wrote is not one, nor is a fork's copy, nor a text that only looks
+   * like one. For its name and frame only (`REPORT_STYLE`) — never for access or trust.
+   */
+  isReport(id: string, version: number): boolean {
+    const v = this.db
+      .select({ runId: artifactVersions.runId, revertedFrom: artifactVersions.revertedFrom })
+      .from(artifactVersions)
+      .where(and(eq(artifactVersions.artifactId, id), eq(artifactVersions.version, version)))
+      .get();
+    if (!v) return false;
+    if (v.runId !== null) return /^research:[^:]+$/.test(v.runId);
+    return v.revertedFrom !== null && this.isReport(id, v.revertedFrom);
+  }
+
   private kindOf(id: string): ArtifactKind | undefined {
     return this.db.select({ kind: artifacts.kind }).from(artifacts).where(eq(artifacts.id, id)).get()?.kind;
   }

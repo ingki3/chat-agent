@@ -100,6 +100,12 @@ export const DividerPart = z.object({
 export const FinanceNotePart = z.object({
   type: z.literal("finance_note"),
   sources: z.array(FinanceSource).max(FINANCE_NOTE_MAX_SOURCES),
+  /**
+   * #400: the lines after the first `FINANCE_NOTE_MAX_SOURCES`, in order — absent when there are none. A field of its
+   * own and not a higher limit: a web build already open refuses a longer `sources` (and with it the whole message
+   * list), but drops a field it does not know.
+   */
+  more: z.array(FinanceSource).optional(),
   missing: z.array(FinanceMissing),
   /**
    * The investment disclaimer — or `""` (none, shown as nothing) under an answer whose only finance tool was the

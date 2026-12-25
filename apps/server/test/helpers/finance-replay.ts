@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { isTradingDay, zonedInstant } from "../../src/finance/calendar.js";
 import type { FinanceWorker } from "../../src/finance/service.js";
 import { RAW_JOB_LIMITS, type RawResponse, type RawStep } from "../../src/web/service.js";
 
@@ -79,4 +80,63 @@ export function replayWorker(exchanges: readonly Exchange[]) {
     return { ok: true, responses };
   };
   return { worker, requested, missing, unused: () => exchanges.filter((e) => !used.has(e)) };
+}
+
+/** A Yahoo chart answer in the fixtures' shape, for synthetic bars (`t`: the bar's start, ISO with offset). */
+export function yahooChart(
+  symbol: string,
+  bars: readonly { t: string; close: number }[],
+  regularMarketTime: string | undefined,
+  currency = "USD",
+) {
+  const closes = bars.map((b) => b.close);
+  return {
+    chart: {
+      result: [
+        {
+          meta: {
+            currency,
+            symbol,
+            exchangeName: "NMS",
+            fullExchangeName: "NasdaqGS",
+            instrumentType: "EQUITY",
+            ...(regularMarketTime
+              ? { regularMarketTime: Math.floor(Date.parse(regularMarketTime) / 1000) }
+              : {}),
+            exchangeTimezoneName: "America/New_York",
+            regularMarketPrice: closes.at(-1),
+            longName: `${symbol} (SYNTHETIC)`,
+          },
+          timestamp: bars.map((b) => Math.floor(Date.parse(b.t) / 1000)),
+          indicators: {
+            quote: [
+              { open: closes, high: closes, low: closes, close: closes, volume: closes.map(() => 1000) },
+            ],
+          },
+        },
+      ],
+      error: null,
+    },
+  };
+}
+export const chartExchange = (symbol: string, range: string, interval: string, body: unknown): Exchange => ({
+  url: `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?range=${range}&interval=${interval}&includePrePost=false`,
+  status: 200,
+  contentType: "application/json",
+  body,
+});
+
+/**
+ * #400: what Yahoo answers for six months of a synthetic stock's daily bars — the 127 US trading days from 2026-06-22
+ * to 2026-12-18, 189 → 220.5 dollars (as `/finance history` of the FakeRuntime has them).
+ */
+export function sixMonthHistory(lastTrade: string | undefined): Exchange {
+  const bars: { t: string; close: number }[] = [];
+  for (let t = Date.parse("2026-06-22"); t <= Date.parse("2026-12-18"); t += 86_400_000) {
+    const day = new Date(t).toISOString().slice(0, 10);
+    if (!isTradingDay("US", day)) continue;
+    const open = zonedInstant(day, "09:30", "America/New_York");
+    bars.push({ t: new Date(open).toISOString(), close: 189 + bars.length / 4 });
+  }
+  return chartExchange("TEST", "6mo", "1d", yahooChart("TEST", bars, lastTrade));
 }

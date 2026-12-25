@@ -245,6 +245,24 @@ describe("finance source lines (#400): the same source three times or more reads
     ]);
   });
 
+  it("the longest line of today's sources is a label the note's schema takes (160 characters)", () => {
+    // The longest provider name of a tool (the app's own calculation), queried and delayed, a count of three digits.
+    const name = "Yahoo Finance (Agent Lee 계산)";
+    const many = Array.from({ length: 260 }, (_, i) =>
+      source(new Date(Date.UTC(2026, 11, 18) - i * 86_400_000).toISOString().replace(/\.\d+Z$/, "+00:00"), {
+        source: name,
+        kind: "intraday",
+        delayed: true,
+        queried: true,
+        timeZone: "America/New_York",
+      }),
+    );
+    const [line, ...rest] = financeSourceLines(many);
+    expect(rest).toEqual([]);
+    expect(line!.label).toContain("(260개)");
+    expect(FinanceSource.parse(line).label.length).toBeLessThanOrEqual(160);
+  });
+
   it("merging again changes nothing, and the input is not touched", () => {
     const input = [day(18), day(17), day(16), day(15, { kind: "intraday", delayed: true })];
     const before = structuredClone(input);

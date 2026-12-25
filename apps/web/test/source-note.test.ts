@@ -557,6 +557,28 @@ describe("#400: the same source merged into one line, the data list folded", () 
     ]);
   });
 
+  it("C1·C2: notes as the server stores them, merged already — every line, `sources` then `more`, in order", () => {
+    const merged = (last: FinanceSource, period: string, n: number): FinanceSource => ({
+      ...last,
+      label: `${last.source} · ${period} (${n}개)`,
+    });
+    const us = merged(close("18"), "2026-06-22 ~ 2026-12-18 16:00 ET 종가", 127);
+    const kr = merged(naver("18"), "2026-06-25 ~ 2026-12-18 15:30 KST 종가", 120);
+    const one = apart(naver("18").label);
+    // C1; C2 (a)·(f), (b), (c).
+    expect(dataRows([us])).toEqual([us.label]);
+    expect(dataRows([us, naver("18")])).toEqual([us.label, one]);
+    expect(dataRows([naver("18"), us])).toEqual([one, us.label]);
+    expect(dataRows([us, kr])).toEqual([us.label, kr.label]);
+    // More than twelve lines.
+    const fourteen = ["가", "나", "다", "라", "마", "바", "사"].flatMap((source) =>
+      ["18", "17"].map((d) => close(d, { source })),
+    );
+    const split = note(fourteen.slice(0, 12), { more: fourteen.slice(12) });
+    expect(rows(box(split, undefined, true))).toEqual(fourteen.map((s) => apart(s.label)));
+    expect(summary(box(split))).toBe("출처 14개");
+  });
+
   it("C3 (a)·(b): the latest day still trading, or only asked about, is a line of its own", () => {
     const live = src({ asOf: "2026-12-18T10:12:00-05:00", kind: "intraday", delayed: true });
     for (const latest of [live, src({ ...live, queried: true })])

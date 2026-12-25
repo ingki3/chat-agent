@@ -11,8 +11,8 @@ import { MOM, csrf, newConversation, newMember, openSources, signIn, useAccount 
  * are the real ones.
  *
  * #400: the data sources are folded behind the summary row, and the same source three times or more reads as one
- * line. No fake command makes that many, so those tests rewrite the note in the message reads (`storedAs`) to the
- * twelve rows a six-month history stores today.
+ * line. `/finance history` is the case: six months of daily closes, all 127 of them stored as one line. No fake answer
+ * has web citations and finance sources together, so that test adds the note to the message reads (`storedAs`).
  */
 
 async function send(page: Page, text: string) {
@@ -66,29 +66,28 @@ async function openBoxes(answers: Locator, count: number) {
   for (const answer of await answers.all()) await foldedThenOpen(answer);
 }
 
-type Part = { type: string; missing?: string[] };
+type Part = { type: string };
 
-/** The note of a six-month daily history as stored today: the newest twelve closes. */
+/** The note `/finance history` is stored with: its 127 daily closes as one line. */
 const HISTORY_NOTE = {
   type: "finance_note",
-  sources: [18, 17, 16, 15, 14, 11, 10, 9, 8, 7, 4, 3].map((d) => {
-    const date = `2026-12-${String(d).padStart(2, "0")}`;
-    return {
+  sources: [
+    {
       source: "Yahoo Finance",
-      asOf: `${date}T16:00:00-05:00`,
+      asOf: "2026-12-18T16:00:00-05:00",
       timeZone: "America/New_York",
       delayed: false,
       kind: "close",
-      label: `Yahoo Finance · ${date} 16:00 ET 종가`,
-    };
-  }),
+      label: "Yahoo Finance · 2026-06-22 ~ 2026-12-18 16:00 ET 종가 (127개)",
+    },
+  ],
   missing: ["source", "as_of"],
   disclaimer:
     "투자 판단의 참고 자료일 뿐이며 투자 권유가 아닙니다. Agent Lee는 매수·매도 같은 거래를 하지 않습니다.",
 };
-const HISTORY_LINE = "· Yahoo Finance · 2026-12-03 ~ 2026-12-18 16:00 ET 종가 (12개)";
+const HISTORY_LINE = "· Yahoo Finance · 2026-06-22 ~ 2026-12-18 16:00 ET 종가 (127개)";
 
-/** Answers as if stored with other parts: every message read, and a shared view's, with `edit` over each `parts`. */
+/** Answers as if stored with other parts: every message read, with `edit` over each `parts`. */
 async function storedAs(page: Page, edit: (parts: Part[]) => object[]) {
   const walk = (value: unknown): unknown => {
     if (Array.isArray(value)) return value.map(walk);
@@ -106,7 +105,6 @@ async function storedAs(page: Page, edit: (parts: Part[]) => object[]) {
     await route.fulfill({ response, json: walk(await response.json()) });
   };
   await page.route("**/api/conversations/*/messages*", rewrite);
-  await page.route("**/api/shares/*/view*", rewrite);
 }
 
 const HISTORY_BOX: Box = { sources: [HISTORY_LINE], warning: true, disclaimers: 1 };
@@ -218,15 +216,11 @@ test("#256: opened again, on another device and by the person it is shared with 
   const viewer = await newMember(browser, baseURL!, "fx-viewer");
   await signIn(page, baseURL!, owner);
   const conv = await newConversation(page.request, baseURL!, `환율 ${crypto.randomUUID().slice(0, 6)}`);
-  // #400: the one note that warns of nothing (the cited answer's) reads as a stored history of twelve closes.
-  const history = (parts: Part[]) =>
-    parts.map((p) => (p.type === "finance_note" && p.missing?.length === 0 ? HISTORY_NOTE : p));
-  await storedAs(page, history);
   await page.goto(`/c/${conv.id}`);
-  // An answer with investment tools, then one with the exchange rate alone, then the history.
+  // An answer with investment tools, then one with the exchange rate alone, then six months of daily closes (#400).
   await send(page, "/finance");
   await send(page, "/finance fx");
-  await send(page, "/finance cited");
+  await send(page, "/finance history");
   const expected = [INVESTMENT_BOX, FX_BOX, HISTORY_BOX];
   const answers = (p: Page) => p.getByTestId("assistant");
   await openBoxes(answers(page), expected.length);
@@ -245,7 +239,6 @@ test("#256: opened again, on another device and by the person it is shared with 
     headers: csrf(baseURL!),
   });
   expect(login.status()).toBe(200);
-  await storedAs(device, history);
   await device.goto(`/c/${conv.id}`);
   await openBoxes(answers(device), expected.length);
   await expect.poll(() => boxesOf(answers(device))).toEqual(expected);
@@ -260,25 +253,22 @@ test("#256: opened again, on another device and by the person it is shared with 
   const viewerCtx = await browser.newContext({ baseURL: baseURL! });
   const vpage = await viewerCtx.newPage();
   await signIn(vpage, baseURL!, viewer);
-  await storedAs(vpage, history);
   await vpage.goto(`/shared/${shareId}`);
   const view = vpage.getByTestId("shared-view");
   await expect(view).toBeVisible();
   const shared = view.locator('[data-testid="shared-message"].assistant');
   await openBoxes(shared, expected.length);
   await expect.poll(() => boxesOf(shared)).toEqual(expected);
-  for (const p of [page, device, vpage]) await p.unrouteAll({ behavior: "wait" });
   await other.close();
   await viewerCtx.close();
 });
 
-test("#400 C1·C4·C6: a stored history of twelve closes — folded, one line when opened, by keyboard and printed", async ({
+test("#400 C1·C4·C6: six months of daily closes — folded, one line when opened, by keyboard and printed", async ({
   page,
 }) => {
   await useAccount(page, MOM);
-  await storedAs(page, (parts) => parts.map((p) => (p.type === "finance_note" ? HISTORY_NOTE : p)));
   await page.goto("/");
-  const reply = await send(page, "/finance");
+  const reply = await send(page, "/finance history");
   const note = reply.getByTestId("source-note");
   const toggle = note.getByTestId("citation-toggle");
   const rows = note.getByTestId("source-data");
@@ -342,7 +332,6 @@ test("#400 C1·C4·C6: a stored history of twelve closes — folded, one line wh
   await unfolded();
   await page.reload();
   await folded();
-  await page.unrouteAll({ behavior: "wait" });
 });
 
 test("#400 C4 (b): web citations and a stored history in one answer — all of them fold together", async ({
@@ -350,7 +339,8 @@ test("#400 C4 (b): web citations and a stored history in one answer — all of t
 }) => {
   await useAccount(page, MOM);
   await storedAs(page, (parts) =>
-    parts.some((p) => p.type === "citation_note") ? [...parts, HISTORY_NOTE] : parts,
+    // The server stores the finance note first, then the citation note.
+    parts.flatMap((p) => (p.type === "citation_note" ? [HISTORY_NOTE, p] : [p])),
   );
   await page.goto("/");
   await send(page, "/cite conflict");
@@ -370,11 +360,11 @@ test("#400 C4 (g)·(h): each answer's box apart — opened while it is written, 
   test.setTimeout(60_000);
   await useAccount(page, MOM);
   await page.goto("/");
-  await send(page, "/finance");
+  await send(page, "/finance history");
   const answers = page.getByTestId("assistant");
   const [first, second] = [answers.nth(0), answers.nth(1)];
-  await openSources(first);
-  await expect(first.getByTestId("source-data")).toHaveCount(2);
+  await foldedThenOpen(first);
+  expect(await rowTexts(first.getByTestId("source-data"))).toEqual([HISTORY_LINE]);
 
   // The next answer's stream stops right after its note: `done` waits, and so does the read that would settle it.
   const stream = gate();
@@ -401,11 +391,11 @@ test("#400 C4 (g)·(h): each answer's box apart — opened while it is written, 
     await run.passed;
     await route.continue();
   });
-  await page.getByLabel("메시지 입력").fill("/finance");
+  await page.getByLabel("메시지 입력").fill("/finance history");
   await page.getByRole("button", { name: "보내기" }).click();
   await expect(second).toHaveAttribute("aria-busy", "true");
   await foldedThenOpen(second);
-  await expect(second.getByTestId("source-data")).toHaveCount(2);
+  expect(await rowTexts(second.getByTestId("source-data"))).toEqual([HISTORY_LINE]);
   await expect(second).toHaveAttribute("aria-busy", "true");
   await expect(first.getByTestId("citation-toggle")).toHaveAttribute("aria-expanded", "true");
 
@@ -417,8 +407,13 @@ test("#400 C4 (g)·(h): each answer's box apart — opened while it is written, 
   await settled(second);
   for (const answer of [first, second]) {
     await expect(answer.getByTestId("citation-toggle")).toHaveAttribute("aria-expanded", "true");
-    await expect(answer.getByTestId("source-data")).toHaveCount(2);
+    await expect(answer.getByTestId("source-data")).toHaveCount(1);
   }
+  // Folding one of two alike answers leaves the other open.
+  await first.getByTestId("citation-toggle").click();
+  await expect(first.getByTestId("citation-toggle")).toHaveAttribute("aria-expanded", "false");
+  await expect(second.getByTestId("citation-toggle")).toHaveAttribute("aria-expanded", "true");
+  await expect(second.getByTestId("source-data")).toHaveCount(1);
   await page.unrouteAll({ behavior: "wait" });
 
   await page.reload();

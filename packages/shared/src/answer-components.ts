@@ -59,10 +59,14 @@ export const MAP_COMPONENT: AnswerComponent = {
       { file: "e2e/places.spec.ts", test: "C1: a place list" },
       { file: "e2e/places.spec.ts", test: "C5: a family share" },
       { file: "apps/server/test/places-runs.test.ts", test: "C5: the same list in a live share and a fork" },
+      // #429: one list and one map, whatever was searched.
+      { file: "e2e/places.spec.ts", test: "#429 C1: two searches" },
+      { file: "apps/server/test/places-runs.test.ts", test: "C1: two searches, one place of each" },
     ],
     // T2 the fallbacks of the map's own behaviour: a refused value, no permission, a mask, a map that cannot load.
     T2: [
       { file: "apps/server/test/places.test.ts", test: "refused search words never reach the skill" },
+      { file: "apps/server/test/places.test.ts", test: "#429 C3: a refused choice changes nothing" },
       { file: "apps/server/test/places.test.ts", test: "who gets it (C10)" },
       { file: "apps/server/test/places-runs.test.ts", test: "stored and streamed: text cells masked" },
       { file: "apps/server/test/places-runs.test.ts", test: "C15: a coordinate the runner masked" },
@@ -71,8 +75,11 @@ export const MAP_COMPONENT: AnswerComponent = {
       { file: "e2e/places.spec.ts", test: "C4 (d)(f)" },
       { file: "apps/web/test/map-frame.test.ts", test: "a late success changes nothing" },
     ],
-    // T3 a build from before reads the answer (its `Message` and `SharedView` fixed in the test).
-    T3: [{ file: "apps/server/test/places-runs.test.ts", test: "a build from before reads the answer" }],
+    // T3 a build from before reads the answer (its `Message` and `SharedView` fixed in the test); so does #362's.
+    T3: [
+      { file: "apps/server/test/places-runs.test.ts", test: "a build from before reads the answer" },
+      { file: "apps/server/test/places-runs.test.ts", test: "a new answer reads in a build of #362" },
+    ],
     // T4 names (the frame's title, each link's), the touch switch's name and state, by keyboard.
     T4: [
       { file: "apps/web/test/place-list.test.ts", test: "rows by number" },

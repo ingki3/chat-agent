@@ -3,7 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { Link, useLocation, useNavigate } from "react-router";
 import { artifactPath, type PublicPart } from "@agentlee/shared";
 import { artifacts } from "../api.js";
-import { KIND_ICON, KIND_LABEL, artifactErrorText, artifactKey } from "./viewer.js";
+import { KIND_ICON, kindLabel, artifactErrorText, artifactKey } from "./viewer.js";
 import { autoShowRef } from "../chat/finance-chart.js";
 
 /**
@@ -169,7 +169,7 @@ export function ArtifactCard({ id, version }: { id: string; version: number | un
       <span className="grow">
         <b>{info?.title ?? data?.title ?? "아티팩트"}</b>
         <span className="small muted">
-          {data ? `${KIND_LABEL[data.kind]} 아티팩트 · ` : ""}
+          {data ? `${kindLabel(data.kind, info?.report)}${info?.report ? "" : " 아티팩트"} · ` : ""}
           {shown ? `v${shown} ${shown === 1 ? "만듦" : info?.revertedFrom ? "복원" : "새 버전"}` : ""}
         </span>
       </span>

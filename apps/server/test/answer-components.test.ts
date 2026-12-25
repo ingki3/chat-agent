@@ -43,8 +43,10 @@ describe("the registry (#367 F9 — C12)", () => {
   });
 
   it("the map's limits and policies are the ones the server enforces", () => {
-    expect(MAP_COMPONENT.policy.maxPerAnswer).toBe(MAP_PLACES_SKILL.maxCallsPerRun);
+    // One list per answer (#429), whatever it searched: the searches have a limit of their own.
     expect(MAP_COMPONENT.policy.maxPerAnswer).toBe(PLACE_LIMITS.perAnswer);
+    expect(PLACE_LIMITS.perAnswer).toBe(1);
+    expect(MAP_PLACES_SKILL.maxCallsPerRun).toBe(PLACE_LIMITS.searches);
     expect(MAP_COMPONENT.policy.enforcedBy).toBe("server");
     expect(MAP_COMPONENT.policy.switchName).toBe(MAP_PLACES_SKILL.name);
     // P1: a general skill, so youth accounts have it (finance skills are the hidden ones).
@@ -55,9 +57,13 @@ describe("the registry (#367 F9 — C12)", () => {
   it("the tool description carries G2's four: when (and not), how many, whose values, what to say on failure", () => {
     expect(MAP_PLACES_SKILL.description).toBe(MAP_PLACES_DESCRIPTION);
     expect(MAP_PLACES_DESCRIPTION).toMatch(/Use it when .+; not for routes, distances or travel times\./);
-    expect(MAP_PLACES_DESCRIPTION).toContain(
-      `At most ${MAP_COMPONENT.policy.maxPerAnswer} searches per answer.`,
+    expect(MAP_PLACES_DESCRIPTION).toContain(`At most ${PLACE_LIMITS.searches} searches per answer.`);
+    // #429: a search finds candidates; one list, of the places chosen once before the answer is written.
+    expect(MAP_PLACES_DESCRIPTION).toContain("only finds candidates: the user does not see them");
+    expect(MAP_PLACES_DESCRIPTION).toMatch(
+      /before you write the answer, call this tool once more with only show/,
     );
+    expect(MAP_PLACES_DESCRIPTION).toContain("shown, as one numbered list with map links and a map");
     expect(MAP_PLACES_DESCRIPTION).toContain("do not write their coordinates or links");
     expect(MAP_PLACES_DESCRIPTION).toContain("If the search fails or finds nothing, say so briefly.");
   });

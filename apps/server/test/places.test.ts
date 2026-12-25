@@ -22,22 +22,39 @@ import { UserStore } from "../src/auth/users.js";
 import { ConversationStore } from "../src/conversations/store.js";
 import { createTestDb } from "../src/db/client.js";
 import { McpTokens } from "../src/isolation/tokens.js";
-import { McpService, PLACES_HIDDEN, PLACES_SHOWN, type SkillRunner } from "../src/mcp/service.js";
+import {
+  McpService,
+  PLACES_FIXED,
+  PLACES_FOUND,
+  PLACES_HIDDEN,
+  PLACES_SHOWN,
+  type SkillRunner,
+} from "../src/mcp/service.js";
 import { SkillSwitches } from "../src/mcp/switches.js";
 import { ErrorLog } from "../src/observability/errors.js";
 import { SKILL_CODES } from "../src/observability/policy.js";
 import type { EventLogger } from "../src/logging.js";
-import { PlaceLists } from "../src/places/lists.js";
+import { PlaceLists, RUNS_MAX } from "../src/places/lists.js";
 import { fixturePlaceOutput, fixturePlacesSkill, FIXTURE_PLACES } from "../src/runtime/fake-places.js";
 import { callOurTool } from "./helpers/live-mcp.js";
 
 /**
  * #362 — the place search as the server takes it: the search words (C9), the skill's output checked again and its
  * failures as codes (C7·C9), what the model gets and what is kept for the answer's list (C1·C16), who gets the tool
- * and how many calls (C10). Synthetic outputs only — no python, no key, no network (S3).
+ * and how many calls (C10). And #429: a search finds candidates, the model chooses the answer's one list among them
+ * once. Synthetic outputs only — no python, no key, no network (S3).
  */
 
 const SKILL = "skill_map-places-skill";
+/** A checked place, for another answer's search. */
+const FIXTURE_AT = {
+  name: "합성 가게",
+  category: "",
+  address: "주소",
+  roadAddress: "",
+  lat: null,
+  lng: null,
+};
 const places: BundledSkill = {
   ...MAP_PLACES_SKILL,
   dir: "/nonexistent",
@@ -229,7 +246,12 @@ describe("McpService: the place search tool (#362)", () => {
   });
 
   const setup = (
-    o: { output?: (query: string) => unknown; switches?: SkillSwitches; before?: () => Promise<void> } = {},
+    o: {
+      output?: (query: string) => unknown;
+      switches?: SkillSwitches;
+      before?: () => Promise<void>;
+      now?: () => Date;
+    } = {},
   ) => {
     const db = createTestDb();
     /** Every log record the service writes: its level, event name and fields. */
@@ -257,7 +279,9 @@ describe("McpService: the place search tool (#362)", () => {
       return { ok: true, output: structuredClone(o.output ? o.output(q) : fixturePlaceOutput(q)) };
     };
     const tokens = new McpTokens();
-    const lists = new PlaceLists();
+    // The random part of the ids is a count here: "000001", "000002", … — a made-up id is never one of them.
+    let tag = 0;
+    const lists = new PlaceLists(() => String(++tag).padStart(6, "0"));
     const svc = new McpService(tokens, users, {
       skills: [SELFTEST_SKILL, places],
       python: { exe: "/opt/py/bin/python3.12", root: "/opt/py" },
@@ -265,7 +289,7 @@ describe("McpService: the place search tool (#362)", () => {
       places: lists,
       log,
       errors,
-      now: () => new Date("2026-12-19T01:00:00Z"),
+      now: o.now ?? (() => new Date("2026-12-19T01:00:00Z")),
       ...(o.switches ? { switches: o.switches } : {}),
     });
     closers.push(() => svc.close());
@@ -282,27 +306,47 @@ describe("McpService: the place search tool (#362)", () => {
       }
       return { isError: r.isError, out };
     };
-    return { svc, tokens, lists, scope, call, calls, adult, teen, listed, logs, errors, c };
+    /** A search's candidate ids, as the model got them. */
+    const search = async (query = "서울역 근처 카페", s = scope) => {
+      const r = await call({ query }, s);
+      expect(r.isError, query).toBe(false);
+      return (r.out.places as { id: string }[]).map((p) => p.id);
+    };
+    return { svc, tokens, users, lists, scope, call, search, calls, adult, teen, listed, logs, errors, c };
   };
+  const refused = { isError: true, out: { error: "skill_bad_input" } };
 
-  it("places: the model gets numbers, names, categories and addresses only; the list is kept for the answer", async () => {
+  it("places: the model gets ids, names, categories and addresses only; the chosen ones are kept for the answer", async () => {
     const { call, lists, scope } = setup();
     const r = await call({ query: "서울역 근처 카페" });
     expect(r.isError).toBe(false);
+    const ids = (r.out.places as { id: string }[]).map((p) => p.id);
+    expect(ids[0]).toMatch(/^[0-9a-f]{6}-1$/);
+    expect(ids).toEqual([1, 2, 3].map((n) => `${ids[0]!.slice(0, 6)}-${n}`));
     expect(r.out).toEqual({
       count: 3,
       places: [
-        { n: 1, name: "합성 카페 역앞점", category: "카페,디저트", address: "서울특별시 중구 합성대로 1" },
-        { n: 2, name: "합성 서점", category: "서점", address: "서울특별시 용산구 예시로 22" },
-        { n: 3, name: "합성 빵집", category: "베이커리", address: "서울특별시 중구 합성동 3-3" },
+        {
+          id: ids[0],
+          name: "합성 카페 역앞점",
+          category: "카페,디저트",
+          address: "서울특별시 중구 합성대로 1",
+        },
+        { id: ids[1], name: "합성 서점", category: "서점", address: "서울특별시 용산구 예시로 22" },
+        { id: ids[2], name: "합성 빵집", category: "베이커리", address: "서울특별시 중구 합성동 3-3" },
       ],
-      shown: PLACES_SHOWN,
+      shown: PLACES_FOUND,
     });
     expect(JSON.stringify(r.out)).not.toMatch(/37\.55|126\.97|google|lat|lng/);
+    // Candidates only: nothing for the answer until some are chosen (#429 C2).
+    expect(lists.take(scope.runId)).toEqual([]);
+    expect(await call({ show: ids })).toEqual({
+      isError: false,
+      out: { count: 3, places: ids.map((id, i) => ({ n: i + 1, id })), shown: PLACES_SHOWN },
+    });
     const kept = lists.take(scope.runId);
     expect(kept).toHaveLength(1);
     expect(kept[0]!.asOf).toBe("2026-12-19 10:00 KST");
-    if (!("places" in kept[0]!)) throw new Error("masked");
     expect(kept[0]!.places.map((p) => [p.lat, p.lng])).toEqual([
       [37.5547, 126.9707],
       [37.5512, 126.9688],
@@ -344,7 +388,7 @@ describe("McpService: the place search tool (#362)", () => {
     let release!: () => void;
     const gate = new Promise<void>((res) => (release = res));
     let hold = false;
-    const { call, lists, scope, tokens } = setup({
+    const { call, search, lists, scope, tokens } = setup({
       before: async () => {
         if (!hold) return;
         started();
@@ -352,7 +396,8 @@ describe("McpService: the place search tool (#362)", () => {
       },
     });
     // (b) Made before the stop: the run manager still gets it during the grace period.
-    expect((await call({ query: "서울역 근처 카페" })).isError).toBe(false);
+    const ids = await search();
+    expect((await call({ show: [ids[0]!] })).isError).toBe(false);
     // (c) The next call is in the skill when the run is stopped, and ends after it.
     hold = true;
     const pending = call({ query: "서울역 근처 카페" });
@@ -364,14 +409,27 @@ describe("McpService: the place search tool (#362)", () => {
     expect(kept).toHaveLength(1);
   });
 
-  it("at most 3 calls per answer, then skill_quota; another answer starts over (C10)", async () => {
-    const { call, scope } = setup();
-    for (let i = 0; i < PLACE_LIMITS.perAnswer; i++)
-      expect((await call({ query: "서울역 근처 카페" })).isError).toBe(false);
+  it("#429 C5: a stopped run's search leaves no candidate, and its choice is refused — nothing kept", async () => {
+    const { call, search, lists, scope, tokens } = setup();
+    const ids = await search();
+    tokens.revokeRun(scope.runId);
+    // Called again with a token of the stopped run (`call` issues one): the run stays stopped.
+    expect(await call({ show: ids })).toEqual({ isError: true, out: { error: "skill_not_allowed" } });
+    expect((await call({ query: "서울역 근처 카페" })).out).toEqual({ count: 0, places: [] });
+    expect(lists.take(scope.runId)).toEqual([]);
+  });
+
+  it("at most 6 searches per answer, then skill_quota — choosing is not counted; another answer starts over (C10, #429 C9)", async () => {
+    const { call, search, scope, calls } = setup();
+    expect(PLACE_LIMITS.searches).toBe(6);
+    let ids: string[] = [];
+    for (let i = 0; i < PLACE_LIMITS.searches; i++) ids = await search();
     expect(await call({ query: "서울역 근처 카페" })).toEqual({
       isError: true,
       out: { error: "skill_quota" },
     });
+    expect((await call({ show: [ids[0]!] })).isError).toBe(false);
+    expect(calls).toHaveLength(6);
     expect((await call({ query: "서울역" }, { ...scope, runId: crypto.randomUUID() })).isError).toBe(false);
   });
 
@@ -539,13 +597,245 @@ describe("McpService: the place search tool (#362)", () => {
       ).toBe(false);
   });
 
-  it("C15 at the service: a masked coordinate keeps a masked record; the model is told the list could not be shown", async () => {
+  it("C15 at the service: a masked coordinate keeps nothing and gives no id; the model is told the places could not be shown", async () => {
     const { call, lists, scope } = setup({
       output: () => ({ ok: true, places: [{ name: "가", address: "주소", lat: REDACTED, lng: 126.97 }] }),
     });
     const r = await call({ query: "서울역" });
     expect(r).toEqual({ isError: false, out: { count: 0, places: [], shown: PLACES_HIDDEN } });
-    expect(lists.take(scope.runId)).toEqual([{ asOf: "2026-12-19 10:00 KST", masked: true }]);
+    expect(lists.take(scope.runId)).toEqual([]);
+  });
+
+  it("#429 C1: places of two searches, in the order chosen; the time is the earliest of their searches", async () => {
+    let minute = 0;
+    const { call, search, lists, scope } = setup({
+      now: () => new Date(Date.UTC(2026, 11, 19, 1, minute)),
+    });
+    await search("좌표 없는 장소"); // 10:00 — none of these is chosen
+    minute = 5;
+    const first = await search();
+    minute = 9;
+    const second = await search("다른 동네");
+    const r = await call({ show: [second[0]!, first[1]!] });
+    expect(r.out).toMatchObject({
+      count: 2,
+      places: [
+        { n: 1, id: second[0] },
+        { n: 2, id: first[1] },
+      ],
+    });
+    const kept = lists.take(scope.runId);
+    expect(kept.map((l) => [l.asOf, l.places.map((p) => p.name)])).toEqual([
+      ["2026-12-19 10:05 KST", ["합성 다른 동네 찻집", "합성 서점"]],
+    ]);
+  });
+
+  it("#429 C1: one place chosen by its ids of two searches — once, its time the earlier search's, in either order", async () => {
+    for (const laterFirst of [true, false]) {
+      let minute = 0;
+      const { call, search, lists, scope } = setup({
+        now: () => new Date(Date.UTC(2026, 11, 19, 1, minute)),
+      });
+      const early = await search();
+      minute = 5;
+      const late = await search();
+      const show = laterFirst ? [late[0]!, early[0]!] : [early[0]!, late[0]!];
+      expect((await call({ show })).out.places).toEqual([{ n: 1, id: show[0] }]);
+      expect(lists.take(scope.runId).map((l) => [l.asOf, l.places.length])).toEqual([
+        ["2026-12-19 10:00 KST", 1],
+      ]);
+    }
+  });
+
+  it.each([RUNS_MAX - 1, RUNS_MAX])(
+    "#429 C4: %i other answers searched since — a later search and choice are answered with the first choice, one list",
+    async (others) => {
+      const { call, search, lists, scope } = setup();
+      const ids = await search();
+      await call({ show: [ids[1]!] });
+      const chosen = [{ n: 1, id: ids[1] }];
+      for (let i = 0; i < others; i++) lists.found(`other-${i}`, "t", [FIXTURE_AT]);
+      expect(lists.size).toBe(RUNS_MAX);
+      const again = await call({ query: "다른 동네" });
+      expect(again.out).toMatchObject({ count: 2, chosen, shown: PLACES_FIXED });
+      const other = (again.out.places as { id: string }[])[0]!.id;
+      expect((await call({ show: [other] })).out).toMatchObject({ places: chosen, shown: PLACES_FIXED });
+      expect(lists.take(scope.runId).map((l) => l.places.map((p) => p.name))).toEqual([["합성 서점"]]);
+    },
+  );
+
+  it("#429 C2: no room for one more answer — its search is refused by a code and it has no list, until another answer ends", async () => {
+    const { call, search, lists, scope } = setup();
+    for (let i = 0; i < RUNS_MAX; i++) lists.found(`other-${i}`, "t", [FIXTURE_AT]);
+    expect(await call({ query: "서울역" })).toEqual({ isError: true, out: { error: "skill_busy" } });
+    expect(await call({ show: ["000001-1"] })).toEqual(refused);
+    expect(lists.take(scope.runId)).toEqual([]);
+    expect(lists.size).toBe(RUNS_MAX);
+    lists.release("other-0");
+    const [id] = await search();
+    expect((await call({ show: [id!] })).isError).toBe(false);
+    expect(lists.take(scope.runId)).toHaveLength(1);
+  });
+
+  it("#429 C5: stopped during its search, then 2,000 other runs stopped — the late result leaves no record", async () => {
+    let stop = () => {};
+    const { call, tokens, lists, scope } = setup({ before: async () => stop() });
+    stop = () => {
+      tokens.revokeRun(scope.runId);
+      for (let i = 0; i < 2000; i++) tokens.revokeRun(`other-${i}`);
+    };
+    await call({ query: "서울역" });
+    expect(tokens.wasRevoked(scope.runId)).toBe(false); // forgotten: only the missing token tells
+    expect(lists.size).toBe(0);
+  });
+
+  it("#429: a connection test's run keeps no places once it is over (no run manager ends it)", async () => {
+    const { svc, search, lists, scope } = setup();
+    const watch = svc.watch(scope.runId);
+    await search();
+    expect(lists.size).toBe(1);
+    watch.stop();
+    expect(lists.size).toBe(0);
+  });
+
+  it("#429 C1: the same place twice — the same name and shown address, the road's or else the lot's — is shown once, where it was first", async () => {
+    const at = (o: Record<string, unknown>) => ({ name: "합성 찻집", lat: 37.55, lng: 126.97, ...o });
+    const { call, search, lists, scope } = setup({
+      output: (q) => ({
+        ok: true,
+        places:
+          q === "하나"
+            ? [
+                at({ address: "합성동 1", roadAddress: "합성대로 1" }),
+                at({ address: "합성동 2", roadAddress: "" }),
+                at({ address: "합성동 1", roadAddress: "합성대로 9" }),
+              ]
+            : [
+                at({ address: "합성동 77", roadAddress: "합성대로 1" }), // the first's road address
+                at({ address: "합성동 2", roadAddress: "" }), // the second's lot address
+                at({ name: "합성 다른 찻집", address: "합성동 1", roadAddress: "합성대로 1" }),
+              ],
+      }),
+    });
+    const [a, b] = [await search("하나"), await search("둘")];
+    const r = await call({ show: [b[2]!, a[0]!, b[0]!, a[1]!, a[2]!] });
+    expect(r.out.places).toEqual([b[2], a[0], a[1], a[2]].map((id, i) => ({ n: i + 1, id })));
+    const [list] = lists.take(scope.runId);
+    expect(list!.places.map((p) => [p.name, p.roadAddress || p.address])).toEqual([
+      ["합성 다른 찻집", "합성대로 1"],
+      ["합성 찻집", "합성대로 1"],
+      ["합성 찻집", "합성동 2"],
+      ["합성 찻집", "합성대로 9"],
+    ]);
+    // Another answer: the lot address chosen twice.
+    const other = { ...scope, runId: crypto.randomUUID() };
+    const [c, d] = [await search("하나", other), await search("둘", other)];
+    await call({ show: [c[1]!, d[1]!, c[1]!] }, other);
+    expect(lists.take(other.runId)[0]!.places).toHaveLength(1);
+  });
+
+  it("#429 C3: a refused choice changes nothing — before a choice (one can still be made) and after one", async () => {
+    const { call, search, lists, scope, logs } = setup();
+    const other = { ...scope, runId: crypto.randomUUID() };
+    const [theirs] = await search("서울역 근처 카페", other);
+    const ids = await search();
+    const more = await search("다른 동네");
+    const bad: [string, Record<string, unknown>][] = [
+      ["made up", { show: ["abcdef-1"] }],
+      ["another answer's", { show: [theirs] }],
+      ["one of them made up", { show: [ids[0], "abcdef-1"] }],
+      ["past the candidates", { show: [ids[0]!.replace(/-1$/, "-4")] }],
+      ["not to the letter", { show: [ids[0]!.toUpperCase() + " "] }],
+      ["a number of the list", { show: ["1"] }],
+      ["none", { show: [] }],
+      ["six", { show: [...ids, ...more, ids[0]] }],
+      ["with search words", { show: [ids[0]], query: "서울역" }],
+      ["with blank search words", { show: [ids[0]], query: "" }],
+    ];
+    // Fields the tool does not have, whatever they say: refused as undefined arguments.
+    const undefinedFields = [
+      { show: [ids[0]], name: "지어낸 곳" },
+      { show: [ids[0]], places: [{ name: "지어낸 곳", address: "주소", lat: 37.5, lng: 126.9 }] },
+      { show: [{ id: ids[0], lat: 37.5 }] },
+      { show: [ids[0]], url: "https://maps.example/x" },
+    ];
+    const allRefused = async () => {
+      logs.length = 0;
+      for (const [what, args] of bad) expect(await call(args), what).toEqual(refused);
+      for (const args of undefinedFields) expect((await call(args)).isError, JSON.stringify(args)).toBe(true);
+      // Logged: the server's own refusals. The schema's never reach it (ops §58.3).
+      expect(logs.map((l) => [l.event, l.fields.skillCode])).toEqual(
+        bad.map(() => ["skill.finished", "skill_bad_input"]),
+      );
+      expect(lists.take(scope.runId)).toEqual([]);
+    };
+    await allRefused();
+    expect(lists.chosen(scope.runId)).toBeUndefined();
+    // Chosen rightly after the refusals: shown.
+    expect((await call({ show: [ids[1]!] })).out).toMatchObject({ count: 1, shown: PLACES_SHOWN });
+    expect(lists.take(scope.runId).map((l) => l.places.map((p) => p.name))).toEqual([["합성 서점"]]);
+    await allRefused();
+    expect(lists.chosen(scope.runId)).toEqual([{ n: 1, id: ids[1] }]);
+  });
+
+  it("#429 C4: a second choice and later searches (found, none, a hidden coordinate) answer with the first choice; a failure only with its code", async () => {
+    const { call, search, lists, scope } = setup({
+      output: (q) =>
+        q === "가려진 곳"
+          ? { ok: true, places: [{ name: "가", address: "주소", lat: REDACTED, lng: 126.97 }] }
+          : fixturePlaceOutput(q),
+    });
+    const ids = await search();
+    await call({ show: [ids[2]!, ids[0]!] });
+    const chosen = [
+      { n: 1, id: ids[2] },
+      { n: 2, id: ids[0] },
+    ];
+    const steps = async () => {
+      expect(await call({ show: [ids[1]!] })).toEqual({
+        isError: false,
+        out: { count: 2, places: chosen, shown: PLACES_FIXED },
+      });
+      const again = await call({ query: "다른 동네" });
+      expect(again.out).toMatchObject({ count: 2, chosen, shown: PLACES_FIXED });
+      expect(await call({ show: [(again.out.places as { id: string }[])[0]!.id] })).toMatchObject({
+        out: { places: chosen, shown: PLACES_FIXED },
+      });
+    };
+    // Not in the answer yet (the choice waits to be taken), then in it.
+    await steps();
+    const kept = lists.take(scope.runId);
+    expect(kept.map((l) => l.places.map((p) => p.name))).toEqual([["합성 빵집", "합성 카페 역앞점"]]);
+    await steps();
+    expect((await call({ query: "없는 장소" })).out).toEqual({
+      count: 0,
+      places: [],
+      chosen,
+      shown: PLACES_FIXED,
+    });
+    expect((await call({ query: "가려진 곳" })).out).toEqual({
+      count: 0,
+      places: [],
+      chosen,
+      shown: `${PLACES_HIDDEN} ${PLACES_FIXED}`,
+    });
+    expect(await call({ query: "실패 429" })).toEqual({ isError: true, out: { error: "place_quota" } });
+    expect(lists.take(scope.runId)).toEqual([]);
+  });
+
+  it("#429 C6: a choice after the search is refused once the switch or the user's permission is off — nothing kept", async () => {
+    const switches = new SkillSwitches();
+    const { call, search, lists, scope, users, adult } = setup({ switches });
+    const ids = await search();
+    switches.set("map-places-skill", false);
+    expect((await call({ show: ids })).isError).toBe(true);
+    switches.set("map-places-skill", true);
+    users.setSkills(adult.id, ["search-google"]);
+    expect((await call({ show: ids })).isError).toBe(true);
+    expect(lists.take(scope.runId)).toEqual([]);
+    users.setSkills(adult.id, "all");
+    expect((await call({ show: ids })).isError).toBe(false);
+    expect(lists.take(scope.runId)).toHaveLength(1);
   });
 
   it("C10 calls: allowed for an adult, a youth account and a schedule that picked it; refused otherwise — never run", async () => {
@@ -603,9 +893,24 @@ describe("McpService: the place search tool (#362)", () => {
   it("the tool description says when, how many, whose values and what to say on failure (G2)", () => {
     expect(MAP_PLACES_SKILL.description).toBe(MAP_PLACES_DESCRIPTION);
     expect(MAP_PLACES_DESCRIPTION).toMatch(/Use it when .* not for routes/);
-    expect(MAP_PLACES_DESCRIPTION).toContain(`At most ${PLACE_LIMITS.perAnswer} searches per answer`);
+    expect(MAP_PLACES_DESCRIPTION).toContain("At most 6 searches per answer");
     expect(MAP_PLACES_DESCRIPTION).toMatch(/do not write their coordinates or links/);
     expect(MAP_PLACES_DESCRIPTION).toMatch(/If the search fails or finds nothing, say so briefly/);
+  });
+
+  it("#429 C9: the description and a search's result say it: candidates not shown yet, chosen once before the answer, in its order, and what is not on the map", () => {
+    for (const text of [MAP_PLACES_DESCRIPTION, PLACES_FOUND]) {
+      expect(text).toMatch(/candidates: the user does not see them/);
+      expect(text).toMatch(
+        /When you are done searching and before you write the answer, call this tool once/,
+      );
+      expect(text).toMatch(/the ids of the places you recommend, in the order the answer will mention them/);
+      expect(text).toContain("(all that fit when the list itself is the answer)");
+      expect(text).toMatch(/the searches did not find, say in the answer that it is not on the map/);
+      expect(text).toMatch(/not write (?:their )?coordinates or links/);
+    }
+    // After a choice: said as chosen, which is true before the list is stored too.
+    expect(PLACES_FIXED).toMatch(/already chosen and cannot be changed/);
   });
 });
 
@@ -652,12 +957,55 @@ describe("the FakeRuntime's scripted place search (#362 plan review)", () => {
   });
 });
 
-describe("PlaceLists (#362 C16)", () => {
+describe("PlaceLists (#362 C16, #429)", () => {
+  const at = (name: string) => ({ name, category: "", address: name, roadAddress: "", lat: null, lng: null });
+
+  it("#429 C3: a random part this run used already is made again; an id of another run is no candidate", () => {
+    const tags = ["aaaaaa", "aaaaaa", "aaaaaa", "bbbbbb", "aaaaaa"];
+    const l = new PlaceLists(() => tags.shift()!);
+    const one = l.found("r1", "t1", [at("a")])!;
+    const two = l.found("r1", "t2", [at("b"), at("c")])!;
+    expect([...one, ...two].map((f) => f.id)).toEqual(["aaaaaa-1", "bbbbbb-1", "bbbbbb-2"]);
+    expect(l.choose("r2", ["aaaaaa-1"])).toBeUndefined();
+    // The same letters in another run are that run's own place.
+    l.found("r2", "t3", [at("d")]);
+    expect(l.choose("r2", ["bbbbbb-1"])).toBeUndefined();
+    l.choose("r2", ["aaaaaa-1"]);
+    expect(l.take("r2").map((x) => x.places.map((p) => p.name))).toEqual([["d"]]);
+  });
+
+  it("#429: a run's candidates and its choice go when it ends", () => {
+    const l = new PlaceLists();
+    const [a] = l.found("r1", "t1", [at("a")])!;
+    expect(l.choose("r1", [a!.id])).toEqual({ again: false, places: [{ n: 1, id: a!.id }] });
+    expect(l.take("r1")).toHaveLength(1);
+    // Taken by the answer: the choice is still known.
+    expect(l.choose("r1", [a!.id])).toEqual({ again: true, places: [{ n: 1, id: a!.id }] });
+    expect(l.take("r1")).toEqual([]);
+    l.release("r1");
+    expect([l.choose("r1", [a!.id]), l.chosen("r1"), l.size]).toEqual([undefined, undefined, 0]);
+  });
+
+  it("#429: full, a run it holds goes on — chosen or not — and a new one is kept only after an end", () => {
+    const l = new PlaceLists();
+    const [a] = l.found("chosen", "t1", [at("a")])!;
+    l.choose("chosen", [a!.id]);
+    const [b] = l.found("searched", "t1", [at("b")])!;
+    for (let i = 2; i < RUNS_MAX; i++) expect(l.found(`r${i}`, "t1", [at("x")]), String(i)).toBeDefined();
+    expect(l.found("new", "t2", [at("c")])).toBeUndefined();
+    expect([l.size, l.chosen("new"), l.take("new")]).toEqual([RUNS_MAX, undefined, []]);
+    expect(l.chosen("chosen")).toEqual([{ n: 1, id: a!.id }]);
+    expect(l.found("chosen", "t2", [at("d")])).toHaveLength(1);
+    expect(l.choose("searched", [b!.id])?.again).toBe(false);
+    l.release("r2");
+    expect(l.found("new", "t2", [at("c")])).toHaveLength(1);
+  });
+
   it("each list once, in order; a run's lists go when it ends", () => {
     const l = new PlaceLists();
     const p = [{ name: "a", category: "", address: "", roadAddress: "", lat: null, lng: null }];
     l.record("r1", { asOf: "t1", places: p });
-    l.record("r1", { asOf: "t2", masked: true });
+    l.record("r1", { asOf: "t2", places: p });
     expect(l.take("r1").map((x) => x.asOf)).toEqual(["t1", "t2"]);
     expect(l.take("r1")).toEqual([]);
     l.record("r1", { asOf: "t3", places: p });

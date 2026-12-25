@@ -8,7 +8,8 @@ import {
   type RuntimeId,
 } from "@agentlee/shared";
 import { FX_USDKRW_TOOL } from "@agentlee/mcp-tools/finance";
-import { finalize, val, type Stamp } from "../finance/records.js";
+import { isTradingDay } from "../finance/calendar.js";
+import { dayStamp, finalize, val, type Stamp } from "../finance/records.js";
 import { OUR_TOOL_PREFIX, type McpConnection } from "./lockdown.js";
 import {
   CITATION_SCENARIOS,
@@ -63,6 +64,8 @@ import {
  *   /finance fx [cited]   the exchange rate alone (#256): one scripted `fx_usdkrw` result (the `fx_usdkrw-saturday`
  *                     fixture's rate, built as the tool builds it) and a cloud GPU cost converted to won — the note
  *                     has the rate's source and as-of, the warning unless `cited`, and no investment disclaimer
+ *   /finance history  one scripted six-month `us_history` (#400): 127 daily closes of a synthetic stock, asked on
+ *                     Saturday 2026-12-19 — the note stores them as one line "… (127개)"; the answer names no source
  *   "AAPL, 005930 6개월 비교 차트" (symbols + 차트; 비교·캔들·가격·재무, 1개월·3개월·6개월·1년)   a real call of our
  *                     `finance_chart` (#31): the table and chart artifacts, the table part and the finance note
  *                     come from the server (FAKE_RUNTIME=1 answers the finance URLs with synthetic data)
@@ -73,7 +76,11 @@ import {
  *                     `@@pause@@` is not sent but waits 1.5 s there (a diagram half-streamed, #182); a line
  *                     `@@tool@@` is a 1.5 s tool call there (the answer's text in two parts, #265)
  *   /secrettool       a tool call whose input and output carry secret-looking fields (#14)
- *   /places <words>   a real call of our place search (#362; the scripted scenes of fake-places.ts in this mode)
+ *   /places <words>   real calls of our place search (#362; the scripted scenes of fake-places.ts in this mode): the
+ *                     search, then every place it found shown (#429; none found or a failure: no second call)
+ *   /places-pick <words>   two searches (the words, then "다른 동네"), then the second's first place and the first's
+ *                     second one shown, in that order (#429)
+ *   /places-only <words>   the search alone: no place chosen, so none shown (#429)
  *   /cite <scenario>   real calls of our web and citation tools on the fixture pages (`fake-citations.ts`:
  *                     conflict, insufficient, partial, advice, reuse, image, shapes …) and the scenario's answer with `[n]`
  *                     markers: the run manager's citation check then adds its note (#25); `shapes` adds three pictures
@@ -145,6 +152,8 @@ export type FakeStep =
    * `"$<i>.<path>"` are values of the i-th call's output of this turn (fake-citations.ts `resolveRefs`).
    */
   | { call: string; input: Record<string, unknown> }
+  /** #429: every place of the last call's output shown — a real call of the place search with their ids; none: no call. */
+  | { showPlaces: "all" }
   | { usage: UsageReport }
   | { notice: string }
   | { limit: string; resetsAt?: number; retryAfterMs?: number; modelFamily?: string }
@@ -177,6 +186,9 @@ function connectionTestSteps(text: string): FakeStep[] {
     { usage: { inputTokens: 40, outputTokens: 1, costUsd: 0.0002 } },
   ];
 }
+
+/** Our place search (#362), as the runtime calls it. */
+const PLACE_SEARCH = "skill_map-places-skill";
 
 /** `/artifact …` and `/artifact-update …` (see the header comment), or undefined for any other text. */
 function artifactSteps(t: string): FakeStep[] | undefined {
@@ -248,6 +260,10 @@ const parseOr = (text: string): unknown => {
     return { error: text }; // the MCP SDK's own input validation answers in words
   }
 };
+
+/** The ids of a place search's candidates (#429). */
+const foundIds = (output: unknown): string[] =>
+  ((output as { places?: { id: string }[] } | undefined)?.places ?? []).map((p) => p.id);
 
 /** One `tools/call` to our MCP server (stateless JSON-RPC over HTTP), as a runtime would make it. */
 async function callOurTool(
@@ -364,6 +380,29 @@ function financeFxSteps(cited: boolean): FakeStep[] {
     },
   ];
 }
+
+/** `/finance history` (#400, see the header comment): every US trading day from 2026-06-22 to 2026-12-18, newest first. */
+function financeHistorySteps(): FakeStep[] {
+  const now = Date.parse("2026-12-19T10:00:00+09:00");
+  const rows: object[] = [];
+  for (let t = Date.parse("2026-12-18"); t >= Date.parse("2026-06-22"); t -= 86_400_000) {
+    const day = new Date(t).toISOString().slice(0, 10);
+    if (!isTradingDay("US", day)) continue;
+    const close = 220.5 - rows.length / 4;
+    rows.push({ date: day, close, ...dayStamp({ market: "US", day, now, source: "Yahoo Finance" }) });
+  }
+  const input = { symbol: "TEST", range: "6mo", interval: "1d" };
+  return [
+    {
+      tool: `${OUR_TOOL_PREFIX}us_history`,
+      ms: 0,
+      input,
+      output: finalize("us_history", { ...input, currency: "USD", rows }),
+    },
+    { text: "TEST는 최근 6개월 동안 189달러에서 220.5달러로 올랐어요." },
+  ];
+}
+
 /**
  * A finance chart request in plain words (#31): "AAPL, 005930 6개월 비교 차트", "NVDA 캔들 차트 3개월", "AAPL 1년 RSI
  * 차트" (#402). Symbols are 6-digit codes and capital tickers; the rest picks the chart, the range and the indicator. Undefined for any other text.
@@ -575,6 +614,7 @@ export const defaultScript: FakeScript = (input, memory) => {
     return [...guide.calls.map((c) => ({ call: c.tool, input: c.input })), { textRefs: guide.answer }];
   const fin = /^\/finance(\s+fx)?(\s+cited)?$/.exec(t);
   if (fin) return fin[1] ? financeFxSteps(!!fin[2]) : financeSteps(!!fin[2]);
+  if (t === "/finance history") return financeHistorySteps();
   const artifact = artifactSteps(t);
   if (artifact) return artifact;
   const schedule = scheduleSteps(t);
@@ -647,13 +687,20 @@ export const defaultScript: FakeScript = (input, memory) => {
   }
   // A place search (#362): a real call of our MCP server's place search with the run's token — in the FakeRuntime mode
   // the scripted one (fake-places.ts: the scene by the words, e.g. "좌표 없는 장소", "실패 429").
-  const places = /^\/places\s+([\s\S]+)$/.exec(t);
-  if (places)
+  const places = /^\/places(-pick|-only)?\s+([\s\S]+)$/.exec(t);
+  if (places) {
+    const search = (query: string): FakeStep => ({ call: PLACE_SEARCH, input: { query } });
     return [
       { text: "장소를 찾아볼게요. " },
-      { call: "skill_map-places-skill", input: { query: places[1]!.trim() } },
+      search(places[2]!.trim()),
+      ...(places[1] === "-pick"
+        ? [search("다른 동네"), { call: PLACE_SEARCH, input: { show: ["$1.places.0.id", "$0.places.1.id"] } }]
+        : places[1] === "-only"
+          ? []
+          : [{ showPlaces: "all" } as const]),
       { text: "찾은 장소를 정리했어요." },
     ];
+  }
   const image = /^\/image\s+([\s\S]+)$/.exec(t);
   if (image)
     return [
@@ -1057,13 +1104,18 @@ export class FakeRuntime implements RuntimeAdapter {
                 output: step.output,
                 ...(step.isError ? { isError: true } : {}),
               };
-            } else if ("call" in step) {
+            } else if ("call" in step || "showPlaces" in step) {
+              const call = "call" in step ? step.call : PLACE_SEARCH;
+              const input =
+                "call" in step
+                  ? (resolveRefs(step.input, (i) =>
+                      i === "refs" ? state.refs : outputs[Number(i)],
+                    ) as Record<string, unknown>)
+                  : { show: foundIds(outputs.at(-1)) };
+              if ("showPlaces" in step && !(input.show as string[]).length) continue;
               const callId = `call-${++seq}`;
-              const input = resolveRefs(step.input, (i) =>
-                i === "refs" ? state.refs : outputs[Number(i)],
-              ) as Record<string, unknown>;
-              yield { type: "tool_start", callId, name: `${OUR_TOOL_PREFIX}${step.call}`, input };
-              const r = await callOurTool(state.mcp, step.call, input);
+              yield { type: "tool_start", callId, name: `${OUR_TOOL_PREFIX}${call}`, input };
+              const r = await callOurTool(state.mcp, call, input);
               outputs.push(r.output);
               if (ctrl.signal.aborted) return;
               yield { type: "tool_end", callId, output: r.output, ...(r.isError ? { isError: true } : {}) };

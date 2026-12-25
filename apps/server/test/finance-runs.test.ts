@@ -42,7 +42,7 @@ import { FakeRuntime, type FakeScript, type FakeStep, defaultScript } from "../s
 import { RunManager } from "../src/runtime/runs.js";
 import { replayQuery, sdk, type ReplayLog } from "./helpers/claude-replay.js";
 import { cx, newLog, replaySpawn } from "./helpers/codex-replay.js";
-import { loadFixtures, replayWorker } from "./helpers/finance-replay.js";
+import { loadFixtures, replayWorker, sixMonthHistory } from "./helpers/finance-replay.js";
 import { liveCall } from "./helpers/live-mcp.js";
 import { createFamily } from "./helpers/permission-matrix.js";
 
@@ -78,7 +78,7 @@ const FX_LABEL_BEFORE = "Yahoo Finance · 2026-11-13 16:59 ET 종가";
 /** #324 (C16): the fixture's `previous` — Thursday's close, no longer the rate's own stamp. */
 const FX_PREVIOUS_LABEL = "Yahoo Finance · 2026-11-12 종가 (11-13 07:00 KST)";
 
-async function start(runtimes: RuntimeRegistry) {
+async function start(runtimes: RuntimeRegistry, asked = SATURDAY, answers = exchanges) {
   const db = createTestDb();
   const app = await buildApp(loadConfig({ NODE_ENV: "test" }), {
     db,
@@ -91,7 +91,7 @@ async function start(runtimes: RuntimeRegistry) {
         endpoint: async () => ({ port: 9, url: "http://127.0.0.1:9", close: async () => {} }),
         close: async () => {},
       }),
-      finance: { worker: replayWorker(exchanges).worker, now: () => SATURDAY },
+      finance: { worker: replayWorker(answers).worker, now: () => asked },
     },
   });
   closers.push(() => app.close());
@@ -544,24 +544,27 @@ const BeforeFinanceNotePart = z.object({
   missing: z.array(FinanceMissing),
   disclaimer: z.string(),
 });
-const BeforeMessage = Message.extend({
-  parts: z.array(
-    z.discriminatedUnion("type", [
-      TextPart,
-      ToolCallPart,
-      ToolResultPart,
-      CitationRefPart,
-      ArtifactRefPart,
-      FileRefPart,
-      TablePart,
-      DividerPart,
-      BeforeFinanceNotePart,
-      CitationNotePart,
-      ResearchPart,
-      ReasoningPart,
-    ]),
-  ),
-});
+/** A build's `Message` whose finance part is `note`. */
+const messageWith = (note: typeof BeforeFinanceNotePart) =>
+  Message.extend({
+    parts: z.array(
+      z.discriminatedUnion("type", [
+        TextPart,
+        ToolCallPart,
+        ToolResultPart,
+        CitationRefPart,
+        ArtifactRefPart,
+        FileRefPart,
+        TablePart,
+        DividerPart,
+        note,
+        CitationNotePart,
+        ResearchPart,
+        ReasoningPart,
+      ]),
+    ),
+  });
+const BeforeMessage = messageWith(BeforeFinanceNotePart);
 const BeforeSharedView = SharedView.extend({ messages: z.array(BeforeMessage) });
 
 describe("#324: answers stored before it and web builds from before it", () => {
@@ -705,6 +708,193 @@ describe("#324: answers stored before it and web builds from before it", () => {
   });
 });
 
+// ---- #400: every source in the note, merged before it is stored ------------------------------------------------
+
+/** These answers hold a result of 127 rows, scanned for known secrets at every read: seconds under load. */
+const SLOW = 20_000;
+/** What `/finance history` stores (C1): its 127 daily closes as one line. */
+const HISTORY_NOTE: FinanceNotePart = {
+  type: "finance_note",
+  sources: [
+    {
+      source: "Yahoo Finance",
+      asOf: "2026-12-18T16:00:00-05:00",
+      timeZone: "America/New_York",
+      delayed: false,
+      kind: "close",
+      label: "Yahoo Finance · 2026-06-22 ~ 2026-12-18 16:00 ET 종가 (127개)",
+    },
+  ],
+  missing: ["source", "as_of"],
+  disclaimer: FINANCE_DISCLAIMER,
+};
+/** The finance part as the build right before #400's server change reads it (`0a233d1`, the same in `0366f55`). */
+const Before400FinanceNotePart = BeforeFinanceNotePart.extend({
+  sources: z
+    .array(
+      BeforeFinanceNotePart.shape.sources.element.extend({
+        market: z.literal("FX").optional(),
+        queried: z.literal(true).optional(),
+      }),
+    )
+    .max(12),
+});
+
+describe("#400: the note holds every source, merged — stored, recovered, stopped, asked again, read by older builds", () => {
+  const history = defaultScript({ text: "/finance history" } as Parameters<FakeScript>[0], []);
+  /** Seven providers' closes of two days: 14 lines, nothing to merge. */
+  const fourteen = ["가", "나", "다", "라", "마", "바", "사"].flatMap((source) =>
+    ["2026-12-18", "2026-12-17"].map((day) => ({
+      ...HISTORY_NOTE.sources[0]!,
+      source,
+      asOf: `${day}T16:00:00-05:00`,
+      label: `${source} · ${day} 16:00 ET 종가`,
+    })),
+  );
+  const quote = (sources: object[], tool = "us_quote"): FakeStep => ({
+    tool: `mcp__agentlee__${tool}`,
+    ms: 0,
+    input: {},
+    output: { sources },
+  });
+  const begin = (app: App, userId: string) => {
+    const c = app.conversations!.create(userId);
+    return app.runs!.begin({
+      conversationId: c.id,
+      userId,
+      prepare: () => ({
+        user: app.conversations!.append(c.id, { role: "user", parts: [{ type: "text", text: "x" }] }),
+        assistant: app.conversations!.append(c.id, { role: "assistant", parts: [], status: "pending" }),
+      }),
+    });
+  };
+  const partsOf = (app: App, id: string) => app.conversations!.messageById(id)!.parts as MessagePart[];
+  const wroteText = async (app: App, id: string) => {
+    for (let i = 0; i < 300; i++) {
+      if (partsOf(app, id).some((p) => p.type === "text")) return;
+      await new Promise((res) => setTimeout(res, 10));
+    }
+    throw new Error("no text");
+  };
+  const notesIn = (parts: readonly MessagePart[]) => parts.filter((p) => p.type === "finance_note");
+
+  it(
+    "C1·C8 (c): the stored note is one line of all 127 — and again when the answer is made again",
+    async () => {
+      const { app, f, send } = await start(fake());
+      const c = app.conversations!.create(f.users.owner.id);
+      const a = await send(f.cookies.owner, c.id, "/finance history");
+      expect(a.run.status).toBe("done");
+      expect(notesIn(a.parts)).toEqual([HISTORY_NOTE]);
+      expect(a.events.filter((e) => e.type === "part_update").at(-1)).toMatchObject({ part: HISTORY_NOTE });
+      const url = `/api/conversations/${c.id}/messages/${a.run.assistantMessageId}/regenerate`;
+      const again = await request(app, f.cookies.owner, "POST", url, {});
+      expect(again.statusCode, again.body).toBe(200);
+      const b = await waitRun(app, (again.json() as { run: Run }).run.id);
+      expect(b.run.assistantMessageId).not.toBe(a.run.assistantMessageId);
+      expect(notesIn(b.parts)).toEqual([HISTORY_NOTE]);
+    },
+    SLOW,
+  );
+
+  it(
+    "C8 (a)·(b): stopped while it was written, and recovered after a restart — the same one line",
+    async () => {
+      const { app, db, f } = await start(fake(() => [...history, { delayMs: 60_000 }]));
+      const stopped = begin(app, f.users.owner.id);
+      await wroteText(app, stopped.assistant.id);
+      await app.runs!.interrupt(stopped.run.id);
+      const done = await waitRun(app, stopped.run.id);
+      expect(done.run.status).toBe("interrupted");
+      expect(notesIn(done.parts)).toEqual([HISTORY_NOTE]);
+
+      const cut = begin(app, f.users.owner.id);
+      await wroteText(app, cut.assistant.id);
+      const manager = new RunManager(db, app.conversations!, new RuntimeRegistry(), app.appEvents);
+      expect(manager.recover()).toBe(1);
+      expect(manager.get(cut.run.id)).toMatchObject({ status: "failed", errorCode: "server_restart" });
+      expect(notesIn(partsOf(app, cut.assistant.id))).toEqual([HISTORY_NOTE]);
+    },
+    SLOW,
+  );
+
+  it("C9: a note its schema refuses — the answer is stored and ends as usual, without one", async () => {
+    // Three labels of 151 characters: each a source, their merged label too long (169).
+    const long = [18, 17, 16].map((d) => ({
+      ...HISTORY_NOTE.sources[0]!,
+      asOf: `2026-12-${d}T16:00:00-05:00`,
+      label: `Yahoo Finance · 2026-12-${d} 16:00 ET 종가`.padEnd(151, "글"),
+    }));
+    const { app, f, send } = await start(fake(() => [quote(long), { text: "3달러예요." }]));
+    const c = app.conversations!.create(f.users.owner.id);
+    const r = await send(f.cookies.owner, c.id, "시세");
+    expect(r.run.status).toBe("done");
+    expect(r.events.at(-1)).toMatchObject({ type: "done", status: "complete" });
+    expect(r.parts.at(-1)).toEqual({ type: "text", text: "3달러예요." });
+    expect(notesIn(r.parts)).toEqual([]);
+  });
+
+  it(
+    "C6 (d)·C7: builds from before read the new notes — the list and the shared view; the share and the fork keep `more`",
+    async () => {
+      const naver = {
+        ...HISTORY_NOTE.sources[0]!,
+        source: "네이버 증권",
+        asOf: "2026-12-18T15:30:00+09:00",
+        timeZone: "Asia/Seoul",
+        label: "네이버 증권 · 2026-12-18 15:30 KST 종가",
+      };
+      const [called, text] = history as [{ output: { sources: object[] } }, FakeStep];
+      // The rows left out: only the sources are under test, and every read of the conversation scans the results.
+      const us = quote(called.output.sources, "us_history");
+      const script: FakeScript = (input) =>
+        input.text === "이력과 시세"
+          ? [us, quote([naver], "kr_quote"), text]
+          : [input.text === "열네 줄" ? quote(fourteen) : us, text];
+      const { app, f, send } = await start(fake(script));
+      const c = app.conversations!.create(f.users.owner.id);
+      const stored: MessagePart[] = [];
+      for (const text of ["이력", "이력과 시세", "열네 줄"])
+        stored.push(...notesIn((await send(f.cookies.owner, c.id, text)).parts));
+      expect(stored).toEqual([
+        HISTORY_NOTE,
+        { ...HISTORY_NOTE, sources: [HISTORY_NOTE.sources[0], naver] },
+        { ...HISTORY_NOTE, sources: fourteen.slice(0, 12), more: fourteen.slice(12) },
+      ]);
+
+      const mine = await request(app, f.cookies.owner, "GET", `/api/conversations/${c.id}/messages`);
+      const share = await request(app, f.cookies.owner, "POST", `/api/conversations/${c.id}/shares`, {
+        target: { audience: "users", userIds: [f.users.shared.id] },
+        mode: "live",
+      });
+      const shareUrl = `/api/shares/${(share.json() as { id: string }).id}`;
+      const view = await request(app, f.cookies.shared, "GET", `${shareUrl}/view`);
+      expect([mine.statusCode, view.statusCode]).toEqual([200, 200]);
+      const items = (mine.json() as { items: unknown[] }).items;
+      const notesOf = (messages: readonly { parts: readonly { type: string }[] }[]) =>
+        messages.flatMap((m) => m.parts.filter((p) => p.type === "finance_note"));
+
+      // The current build reads all of it, the builds before it the first twelve lines: nothing fails to parse.
+      expect(notesOf(Message.array().parse(items))).toEqual(stored);
+      expect(notesOf(SharedView.parse(view.json()).messages)).toEqual(stored);
+      const firstTwelve = stored.map((n) => ({ ...n, more: undefined }));
+      for (const note of [BeforeFinanceNotePart, Before400FinanceNotePart]) {
+        const before = messageWith(note);
+        expect(notesOf(before.array().parse(items))).toEqual(firstTwelve);
+        const shared = SharedView.extend({ messages: z.array(before) }).parse(view.json());
+        expect(notesOf(shared.messages)).toEqual(firstTwelve);
+      }
+
+      const fork = await request(app, f.cookies.shared, "POST", `${shareUrl}/fork`, {});
+      expect(fork.statusCode, fork.body).toBe(201);
+      const forkId = (fork.json() as { conversation: { id: string } }).conversation.id;
+      const copied = await request(app, f.cookies.shared, "GET", `/api/conversations/${forkId}/messages`);
+      expect(notesOf((copied.json() as { items: Listed[] }).items)).toEqual(stored);
+    },
+    SLOW,
+  );
+});
+
 // ---- both runtimes ------------------------------------------------------------------------------------------
 
 const PROMPT = "AAPL, 005930 현재가";
@@ -731,6 +921,11 @@ const unwired = (a: RuntimeAdapter): RuntimeAdapter => ({
   resume: (id, c) => a.resume(id, c),
 });
 
+/** #400: six months of daily closes (`sixMonthHistory`), asked on Saturday 2026-12-19 — one answer for both runtimes. */
+const HISTORY_PROMPT = "TEST 6개월 일봉";
+const HISTORY_CALL = { id: "h1", tool: "us_history", args: { symbol: "TEST", range: "6mo", interval: "1d" } };
+const HISTORY_ANSWER = "TEST는 최근 6개월 동안 189달러에서 220.5달러로 올랐어요.";
+
 function claude(): RuntimeAdapter {
   const root = tmp();
   const log: ReplayLog = { options: [], prompts: [], interrupts: 0, closes: 0 };
@@ -752,6 +947,12 @@ function claude(): RuntimeAdapter {
           sdk.init({ session: crypto.randomUUID() }),
           liveCall(FX_CALL.id, FX_CALL.tool, FX_CALL.args) as unknown as SDKMessage,
           sdk.delta(CLAUDE_FX_ANSWER),
+          sdk.result(),
+        ],
+        [HISTORY_PROMPT]: [
+          sdk.init({ session: crypto.randomUUID() }),
+          liveCall(HISTORY_CALL.id, HISTORY_CALL.tool, HISTORY_CALL.args) as unknown as SDKMessage,
+          sdk.delta(HISTORY_ANSWER),
           sdk.result(),
         ],
       },
@@ -790,6 +991,19 @@ function codex(): RuntimeAdapter {
           messages: [
             liveCall(FX_CALL.id, FX_CALL.tool, FX_CALL.args) as unknown as Record<string, unknown>,
             cx.delta(CODEX_FX_ANSWER),
+            cx.usage(cx.tokens(10, 0, 2), cx.tokens(10, 0, 2)),
+            cx.completed("completed"),
+          ],
+        },
+        [HISTORY_PROMPT]: {
+          threadId: cx.threadId,
+          turnId: cx.turnId,
+          messages: [
+            liveCall(HISTORY_CALL.id, HISTORY_CALL.tool, HISTORY_CALL.args) as unknown as Record<
+              string,
+              unknown
+            >,
+            cx.delta(HISTORY_ANSWER),
             cx.usage(cx.tokens(10, 0, 2), cx.tokens(10, 0, 2)),
             cx.completed("completed"),
           ],
@@ -888,6 +1102,25 @@ describe('"AAPL, 005930 현재가" in both runtimes (#30 completion criterion)',
       });
     }
   });
+
+  it(
+    "#400 C8 (d): Claude Code and Codex — six months of daily closes: the same note, one line of all 127",
+    async () => {
+      const runtimes = new RuntimeRegistry();
+      runtimes.register(unwired(claude()));
+      runtimes.register(unwired(codex()));
+      const { app, f, send } = await start(runtimes, Date.parse("2026-12-19T10:00:00+09:00"), [
+        sixMonthHistory("2026-12-18T16:00:00-05:00"),
+      ]);
+      for (const rt of ["claude-code", "codex"]) {
+        const c = app.conversations!.create(f.users.owner.id);
+        const r = await send(f.cookies.owner, c.id, HISTORY_PROMPT, rt);
+        expect(r.run, rt).toMatchObject({ status: "done", runtime: rt });
+        expect(r.note, rt).toEqual(HISTORY_NOTE);
+      }
+    },
+    SLOW,
+  );
 
   it("the son (youth, default skills) is not offered the finance tools in either runtime", async () => {
     const runtimes = new RuntimeRegistry();

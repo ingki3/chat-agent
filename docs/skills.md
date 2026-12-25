@@ -90,19 +90,20 @@ PRD §7 목록에는 없고 관리자 요청으로 더했다(관리자 스킬 �
 
   | 필드 | 형식 | 인자 |
   |---|---|---|
-  | `query` | 공백을 접은 뒤 1–100자, 제어(Cc)·서식(Cf) 문자 거부 — 스킬 자신의 규칙과 같음(`placeQuery`) — 그리고 `SAFE_TEXT`(셸 문자·`-`로 시작 거부). 접기 전 길이의 상한은 따로 없다(MCP 요청 크기 한도 안). 도구 스키마는 아무 글이나 받고 이 규칙은 인자 빌더가 본다 — 어기면 스킬을 띄우기 전에 `skill_bad_input`(MCP의 인자 오류가 아님) | `--query=<값>` |
+  | `query` | 검색할 때만(`show`와 함께 쓰지 않음). 공백을 접은 뒤 1–100자, 제어(Cc)·서식(Cf) 문자 거부 — 스킬 자신의 규칙과 같음(`placeQuery`) — 그리고 `SAFE_TEXT`(셸 문자·`-`로 시작 거부). 접기 전 길이의 상한은 따로 없다(MCP 요청 크기 한도 안). 도구 스키마는 아무 글이나 받고 이 규칙은 인자 빌더가 본다 — 어기면 스킬을 띄우기 전에 `skill_bad_input`(MCP의 인자 오류가 아님) | `--query=<값>` |
   | `count` | 정수 1–5 (기본 5) | `--count=<n>` |
   | `sort` | `relevance`(기본) · `reviews` | `--sort=<값>` |
+  | `show` | 고르기(#429): 이 답의 검색이 준 번호표 1–5개, 보일 순서. 하나라도 이 답의 후보가 아니거나 `query`와 함께면 `skill_bad_input` | 없음 — 스킬을 띄우지 않고 서버가 답한다 |
 
   항상 `search`와 `--timeout=10`을 붙인다. 종료 코드 0(0건 포함)·1(실패 문서)을 결과로 읽는다.
 - **출력:** JSON 한 문서 — 성공 `{ok:true, provider:"naver_local_search", query, sort, total, count, places[], warnings[]}`, 장소마다 `name`·`category`·`address`·`roadAddress`·`lat`·`lng`·`mapUrl`·`link`(좌표는 네이버 `mapx`·`mapy`(WGS84 × 10^7)를 도로 바꾼 것, 알아볼 수 없거나 한국 밖이면 `null`). 실패 `{ok:false, error, status?}`.
-- **서버가 다시 검사한다(`placeListOf`):** 결과는 모든 스킬처럼 먼저 가려진다(자기 비밀 `[redacted]` → 서버가 아는 비밀 `[숨김]`, `maskSkillOutput`). 보이는 장소(이름·주소가 있는 처음 다섯 곳)의 좌표 자리에 가림이 있으면 목록 전체를 `[숨김]`으로 보인다. 글의 가림 표시는 `[숨김]` 하나이고, 링크가 쓰는 글(좌표가 없으면 '이름 주소'의 처음 150자 — 먼저 정한다)에 가림이 있으면 링크를 만들지 않는다(그 뒤의 가림이나 좌표 링크는 그대로 — 가린 글이 들어가지 않는다). 좌표는 유한·한국 범위만, 글은 태그·문자 참조 정리·제어 문자 제거·길이(이름·분류 100자, 주소 200자), 이름·주소가 모두 빈 장소는 뺌, 5곳까지. 공급자의 `mapUrl`·`link`는 버리고 링크는 서버가 새로 만든다(Google 지도 `search?api=1` — 좌표, 없으면 이름·주소). 실패는 고정 코드로 실패가 된다: 401·403 `place_auth`, 429 `place_quota`, 5xx·시간 초과·연결 `place_unavailable`, 형식 `place_bad_response`, 키 없음 `skill_unconfigured`, 그 밖 `skill_failed`(로그 `skill.finished`·관리자 실패 목록). 0건은 서버가 만든 빈 결과.
-- **모델에게 가는 것:** `{count, places:[{n, name, category, address}], shown}` — 좌표·링크 없음. 목록·지도는 서버가 답에 붙이므로(`shown`) 모델은 번호·이름으로 가리킨다. 도구 설명(`MAP_PLACES_DESCRIPTION`)에 언제 쓰고(장소·가게·역) 쓰지 않나(경로·거리·이동 시간), 한 답 3번, 좌표·링크를 다시 쓰지 않음, 실패하면 짧게 알림.
+- **서버가 다시 검사한다(`placeListOf`):** 결과는 모든 스킬처럼 먼저 가려진다(자기 비밀 `[redacted]` → 서버가 아는 비밀 `[숨김]`, `maskSkillOutput`). 쓸 장소(이름·주소가 있는 처음 다섯 곳)의 좌표 자리에 가림이 있으면 그 검색의 장소는 하나도 쓰지 않는다(후보 없음, 모델에게 알림 — #429). 글의 가림 표시는 `[숨김]` 하나이고, 링크가 쓰는 글(좌표가 없으면 '이름 주소'의 처음 150자 — 먼저 정한다)에 가림이 있으면 링크를 만들지 않는다(그 뒤의 가림이나 좌표 링크는 그대로 — 가린 글이 들어가지 않는다). 좌표는 유한·한국 범위만, 글은 태그·문자 참조 정리·제어 문자 제거·길이(이름·분류 100자, 주소 200자), 이름·주소가 모두 빈 장소는 뺌, 5곳까지. 공급자의 `mapUrl`·`link`는 버리고 링크는 서버가 새로 만든다(Google 지도 `search?api=1` — 좌표, 없으면 이름·주소). 실패는 고정 코드로 실패가 된다: 401·403 `place_auth`, 429 `place_quota`, 5xx·시간 초과·연결 `place_unavailable`, 형식 `place_bad_response`, 키 없음 `skill_unconfigured`, 그 밖 `skill_failed`(로그 `skill.finished`·관리자 실패 목록). 0건은 서버가 만든 빈 결과.
+- **모델에게 가는 것:** 검색은 `{count, places:[{id, name, category, address}], shown}` — `id`는 그 답에서만 쓰는 번호표이고, 좌표·링크 없음. 이 장소들은 아직 보이지 않는 후보다. 고르기는 `{count, places:[{n, id}], shown}` — 고른 곳의 목록 번호. 이미 고른 답이면 고르기는 처음 결과를, 검색은 `chosen`(처음 고른 `{n, id}`)과 '바꿀 수 없음'(`shown`)을 함께 준다. 목록·지도는 서버가 답에 붙이므로 모델은 번호·이름으로 가리킨다. 도구 설명(`MAP_PLACES_DESCRIPTION`)에 언제 쓰고(장소·가게·역) 쓰지 않나(경로·거리·이동 시간), 한 답에 검색 6번, 답을 쓰기 전에 추천할 곳을 한 번에 고름, 찾지 못한 추천은 지도에 없다고 씀, 좌표·링크를 다시 쓰지 않음, 실패하면 짧게 알림.
 - **비밀:** `NAVER_CLIENT_ID`·`NAVER_CLIENT_SECRET` — `.env`에서, 이 스킬 프로세스 환경에만. 송신 승인(`docs/ops.md` §42)이 `openapi.naver.com`의 두 헤더 줄에서만 허용한다(한 호스트에 헤더 비밀 둘 — #364). 없으면 `skill_unconfigured`.
 - **네트워크:** `openapi.naver.com:443`만(이 스킬 전용 송신 프록시).
-- **비용·한도:** 한 실행(답변 하나)에서 **3번까지**(`maxCallsPerRun`, 넘으면 `skill_quota`), 시간 한도 30초. 네이버 검색 API의 하루 한도는 공급자 콘솔에서 확인한다(스킬 문서 기준 25,000회).
+- **비용·한도:** 한 실행(답변 하나)에서 검색 **6번까지**(`maxCallsPerRun`, 넘으면 `skill_quota` — 고르기는 세지 않음), 시간 한도 30초. 네이버 검색 API의 하루 한도는 공급자 콘솔에서 확인한다(스킬 문서 기준 25,000회).
 - **사용자별:** 다른 일반 스킬과 같다. `"all"`이면 켜져 있고(금융 아님 — 청소년 계정도), 목록 방식 사용자는 목록에 `map-places-skill`을 넣어야 한다. 예약 실행은 그 예약이 고른 경우만.
-- **확인:** 시험은 합성 결과만 쓴다(`apps/server/test/places.test.ts`·`places-runs.test.ts`, FakeRuntime의 `/places <장면>` — `apps/server/src/runtime/fake-places.ts`). 실제 네이버를 부르는 시험은 없다.
+- **확인:** 시험은 합성 결과만 쓴다(`apps/server/test/places.test.ts`·`places-runs.test.ts`, FakeRuntime의 `/places <장면>`·`/places-pick`·`/places-only` — `apps/server/src/runtime/fake-places.ts`). 실제 네이버를 부르는 시험은 없다.
 
 ### `kr-stock-skill` (금융)
 - **진입점:** `scripts/kr_stock.py`(이 파일만 복사. 같은 폴더의 `config.json`에는 Alpha Vantage 키가 들어 있어 복사하지 않는다).

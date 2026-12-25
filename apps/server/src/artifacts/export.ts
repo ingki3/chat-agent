@@ -87,9 +87,15 @@ export const exportFormats = (kind: ArtifactKind): readonly ExportFormat[] => AR
 /**
  * The document a version is exported from: the served original (same body, same CSP) — for markdown the page the
  * server renders (#172: headings, lists, tables, code and math, no script), for code its text in a `<pre>`.
+ * `report`: a 깊이 조사 report, in its frame (#386).
  */
-export function exportDocument(kind: ArtifactKind, title: string, content: string): Served | undefined {
-  return serveVersion(kind, title, content);
+export function exportDocument(
+  kind: ArtifactKind,
+  title: string,
+  content: string,
+  report = false,
+): Served | undefined {
+  return serveVersion(kind, title, content, { report });
 }
 
 /** The fake address the document is delivered at (`.invalid` never resolves; nothing is fetched from it). */

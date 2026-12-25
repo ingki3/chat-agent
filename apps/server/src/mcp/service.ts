@@ -268,15 +268,18 @@ export function skillPolicy(
 /** Why a networked skill call failed: a request it was about to send carried a secret (#129). The log's code. */
 export const SKILL_SECRET_BLOCKED = "skill_secret_blocked";
 
-/**
- * What the model is told with a place search's places (#362, guideline rule G2): the screen already shows them — as a
- * numbered list with map links and a map — so it does not write them out again.
- */
+/** What the model is told with a place search's places (#429, guideline rule G2): candidates, to choose from once. */
+export const PLACES_FOUND =
+  "These are candidates: the user does not see them yet. When you are done searching and before you write the answer, call this tool once with only show: the ids of the places you recommend, in the order the answer will mention them (all that fit when the list itself is the answer). Do not write coordinates or links. If you recommend a place the searches did not find, say in the answer that it is not on the map.";
+/** What it is told with the places it chose: the screen shows them, so it does not write them out again (#362 G2). */
 export const PLACES_SHOWN =
-  "These places are already shown to the user under your answer as a numbered list with map links and a map. Do not write their coordinates or links and do not list them again in full: refer to them by number or name.";
-/** What the model is told when a place list held a hidden value where a coordinate was (#362 C15). */
+  "The user sees these places, by these numbers, as one numbered list with map links and a map. Do not write their coordinates or links and do not list them again in full: refer to them by number or name.";
+/** What a run that chose is told at every later call (#429): chosen already — true before the list is stored, too. */
+export const PLACES_FIXED =
+  "The places of this answer were already chosen and cannot be changed: the user sees only the chosen ones, by those numbers. If you recommend any other place, say in the answer that it is not on the map.";
+/** What the model is told when the places found held a hidden value where a coordinate was (#362 C15): no candidates. */
 export const PLACES_HIDDEN =
-  "The places found held a hidden value and are shown to the user only as a hidden-value marker. Say briefly that the place list could not be shown.";
+  "The places found held a hidden value and cannot be shown to the user. Say briefly that these places could not be shown.";
 
 /** Requests one skill call may send at most (each one asked for on the gate); beyond it every send is refused. */
 export const SKILL_SENDS_MAX = 16;
@@ -835,7 +838,7 @@ export class McpService {
   /** Runs whose answered tool calls are being recorded (connection tests, #17). */
   private readonly watched = new Map<string, Set<string>>();
   private readonly runner: SkillRunner;
-  /** The place lists of running answers (#362): recorded here, put into the answers by the run manager. */
+  /** The places of running answers (#362, #429): kept here, the chosen ones put into the answers by the run manager. */
   readonly placeLists: PlaceLists;
   /** Web search and fetch (#50), when configured. */
   readonly web: WebService | undefined;
@@ -2192,33 +2195,61 @@ export class McpService {
   }
 
   /**
-   * What a place search answers (#362): a failure as its code; none found as an empty result of the server's own; the
-   * places recorded for the answer's list — not for a run already stopped (its tokens revoked: its answer is being
-   * closed, plan review) — and handed to the model as numbers, names, categories and addresses only.
+   * What a place search answers (#362, #429): a failure as its code; none found as an empty result of the server's own;
+   * the places kept as candidates — not for a run already stopped (its tokens revoked: its answer is being closed, and
+   * this result is not handed on) — and handed to the model as ids, names, categories and addresses only. A run that
+   * chose already is told its choice again, whatever the search found.
    */
   private placeResult(res: PlaceListResult, scope: ToolScope): SkillResult {
     if (res.kind === "error") return { ok: false, code: res.code };
-    if (res.kind === "empty") return { ok: true, output: { count: 0, places: [] } };
+    const chosen = this.placeLists.chosen(scope.runId);
+    const output = (places: readonly Record<string, unknown>[], shown?: string): SkillResult => {
+      const told = [shown, chosen && PLACES_FIXED].filter(Boolean).join(" ");
+      return {
+        ok: true,
+        output: {
+          count: places.length,
+          places,
+          ...(chosen ? { chosen } : {}),
+          ...(told ? { shown: told } : {}),
+        },
+      };
+    };
+    // Stopped: `wasRevoked` forgets the oldest of many stopped runs, and a run without a token has ended for sure.
+    if (res.kind === "empty" || this.tokens.wasRevoked(scope.runId) || !this.tokens.hasRun(scope.runId))
+      return output([]);
+    // A mask where a coordinate was (C15): no candidates, and the model is told so.
+    if (res.kind === "masked") return output([], PLACES_HIDDEN);
     const asOf = placeAsOf((this.opts.now?.() ?? new Date()).getTime());
-    // A mask where a coordinate was (C15): the answer shows the mask in the list's place, the model is told so.
-    if (res.kind === "masked") {
-      if (!this.tokens.wasRevoked(scope.runId)) this.placeLists.record(scope.runId, { asOf, masked: true });
-      return { ok: true, output: { count: 0, places: [], shown: PLACES_HIDDEN } };
-    }
-    if (!this.tokens.wasRevoked(scope.runId))
-      this.placeLists.record(scope.runId, { asOf, places: res.places });
+    const found = this.placeLists.found(scope.runId, asOf, res.places);
+    // No room for one more running answer's places: none can be chosen, so the answer is its text only.
+    if (!found) return { ok: false, code: "skill_busy" };
+    return output(
+      found.map(({ id, place: p }) => ({
+        id,
+        name: p.name,
+        category: p.category,
+        address: p.roadAddress || p.address,
+      })),
+      chosen ? undefined : PLACES_FOUND,
+    );
+  }
+
+  /**
+   * The places the answer shows (#429), chosen by the ids its searches gave: the values are the server's own records'
+   * (`PlaceLists.choose`). Refused whole — nothing changed — with search words, an id that is no candidate of this run,
+   * none or more than a list holds. A run that chose already gets its first choice back, as a success.
+   */
+  private choosePlaces(input: Record<string, unknown>, scope: ToolScope): SkillResult {
+    if (this.tokens.wasRevoked(scope.runId)) return { ok: false, code: "skill_not_allowed" };
+    const r =
+      input.query === undefined
+        ? this.placeLists.choose(scope.runId, input.show as readonly string[])
+        : undefined;
+    if (!r) return { ok: false, code: "skill_bad_input" };
     return {
       ok: true,
-      output: {
-        count: res.places.length,
-        places: res.places.map((p, i) => ({
-          n: i + 1,
-          name: p.name,
-          category: p.category,
-          address: p.roadAddress || p.address,
-        })),
-        shown: PLACES_SHOWN,
-      },
+      output: { count: r.places.length, places: r.places, shown: r.again ? PLACES_FIXED : PLACES_SHOWN },
     };
   }
 
@@ -2231,6 +2262,9 @@ export class McpService {
     // Checked here as well as by the MCP server's tool list: the permission may have changed during the run.
     if (!skill || !this.mayUse(scope, skill.name)) return { ok: false, code: "skill_not_allowed" };
     const parsed = z.strictObject(skill.input).safeParse(input);
+    // Places chosen for the answer (#429): no search — nothing runs and no call is counted.
+    if (parsed.success && skill.placeList && (parsed.data as { show?: unknown }).show !== undefined)
+      return this.choosePlaces(parsed.data as Record<string, unknown>, scope);
     // The schema, then the wrapper's own argument rules (e.g. a code that does not fit the command).
     if (!parsed.success || !skill.args(parsed.data as Record<string, unknown>))
       return { ok: false, code: "skill_bad_input" };
@@ -2253,7 +2287,7 @@ export class McpService {
     );
     if (!r) return { ok: false, code: "skill_busy" };
     // A place search (#362): its output checked again, whatever the skill printed — its own failure is a failure, its
-    // places go to the answer's list, and the model gets only what it may repeat.
+    // places are candidates for the answer's list, and the model gets only what it may repeat.
     if (r.ok && skill.placeList) return this.placeResult(skill.placeList(r.output), scope);
     // Image results (#307, review r4): a **new** answer holding only the checked results — nothing else of the
     // provider's output (any field could spell a picture's address). Each result is judged (the executor's raw
@@ -2289,7 +2323,14 @@ export class McpService {
   watch(runId: string): { seen: ReadonlySet<string>; stop(): void } {
     const seen = new Set<string>();
     this.watched.set(runId, seen);
-    return { seen, stop: () => void this.watched.delete(runId) };
+    return {
+      seen,
+      stop: () => {
+        this.watched.delete(runId);
+        // Places a tested model searched for (#429): no run manager ends this run.
+        this.placeLists.release(runId);
+      },
+    };
   }
 
   /** Whether a start was requested (tests: runtimes without tools must not open the port). */
