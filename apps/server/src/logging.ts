@@ -91,6 +91,8 @@ export const LOG_EVENTS = [
   "auth.access_login",
   "request.error",
   "run.finished",
+  // A run's end could not be written (#280): run id, error class and code only.
+  "run.settle_failed",
   "tool.finished",
   // Skill calls on our MCP server (#21): tool name, outcome code, duration and IDs — never input or output.
   "skill.finished",
