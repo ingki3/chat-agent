@@ -292,6 +292,15 @@ const NOT_FIGURES: RegExp[] = [
 ];
 
 /**
+ * The indicators' names as the user settled them (#369 C4), and no other spelling or setting: a wider pattern would
+ * take a real value for a name.
+ */
+const INDICATOR_NAMES = new RegExp(
+  String.raw`\bRSI\(14\)|\bMACD\(12, ?26, ?9\)|볼린저(?: ?밴드)?\(20, ?2σ?\)|${NUM_START}(?:20·50·200|20일·50일·200|20|50|200)일 ?이동평균`,
+  "g",
+);
+
+/**
  * A number and an optional magnitude (20.6만, 1.2억, 3.5조, 1.2B, 500K). Korean compound amounts (`20만 6000원`,
  * `20만6000원`, `1억 2,300만 4,000원`) are joined into one figure in `figuresOf`.
  */
@@ -314,8 +323,11 @@ const escapeRe = (t: string) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 /** A figure: its value (magnitude applied) and how far a value may be from it and still be the same number. */
 export type Figure = { n: number; tolerance: number };
 
-/** The figures of a text, identifiers and non-figure digits taken out. */
-export function figuresOf(text: string, identifiers: readonly string[] = []): Figure[] {
+/**
+ * The figures of a text, identifiers and non-figure digits taken out. `toCheck` also leaves out those that lie in an
+ * indicator's name — only for what `checkAnswer` checks, never for whether a sentence has figures.
+ */
+export function figuresOf(text: string, identifiers: readonly string[] = [], toCheck = false): Figure[] {
   let t = text;
   // Longest first, so a code inside a longer identifier goes with it. Only as a whole token, and never when an
   // amount is written: 373220원 (code 373220) or 4달러 (CIK 4) are prices, ₩373220 too.
@@ -351,6 +363,9 @@ export function figuresOf(text: string, identifiers: readonly string[] = []): Fi
       },
     ];
   });
+  // Left out below, not blanked here: the other figures stay exactly as they are read without the names.
+  const names = toCheck ? readMatches(t, INDICATOR_NAMES) : [];
+  const inName = (p: Part) => names.some((n) => n.start <= p.start && p.end <= n.end);
   // Korean compound amounts: 조 → 억 → 만 → (천) → units, each part a smaller unit, only spaces between.
   const out: Figure[] = [];
   for (let i = 0; i < parts.length;) {
@@ -375,7 +390,7 @@ export function figuresOf(text: string, identifiers: readonly string[] = []): Fi
       j++;
     }
     // The precision is that of the last written part (20만 6000원: ±0.5).
-    out.push({ n, tolerance: last.tolerance });
+    if (!parts.slice(i, j).every(inName)) out.push({ n, tolerance: last.tolerance });
     i = j;
   }
   return out;
@@ -487,7 +502,8 @@ export type AnswerEvidence = Pick<FinanceEvidence, "sources" | "values" | "ident
  * What an answer leaves out, figure by figure. A figure's context is its sentence plus the paragraph's sentences
  * without figures (a header such as "네이버 증권 · 11월 13일 종가 기준" or a footnote). A figure equal to a tool
  * value must name one of the sources that returned it, with that source's date (and time + zone if intraday);
- * any other figure (a sum, a conversion) one of the answer's sources with its date.
+ * any other figure (a sum, a conversion) one of the answer's sources with its date. The numbers in an indicator's
+ * name (RSI(14), 20일 이동평균) are not checked, but a sentence with one still has figures: it is no header (#369 C4).
  */
 export function checkAnswer(text: string, ev: AnswerEvidence): FinanceMissing[] {
   let noSource = false;
@@ -498,7 +514,7 @@ export function checkAnswer(text: string, ev: AnswerEvidence): FinanceMissing[] 
     block.forEach((sentence, i) => {
       if (!figs[i]!.length) return;
       const ctx = `${sentence}\n${shared}`;
-      for (const f of figs[i]!) {
+      for (const f of figuresOf(sentence, ev.identifiers, true)) {
         const own = ev.values.filter((v) => sameNumber(f, v.n)).map((v) => v.source);
         const candidates = own.length ? own : ev.sources;
         // The source and its as-of must be one stamp's, not one value's source and another's date.

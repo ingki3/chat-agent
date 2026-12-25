@@ -2775,6 +2775,101 @@ describe("#369: only a trading day whose session is over has a close; the zone w
   });
 });
 
+// ---- #369 (C4): the digits of an indicator's name ---------------------------------------------------------------
+
+describe("#369 (C4): the numbers in an indicator's name are not checked; every other number is, as before", () => {
+  const stamp = marketStamp({
+    market: "US",
+    t: T("2026-11-13T16:00:00-05:00"),
+    now: T("2026-11-14T09:00:00-05:00"),
+    source: "Yahoo Finance",
+  });
+  const check = (text: string) =>
+    checkAnswer(
+      text,
+      financeEvidence([
+        { type: "tool_call", id: "x", name: "us_quote", input: {} },
+        { type: "tool_result", callId: "x", output: finalize("us_quote", { price: val(349.8, stamp) }) },
+      ]),
+    );
+  const BOTH = ["source", "as_of"];
+  const NAMES = [
+    "RSI(14)",
+    "MACD(12, 26, 9)",
+    "MACD(12,26,9)",
+    "볼린저(20, 2σ)",
+    "볼린저(20, 2)",
+    "볼린저(20,2)",
+    "볼린저밴드(20, 2σ)",
+    "볼린저 밴드(20, 2σ)",
+    "볼린저 밴드(20, 2)",
+    "20일 이동평균",
+    "50일 이동평균",
+    "200일 이동평균",
+    "20·50·200일 이동평균",
+    "20일·50일·200일 이동평균",
+  ];
+
+  it("a name alone gets no warning, with emphasis or not; a value beside it is checked", () => {
+    expect(check("20일 이동평균과 RSI(14)를 더했어요.")).toEqual([]);
+    for (const name of NAMES) {
+      expect(check(`차트에 ${name}도 더했어요.`), name).toEqual([]);
+      expect(check(`차트에 **${name}**도 더했어요.`), name).toEqual([]);
+      expect(check(`${name} 값은 349.8이에요.`), name).toEqual(BOTH);
+      expect(check(`${name} 70이에요.`), name).toEqual(BOTH);
+      expect(check(`${name} 값은 349.8이에요 (Yahoo Finance · 11월 13일 종가).`), name).toEqual([]);
+    }
+    // The marks are not what the answer reads, inside a name too.
+    expect(check("**20일** 이동평균과 50일 **이동평균**을 더했어요.")).toEqual([]);
+    expect(check("RSI(14) 70, 20일 이동평균 340이에요.")).toEqual(BOTH);
+  });
+
+  it("a sentence with a name does not become the paragraph's header: another value still needs its own source", () => {
+    for (const what of ["6개월 차트", ...NAMES])
+      expect(check(`Yahoo 11월 13일 기준 ${what}는 사용하지 않았어요. AAPL은 349.8달러예요.`), what).toEqual(
+        BOTH,
+      );
+    // A sentence without any number still is one.
+    expect(check("Yahoo 11월 13일 기준이에요. AAPL은 349.8달러, RSI(14)도 더했어요.")).toEqual([]);
+  });
+
+  it("periods, levels, other settings and what only looks like a name are checked as before", () => {
+    for (const text of [
+      "채권의 잔존 만기는 6개월입니다.",
+      "6개월 차트에 20일·50일·200일 이동평균과 RSI(14)를 함께 그렸어요.",
+      "RSI가 70을 넘으면 과매수예요.",
+      "120일 이동평균도 더했어요.",
+      "1,020일 이동평균도 더했어요.",
+      "1**20일 이동평균**도 더했어요.",
+      "5·20·60일 이동평균도 더했어요.",
+      "종가 200·20일 이동평균을 봤어요.",
+      "RSI(20)도 더했어요.",
+      "StochRSI(14)도 더했어요.",
+      "MACD(5, 35, 5)도 더했어요.",
+      "볼린저 밴드(20, 3σ)도 더했어요.",
+      "20일선도 더했어요.",
+      "20일 동안 이동평균이 올랐어요.",
+      // An amount that reads on into the name is one figure, as before.
+      "종가 1만 20일 이동평균을 봤어요.",
+    ])
+      expect(check(text), text).toEqual(BOTH);
+  });
+
+  it("the figures of a text are read as before: the names only leave the numbers to check", () => {
+    const read = (text: string, checked?: boolean) => figuresOf(text, [], checked).map((f) => f.n);
+    expect(read("20일 선물 3원")).toEqual([20, 3]);
+    expect(read("20일 선물 3원", true)).toEqual([20, 3]);
+    expect(read("20일 이동평균 340, RSI(14) 70")).toEqual([20, 340, 14, 70]);
+    expect(read("20일 이동평균 340, RSI(14) 70", true)).toEqual([340, 70]);
+    // Two amounts around a name are not joined into one.
+    expect(read("20만 RSI(14) 6000원", true)).toEqual([200000, 6000]);
+    // It reads "120일": no name of the list, whatever the marks split.
+    expect(read("1**20일 이동평균**", true)).toEqual([1, 20]);
+    // A date is taken out first: its day is not a moving average's.
+    expect(read("11월 20일 이동평균 340", true)).toEqual([340]);
+  });
+});
+
 // ---- #400: every source of the answer's finance tools, as the note's lines ------------------------------------
 
 describe("#400: the note holds every source its tools returned — merged, in the order they were called", () => {
