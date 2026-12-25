@@ -738,6 +738,8 @@ test("#402: a panel this build does not know (an earlier build and RSI): one not
   await expect(
     reply.getByTestId("table-part").getByRole("columnheader", { name: "RSI(14)", exact: true }),
   ).toBeVisible();
+  // A read of the next round may still be on its way as the test ends.
+  await page.unrouteAll({ behavior: "ignoreErrors" });
 });
 
 test("#402: a live share of an RSI chart shows the panel; revoked, neither the chart nor the table is left", async ({

@@ -616,15 +616,15 @@ describe("adding an indicator to the chart of the answer before (#402 C20)", { t
 
   it("the last chart's symbol, range, kind, basis and indicators, and the new one: one call, one chart; the earlier chart stays", async () => {
     const { say, stored } = await talk();
-    await say("AAPL 1년 RSI 차트"); // another chart further back
-    const before = await say("AAPL 3개월 RSI 봉 차트 원화 기준");
+    await say("NVDA 3개월 차트"); // another chart further back
+    const before = await say("AAPL 1개월 RSI 봉 차트 원화 기준");
     const content = stored(before.charts[0]!);
     const r = await say("20일 이동평균도 추가해줘");
-    const input = { symbols: ["AAPL"], chart: "candle", range: "3mo", currency: "KRW" };
+    const input = { symbols: ["AAPL"], chart: "candle", range: "1mo", currency: "KRW" };
     expect(r.calls).toEqual([{ ...input, indicators: ["rsi14", "sma20"] }]);
     expect([r.pairs, r.charts.length]).toEqual([1, 1]);
     const [old, spec] = [content, stored(r.charts[0]!)].map((x) => FinanceChartSpec.parse(JSON.parse(x)));
-    expect(spec!.title).toBe("AAPL 3개월 캔들·이동평균·RSI");
+    expect(spec!.title).toBe("AAPL 1개월 캔들·이동평균·RSI");
     expect(spec!.overlays!.map((o) => o.name)).toEqual(["20일 이동평균"]);
     expect([spec!.labels, spec!.series, spec!.panes]).toEqual([old!.labels, old!.series, old!.panes]);
     expect(stored(before.charts[0]!)).toBe(content);
@@ -639,7 +639,7 @@ describe("adding an indicator to the chart of the answer before (#402 C20)", { t
     const fixture = fixtureFinanceWorker(() => SATURDAY);
     const chart = (symbol: string) => ({
       call: "finance_chart",
-      input: { symbols: [symbol], chart: "line" },
+      input: { symbols: [symbol], chart: "line", range: "1mo" },
     });
     const { say } = await talk({
       worker: async (job, proxy) =>
@@ -654,17 +654,17 @@ describe("adding an indicator to the chart of the answer before (#402 C20)", { t
       expect([r.calls, r.charts, r.text], why).toEqual([[], [], ASK]);
     };
     await asks("a new conversation");
-    expect((await say("AAPL 3개월 RSI 차트")).charts).toHaveLength(1);
+    expect((await say("AAPL 1개월 차트")).charts).toHaveLength(1);
     await say("고마워");
     await asks("an answer without a chart after one with it");
-    await say("AAPL 3개월 RSI 차트");
+    expect((await say("AAPL 1개월 차트")).charts).toHaveLength(1);
     fail = true;
-    expect((await say("AAPL 1년 RSI 차트")).charts).toHaveLength(0);
+    expect((await say("AAPL 1개월 차트")).charts).toHaveLength(0);
     fail = false;
     await asks("the last chart failed");
     expect((await say("둘")).charts).toHaveLength(2);
     await asks("two charts");
-    expect((await say("AAPL, 005930 6개월 비교 차트")).charts).toHaveLength(1);
+    expect((await say("AAPL, NVDA 1개월 비교 차트")).charts).toHaveLength(1);
     await asks("a comparison takes no indicator");
   });
 });
