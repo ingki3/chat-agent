@@ -245,7 +245,8 @@ function volumeTicks(max: number): [number, string][] {
 
 /**
  * One panel (#402: RSI) from `top` down, `CHART_PANE_HEIGHT` tall: its own 0–100 axis with the 30 and 70 guides, one
- * line per series (a day without a value is skipped, as in the price line) and its own hover bands.
+ * line per series (a day without a value is skipped, as in the price line; a value with none on either side is also a
+ * dot — alone it has no line) and its own hover bands.
  */
 function drawPane(p: ChartPane, labels: readonly string[], left: number, pw: number, top: number): string[] {
   const y0 = top + 20;
@@ -261,8 +262,14 @@ function drawPane(p: ChartPane, labels: readonly string[], left: number, pw: num
     );
   p.series.forEach((s, si) => {
     const pts = s.values.flatMap((v, i) => (v === null ? [] : [`${x(i).toFixed(2)},${y(v)}`])).join(" ");
+    const colour = COLOURS[(si + 4) % COLOURS.length];
     parts.push(
-      `<polyline class="line rsi" points="${pts}" fill="none" stroke="${COLOURS[(si + 4) % COLOURS.length]}" stroke-width="2"/>`,
+      `<polyline class="line rsi" points="${pts}" fill="none" stroke="${colour}" stroke-width="2"/>`,
+      ...s.values.flatMap((v, i) =>
+        v === null || (s.values[i - 1] ?? s.values[i + 1] ?? null) !== null
+          ? []
+          : [`<circle class="dot rsi" cx="${x(i).toFixed(2)}" cy="${y(v)}" r="2.5" fill="${colour}"/>`],
+      ),
     );
   });
   labels.forEach((l, i) => {

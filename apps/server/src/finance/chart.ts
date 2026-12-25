@@ -13,7 +13,7 @@ import type { SkillResult } from "@agentlee/mcp-tools";
 import { z } from "zod";
 import { localDate } from "./calendar.js";
 import { round, val, type Stamp } from "./records.js";
-import { rsi, type FinanceCode } from "./providers.js";
+import { HISTORY_ROWS, rsi, type FinanceCode } from "./providers.js";
 
 /**
  * Finance table and chart from one data set (#31, PRD FR-7.5·7.6, 수용 기준 4). `finance_chart` fetches the prices
@@ -100,6 +100,8 @@ const EARLIER_ROWS = 200;
 /** The US range that has them, and the most rows it may bring (`us_history` itself stops at 260). */
 const US_LONGER: Record<Range, string> = { "1mo": "1y", "3mo": "2y", "6mo": "2y", "1y": "2y" };
 const US_LONGER_ROWS = 520;
+/** Closes the first RSI(14) needs: 14 changes. */
+const RSI_ROWS = 15;
 const METRIC_LABEL: Record<Metric, string> = {
   revenue: "매출",
   operatingIncome: "영업이익",
@@ -234,7 +236,13 @@ export async function fetchDataset(
             days: KR_DAYS[range],
             ...(indicators ? { historyRows: EARLIER_ROWS } : {}),
           })
-        : await get("us_history", { symbol, range, interval: "1d" });
+        : await get("us_history", {
+            symbol,
+            range,
+            interval: "1d",
+            // The same request and rows; the symbol and currency as the source gave them, for the check below.
+            ...(indicators ? { historyRows: HISTORY_ROWS } : {}),
+          });
     if (!r.ok) return fail(r.code);
     const rows = priceRows(r.out, start);
     if (!rows.length) return fail("finance_not_found");
@@ -254,8 +262,10 @@ export async function fetchDataset(
         historyRows: US_LONGER_ROWS,
       });
       if (!more.ok) return fail(more.code);
-      const [a, b] = [r.out, more.out] as { symbol?: unknown; currency?: unknown }[];
-      if (a!.symbol !== b!.symbol || a!.currency !== b!.currency) return fail("finance_bad_response");
+      // Both must say whose prices they are, and the same: one that does not say is not joined either.
+      const [a, b] = [r.out, more.out] as Record<string, unknown>[];
+      if (["symbol", "currency"].some((k) => typeof a![k] !== "string" || a![k] !== b![k]))
+        return fail("finance_bad_response");
       earlier = earlierRows(rowsOf(more.out), rows[0]!.date);
     }
     data.push({
@@ -361,8 +371,19 @@ function compute(d: SymbolData, fx: readonly FxRow[] | undefined): Computed[] {
 }
 
 /**
- * RSI(14) of each day shown (#402): `us_technicals`' own function over the closes up to that day — the rows before the
- * first one shown, then one row per date (the one the price line draws), each at the close its table row has.
+ * RSI(14) after the last of `closes` (#402): `us_technicals`' own function. While the price does not move it is the
+ * value of the day it last moved (C4): both means shrink alike, so the ratio is the same, but computed again each day
+ * its float noise could cross a rounding edge (59.38 → 59.37).
+ */
+function shownRsi(closes: readonly number[]): number | null {
+  let n = closes.length;
+  while (n > RSI_ROWS && closes[n - 1] === closes[n - 2]) n--;
+  return round(rsi(closes.slice(0, n)), 2);
+}
+
+/**
+ * RSI(14) of each day shown (#402), over the closes up to that day — the rows before the first one shown, then one row
+ * per date (the one the price line draws), each at the close its table row has.
  */
 function rsiByDate(d: SymbolData): Map<string, number | null> {
   const shown = new Map(d.rows.map((r) => [r.date, r]));
@@ -370,7 +391,7 @@ function rsiByDate(d: SymbolData): Map<string, number | null> {
   return new Map(
     [...shown].map(([date, r]) => {
       closes.push(r.close);
-      return [date, round(rsi(closes), 2)];
+      return [date, shownRsi(closes)];
     }),
   );
 }

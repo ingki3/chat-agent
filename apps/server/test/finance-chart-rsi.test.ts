@@ -1,11 +1,23 @@
 import crypto from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  ArtifactRefPart,
+  CitationNotePart,
+  CitationRefPart,
   CSRF_HEADER,
+  DividerPart,
+  FileRefPart,
   FinanceChartSpec,
-  type FinanceNotePart,
+  FinanceNotePart,
+  Message,
   type MessagePart,
+  ReasoningPart,
+  ResearchPart,
   type Run,
+  SharedView,
+  TextPart,
+  ToolCallPart,
+  ToolResultPart,
 } from "@agentlee/shared";
 import { SELFTEST_SKILL } from "@agentlee/mcp-tools/skills";
 import { z } from "zod";
@@ -256,6 +268,29 @@ const BeforeTablePart = z.strictObject({
   artifactVersion: z.number().optional(),
   chart: z.strictObject({ artifactId: z.string(), version: z.number() }).optional(),
 });
+/**
+ * That build's whole `Message` and `SharedView` — what an open tab parses the message list and the shared view with.
+ * #402 changed none of the other parts, so they are the current ones (as in `finance-runs.test.ts`, #324).
+ */
+const BeforeMessage = Message.extend({
+  parts: z.array(
+    z.discriminatedUnion("type", [
+      TextPart,
+      ToolCallPart,
+      ToolResultPart,
+      CitationRefPart,
+      ArtifactRefPart,
+      FileRefPart,
+      BeforeTablePart,
+      DividerPart,
+      FinanceNotePart,
+      CitationNotePart,
+      ResearchPart,
+      ReasoningPart,
+    ]),
+  ),
+});
+const BeforeSharedView = SharedView.extend({ messages: z.array(BeforeMessage) });
 
 describe("the RSI chart on every surface (#402 C6, C7, C14)", { timeout: 20_000 }, () => {
   async function asked() {
@@ -302,22 +337,16 @@ describe("the RSI chart on every surface (#402 C6, C7, C14)", { timeout: 20_000 
     expect(shared.statusCode, shared.body).toBe(201);
     const { id } = shared.json() as { id: string };
     both((await get("shared", raw)).body);
-    // What an earlier build reads of the message list and the shared view: the table part it knows, nothing new.
-    for (const res of [
-      await get("owner", `/api/conversations/${c.id}/messages`),
-      await get("shared", `/api/shares/${id}/view`),
-    ]) {
-      expect(res.statusCode).toBe(200);
-      const body = res.json() as {
-        items?: { parts: MessagePart[] }[];
-        messages?: { parts: MessagePart[] }[];
-      };
-      const parts = (body.items ?? body.messages!).flatMap((m) => m.parts).filter((p) => p.type === "table");
-      expect(parts).toHaveLength(1);
-      const read = BeforeTablePart.parse(parts[0]);
-      expect(read.columns.map((x) => x.label)).toContain("RSI(14)");
-      expect(read.chart).toEqual(chart);
-    }
+    // What an earlier build reads of the message list and the shared view: all of it, the table part it knows.
+    const readBefore = (messages: z.infer<typeof BeforeMessage>[]) => {
+      const tables = messages.flatMap((m) => m.parts).filter((p) => p.type === "table");
+      expect(tables).toHaveLength(1);
+      expect(tables[0]!.columns.map((x) => x.label)).toContain("RSI(14)");
+      expect(tables[0]!.chart).toEqual(chart);
+    };
+    const list = (await get("owner", `/api/conversations/${c.id}/messages`)).json() as { items: unknown };
+    readBefore(z.array(BeforeMessage).parse(list.items));
+    readBefore(BeforeSharedView.parse((await get("shared", `/api/shares/${id}/view`)).json()).messages);
     // A fork: its own copies, the panel with them, no id of the original.
     const fork = await post("shared", `/api/shares/${id}/fork`);
     expect(fork.statusCode, fork.body).toBe(201);
@@ -342,6 +371,34 @@ describe("the RSI chart on every surface (#402 C6, C7, C14)", { timeout: 20_000 
     expect(link.statusCode, link.body).toBe(201);
     const { path: open } = link.json() as { path: string };
     both((await app.inject({ url: `${open}/raw`, headers: { host: "localhost:3000" } })).body);
+  });
+
+  it("C6, C7: a snapshot share has the panel and is read by an earlier build; a later answer is not in it", async () => {
+    const { f, c, r, part, send, get, post } = await asked();
+    const chart = part.chart!;
+    const raw = `/a/${chart.artifactId}/v/${chart.version}/raw`;
+    const shared = await post("owner", `/api/conversations/${c.id}/shares`, {
+      target: { audience: "family" },
+      mode: "snapshot",
+      boundaryMessageId: r.run.assistantMessageId,
+    });
+    expect(shared.statusCode, shared.body).toBe(201);
+    const { id } = shared.json() as { id: string };
+    const later = await send(f.cookies.owner, c.id, "AAPL 3개월 RSI 차트");
+    const other = later.parts.find((p) => p.type === "table");
+    if (other?.type !== "table") throw new Error("no table");
+    const view = await get("shared", `/api/shares/${id}/view`);
+    expect(view.statusCode, view.body).toBe(200);
+    const tables = BeforeSharedView.parse(view.json())
+      .messages.flatMap((m) => m.parts)
+      .filter((p) => p.type === "table");
+    expect(tables).toHaveLength(1);
+    expect(tables[0]!.chart).toEqual(chart);
+    expect(tables[0]!.columns.map((x) => x.label)).toContain("RSI(14)");
+    both((await get("shared", raw)).body);
+    expect((await get("shared", `/a/${other.chart!.artifactId}/v/1/raw`)).statusCode).toBe(403);
+    expect((await post("owner", `/api/shares/${id}`, {}, "DELETE")).statusCode).toBeLessThan(300);
+    expect((await get("shared", raw)).statusCode).toBe(403);
   });
 
   it("C7: a build from before it does not read the panel as a cut chart — its schema refuses the whole chart", async () => {

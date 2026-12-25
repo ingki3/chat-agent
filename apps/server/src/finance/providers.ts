@@ -217,9 +217,10 @@ function krRowTrade(
 
 /**
  * `historyRows` (#402) is `finance_chart`'s own input, never a model's (the public schemas are strict and have no such
- * field): the Korean history asks this many rows before its `days` and hands every row it got beyond them back as
- * `earlier`, the `rows` staying what they are without it; the US history keeps up to this many rows instead of
- * `HISTORY_ROWS`.
+ * field): the Korean history asks this many rows before its `days` and hands the other days it got back as `earlier`
+ * (each date's first row with a close), the `rows` staying what they are without it; the US history keeps up to this
+ * many rows instead of `HISTORY_ROWS`, and its symbol and currency are only what the source gave (null when it gave
+ * none), so two answers can be compared.
  */
 const krHistory: ToolImpl = {
   plan: (i) => {
@@ -234,30 +235,41 @@ const krHistory: ToolImpl = {
     };
   },
   parse: (rounds, i, ctx) => {
-    const pages: unknown[] = [];
-    for (const r of rounds[0] ?? []) {
+    const read = (rounds[0] ?? []).map((r) => {
       const j = json(r);
-      if (!j.ok) return fail(j.code);
-      if (!Array.isArray(j.v)) return fail("finance_bad_response");
-      pages.push(...j.v);
-      if (j.v.length < KR_PAGE) break; // the last page
-    }
-    if (!pages.length) return fail("finance_not_found");
+      if (!j.ok) return { rows: [], code: j.code };
+      return Array.isArray(j.v)
+        ? { rows: j.v as unknown[] }
+        : { rows: [], code: "finance_bad_response" as const };
+    });
+    // A short page is the last one of the rows shown. The history before them (#402) goes on to the last page with rows:
+    // a page may be a row short with more after it, and nothing up to there may be missing.
+    const short = read.findIndex((p) => !p.code && p.rows.length < KR_PAGE);
+    const shownEnd = short < 0 ? read.length : short + 1;
+    const end = i.historyRows ? Math.max(shownEnd, read.findLastIndex((p) => p.rows.length) + 1) : shownEnd;
+    const bad = read.slice(0, end).find((p) => p.code);
+    if (bad?.code) return fail(bad.code);
+    const rowsTo = (n: number) => read.slice(0, n).flatMap((p) => p.rows);
+    const shown = rowsTo(shownEnd).slice(0, Number(i.days ?? 20));
+    if (!shown.length) return fail("finance_not_found");
     const code = String(i.code);
-    const seen = new Set<string>();
-    const daysOf = (part: unknown[]) =>
+    const daysOf = (part: unknown[], seen: Set<string>, usable: (o: Obj) => boolean = () => true) =>
       part.flatMap((x) => {
         const o = obj(x);
         const day = typeof o?.localTradedAt === "string" ? o.localTradedAt.slice(0, 10) : "";
         // A row whose date is no calendar date (`2026-06-31`) of the source years (`0099-12-11` would be read as 1999)
         // is left out, as one without a date (#310 review rounds 1–2).
-        if (!o || !isSourceDate(day) || seen.has(day)) return [];
+        if (!o || !isSourceDate(day) || !usable(o) || seen.has(day)) return [];
         seen.add(day);
         return [{ day, o }];
       });
-    const days = Number(i.days ?? 20);
-    const found = daysOf(pages.slice(0, days));
-    const earlier = i.historyRows ? daysOf(pages.slice(days)) : undefined;
+    const found = daysOf(shown, new Set());
+    // Before the dates are made one (#402): a row without a close is no row of its day, here or among the rows shown.
+    // (A stamp is by date alone, the same for every row of a day.)
+    const priced = (o: Obj) => num(o.closePrice) !== null;
+    const earlier = i.historyRows
+      ? daysOf(rowsTo(end), new Set(found.filter((f) => priced(f.o)).map((f) => f.day)), priced)
+      : undefined;
     // The price pages give a date per row, no time (#310): the latest trading day's row is judged by the trade time of
     // the quote answer (`basic`, same host) — asked in a second, optional round: without it the history still comes.
     const latest = latestTradingDay("KRX", ctx.now);
@@ -585,7 +597,8 @@ function fxRows(c: Chart, latest: Stamp, ctx: FinanceCtx): Obj[] {
   return rows;
 }
 
-const HISTORY_ROWS = 260;
+/** The most rows a public US history or rate has. */
+export const HISTORY_ROWS = 260;
 
 const usHistory: ToolImpl = {
   plan: (i) => ({
@@ -650,7 +663,7 @@ const usHistory: ToolImpl = {
       ok: true,
       data: {
         market: "US",
-        symbol: txt(meta.symbol, 12) ?? String(i.symbol),
+        symbol: txt(meta.symbol, 12) ?? (i.historyRows ? null : String(i.symbol)),
         currency: txt(meta.currency, 6) ?? null,
         interval,
         rows,

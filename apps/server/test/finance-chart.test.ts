@@ -1149,10 +1149,15 @@ describe("RSI(14) under the price line (#402)", () => {
     (shown: Record<string, unknown>[], longer: Record<string, unknown>[], more: object = {}) =>
     async (tool: string, input: Record<string, unknown>) => {
       expect(tool).toBe("us_history");
-      const rows = [...(input.historyRows ? longer : shown)].reverse();
+      const second = input.range !== "1mo";
       return {
         ok: true as const,
-        output: { symbol: "TEST", currency: "USD", rows, ...(input.historyRows ? more : {}) } as never,
+        output: {
+          symbol: "TEST",
+          currency: "USD",
+          rows: [...(second ? longer : shown)].reverse(),
+          ...(second ? more : {}),
+        } as never,
       };
     };
   const out = (date: string, close: number | null, meta: object = {}) => {
@@ -1188,6 +1193,95 @@ describe("RSI(14) under the price line (#402)", () => {
     // 20 shown + 200 + the two days left out.
     expect(earlier[0]!.date).toBe(back(221));
     expect(earlier.at(-1)!.date).toBe(back(20));
+  });
+
+  /** A Korean stock whose price pages are `pages` made of the synthetic rows (newest first); a number is that status. */
+  type NaverRow = { localTradedAt: string; closePrice: string | null };
+  const krFrom = (pages: (all: NaverRow[]) => (NaverRow[] | number)[]) => {
+    const fixture = fixtureFinanceWorker(() => SATURDAY);
+    const body = async (step: { url: string }) => {
+      const r = await fixture({ op: "raw", steps: [step] } as never, { url: "http://127.0.0.1:9", port: 9 });
+      return (r as unknown as { responses: { body: string }[] }).responses[0]!.body;
+    };
+    const svc = new FinanceService(
+      async (job) => {
+        const responses = [];
+        for (const step of job.steps) {
+          const m = /^(.*\/price\?pageSize=)(\d+)&page=(\d+)$/.exec(step.url);
+          if (!m) {
+            responses.push({ status: 200, contentType: "application/json", body: await body(step) });
+            continue;
+          }
+          const all: NaverRow[] = [];
+          for (let k = 1; k <= 9; k++)
+            all.push(...(JSON.parse(await body({ url: `${m[1]!}60&page=${k}` })) as NaverRow[]));
+          const page = pages(all)[Number(m[3]) - 1] ?? [];
+          responses.push(
+            typeof page === "number"
+              ? { status: page, contentType: "application/json", body: "{}" }
+              : {
+                  status: 200,
+                  contentType: "application/json",
+                  body: JSON.stringify(page.slice(0, Number(m[2]))),
+                },
+          );
+        }
+        return { ok: true, responses } as never;
+      },
+      async () => ({ url: "http://127.0.0.1:9", port: 9 }),
+      { now: () => SATURDAY },
+    );
+    return async (input: Partial<ChartInput>) => {
+      const r = await fetchDataset({ symbols: ["005930"], ...input }, run(svc), () => true, SATURDAY);
+      if (!r.ok) return { code: r.code };
+      if (r.data.kind === "financials") throw new Error("kind");
+      return { ...r.data.symbols[0]!, rsi: input.indicators ? rsiOf(buildFinanceArtifacts(r.data)) : [] };
+    };
+  };
+  const paged = (rows: NaverRow[], first = 60) => [
+    rows.slice(0, first),
+    ...Array.from({ length: 8 }, (_, k) => rows.slice(first + k * 60, first + (k + 1) * 60)),
+  ];
+
+  it("C3, C4: a Korean day whose first row has no close is still that day's valid row in the history", async () => {
+    const clean = await krFrom((all) => paged(all))({ range: "1mo", ...RSI });
+    expect(clean.earlier).toHaveLength(200);
+    // In the pages of the history (40), and the last row of the 25 asked for the days shown, before the first of them:
+    // its valid twin is the first row after those 25.
+    for (const at of [40, 24]) {
+      const ask = krFrom((all) =>
+        paged([...all.slice(0, at), { ...all[at]!, closePrice: null }, ...all.slice(at)]),
+      );
+      const r = await ask({ range: "1mo", ...RSI });
+      expect(r.rows, String(at)).toEqual(clean.rows);
+      expect(r.earlier, String(at)).toEqual(clean.earlier);
+      expect(r.rsi).toEqual(clean.rsi);
+      expect(r.rows).toEqual((await ask({ range: "1mo" })).rows);
+    }
+  });
+
+  it("C3: a first page one row short does not end the Korean history; the days shown stay the public ones", async () => {
+    const clean = await krFrom((all) => paged(all))({ range: "1mo", ...RSI });
+    const ask = krFrom((all) => paged(all, 59));
+    expect(await ask({ range: "1mo", ...RSI })).toEqual(clean);
+    // Three months ask 70 days: the public history ends with the short page, and so do the days shown.
+    const [plain, r] = [await ask({ range: "3mo" }), await ask({ range: "3mo", ...RSI })];
+    expect(r.rows).toEqual(plain.rows);
+    expect(r.earlier).toHaveLength(200);
+    expect(r.earlier!.at(-1)!.date < r.rows![0]!.date).toBe(true);
+    // A page missing in between is a failure, never a hole or a shorter history.
+    expect(
+      await krFrom((all) => paged(all, 59).map((p, i) => (i === 1 ? 500 : p)))({ range: "1mo", ...RSI }),
+    ).toEqual({ code: "finance_http_error" });
+    // Nothing after a short page, however the source says so: a new listing, as before.
+    for (const after of [[], 404, 500]) {
+      const young = await krFrom((all) => [all.slice(0, 30), ...Array(8).fill(after)])({
+        range: "1mo",
+        ...RSI,
+      });
+      expect(young.rows).toEqual(clean.rows);
+      expect(young.rows!.length + young.earlier!.length).toBe(30);
+    }
   });
 
   it("C4: one day in two rows is one step of the calculation — the row the line draws — and both table rows show it", () => {
@@ -1226,6 +1320,15 @@ describe("RSI(14) under the price line (#402)", () => {
     const flat = rsiOf(buildFinanceArtifacts(lineOf([...moving, ...Array<number>(22).fill(111)])));
     expect(flat[20]).not.toBe(flat[19]);
     expect(new Set(flat.slice(20)).size).toBe(1);
+    // 59.375 exactly: computed again each day, float noise crosses the rounding edge (59.38, 59.37, 59.38).
+    const edge = [1000, 1015, ...Array<number>(13).fill(1004), ...Array<number>(22).fill(1005)];
+    const held = rsiOf(buildFinanceArtifacts(lineOf(edge)));
+    expect(held.slice(15)).toEqual(Array(22).fill(held[15]));
+    // The same when the stretch began before the first day shown; the next move is Wilder's own step over every day.
+    expect(rsiOf(buildFinanceArtifacts(lineOf(edge, 20)))).toEqual(held.slice(20));
+    const moved = rsiOf(buildFinanceArtifacts(lineOf([...edge, 1010, 1007])));
+    expect(moved.slice(0, -2)).toEqual(held);
+    expect(moved.slice(-2)).toEqual([37, 38].map((n) => reference([...edge, 1010, 1007], n)));
     const up = rsiOf(buildFinanceArtifacts(lineOf([...Array(20)].map((_, i) => 100 + i))));
     expect(up.slice(14)).toEqual(Array(6).fill(100));
   });
@@ -1284,6 +1387,70 @@ describe("RSI(14) under the price line (#402)", () => {
           NOW,
         ),
       ).toEqual({ ok: false, code: "finance_bad_response" });
+  });
+
+  it("C3, C15: two US answers are joined only when both say the symbol and the currency; the public tool is as it was", async () => {
+    const fixture = fixtureFinanceWorker(() => SATURDAY);
+    type Meta = { symbol?: string; currency?: string };
+    const service = (change: (meta: Meta, longer: boolean) => void) =>
+      run(
+        new FinanceService(
+          async (job, proxy) => {
+            const r = (await fixture(job, proxy)) as unknown as { responses: { body: string }[] };
+            const body = JSON.parse(r.responses[0]!.body) as { chart: { result: { meta: Meta }[] } };
+            change(body.chart.result[0]!.meta, job.steps[0]!.url.includes("range=2y"));
+            return { ...r, responses: [{ ...r.responses[0]!, body: JSON.stringify(body) }] } as never;
+          },
+          async () => ({ url: "http://127.0.0.1:9", port: 9 }),
+          { now: () => SATURDAY },
+        ),
+      );
+    const ask = (change: (meta: Meta, longer: boolean) => void) =>
+      fetchDataset({ symbols: ["AAPL"], ...RSI }, service(change), () => true, SATURDAY);
+    expect((await ask(() => {})).ok).toBe(true);
+    const changes: Record<string, (meta: Meta, longer: boolean) => void> = {
+      "no symbol in the longer one": (m, longer) => void (longer && delete m.symbol),
+      "no symbol in the shown one": (m, longer) => void (!longer && delete m.symbol),
+      "no symbol in either": (m) => void delete m.symbol,
+      "another symbol": (m, longer) => void (longer && (m.symbol = "NVDA")),
+      "no currency in the longer one": (m, longer) => void (longer && delete m.currency),
+      "no currency in either": (m) => void delete m.currency,
+      "another currency": (m, longer) => void (longer && (m.currency = "KRW")),
+    };
+    for (const [what, change] of Object.entries(changes))
+      expect(await ask(change), what).toEqual({ ok: false, code: "finance_bad_response" });
+    const open = await service((m) => void (delete m.symbol, delete m.currency))("us_history", {
+      symbol: "AAPL",
+      range: "1mo",
+    });
+    expect(open).toMatchObject({ ok: true, output: { symbol: "AAPL", currency: null } });
+  });
+
+  it("C1, C2, C15: 14, 15 and 16 closes: nothing, one dot, a line; a value alone between gaps has its dot", () => {
+    const closes = [...Array(16)].map((_, i) => 100 + ((i * 3) % 7));
+    const drawn = (n: number) => {
+      const b = buildFinanceArtifacts(lineOf(closes.slice(0, n)));
+      const svg = chartSvg(b.chart.spec);
+      return {
+        values: rsiOf(b).filter((v) => v !== null).length,
+        points: /class="line rsi" points="([^"]*)"/.exec(svg)?.[1]!.split(" ").length ?? 0,
+        dots: svg.match(/<circle class="dot rsi"/g)?.length ?? 0,
+        panes: b.chart.spec.panes?.length ?? 0,
+      };
+    };
+    expect(drawn(14)).toEqual({ values: 0, points: 0, dots: 0, panes: 0 });
+    expect(drawn(15)).toEqual({ values: 1, points: 1, dots: 1, panes: 1 });
+    expect(drawn(16)).toEqual({ values: 2, points: 2, dots: 0, panes: 1 });
+    // The dot is where the day's tooltip is, at the value's height.
+    const one = chartSvg(buildFinanceArtifacts(lineOf(closes.slice(0, 15))).chart.spec);
+    const [cx, cy] = /class="dot rsi" cx="([\d.]+)" cy="([\d.]+)"/.exec(one)!.slice(1);
+    expect(one).toContain(`class="line rsi" points="${cx!},${cy!}"`);
+    // Masked numbers leave gaps: the one between two of them is drawn too, its neighbours' line as it was.
+    const spec = buildFinanceArtifacts(lineOf([...closes, 101, 105, 103, 104])).chart.spec;
+    const s = spec.panes![0]!.series[0]!;
+    const values = s.values.map((v, i) => (i === 15 || i === 17 ? null : v));
+    const svg = chartSvg({ ...spec, panes: [{ ...spec.panes![0]!, series: [{ ...s, values }] }] });
+    expect(svg.match(/<circle class="dot rsi"/g)).toHaveLength(2); // the 15th (a gap after it) and the 17th day
   });
 
   it("C15: 10 days of history: the prices and the table, no panel, one line saying why, null for the model", async () => {
