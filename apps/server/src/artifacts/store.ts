@@ -42,6 +42,13 @@ function scrubVersion(v: ArtifactVersionRow, kind: ArtifactKind | undefined): Ar
   return { ...out, bytes: Buffer.byteLength(scrubbed, "utf8"), contentHash: sha256(scrubbed) };
 }
 
+/** `ArtifactStore.isReport` of a version's row; `earlier` tells it of the version a revert copied. */
+const isReportRow = (
+  v: Pick<ArtifactVersionRow, "runId" | "revertedFrom">,
+  earlier: (version: number) => boolean,
+): boolean =>
+  v.runId !== null ? /^research:[^:]+$/.test(v.runId) : v.revertedFrom !== null && earlier(v.revertedFrom);
+
 export type ArtifactRow = typeof artifacts.$inferSelect;
 export type ArtifactVersionRow = typeof artifactVersions.$inferSelect;
 
@@ -642,10 +649,13 @@ export class ArtifactStore {
 
   /** The versions as the API lists them (no content), a report's marked (`isReport`). */
   versionInfos(id: string): ArtifactVersionInfo[] {
-    return this.versions(id).map((v) => ({
-      ...toVersionInfo(v),
-      ...(this.isReport(id, v.version) ? { report: true as const } : {}),
-    }));
+    // Oldest first, and a revert names an earlier one: what it copies is already told.
+    const reports = new Set<number>();
+    return this.versions(id).map((v) => {
+      if (!isReportRow(v, (from) => reports.has(from))) return toVersionInfo(v);
+      reports.add(v.version);
+      return { ...toVersionInfo(v), report: true as const };
+    });
   }
 
   /**
@@ -660,9 +670,7 @@ export class ArtifactStore {
       .from(artifactVersions)
       .where(and(eq(artifactVersions.artifactId, id), eq(artifactVersions.version, version)))
       .get();
-    if (!v) return false;
-    if (v.runId !== null) return /^research:[^:]+$/.test(v.runId);
-    return v.revertedFrom !== null && this.isReport(id, v.revertedFrom);
+    return !!v && isReportRow(v, (from) => this.isReport(id, from));
   }
 
   private kindOf(id: string): ArtifactKind | undefined {

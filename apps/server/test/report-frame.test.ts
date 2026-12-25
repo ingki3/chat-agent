@@ -1,7 +1,6 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { parse, type DefaultTreeAdapterTypes } from "parse5";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   CSRF_HEADER,
@@ -9,7 +8,7 @@ import {
   type MyArtifactsResponse,
   type PublicLinkCheck,
 } from "@agentlee/shared";
-import { buildApp } from "../src/app.js";
+import { buildApp, type BuildOptions } from "../src/app.js";
 import type { RenderJob } from "../src/artifacts/export.js";
 import { REPORT_STYLE } from "../src/artifacts/markdown.js";
 import { artifactCsp, ESCAPE_BRIDGE, serveVersion } from "../src/artifacts/serve.js";
@@ -19,6 +18,7 @@ import { codeSpan, oneLine, renderReport, type ReportInput } from "../src/resear
 import { checkVersion } from "../src/public-links/check.js";
 import { knownSecrets } from "../src/secrets/known.js";
 import { createFamily } from "./helpers/permission-matrix.js";
+import { codesOf, expectInert, HOSTILE, isElement, linksOf, read, text } from "./helpers/report-page.js";
 
 /**
  * A 깊이 조사 report in its frame (#386): stored as markdown like before, shown — the original, the HTML download, the
@@ -30,22 +30,6 @@ const closers: (() => Promise<unknown> | unknown)[] = [];
 afterEach(async () => {
   while (closers.length) await closers.pop()!();
 });
-
-type Node = DefaultTreeAdapterTypes.Node;
-type Element = DefaultTreeAdapterTypes.Element;
-const isElement = (n: Node): n is Element => "tagName" in n;
-const elements = (n: Node): Element[] => [
-  ...(isElement(n) ? [n] : []),
-  ...("childNodes" in n ? n.childNodes.flatMap(elements) : []),
-];
-const text = (n: Node): string =>
-  "value" in n ? n.value : "childNodes" in n ? n.childNodes.map(text).join("") : "";
-const attr = (e: Element, name: string) => e.attrs.find((a) => a.name === name)?.value;
-const read = (html: string) => elements(parse(html));
-const linksOf = (html: string) =>
-  read(html)
-    .filter((e) => e.tagName === "a")
-    .map((a) => attr(a, "href"));
 
 const base: ReportInput = {
   title: "10월 반도체 수출 조사",
@@ -141,16 +125,6 @@ describe("the report's frame is looks only", () => {
   });
 
   it("outside text stays text: 8 kinds in 9 places (72), in each document the server sends", () => {
-    const HOSTILE = [
-      "<script>window.pwned=1</script>",
-      '"><img src=x onerror=window.pwned=1>',
-      '</a><a href="javascript:window.pwned=1">x',
-      "<style>body{display:none}</style>",
-      "<!-- 주석",
-      "&lt;b&gt; &amp; &#x41;",
-      "a `` b ``` c `",
-      "줄\n바꿈\u2028끝",
-    ];
     const src = base.sources[0]!;
     const PLACES: [string, (x: string) => ReportInput, code: boolean][] = [
       ["source title", (x) => ({ ...base, sources: [{ ...src, title: x }] }), true],
@@ -167,34 +141,19 @@ describe("the report's frame is looks only", () => {
       ["title", (x) => ({ ...base, title: x }), true],
       ["the writer's text", (x) => ({ ...base, body: `## 요약\n\n${x} 글[1].` }), false],
     ];
-    const ids = (html: string) => read(html).map((e) => e.tagName);
     let n = 0;
     for (const [place, make, code] of PLACES)
       for (const x of HOSTILE) {
-        const md = renderReport(make(x));
+        const input = make(x);
+        const content = renderReport(input);
         // The app's frame; and the public original, the HTML file and the renderer's document (one and the same).
         for (const escapeBridge of [true, false]) {
           const at = `${place}: ${x} (${escapeBridge})`;
-          const body = serveVersion("markdown", "보고서", md, { escapeBridge, report: true })!.body;
-          const all = read(body);
-          expect(all.filter((e) => e.tagName === "script").length, at).toBe(escapeBridge ? 1 : 0);
-          expect(
-            all.filter((e) => ["img", "iframe", "object", "form"].includes(e.tagName)),
-            at,
-          ).toEqual([]);
-          // The page's own two style elements, none from the text.
-          expect(all.filter((e) => e.tagName === "style").length, at).toBe(2);
-          for (const e of all)
-            for (const a of e.attrs) {
-              expect(a.name, at).not.toMatch(/^on/i);
-              if (a.name === "href") expect(a.value, at).toMatch(/^(https?:|#)/);
-            }
-          const plain = serveVersion("markdown", "보고서", md, { escapeBridge })!.body;
-          expect(ids(body), at).toEqual(ids(plain));
-          expect(linksOf(body), at).toEqual(linksOf(plain));
+          const { title } = input;
+          const body = serveVersion("markdown", title, content, { escapeBridge, report: true })!.body;
+          expectInert(body, { title, content, escapeBridge, at });
           // Text written as code shows as it was written, a line break as one space.
-          if (code)
-            expect(all.filter((e) => e.tagName === "code").map(text), at).toContain(x.replace(/\n/g, " "));
+          if (code) expect(codesOf(body), at).toContain(x.replace(/\n/g, " "));
         }
         n++;
       }
@@ -203,12 +162,13 @@ describe("the report's frame is looks only", () => {
 });
 
 const PDF = Buffer.from("%PDF-1.7 test");
-async function setup() {
+async function setup(o: { rescrub?: BuildOptions["rescrub"] } = {}) {
   const db = createTestDb();
   const jobs: RenderJob[] = [];
   const app = await buildApp(loadConfig({ NODE_ENV: "test", PUBLIC_LINKS_ENABLED: "1" }), {
     db,
     logger: false,
+    ...(o.rescrub ? { rescrub: o.rescrub } : {}),
     renderer: {
       render: async (j) => {
         jobs.push(j);
@@ -362,46 +322,69 @@ describe("the report's files and its public link", () => {
       unanswered: [`질문 ${secret}`],
     });
     expect(written).toContain(secret);
-    const { app, db, report, get, post, mine, link, jobs } = await setup();
-    const nowhere = async (id: string) => {
-      const at = await link(id);
-      const answers = [
-        await mine(`/api/artifacts/${id}`),
-        await mine(`/api/artifacts/${id}/versions/1`),
-        await mine(`/a/${id}/v/1/raw`),
-        await mine(`/a/${id}/v/1/download`),
-        await mine(`/a/${id}/v/1/download?format=html`),
-        await mine(`/a/${id}/v/1/pdf`),
-        await get(at),
-        await get(`${at}/raw`),
-        await get(`${at}/download`),
-        await get(`${at}/download?format=html`),
-        await get(`${at}/download?format=pdf`),
-      ];
+    // Time to read what is still stored with the value in it, on a loaded machine too.
+    const { app, db, report, get, post, mine, link, jobs } = await setup({ rescrub: { delayMs: 2_000 } });
+    // As a reader sees it too: every text and attribute of the page.
+    const holds = (body: string) =>
+      body.includes(secret) ||
+      body.includes(JSON.stringify(secret).slice(1, -1)) ||
+      read(body).some((e) => [text(e), ...e.attrs.map((a) => a.value)].some((t) => t.includes(secret)));
+    /** The answers of `urls`, all 200, and what the renderer got for them. */
+    const answersOf = async (urls: string[], by: (url: string) => ReturnType<typeof get>) => {
+      jobs.length = 0;
+      const answers = [];
+      for (const url of urls) answers.push(await by(url));
       expect(answers.map((r) => r.statusCode)).toEqual(answers.map(() => 200));
-      for (const body of [...answers.map((r) => r.body), ...jobs.map((j) => j.doc.body)]) {
-        expect(body).not.toContain(secret);
-        expect(body).not.toContain(JSON.stringify(secret).slice(1, -1));
-        // As a reader sees it: every text and attribute of the page.
-        for (const e of read(body))
-          for (const t of [text(e), ...e.attrs.map((a) => a.value)]) expect(t).not.toContain(secret);
-      }
+      expect(jobs).toHaveLength(1);
+      return [...answers.map((r) => r.body), ...jobs.map((j) => j.doc.body)];
+    };
+    const files = ["/download", "/download?format=html"];
+    const visit = (at: string) =>
+      answersOf(
+        ["", "/raw", ...files, "/download?format=pdf"].map((x) => at + x),
+        (url) => get(url),
+      );
+    const own = (id: string) =>
+      answersOf(
+        [
+          `/api/artifacts/${id}`,
+          `/api/artifacts/${id}/versions/1`,
+          ...["/raw", ...files, "/pdf"].map((x) => `/a/${id}/v/1${x}`),
+        ],
+        mine,
+      );
+    const storedOf = (id: string) => {
       const row = db.$client
         .prepare("select title, content from artifact_versions where artifact_id = ?")
         .get(id) as { title: string; content: string };
-      expect(row.title + row.content).not.toContain(secret);
+      return row.title + row.content;
+    };
+    const nowhere = async (id: string, at: string) => {
+      expect([...(await own(id)), ...(await visit(at))].filter(holds)).toEqual([]);
+      expect(storedOf(id)).not.toContain(secret);
     };
     const later = report(written, `조사 ${secret}`);
-    // Registered while its stored text still has it (the rescrub has not run): no link of it.
+    // A link from before the value was one: its page, its files and the renderer's document all have it.
+    const open = await link(later);
+    const before = await visit(open);
+    // (Its PDF is the test's own bytes; the renderer's document stands for it.)
+    expect(before.map(holds)).toEqual([true, true, true, true, false, true]);
+    // Registered while its stored text still has it (the rescrub has not run): out of the open link at once, and no
+    // new link of it.
     knownSecrets.add(secret);
     closers.push(() => knownSecrets.remove(secret));
     const check = await mine(`/api/artifacts/${later}/public-links/check?version=1`);
     expect(check.json()).toMatchObject({ secret: true });
     const refused = await post(`/api/artifacts/${later}/public-links`, { version: 1, expiresInDays: 7 });
     expect([refused.statusCode, refused.json()]).toEqual([422, { error: "public_link_secret" }]);
+    expect((await visit(open)).filter(holds)).toEqual([]);
+    expect(storedOf(later)).toContain(secret);
     await app.storedRescrub!.idle();
-    await nowhere(later);
+    // The same address after it, and a new link.
+    await nowhere(later, open);
+    await nowhere(later, await link(later));
     // Registered before the report was written: stored without it.
-    await nowhere(report(written, `조사 ${secret}`));
+    const after = report(written, `조사 ${secret}`);
+    await nowhere(after, await link(after));
   });
 });

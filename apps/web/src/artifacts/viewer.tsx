@@ -264,6 +264,8 @@ export function useArtifactViewer(id: string, control?: VersionControl) {
     mutationFn: (version: number) => artifacts.revert(id, version),
     onSuccess: (d) => {
       qc.setQueryData(key, d);
+      // The list names the newest version (its kind, its number): read again too (#386).
+      void qc.invalidateQueries({ queryKey: MY_ARTIFACTS_KEY });
       setPicked(undefined);
     },
   });

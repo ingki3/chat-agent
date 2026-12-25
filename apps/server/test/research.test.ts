@@ -4,9 +4,18 @@ import os from "node:os";
 import path from "node:path";
 import { Writable } from "node:stream";
 import { afterEach, describe, expect, it } from "vitest";
-import { CSRF_HEADER, ResearchJob, type ArtifactDetail, type MessagePart } from "@agentlee/shared";
+import {
+  ARTIFACT_LIMITS,
+  CSRF_HEADER,
+  ResearchJob,
+  type ArtifactDetail,
+  type MessagePart,
+} from "@agentlee/shared";
 import { SELFTEST_SKILL } from "@agentlee/mcp-tools/skills";
 import { buildApp, type BuildOptions } from "../src/app.js";
+import { findBrowser, sandboxedLauncher, unsandboxedLauncher } from "../src/artifacts/browser.js";
+import { RENDER_LIMITS, Renderer, type RenderJob } from "../src/artifacts/export.js";
+import { serveVersion } from "../src/artifacts/serve.js";
 import { loadConfig } from "../src/config.js";
 import { createTestDb, type Db } from "../src/db/client.js";
 import { inProcessExtractor, ocrCapability } from "../src/files/extract.js";
@@ -54,6 +63,8 @@ import {
   type FakeStep,
 } from "../src/runtime/fake.js";
 import { createFamily, shareWithShared } from "./helpers/permission-matrix.js";
+import { codesOf, expectInert, HOSTILE } from "./helpers/report-page.js";
+import { xlsxOf } from "./helpers/xlsx.js";
 import { McpTokens } from "../src/isolation/tokens.js";
 import { knownSecrets } from "../src/secrets/known.js";
 import { messageText } from "../src/runtime/context.js";
@@ -157,6 +168,9 @@ async function start(
     pages?: (FixturePage & { finalUrl?: string })[];
     /** The app's log lines go here (`logCapture`). */
     logStream?: NodeJS.WritableStream;
+    /** Public links on, and what makes the PDFs (#386). */
+    publicLinks?: boolean;
+    renderer?: NonNullable<BuildOptions["renderer"]>;
   } = {},
 ) {
   const db = o.db ?? createTestDb();
@@ -166,10 +180,15 @@ async function start(
   runtimes.register(counting);
   runtimes.register(new FakeRuntime({ id: "codex", runTools: true }));
   const app = await buildApp(
-    loadConfig({ NODE_ENV: "test", ...(o.dataDir ? { DATA_DIR: o.dataDir } : {}) }),
+    loadConfig({
+      NODE_ENV: "test",
+      ...(o.dataDir ? { DATA_DIR: o.dataDir } : {}),
+      ...(o.publicLinks ? { PUBLIC_LINKS_ENABLED: "1" } : {}),
+    }),
     {
       db,
       logger: false,
+      ...(o.renderer ? { renderer: o.renderer } : {}),
       ...(o.logStream ? { logStream: o.logStream } : {}),
       runtimes,
       runs: { flushMs: 0 },
@@ -563,6 +582,246 @@ describe("깊이 조사: plan → approve → research → verified report", () 
     expect(content).toMatch(/📎 `실적\.txt`\n {3}- `[^`\n]+` — `/);
     expect(content).toContain("1,234억");
   });
+});
+
+/** The report of a job approved and left to its end, and its public link's address (#386). */
+async function reportOf(t: Awaited<ReturnType<typeof start>>, job: { id: string }) {
+  await statusIs(t.app, job.id, "awaiting_approval");
+  await t.api(t.f.cookies.owner, "POST", `/api/research/${job.id}/approve`, {});
+  const done = await statusIs(t.app, job.id, "done", "failed");
+  expect([done.status, done.errorCode]).toEqual(["done", null]);
+  const { artifactId: id } = JSON.parse(done.result!) as { artifactId: string };
+  const made = await t.api(t.f.cookies.owner, "POST", `/api/artifacts/${id}/public-links`, {
+    version: 1,
+    expiresInDays: 7,
+  });
+  expect(made.statusCode, made.body).toBe(201);
+  const { title, content } = t.app.artifacts!.version(id, 1)!;
+  return { id, open: (made.json() as { path: string }).path, title, content };
+}
+/** The notes as the writer got them, and a `cite` or `file_cite` of each. */
+const notesOf = (turn: string) =>
+  [...turn.matchAll(/^\{"note"[^\n]*\}$/gm)].map(
+    (m) => JSON.parse(m[0]) as { sourceId?: string; fileId?: string; page?: number; quote: string },
+  );
+const citeOf = ({ sourceId, fileId, page, quote: snippet }: ReturnType<typeof notesOf>[number]): FakeStep =>
+  sourceId
+    ? { call: "cite", input: { sourceId, snippet } }
+    : { call: "file_cite", input: { fileId, snippet, ...(page === undefined ? {} : { page }) } };
+const planOf = (title: string, questions: [question: string, scope: string][]): FakeStep[] => [
+  {
+    text: JSON.stringify({
+      title,
+      estimateMinutes: 3,
+      subQuestions: questions.map(([question, scope]) => ({ question, scope })),
+    }),
+  },
+];
+
+/**
+ * Text from outside through a whole job (#386 C6): each kind at once in every place a job takes it from — the page's
+ * title, site, address and passage, the file's name and sheet (its place), a question left unanswered, the report's
+ * title and the writer's words. `report-frame.test.ts` has each place by itself on `renderReport` (72). What a job
+ * cannot have, only there: a title with a line break (no artifact is stored under one), a file name with what is
+ * before its last `/`, and an address as it was written (it is stored as the URL parser writes it).
+ */
+it("깊이 조사: outside text of 8 kinds in every place of a job's report stays text (#386 C6)", async () => {
+  const squash = (x: string) => x.replace(/\s+/g, " ").trim();
+  const quoteOf = (x: string) => `앞 문장이에요 ${x} 뒤 문장이에요`;
+  const pages = HOSTILE.map((x, i) => ({
+    url: new URL(`https://fixture.agentlee.test/c6/${i}?q=${x}`).href,
+    title: x,
+    site: x,
+    text: quoteOf(x),
+  }));
+  let i = 0;
+  const script = scripted((turn) => {
+    const x = HOSTILE[i]!;
+    if (turn.startsWith(TURN_MARK.plan))
+      return planOf(x.replace("\n", " "), [
+        ["웹의 근거", "web"],
+        ["첨부의 근거", "files"],
+        [x, "web"],
+      ]);
+    if (turn.startsWith(TURN_MARK.subagent)) {
+      if (turn.includes(RETRY_MARK)) return [{ text: "DONE" }];
+      const quote = quoteOf(x);
+      // A NOTE is one line: U+2028 as JSON's escape of it.
+      const json = (v: object) => JSON.stringify(v).replaceAll("\u2028", "\\u2028");
+      const note = (from: object) => `NOTE ${json({ claim: "근거", quote, ...from })}\nDONE`;
+      if (turn.includes("웹의 근거"))
+        return [
+          { call: "web_fetch", input: { url: pages[i]!.url } },
+          { textRefs: note({ sourceId: "{{$0.sourceId}}" }) },
+        ];
+      if (turn.includes("첨부의 근거")) {
+        const fileId = /\(fileId: ([^)]+)\)/.exec(turn)![1]!;
+        return [{ call: "file_read", input: { fileId } }, { text: note({ fileId }) }];
+      }
+      return [{ text: "DONE" }];
+    }
+    if (turn.startsWith(TURN_MARK.writer))
+      return [
+        ...notesOf(turn).map(citeOf),
+        { text: `## 요약\n\n웹에서 확인했어요[1]. 첨부에서 확인했어요[2].\n\n${x} 글이에요[1].` },
+      ];
+    return undefined;
+  });
+  const t = await start({ script, pages, dataDir: path.join(tmp(), "data"), publicLinks: true });
+  const get = async (url: string) => {
+    const r = await t.api(t.f.cookies.owner, "GET", url);
+    expect(r.statusCode, url).toBe(200);
+    return r.body;
+  };
+  for (; i < HOSTILE.length; i++) {
+    const x = HOSTILE[i]!;
+    const c = t.app.conversations!.create(t.f.users.owner.id).id;
+    const up = await t.app.inject({
+      method: "POST",
+      url: `/api/conversations/${c}/files`,
+      headers: {
+        host: "localhost:3000",
+        origin: "http://localhost:3000",
+        [CSRF_HEADER]: "1",
+        cookie: t.f.cookies.owner,
+        "content-type": "application/octet-stream",
+        "x-file-name": encodeURIComponent(`${x}.xlsx`),
+        "x-upload-id": crypto.randomUUID(),
+      },
+      payload: xlsxOf([[x, [[quoteOf(x)]]]]),
+    });
+    expect(up.statusCode, up.body).toBe(201);
+    const file = up.json() as { id: string; name: string };
+    await t.app.fileExtracts!.idle();
+    const { job } = await begin(t, "사례를 조사해 줘", { fileIds: [file.id] }, c);
+    const { id, open, title, content } = await reportOf(t, job);
+
+    // What was stored of it, each as code: the text as it was written, white space as one space.
+    const source = t.db.$client
+      .prepare("select title, site, coalesce(final_url, url) as url from sources where conversation_id = ?")
+      .get(c) as { title: string; site: string; url: string };
+    expect(source).toEqual({ title: squash(x), site: squash(x), url: pages[i]!.url });
+    expect(file.name).toBe(`${x.split("/").at(-1)}.xlsx`.replace("\n", ""));
+    const page = await get(`/a/${id}/v/1/download?format=html`);
+    const codes = codesOf(page).map(squash);
+    expect(codes, x).toEqual(
+      expect.arrayContaining([x, x, quoteOf(x), quoteOf(x), file.name, `${x} · A1`, x].map(squash)),
+    );
+    expect(codes.filter((code) => code === squash(x)).length, `${x}: title, page, site, question`).toBe(4);
+    // The writer's own words as Markdown reads them; the address as a link of http(s) or as text.
+    const served = { title, content };
+    expect(page).toBe(serveVersion("markdown", title, content, { report: true })!.body);
+    expectInert(page, { ...served, escapeBridge: false, at: `the HTML file: ${x}` });
+    expectInert(await get(`${open}/raw`), { ...served, escapeBridge: false, at: `the public page: ${x}` });
+    expectInert(await get(`/a/${id}/v/1/raw`), { ...served, escapeBridge: true, at: `the app's: ${x}` });
+  }
+});
+
+describe("깊이 조사: a job's report as a real PDF (#386 C10 · C17)", () => {
+  const browser = findBrowser();
+  /** The product's renderer and limits (20 s a document), what it was given, and no way out to the network. */
+  const realRenderer = () => {
+    const given: RenderJob[] = [];
+    const failed: string[] = [];
+    const r = new Renderer({
+      browser,
+      launcher: process.platform === "darwin" ? sandboxedLauncher : unsandboxedLauncher,
+      egress: { lookup: async () => [] },
+      limits: { timeoutMs: RENDER_LIMITS.timeoutMs, sampleTimeoutMs: 15_000 },
+    });
+    closers.push(() => r.close());
+    const render = async (job: RenderJob) => {
+      given.push(job);
+      const out = await r.render(job);
+      if (!out.ok) failed.push(out.code);
+      return out;
+    };
+    return { renderer: { render }, given, failed };
+  };
+  /** The report's PDF, the owner's and the public link's: both real, both of the page its HTML file is. */
+  const expectPdfs = async (
+    t: Awaited<ReturnType<typeof start>>,
+    { id, open }: { id: string; open: string },
+    { given, failed }: ReturnType<typeof realRenderer>,
+  ) => {
+    const { cookies } = t.f;
+    const page = (await t.api(cookies.owner, "GET", `/a/${id}/v/1/download?format=html`)).body;
+    expect(page).toContain('<article class="md report">');
+    for (const url of [`/a/${id}/v/1/pdf`, `${open}/download?format=pdf`]) {
+      const pdf = await t.api(cookies.owner, "GET", url);
+      expect([pdf.statusCode, failed], url).toEqual([200, []]);
+      expect(pdf.rawPayload.subarray(0, 5).toString("latin1"), url).toBe("%PDF-");
+    }
+    expect(given.map((j) => j.doc.body)).toEqual([page, page]);
+  };
+
+  it.skipIf(!browser)(
+    "the usual report: the owner's and the public link's",
+    { tags: ["browser"], timeout: 120_000 },
+    async () => {
+      const real = realRenderer();
+      const t = await start({ renderer: real.renderer, publicLinks: true });
+      const { job } = await begin(t);
+      await expectPdfs(t, await reportOf(t, job), real);
+    },
+  );
+
+  it.skipIf(!browser)(
+    "the largest: six questions, 45 notes and sources at their bounds, 30,000 characters by the writer",
+    { tags: ["browser"], timeout: 180_000 },
+    async () => {
+      const hangul = (word: string, n: number, k: number) =>
+        `${word}${String(k).padStart(2, "0")}`.padEnd(n, "가");
+      const pages = Array.from({ length: 45 }, (_, k) => ({
+        url: `https://example.org/${k}-${"abcdefghijklmn/&".repeat(140)}`.slice(0, 2048),
+        title: hangul("제목", 300, k),
+        site: "a".repeat(120),
+        text: hangul("구절", 500, k),
+      }));
+      const questions = Array.from({ length: 6 }, (_, k) => hangul("질문", 300, k));
+      const sentences = Array.from(
+        { length: 100 },
+        (_, k) => `${"글".repeat(295)} 문장이에요[${(k % 45) + 1}].`,
+      );
+      const script = scripted((turn) => {
+        if (turn.startsWith(TURN_MARK.plan))
+          return planOf(
+            "보".repeat(120),
+            questions.map((q) => [q, "web"]),
+          );
+        if (turn.startsWith(TURN_MARK.subagent)) {
+          const q = questions.findIndex((x) => turn.includes(x));
+          const mine = pages.filter((_, k) => k % 6 === q);
+          const notes = mine.map(
+            (p, k) =>
+              `NOTE ${JSON.stringify({ claim: `${q}-${k}`, sourceId: `{{$${k}.sourceId}}`, quote: p.text })}\n`,
+          );
+          return [
+            ...mine.map((p) => ({ call: "web_fetch", input: { url: p.url } })),
+            { textRefs: `${notes.join("")}DONE` },
+          ];
+        }
+        if (turn.startsWith(TURN_MARK.writer))
+          return [...notesOf(turn).map(citeOf), { text: `## 요약\n\n${sentences.join("\n\n")}` }];
+        return undefined;
+      });
+      const real = realRenderer();
+      const t = await start({ script, pages, renderer: real.renderer, publicLinks: true });
+      const { job } = await begin(t);
+      const report = await reportOf(t, job);
+      expect(JSON.parse(t.app.research!.get(job.id)!.result!)).toMatchObject({
+        citations: 45,
+        removed: 0,
+        timedOut: false,
+        fallback: false,
+      });
+      expect(Buffer.byteLength(report.content)).toBeLessThanOrEqual(ARTIFACT_LIMITS.contentBytes);
+      const body = report.content.slice(0, report.content.lastIndexOf("## 출처"));
+      expect(body.match(/[글문장이에요]/g)!.length).toBeGreaterThanOrEqual(30_000);
+      for (const p of pages) expect(report.content).toContain(p.url);
+      await expectPdfs(t, report, real);
+    },
+  );
 });
 
 /** A sub-researcher that takes a moment, then writes one verified note. */

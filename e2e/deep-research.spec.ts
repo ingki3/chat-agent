@@ -95,6 +95,7 @@ test("plan card: edit and approve, live progress, then the verified report", asy
   // Each sub-question's notes, and the one left out (its check could not verify it).
   await expect(card.getByTestId("research-counts").first()).toContainText("노트 2개 · 제외 1개");
   const reply = page.getByTestId("assistant").last();
+  await expect(reply.getByTestId("artifact-card")).toBeVisible();
   await expect(reply.getByTestId("artifact-card")).toContainText("깊이 조사 보고서 · v1 만듦");
   await expect(reply).toContainText("깊이 조사 보고서");
   // Three passages of two pages: two sources (#233) — the completion message's own wording (the card says "·").
@@ -200,6 +201,9 @@ test("Codex conversations: the button says why it cannot be used", async ({ page
   await expect(button).toHaveAttribute("title", "깊이 조사는 Claude 대화에서만 쓸 수 있어요");
 });
 
+/** A phone of 390 CSS px (#386 C9), beside the mobile project's own. */
+const PHONE = { width: 390, height: 844 };
+
 /** A public link of a version, made by its owner; the visitor's page of it, open, and the document in its frame. */
 async function publicPage(page: Page, baseURL: string, id: string) {
   const made = await page.request.post(`/api/artifacts/${id}/public-links`, {
@@ -258,11 +262,12 @@ const lowestContrast = (where: Page | Frame, selector: string) =>
     return lowest;
   });
 
-test("the report (#386): opened from its card in its frame, a source in a new tab, the HTML file, its name in the list, a public link", async ({
+test("the report (#386): opened from its card in its frame, a source in a new tab, the HTML file, its name in the list (also right after a restore), a public link", async ({
   page,
   baseURL,
 }) => {
   const card = await openResearch(page, baseURL!, "research-report", "10월 반도체 수출을 깊이 조사해 줘");
+  const back = page.url();
   await card.getByTestId("research-approve").click();
   await expect(card).toHaveAttribute("data-status", "done", { timeout: 30_000 });
   await page.getByTestId("assistant").last().getByTestId("artifact-card").click();
@@ -298,6 +303,24 @@ test("the report (#386): opened from its card in its frame, a source in a new ta
   await page.goto("/artifacts");
   await expect(page.getByTestId("artifact-item")).toContainText("깊이 조사 보고서 · v1");
 
+  // Edited by a model (v2), then v1 restored (v3): the list left and come back to within its cache's time has v3. The
+  // page's clock stands still, so only the restore can have the list read again.
+  await page.goto(back);
+  await sendMessage(page, `/artifact-update ${id} content\n고친 글`);
+  await expect(page).toHaveURL(new RegExp(`/a/${id}$`));
+  await expect(page.getByTestId("artifact-kind")).toHaveText("마크다운");
+  await page.clock.setFixedTime(new Date());
+  await page.goto("/artifacts");
+  const item = page.getByTestId("artifact-item");
+  await expect(item).toContainText("마크다운 · v2");
+  await item.locator("a.art-open").click();
+  await page.getByTestId("artifact-version").selectOption("1");
+  await page.getByTestId("artifact-revert").click();
+  await expect(page.getByTestId("artifact-version")).toHaveValue("3");
+  await page.goBack();
+  await expect(page).toHaveURL(/\/artifacts$/);
+  await expect(item).toContainText("깊이 조사 보고서 · v3");
+
   const { frame, path } = await publicPage(page, baseURL!, id);
   await expect(frame.locator("article > h2").last()).toHaveText("한계");
   expect(await (await page.request.get(`${path}/download?format=html`)).text()).toBe(html);
@@ -306,6 +329,7 @@ test("the report (#386): opened from its card in its frame, a source in a new ta
 test("a report with long lines (#386): no sideways scroll, its end in reach, contrast 4.5:1 — the app and a public link, light and dark", async ({
   page,
   baseURL,
+  isMobile,
 }) => {
   const who = await newMember(page.context().browser()!, baseURL!, "report-long");
   await signIn(page, baseURL!, who);
@@ -352,29 +376,37 @@ test("a report with long lines (#386): no sideways scroll, its end in reach, con
     }),
   );
 
-  for (const colorScheme of ["light", "dark"] as const) {
+  // The project's own screen, and on the phone a second one (C9).
+  const own = page.viewportSize()!;
+  const screens = (isMobile ? [own, PHONE] : [own]).flatMap((size) =>
+    (["light", "dark"] as const).map((colorScheme) => ({ size, colorScheme })),
+  );
+  for (const { size, colorScheme } of screens) {
+    const at = `${size.width}px, ${colorScheme}`;
+    await page.setViewportSize(size);
     await page.emulateMedia({ colorScheme });
     await page.goto(`/a/${id}`);
     const doc = page.getByTestId("artifact-text");
     await expect(doc).toHaveClass("artifact-doc report");
     await expect(doc.locator(".md > h1")).toContainText("<img src=x");
-    expect(await doc.evaluate((e) => e.scrollWidth - e.clientWidth)).toBeLessThanOrEqual(0);
+    expect(await doc.evaluate((e) => e.scrollWidth - e.clientWidth), at).toBeLessThanOrEqual(0);
     const end = doc.locator(".md > ul").last().locator("li").last();
     await end.scrollIntoViewIfNeeded();
     await expect(end).toBeInViewport();
     const app = await lowestContrast(page, '[data-testid="artifact-text"] .md');
-    expect(app.ratio, `app, ${colorScheme}: ${app.text}`).toBeGreaterThanOrEqual(4.5);
+    expect(app.ratio, `app, ${at}: ${app.text}`).toBeGreaterThanOrEqual(4.5);
     expect(await page.evaluate(() => "pwned" in window)).toBe(false);
 
     const { frame } = await publicPage(page, baseURL!, id);
     expect(
       await frame.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth),
+      at,
     ).toBeLessThanOrEqual(0);
     const last = frame.locator("article > ul").last().locator("li").last();
     await last.scrollIntoViewIfNeeded();
     await expect(last).toBeInViewport();
     const open = await lowestContrast(frame, "article");
-    expect(open.ratio, `public link, ${colorScheme}: ${open.text}`).toBeGreaterThanOrEqual(4.5);
+    expect(open.ratio, `public link, ${at}: ${open.text}`).toBeGreaterThanOrEqual(4.5);
     expect(await frame.evaluate(() => "pwned" in window)).toBe(false);
   }
 });
