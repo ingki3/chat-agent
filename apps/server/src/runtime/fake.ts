@@ -4,19 +4,12 @@ import {
   FINANCE_DISCLAIMER,
   financeLabel,
   MEETING_MINUTES_PROMPT,
-  marketOf,
   type FinanceMeta,
   type RuntimeId,
 } from "@agentlee/shared";
 import { FX_USDKRW_TOOL } from "@agentlee/mcp-tools/finance";
 import { isTradingDay } from "../finance/calendar.js";
-import {
-  chartDefaults,
-  type ChartInput,
-  type ChartKind,
-  type Currency,
-  type Range,
-} from "../finance/chart.js";
+import { chartDefaults, type ChartInput, type ChartKind, type Range } from "../finance/chart.js";
 import { dayStamp, finalize, val, type Stamp } from "../finance/records.js";
 import { OUR_TOOL_PREFIX, type McpConnection } from "./lockdown.js";
 import {
@@ -74,7 +67,7 @@ import {
  *                     has the rate's source and as-of, the warning unless `cited`, and no investment disclaimer
  *   /finance history  one scripted six-month `us_history` (#400): 127 daily closes of a synthetic stock, asked on
  *                     Saturday 2026-12-19 — the note stores them as one line "… (127개)"; the answer names no source
- *   "AAPL, 005930 6개월 비교 차트" (symbols + 차트; 비교·캔들·가격·재무, 1개월·3개월·6개월·1년)   a real call of our
+ *   "AAPL, 005930 6개월 비교 차트" (only the sentence shapes at `NEW_CHART`, #402)   a real call of our
  *                     `finance_chart` (#31): the table and chart artifacts, the table part and the finance note
  *                     come from the server (FAKE_RUNTIME=1 answers the finance URLs with synthetic data)
  *   /burst <n>        n words as fast as possible, in paragraphs (rendering performance, #14)
@@ -418,137 +411,84 @@ function financeHistorySteps(): FakeStep[] {
   ];
 }
 
-/** The moving averages the chart draws (#402). */
-const AVERAGES = [20, 50, 200];
-const PERIOD = /(\d+|한|일|반|두|세|석)\s*(년|개월|달(?!러))/g;
-const COUNT: Record<string, number> = { 한: 1, 일: 1, 반: 0.5, 두: 2, 세: 3, 석: 3 };
-const RANGES: Record<number, Range> = { 1: "1mo", 3: "3mo", 6: "6mo", 12: "1y" };
-/** 6-digit codes and capital tickers; not the words of a chart request written the same way. */
-const SYMBOL = /\b(\d{6}|[A-Z][A-Z0-9.-]{0,9})\b/g;
-const isSymbol = (x: string) => !/^(USD|KRW|MACD|RSI\d*)$/.test(x);
+/**
+ * The words of a chart request (#31, #402), in the two sentence shapes below and nowhere else. Each indicator word is
+ * one fixed entry, its days included: no number is read on its own, so none passes from one indicator to another.
+ */
+const CHART_RANGES: Record<string, Range> = { "1개월": "1mo", "3개월": "3mo", "6개월": "6mo", "1년": "1y" };
+const CHART_KINDS: Record<string, ChartKind> = {
+  가격: "line",
+  봉: "candle",
+  캔들: "candle",
+  비교: "compare",
+  재무: "financials",
+};
+const CHART_INDICATORS: Record<string, string[]> = {
+  RSI: ["rsi14"],
+  "RSI(14)": ["rsi14"],
+  이동평균: ["sma20", "sma50", "sma200"],
+  ...Object.fromEntries(
+    [20, 50, 200].flatMap((n) => [`${n}일선`, `${n}일 이동평균`].map((word) => [word, [`sma${n}`]])),
+  ),
+};
+const oneOf = (words: object) => `(?:${Object.keys(words).join("|").replace(/[()]/g, "\\$&")})`;
+const JOIN = "(?:과|와|이랑|랑|,) ";
+const INDICATORS = `${oneOf(CHART_INDICATORS)}(?:${JOIN}${oneOf(CHART_INDICATORS)})*`;
+const SYMBOL = "(?!(?:RSI|MACD)\\b)(?:\\d{6}|[A-Z][A-Z0-9.-]{0,9})";
+const RANGE = oneOf(CHART_RANGES);
+/** "AAPL, 005930 6개월 비교 차트", "NVDA 캔들 차트 3개월", "AAPL 1년 봉 차트에 이동평균과 RSI 원화 기준". */
+const NEW_CHART = new RegExp(
+  `^(?<symbols>${SYMBOL}(?:, ?${SYMBOL}){0,4})(?: (?<range>${RANGE}))?(?: (?<on>${INDICATORS}))?` +
+    `(?: (?<kind>${oneOf(CHART_KINDS)}))? 차트(?: (?<later>${RANGE}))?(?:에 (?<more>${INDICATORS}))?` +
+    `(?: (?<basis>원화|달러) 기준)?$`,
+);
+/** "이동평균도 추가해줘", "앞 AAPL 차트에 20일선이랑 RSI도 추가해줘" (#402 C20). */
+const ADD_TO_CHART = new RegExp(
+  `^(?:앞 )?(?:(?:(?<symbol>${SYMBOL}) )?차트에 )?(?<added>${INDICATORS})[도만]? 추가해 ?(?:줘|주세요)[.]?$`,
+);
+const indicatorsIn = (...lists: (string | undefined)[]) =>
+  lists.flatMap((x) => x?.split(new RegExp(JOIN)) ?? []).flatMap((word) => CHART_INDICATORS[word]!);
 
 /**
- * What a chart request in plain words names (#31, #402): every value of each kind, since a text may name two. A period
- * the tool has no range for is `undefined` in `ranges`. `cannot`: it names an indicator that is not drawn yet — RSI of
- * other days, a moving average of other days, MACD, Bollinger bands. 이동평균 or 일선 without days is all three.
+ * A finance chart request in one of the two shapes above: one real `finance_chart` call. An indicator is added only to
+ * the chart of the answer just before (`last`, there when that answer made exactly one), of one symbol, line or candles
+ * — the text may name that symbol again, no other. Any other text about a chart is not guessed at: no call, a question.
+ * Undefined for a text that is not about one.
  */
-function chartWords(t: string) {
-  const averages = /이동평균|일선/.test(t);
-  const rest = t
-    .replace(PERIOD, " ")
-    .replace(/RSI\s*\(?14(?!\d)\)?/g, "RSI ")
-    .replace(SYMBOL, (x) => (isSymbol(x) ? " " : x))
-    .replace(/\d+\s*(개|번|가지)/g, " ");
-  // "20주" is not 20 days.
-  const days: string[] = averages ? (rest.match(/\d+(\s*주)?/g) ?? []) : [];
-  const drawn = AVERAGES.filter((n) => days.includes(`${n}`));
-  return {
-    symbols: [...new Set(t.match(SYMBOL) ?? [])].filter(isSymbol).slice(0, 5),
-    ranges: [...t.matchAll(PERIOD)].map(
-      ([, n, unit]) => RANGES[(COUNT[n!] ?? Number(n)) * (unit === "년" ? 12 : 1)],
-    ),
-    charts: [
-      ...(/캔들|봉/.test(t) ? (["candle"] as const) : []),
-      ...(/재무|매출|이익/.test(t) ? (["financials"] as const) : []),
-      ...(/비교|수익률/.test(t) ? (["compare"] as const) : []),
-      // Not the 선 of "20일선 차트" or "이동평균선 차트".
-      ...(/꺾은선|(?<!일\s*|균\s*|[가-힣])선\s*(차트|그래프|으로)/.test(t) ? (["line"] as const) : []),
-    ],
-    currencies: [
-      ...(/달러|USD/.test(t) ? (["USD"] as const) : []),
-      ...(/원화|KRW/.test(t) ? (["KRW"] as const) : []),
-    ],
-    indicators: [
-      ...(averages ? (days.length ? drawn : AVERAGES).map((n) => `sma${n}`) : []),
-      ...(/RSI/.test(t) ? ["rsi14"] : []),
-    ],
-    cannot:
-      drawn.length < new Set(days).size || /MACD|볼린저/.test(t) || (!averages && /RSI\s*\(?\d/.test(rest)),
-  };
-}
-type ChartWords = ReturnType<typeof chartWords>;
-
-const CANNOT_DRAW: FakeStep = {
-  text: "아직 그릴 수 없는 지표예요. 차트에는 20일·50일·200일 이동평균과 RSI(14)만 그릴 수 있어요.",
-};
-const CHART_MADE: FakeStep = {
-  text: "같은 데이터로 표와 차트를 만들었어요. 모든 값의 출처와 기준 시각은 표의 열과 차트 아래에 적었어요.",
-};
-/** The call a new chart request makes. */
-function newChartSteps(w: ChartWords): FakeStep[] {
-  if (w.cannot) return [CANNOT_DRAW];
-  const { symbols, chart, range } = chartDefaults({
-    symbols: w.symbols,
-    chart: w.charts[0],
-    range: w.ranges.find(Boolean),
-  });
-  if (w.indicators.length && (symbols.length > 1 || (chart !== "line" && chart !== "candle")))
-    return [{ text: "지표는 한 종목의 가격 선이나 봉 차트에만 그릴 수 있어요." }];
-  return [
-    { text: "표와 차트를 만들게요. " },
-    {
-      call: "finance_chart",
-      input: {
-        symbols,
-        chart,
-        ...(chart === "financials" ? {} : { range }),
-        ...(w.currencies[0] ? { currency: w.currencies[0] } : {}),
-        ...(w.indicators.length ? { indicators: w.indicators } : {}),
-      },
-    },
-    CHART_MADE,
-  ];
-}
-
-/** The words a request to add an indicator may have besides its symbols; with any other word it is not guessed at. */
-const ADD_WORDS =
-  /추가해\s*(줘요?|주세요)?|이동평균|RSI|바꿔서?|바꾸고|차트|그래프|꺾은선|캔들|비교|가격|원화|달러|USD|KRW|기준|방금|모두|같이|함께|으로|하고|[봉선일앞위셋다좀더에도만의을를은는과와랑이그로]|[\d\s·,.!?()~/]/g;
-/**
- * "이동평균도 추가해줘" (#402 C20): the chart of the answer just before (`last`) with the new indicators too, in one
- * call. Only when all it names besides them — symbol, range, kind, basis — is what that chart has: naming another one
- * makes it a new request, which takes nothing from that chart. Whatever is then missing or not understood is asked.
- */
-function addIndicatorSteps(t: string, last: LastChart | undefined): FakeStep[] | undefined {
-  if (!/추가해/.test(t)) return undefined;
-  const w = chartWords(t);
-  if (w.cannot) return [CANNOT_DRAW];
-  if (!w.indicators.length) return undefined;
-  const ask = [{ text: "어느 차트에 더할지 알 수 없어요. 종목과 기간을 알려 주세요." }];
-  const unread = t
-    .replace(SYMBOL, (x) => (isSymbol(x) ? " " : x))
-    .replace(PERIOD, " ")
-    .replace(ADD_WORDS, "");
-  if (unread) return ask;
-  const [symbol, second] = last?.symbols ?? [];
-  if (last && symbol && !second && (last.chart === "line" || last.chart === "candle")) {
-    const only = <T>(named: readonly T[], own: T) => named.every((x) => x === own);
-    const basis = last.currency ?? (marketOf(symbol) === "KR" ? "KRW" : "USD");
-    if (
-      only(w.symbols, symbol) &&
-      only(w.ranges, last.range) &&
-      only<ChartKind>(w.charts, last.chart) &&
-      only<Currency>(w.currencies, basis)
-    )
-      return [
-        { text: "앞 차트에 더해 새로 그릴게요. " },
-        {
-          call: "finance_chart",
-          input: { ...last, indicators: [...new Set([...(last.indicators ?? []), ...w.indicators])] },
-        },
-        CHART_MADE,
-      ];
+function financeChartSteps(t: string, last: LastChart | undefined): FakeStep[] | undefined {
+  const add = ADD_TO_CHART.exec(t)?.groups;
+  const made = NEW_CHART.exec(t)?.groups;
+  let input: ChartInput | undefined;
+  if (add && last && [last.symbols[0], undefined].includes(add.symbol))
+    input = { ...last, indicators: [...new Set([...(last.indicators ?? []), ...indicatorsIn(add.added)])] };
+  else if (made && !(made.range && made.later)) {
+    const range = CHART_RANGES[made.range ?? made.later ?? ""];
+    const named = { symbols: made.symbols!.split(/, ?/), chart: CHART_KINDS[made.kind ?? ""], range };
+    const indicators = [...new Set(indicatorsIn(made.on, made.more))];
+    const { range: shown, ...rest } = chartDefaults(named);
+    input = {
+      ...rest,
+      ...(rest.chart === "financials" ? {} : { range: shown }),
+      ...(made.basis ? { currency: made.basis === "원화" ? "KRW" : "USD" } : {}),
+      ...(indicators.length ? { indicators } : {}),
+    };
   }
-  const unclear = [w.ranges, w.charts, w.currencies].some((x) => new Set<unknown>(x).size > 1);
-  return !w.symbols.length || unclear || w.ranges.includes(undefined) ? ask : newChartSteps(w);
-}
-/**
- * A finance chart request in plain words (#31): "AAPL, 005930 6개월 비교 차트", "NVDA 캔들 차트 3개월", "AAPL 1년 RSI
- * 봉 차트" (#402): its symbols; the rest picks the chart, the range and the indicators. Undefined for any other text.
- */
-export function financeChartSteps(t: string): FakeStep[] | undefined {
-  if (!/차트/.test(t)) return undefined;
-  const w = chartWords(t);
-  return w.symbols.length ? newChartSteps(w) : undefined;
+  const one = input?.symbols.length === 1 && (input.chart === "line" || input.chart === "candle");
+  if (input && (one || !input.indicators))
+    return [
+      { text: add ? "앞 차트에 더해 새로 그릴게요. " : "표와 차트를 만들게요. " },
+      { call: "finance_chart", input },
+      {
+        text: "같은 데이터로 표와 차트를 만들었어요. 모든 값의 출처와 기준 시각은 표의 열과 차트 아래에 적었어요.",
+      },
+    ];
+  const asksNew = /차트/.test(t) && /\b(\d{6}|[A-Z][A-Z0-9.-]{0,9})\b/.test(t);
+  if (!asksNew && !(/추가해/.test(t) && /RSI|이동평균|일선|MACD|볼린저/.test(t))) return undefined;
+  return [
+    {
+      text: "어떤 차트인지 알 수 없어 그리지 않았어요. 종목과 기간을 알려 주세요. 지표는 20일·50일·200일 이동평균과 RSI(14)만, 한 종목의 가격 선이나 봉 차트에 그릴 수 있어요.",
+    },
+  ];
 }
 
 /** Markdown the chat screen must render (FR-3.2). */
@@ -842,7 +782,7 @@ export const defaultScript: FakeScript = (input, memory, lastChart) => {
       },
       { text: "카드에서 진행 상황을 확인해 주세요." },
     ];
-  const chart = addIndicatorSteps(t, lastChart) ?? financeChartSteps(t);
+  const chart = financeChartSteps(t, lastChart);
   if (chart) return chart;
   if (t === "/md") return FAKE_MARKDOWN.flatMap((text) => [{ text }, { delayMs: 15 }]);
   if (t === "/xss") return FAKE_XSS.map((text) => ({ text }));
