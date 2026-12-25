@@ -25,6 +25,9 @@ import {
   MyArtifactsResponse,
   FILE_NAME_HEADER,
   UPLOAD_ID_HEADER,
+  PIECE_SHA_HEADER,
+  BigPieceAck,
+  BigUploadState,
   FileListResponse,
   FileTextResponse,
   FileViewResponse,
@@ -162,6 +165,8 @@ export class ApiError extends Error {
     readonly code: string,
     /** The whole error answer (e.g. `proposal_changed` carries the card as it is now). */
     readonly body: unknown = undefined,
+    /** A refusal said to be JSON whose body could not be read (cut off, broken, empty): `unknown`, its status only. */
+    readonly unread: boolean = false,
   ) {
     super(code);
   }
@@ -270,6 +275,8 @@ async function ask(
   body?: unknown,
   headers: Record<string, string> = {},
   signal?: AbortSignal,
+  /** Refusals whose status alone gives their code (the caller knows its route has one reason for it). */
+  byStatus?: Readonly<Record<number, string>>,
 ): Promise<Answer> {
   let res: Response;
   try {
@@ -308,6 +315,13 @@ async function ask(
     if (res.status === 401 || res.status === 403) reauthenticateOuter();
     throw new ApiError(res.status, "unknown", {});
   }
+  // Settled as the status comes: nothing that happens to its body — cut off, never ending, the request given up on
+  // meanwhile — changes it (#376 integration review 2).
+  const settled = byStatus?.[res.status];
+  if (settled) {
+    void res.body?.cancel().catch(() => {});
+    throw new ApiError(res.status, settled, {});
+  }
   let text = "";
   try {
     text = await res.text();
@@ -342,7 +356,13 @@ async function ask(
       onAccountMismatch(headers[ACCOUNT_HEADER]);
       onUnauthenticated();
     }
-    throw new ApiError(res.status, error ?? "unknown", unreadable ? {} : json);
+    // Only JSON gets here (above): a body that never came whole is told apart from one that says nothing we know.
+    throw new ApiError(
+      res.status,
+      error ?? "unknown",
+      unreadable ? {} : json,
+      text === "" || unreadable !== null,
+    );
   }
   if (unreadable) throw new ResponseReadError("json", build, { cause: unreadable });
   return { body: json, build };
@@ -884,6 +904,26 @@ export const TOO_MANY_FILES_TEXT = `한 대화의 파일은 ${FILE_LIMITS.perCon
 export const UNSUPPORTED_TYPE_TEXT =
   "지원하지 않는 형식이에요. PDF·한글·Word·Excel·CSV·PowerPoint·텍스트·PNG·JPG·WebP·음성(M4A·MP3·WAV)·영상(MP4·MOV)·zip만 올릴 수 있어요.";
 
+const MB = 1024 * 1024;
+/**
+ * The size limits by kind (#376 C2(d)): audio and video 500 MB, every other file 50 MB — said from the same constants
+ * (`FILE_LIMITS`) on the 📎 button, before an upload and in the server's refusal (`file_too_large`).
+ */
+export const FILE_SIZE_LIMITS = `음성·영상 ${FILE_LIMITS.bigBytes / MB}MB, 그 밖 ${FILE_LIMITS.bytes / MB}MB`;
+export const FILE_TOO_LARGE_TEXT = `파일이 너무 커요. 음성·영상은 ${FILE_LIMITS.bigBytes / MB}MB, 그 밖의 파일은 ${FILE_LIMITS.bytes / MB}MB까지 올릴 수 있어요.`;
+/** Before an upload (#376): over its kind's limit (`fileLimitOf`). */
+export const overLimitText = (limit: number) => `${limit / MB}MB를 넘어서 올릴 수 없어요.`;
+/** A big upload's chip (#376 Q5 A): its progress, waiting for the connection, waiting for its turn. */
+export const BIG_PROGRESS_TEXT = (percent: number) => `나눠 보내는 중 ${percent}%`;
+export const BIG_WAITING_TEXT = "연결을 기다리는 중이에요. 연결되면 이어서 보낼게요.";
+export const BIG_QUEUED_TEXT = "차례를 기다리는 중";
+/** What the server refuses a big upload's start, piece or finish for with these statuses — one reason each. */
+const BIG_BY_STATUS: Readonly<Record<number, string>> = { 410: "upload_expired", 507: "upload_disk_full" };
+/** A big upload that the server dropped for its time (#376 Q3 A — the same server, `boot` unchanged). */
+export const BIG_EXPIRED_TEXT = "오래 멈춰서 올리지 못했어요. 처음부터 다시 올려 주세요.";
+/** …and one a restart cut off (another `boot`). */
+export const BIG_RESTARTED_TEXT = "서버가 다시 시작해서 올리기가 끊겼어요. 다시 올려 주세요.";
+
 /** Why a zip's entry was left out (#372 C8), next to its name in the composer's notice. */
 export const ZIP_SKIP_TEXT: Record<ZipSkipReason, string> = {
   unsupported: "지원하지 않는 형식",
@@ -933,7 +973,20 @@ const MESSAGES: Record<string, string> = {
   backup_failed: "백업에 실패했어요. 디스크와 백업 폴더 권한을 확인하세요.",
   backup_disk_full: "디스크가 가득 차서 백업하지 못했어요.",
   shutting_down: "서버가 다시 시작하는 중이에요. 잠시 뒤에 다시 시도하세요.",
-  file_too_large: "파일이 너무 커요. 한 파일에 50MB까지 올릴 수 있어요.",
+  file_too_large: FILE_TOO_LARGE_TEXT,
+  // Big uploads (#376).
+  upload_not_found: BIG_RESTARTED_TEXT,
+  upload_expired: BIG_EXPIRED_TEXT,
+  upload_incomplete: "파일을 다 보내지 못했어요. 다시 올려 주세요.",
+  upload_piece_order: "파일을 보내다 오류가 났어요. 다시 올려 주세요.",
+  upload_piece_conflict: "파일을 보내다 오류가 났어요. 다시 올려 주세요.",
+  upload_piece_size: "파일을 보내다 오류가 났어요. 다시 올려 주세요.",
+  upload_piece_hash: "파일을 보내다 오류가 났어요. 다시 올려 주세요.",
+  too_many_uploads: "큰 파일은 한 번에 3개까지 올릴 수 있어요. 앞의 올리기가 끝난 뒤 다시 해 주세요.",
+  too_many_recent_uploads:
+    "큰 파일 올리기를 짧은 시간에 너무 많이 시작했어요. 몇 시간 뒤에 다시 올려 주세요.",
+  upload_disk_full: "서버 저장 공간이 모자라 올리지 못했어요. 관리자에게 알려 주세요.",
+  upload_failed: "올리지 못했어요. 다시 올려 주세요.",
   too_many_files: TOO_MANY_FILES_TEXT,
   file_type_unsupported: UNSUPPORTED_TYPE_TEXT,
   // Zips (#372 C9·C11): a zip refused whole.
@@ -1052,10 +1105,76 @@ export const files = {
         [UPLOAD_ID_HEADER]: uploadId,
       }),
     ),
-  /** Cancels an upload on the server by its upload id — under way, stored or not yet arrived (review #102 6차). */
-  cancelUpload: async (uploadId: string) => call("DELETE", `/api/uploads/${enc(uploadId)}`),
-  list: async (conversationId: string) =>
-    read(FileListResponse, await ask("GET", `/api/conversations/${enc(conversationId)}/files`)).items,
+  /**
+   * A big audio or video upload (#376): its start (the same start again: where it stands), each piece with its SHA-256,
+   * its finish (asked again: the file stored). `account`: the signed-in account (#308 — another session's is refused).
+   */
+  startBig: async (
+    conversationId: string,
+    body: { uploadId: string; name: string; bytes: number },
+    account: string | undefined,
+    signal?: AbortSignal,
+  ) =>
+    read(
+      BigUploadState,
+      await ask(
+        "POST",
+        `/api/conversations/${enc(conversationId)}/uploads`,
+        body,
+        accountHeader(account),
+        signal,
+        BIG_BY_STATUS,
+      ),
+    ),
+  putPiece: async (
+    conversationId: string,
+    uploadId: string,
+    seq: number,
+    piece: Blob,
+    sha256: string,
+    account: string | undefined,
+    signal?: AbortSignal,
+  ) =>
+    read(
+      BigPieceAck,
+      await ask(
+        "PUT",
+        `/api/conversations/${enc(conversationId)}/uploads/${enc(uploadId)}/pieces/${seq}`,
+        piece,
+        { [PIECE_SHA_HEADER]: sha256, ...accountHeader(account) },
+        signal,
+        BIG_BY_STATUS,
+      ),
+    ),
+  finishBig: async (
+    conversationId: string,
+    uploadId: string,
+    account: string | undefined,
+    signal?: AbortSignal,
+  ) =>
+    read(
+      UploadedFile,
+      await ask(
+        "POST",
+        `/api/conversations/${enc(conversationId)}/uploads/${enc(uploadId)}/finish`,
+        undefined,
+        accountHeader(account),
+        signal,
+        BIG_BY_STATUS,
+      ),
+    ),
+  /**
+   * Cancels an upload on the server by its upload id — under way, stored or not yet arrived (review #102 6차). A big
+   * upload's says the account that started it (#376: another session's is refused, nothing cancelled for it).
+   */
+  cancelUpload: async (uploadId: string, account?: string) =>
+    call("DELETE", `/api/uploads/${enc(uploadId)}`, undefined, accountHeader(account)),
+  /** `signal`: cut by its caller (a big upload's read before its start — its deadline, offline, ✕: #376 review 4). */
+  list: async (conversationId: string, signal?: AbortSignal) =>
+    read(
+      FileListResponse,
+      await ask("GET", `/api/conversations/${enc(conversationId)}/files`, undefined, {}, signal),
+    ).items,
   remove: async (id: string) => call("DELETE", `/api/files/${enc(id)}`),
   /** Its extraction's state (#48·#23): `pending`, `ok` or `failed` with a fixed code. */
   extract: async (id: string) =>

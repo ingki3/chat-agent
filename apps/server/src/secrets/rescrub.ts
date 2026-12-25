@@ -4,6 +4,7 @@ import { snippetKey } from "../citations/store.js";
 import { checkStructured } from "../artifacts/store.js";
 import type { ArtifactKind } from "@agentlee/shared";
 import { forgetCitedTextHashes, parseMarks, scrubFile } from "../files/scrub.js";
+import { scrubName } from "../files/store.js";
 import type { Db } from "../db/client.js";
 import { logEvent, type EventLogger } from "../logging.js";
 import { TEXT_COLUMNS, type RescrubKind } from "./columns.js";
@@ -254,7 +255,7 @@ const tick = () => new Promise<void>((r) => setImmediate(r));
  * a unit's locator no place `{}`, read as the existing no-location path by files/text.ts `placeOf`).
  */
 function neutralOf(kind: RescrubKind, column: string | undefined): string | null {
-  if (kind === "text") return KNOWN_PLACEHOLDER;
+  if (kind === "text" || kind === "name") return KNOWN_PLACEHOLDER;
   if (kind === "content") return REDACTED_CONTENT;
   if (kind === "parts") return replacementOf("messages.parts");
   return isReplaced(column) ? replacementOf(column) : "{}";
@@ -266,7 +267,9 @@ const isReplaced = (column: string | undefined): column is ReplacedColumn =>
 /** Whether a value as it is stored still holds a known value (the final string — #297). */
 function storedHolds(v: string | null, kind: RescrubKind, registry: KnownSecrets): boolean {
   if (v === null) return false;
-  return kind === "text" || kind === "content" ? finalHits(v, registry).length > 0 : jsonHolds(v, registry);
+  return kind === "text" || kind === "name" || kind === "content"
+    ? finalHits(v, registry).length > 0
+    : jsonHolds(v, registry);
 }
 
 /**
@@ -282,6 +285,7 @@ function rescrubValue(
 ): { value: string | null; fixed: boolean } {
   let next: string | null;
   if (kind === "text") next = scrubKnown(v, { registry });
+  else if (kind === "name") next = scrubName(v, { registry });
   else if (kind === "content") next = scrubContent(v, { registry });
   else
     try {
@@ -737,6 +741,9 @@ export class StoredRescrub {
   private async pass(look: KnownSecrets): Promise<number> {
     if (!look.matcher()) return 0;
     const hit = (text: string) => scrubKnown(text, { registry: look, tail: false }) !== text;
+    // A file name (#376 U1 review): also the start of a new value where its stem ends — a name stored cut before the
+    // value was known keeps only that start (`scrubName`, `TAIL_MIN` characters or more).
+    const nameHit = (name: string) => scrubName(name, { registry: look }) !== name;
     const sql = this.db.$client;
     let unfixed = 0;
     const lost: string[] = [];
@@ -768,7 +775,8 @@ export class StoredRescrub {
             const v = row[c.name];
             if (typeof v !== "string") continue;
             const joined = [row[`_j_text_${c.name}`], row[`_j_reasoning_${c.name}`]];
-            if (!hit(v) && !joined.some((j) => typeof j === "string" && hit(j))) continue;
+            const found = c.kind === "name" ? nameHit(v) : hit(v);
+            if (!found && !joined.some((j) => typeof j === "string" && hit(j))) continue;
             const next = rescrubValue(v, c.kind, this.registry, `${t.table}.${c.name}`);
             if (!next.fixed) unfixed++;
             else if (next.value !== v) set[c.name] = next.value;

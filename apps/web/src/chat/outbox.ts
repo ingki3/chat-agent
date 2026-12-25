@@ -2,6 +2,7 @@ import { createContext, useContext } from "react";
 import { sendTagOfKey, type Message, type Run, type StartRunResponse } from "@agentlee/shared";
 import { ApiError, errorCode, errorText } from "../api.js";
 import type { Attachment } from "./Attachments.js";
+import { kindName } from "./big-upload.js";
 
 /**
  * Messages on their way (#308): Enter empties the composer at once and the message shows in the thread as "보내는 중"
@@ -113,13 +114,17 @@ export function firstOutcome(e: unknown): "refused" | "unknown" {
   return e.status === 503 && e.code === "shutting_down" ? "refused" : "unknown";
 }
 
-/** The chips of the files sent, in their order — named as the server names them (it masks known secrets). */
+/**
+ * The chips of the files sent, in their order — with no name of their own (#376 U3 review 4): wherever they are drawn
+ * (the message on its way, a composer they come back to), each file is named by its id as the account names it then;
+ * the chip keeps only its kind, never the name it was picked or stored with.
+ */
 export function sentChips(items: readonly Attachment[], fileIds: readonly string[]): Attachment[] {
   return fileIds.flatMap((f) =>
     items
       .filter((x) => x.file?.id === f)
       .slice(0, 1)
-      .map((x) => ({ ...x, name: x.file!.name })),
+      .map((x) => ({ ...x, name: kindName(x.file!.kind) })),
   );
 }
 

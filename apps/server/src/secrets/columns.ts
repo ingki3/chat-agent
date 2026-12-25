@@ -5,8 +5,10 @@
  * `test/known-secrets.test.ts` checks that this list names every text column the migrations create — a new column
  * cannot be added without deciding.
  *
- * Rescrub kinds: `text` a plain string; `deep` JSON, value by value; `parts` a message's parts (text parts as one
- * text); `content` an artifact version's content (canonical JSON for chart/table/document, else text).
+ * Rescrub kinds: `text` a plain string; `name` a file name — a plain string whose stem may have been cut before its
+ * extension, masked at that end too (files/store.ts `scrubName`, #376 U1 review); `deep` JSON, value by value; `parts`
+ * a message's parts (text parts as one text); `content` an artifact version's content (canonical JSON for
+ * chart/table/document, else text).
  *
  * #297: what is stored is checked as it is stored — the final string, not only each value before it is serialized
  * (JSON's escaping and a mask can each make a registered value; secrets/serialized.ts). A text column's masking is
@@ -14,7 +16,7 @@
  * the final check of its JSON text — `FINAL_JSON_COLUMNS` below names where, and the test keeps it equal to the
  * columns rescrubbed as JSON (`deep`, `parts`).
  */
-export type RescrubKind = "text" | "deep" | "parts" | "content";
+export type RescrubKind = "text" | "name" | "deep" | "parts" | "content";
 export type ColumnRule = { write: string; rescrub: RescrubKind } | { exempt: string };
 
 const ID = { exempt: "an id or a reference to one (server-generated)" };
@@ -254,7 +256,9 @@ export const TEXT_COLUMNS: Record<string, ColumnRule> = {
   "files.conversation_id": ID,
   "files.message_id": ID,
   "files.upload_id": { exempt: "the client's upload id, a UUID checked on upload (UPLOAD_ID_HEADER)" },
-  "files.name": { write: "FileStore.add / addGenerated (cleanName, scrubbed)", rescrub: "text" },
+  // A name cut to its 200 characters keeps, of a secret registered after it was stored, only the start the cut left
+  // before its extension — the rescrub masks it at that end too (`name`, #376 U1 review).
+  "files.name": { write: "FileStore.add / addGenerated (cleanName, scrubbed)", rescrub: "name" },
   "files.kind": ENUM,
   "files.media_type": { exempt: "the media type of the detected kind (FILE_KINDS, server-chosen)" },
   "files.sha256": HASH,

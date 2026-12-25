@@ -21,6 +21,7 @@ import { EXTRACT_LIMITS, EXTRACT_WORKER_DIR } from "./extract.js";
 import {
   cleanName,
   FileLimitError,
+  scrubName,
   StoreLateError,
   UploadCancelledError,
   type FileRow,
@@ -274,7 +275,8 @@ class Turns {
 /**
  * The names a zip's files get (#372 C10): an upload's rules (`cleanName`), numbered where they meet, masked whole at
  * the end. Known secrets are masked first too, in the whole name as read — so cutting a long name to its 200
- * characters can never leave part of one behind.
+ * characters can never leave part of one behind. Masked at the end by a file name's rule (`scrubName`, #376 U1 review —
+ * the rule every answer and the list show a name by): the names are different as they are shown.
  */
 export function zipFileNames(decoded: readonly string[]): string[] {
   const used = new Set<string>();
@@ -282,8 +284,7 @@ export function zipFileNames(decoded: readonly string[]): string[] {
     const base = cleanName(scrubKnown(raw)) || "file";
     for (let n = 1; ; n++) {
       // A name masked away entirely is `file`, numbered like any other.
-      const shown =
-        scrubKnown(n === 1 ? base : numbered(base, n)) || (n === 1 ? "file" : numbered("file", n));
+      const shown = scrubName(n === 1 ? base : numbered(base, n)) || (n === 1 ? "file" : numbered("file", n));
       if (!used.has(shown)) {
         used.add(shown);
         return shown;
