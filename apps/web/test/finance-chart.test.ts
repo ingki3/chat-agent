@@ -157,6 +157,12 @@ describe("the chart above the finance table (#306)", () => {
       );
     for (const width of [360, 760])
       expect(chartFrameHeight(over({})!, width)).toBe(chartFrameHeight(plain, width));
+    // The note under four indicators on a phone: three lines as estimated, four with a slightly wider system font.
+    const note =
+      "20일 이동평균·50일 이동평균·200일 이동평균·RSI(14): 서버가 일봉 종가로 계산(이동평균: 단순 평균, 소수점 아래 4자리; RSI: 와일더 방식, 소수점 아래 2자리) — 계산에 쓴 이력 2025-09-08부터.";
+    expect(
+      chartFrameHeight({ ...plain, notes: [note] }, 386) - chartFrameHeight({ ...plain, notes: [] }, 386),
+    ).toBe(4 + 4 * 18);
     expect(over({ values: [5] })).toBeUndefined();
     expect(over({ style: "later" })).toBeUndefined();
   });
