@@ -2037,12 +2037,19 @@ describe("an answer and what happens on its way, as a table (#376 integration re
     // Taken, only its answer lost: a finish's file is stored for good, a piece is kept an hour from when it was taken —
     // not from the last answer the page has.
     ["success", 200, {}],
-    // The same request lost on its way there, or a piece taken over an hour ago.
+    // The same request lost on its way there, or a piece taken over an hour ago (`afterHour`).
     ["success, gone after the hour", 200, {}, ...EXPIRED],
   ];
   const KINDS: Kind[] = ["files", "uploads", "pieces", "finish"];
   const WHENS: When[] = ["before the headers", "while the body is read"];
   const EVENTS: What[] = ["offline", "lost", "deadline", "✕", "account closed", "the hour over"];
+
+  /**
+   * The server's other answer to the same request after the hour, if it has one: not once a finish's success has come
+   * (its headers are here) — the file is stored for good, and the finish asked again is 200.
+   */
+  const afterHour = (kind: Kind, [, status, , ...later]: Answers, when: When): [] | typeof EXPIRED =>
+    kind === "finish" && status === 200 && when === "while the body is read" ? [] : later;
 
   /** The chip's words for the answer read whole (undefined: the file is stored). */
   const wordsOf = (kind: Kind, status: number, body: Record<string, unknown>) =>
@@ -2055,7 +2062,8 @@ describe("an answer and what happens on its way, as a table (#376 integration re
           : BIG_EXPIRED_TEXT
         : errorText(new ApiError(status, body.error as string));
 
-  const outcome = (kind: Kind, [, status, body, ...later]: Answers, when: When, what: What) => {
+  const outcome = (kind: Kind, row: Answers, when: When, what: What) => {
+    const [, status, body] = row;
     if (what === "✕" || what === "account closed") return { asked: 1, gone: true };
     // C5(a)·C6: these two are said by the status, which has come (the list never gets them from the server).
     const settled =
@@ -2065,7 +2073,7 @@ describe("an answer and what happens on its way, as a table (#376 integration re
       // C5(a): before the start is taken, not sent again after the hour.
       if (kind === "files" || kind === "uploads") return { asked: 1, words: BIG_EXPIRED_TEXT };
       // C3(b)(d): after it, the server says whether it has the piece or the file.
-      if (later.length) return { asked: 2, words: BIG_EXPIRED_TEXT };
+      if (afterHour(kind, row, when).length) return { asked: 2, words: BIG_EXPIRED_TEXT };
     }
     // C3: a break — the same request again, answered as it was.
     return { asked: 2, words: wordsOf(kind, status, body) };
@@ -2076,7 +2084,8 @@ describe("an answer and what happens on its way, as a table (#376 integration re
   );
   it.each(cells)("%s, %s: %s — every answer", async (kind, when, what) => {
     for (const row of ANSWERS) {
-      const [name, status, body, ...later] = row;
+      const [name, status, body] = row;
+      const later = afterHour(kind, row, when);
       const again = () =>
         what === "the hour over" && later.length
           ? json(...later)

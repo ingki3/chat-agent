@@ -46,6 +46,13 @@ type Loss = {
   back: number;
   /** Nothing is tried while the line is down (the computer sleeps). */
   asleep?: boolean;
+  /**
+   * A new piece that arrived: the time as each of the server's two looks at the volume's free space is over — before
+   * the piece is written (its receive's time in it), and once it is in.
+   */
+  looks?: [held: number, taken: number];
+  /** Between those two looks the server's clock moves on 1 ms each time it is read. */
+  ticking?: boolean;
 };
 
 async function page(losses: Loss[]) {
@@ -62,6 +69,10 @@ async function page(losses: Loss[]) {
   const t0 = Date.now();
   const clock = { t: t0 };
   const now = () => (clock.t - t0) / 1000;
+  const at = (seconds: number) => t0 + Math.round(seconds * 1000);
+  /** The lost piece the server has now: its looks at the free space still to come, and whether the clock ticks. */
+  let looks: number[] = [];
+  let ticking = false;
   const app = await buildApp(config, {
     db: createTestDb(),
     runtimes,
@@ -73,8 +84,12 @@ async function page(losses: Loss[]) {
         totalBytes: 200_000,
         freeMargin: 1000,
       },
-      now: () => clock.t,
-      freeBytes: () => Number.MAX_SAFE_INTEGER,
+      now: () => (ticking && looks.length === 1 ? clock.t++ : clock.t),
+      freeBytes: () => {
+        const over = looks.shift();
+        if (over !== undefined) clock.t = Math.max(clock.t, at(over));
+        return Number.MAX_SAFE_INTEGER;
+      },
     },
   });
   await app.ready();
@@ -86,7 +101,8 @@ async function page(losses: Loss[]) {
   /** What got to the server (or was lost right before it), and when: `piece 2 @32`. */
   const sent: string[] = [];
   const answers: number[] = [];
-  let upAt = -Infinity;
+  let upAt = -Infinity; // by the clock
+  let lost: (() => Promise<Response>) | undefined;
   let tries = 0;
   const left = [...losses];
   const json = (status: number, body: string) =>
@@ -114,19 +130,21 @@ async function page(losses: Loss[]) {
     const m = /\/(files|uploads|pieces|finish)(?:\/(\d+))?$/.exec(url);
     if (!m) return json(200, "{}"); // the look for the outer login after a failed request
     const what = { files: "list", uploads: "start", pieces: `piece ${m[2]}`, finish: "finish" }[m[1]!]!;
-    if (now() < upAt) {
+    if (clock.t < upAt) {
       // The line is down: nothing gets out, and the page tries again in 5 s — or as the line is back.
       tries++;
-      clock.t = Math.min(clock.t + BIG_TIMING.retryMs, t0 + upAt * 1000);
+      clock.t = Math.min(clock.t + BIG_TIMING.retryMs, upAt);
       throw new TypeError("Failed to fetch");
     }
     if (left[0]?.what === what) {
       const loss = left.shift()!;
       clock.t = Math.max(clock.t, t0 + loss.at * 1000);
       sent.push(`${what} @${now()}`);
+      [looks, ticking] = [[...(loss.looks ?? [])], loss.ticking ?? false];
       if (loss.arrived) await toServer(url, init);
-      upAt = loss.back;
-      if (loss.asleep) clock.t = t0 + upAt * 1000;
+      lost = () => toServer(url, init);
+      upAt = at(loss.back);
+      if (loss.asleep) clock.t = upAt;
       throw new TypeError("Failed to fetch");
     }
     if (what !== "list") sent.push(`${what} @${now()}`);
@@ -161,7 +179,9 @@ async function page(losses: Loss[]) {
     }
     return { chip: chip()!.state, words: chip()!.error, files: stored().length };
   };
-  return { b, uploadId, chip, end, stored, sent, answers, now, tries: () => tries };
+  /** What the server says now to the last request whose answer was lost. */
+  const ask = async () => (await lost!()).status;
+  return { b, uploadId, chip, end, stored, sent, answers, now, ask, tries: () => tries };
 }
 
 const DONE = { chip: "done", words: undefined, files: 1 };
@@ -219,6 +239,36 @@ describe("a piece's answer lost: the server says whether the upload is over (#37
     expect(await t.end()).toEqual(want);
     expect(t.sent.slice(2, 5)).toEqual(["piece 2 @32", "piece 2 @3595", `piece 2 @${back}`]);
   });
+
+  // The same at its edge (integration review 3, second look): taken at 3,600 s to the millisecond, the look at the free
+  // space in that step taking a while. The piece's hour is from the time it was judged by, not from after that look.
+  const edge = (lookMs: number, back: number, ticking = false) =>
+    page([
+      { what: "piece 2", at: 15, arrived: false, back: 3540 },
+      { what: "piece 2", at: 3540, arrived: true, back, looks: [HOUR, HOUR + lookMs / 1000], ticking },
+    ]);
+  it.each([0, 2, 30])(
+    "taken at 3,600 s, the look at the free space %i ms: at 7,200.001 s over for the page and for the server",
+    async (lookMs) => {
+      const t = await edge(lookMs, 2 * HOUR + 0.001);
+      expect(await t.end()).toEqual(EXPIRED);
+      expect(t.sent.slice(2)).toEqual(["piece 2 @15", "piece 2 @3540"]);
+      expect([t.now(), t.answers.at(-1), await t.ask()]).toEqual([2 * HOUR + 0.001, 200, 410]);
+    },
+  );
+
+  it.each([
+    [0, false],
+    [30, false],
+    [30, true],
+  ])(
+    "taken at 3,600 s, the look at the free space %i ms (the clock moving on at each reading: %s): at 7,200 s it goes on",
+    async (lookMs, ticking) => {
+      const t = await edge(lookMs, 2 * HOUR, ticking);
+      expect(await t.end()).toEqual(DONE);
+      expect([t.sent[4], t.answers.slice(-4)]).toEqual([`piece 2 @${2 * HOUR}`, [200, 200, 200, 201]]);
+    },
+  );
 
   it.each([true, false])(
     "the line down for good (the server took it: %s): over once the server cannot have it any more",
