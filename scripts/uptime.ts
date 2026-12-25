@@ -11,7 +11,8 @@
  * too, otherwise "tunnel". The LaunchDaemon com.agentlee.uptime runs `check` every 5 minutes.
  *
  * The external address is only ever `PUBLIC_HOST` of this release's `.env`, the server's own setting (#401): not an
- * option, not the shell's environment. Without a real one nothing is sent or recorded (exit 2).
+ * option, not the shell's environment. Without a real one nothing is sent or recorded (exit 2). `--local` takes this
+ * Mac's own addresses only (127.x.x.x, [::1], localhost), refused the same way.
  *
  * The service token lives in a file (mode 600) as two header lines, `CF-Access-Client-Id: …` and
  * `CF-Access-Client-Secret: …`. Header values never appear in the output or the records — only status codes,
@@ -22,6 +23,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { BlockedRequestError, safeFetch } from "../apps/server/src/isolation/net.js";
+import { isLoopbackIp } from "../apps/server/src/observability/tunnel.js";
 import { readPublicHost } from "../apps/server/src/public-host.js";
 import { parseHeaderLines } from "./sse-probe.js";
 
@@ -95,6 +97,19 @@ export function probeLocal(url: string, timeoutMs = TIMEOUT_MS): Promise<Probe> 
     const res = await fetch(url, { redirect: "manual", signal: AbortSignal.timeout(timeoutMs) });
     return { status: res.status, body: await res.text().catch(() => "") };
   }, timeoutMs);
+}
+
+/** `--local` as given, or an error: it is asked without the public-address check, so it must be a loopback address. */
+function localUrl(value: string): string {
+  let host = "";
+  try {
+    host = new URL(value).hostname.replace(/^\[(.*)\]$/, "$1");
+  } catch {
+    // not a URL
+  }
+  if (host !== "localhost" && !isLoopbackIp(host))
+    throw new Error("--local은 이 컴퓨터의 주소(127.x.x.x, [::1], localhost)만 받아요 (docs/ops.md §9.3)");
+  return value;
 }
 
 /** How the external request is sent (tests pass their own server). */
@@ -398,9 +413,10 @@ export async function main(
           "--external은 쓸 수 없어요 — 외부 주소는 .env의 PUBLIC_HOST만 써요 (docs/ops.md §9.3)",
         );
       const publicHost = readPublicHost(deps.envFile ?? path.join(REPO, ".env"));
+      const local = localUrl(str("local", DEFAULT_LOCAL));
       const token = readTokenFile(str("token-file", DEFAULT_TOKEN_FILE));
       const rec = await runCheck({
-        local: str("local", DEFAULT_LOCAL),
+        local,
         publicHost,
         token,
         request: deps.request,

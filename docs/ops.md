@@ -245,7 +245,7 @@ rm ~/.agentlee/probe-headers.txt
 
 측정기는 집 Mac에서 도는 LaunchDaemon(`com.agentlee.uptime`, 5분마다)이다. 외부 체크는 인터넷으로 나가 Cloudflare 엣지 → Access → 터널 → 앱을 거쳐 돌아오므로 가족이 밖에서 쓰는 경로 전체를 잰다. Mac이 꺼지면 기록이 없으므로 그 시간은 "기록 없음"으로 실패 처리된다.
 
-**외부 주소는 서버와 같은 설정에서만 온다(#401).** 측정기는 돌 때마다 자기 배포본의 `.env`에서 `PUBLIC_HOST`를 읽는다. 명령에서 주소를 직접 줄 수 없고(`--external`은 오류), 셸의 환경 변수도 보지 않는다. 값이 없거나, 빈 값·예시 도메인·시험용 `.test`·잘못된 모양이면 요청도 기록도 하지 않고 종료 코드 2로 끝난다(`uptime.err.log`에 설정 이름만 남는다). 서버는 `.test` 주소로도 시작하지만 측정기는 거절한다. 토큰은 외부 요청에만 싣고, 그 주소가 내부 주소로 풀리면 연결하지 않으며(`blocked`), 리다이렉트는 따라가지 않는다(`redirect`). 배포본을 바꾸는 보통의 업데이트에서는 측정 데몬을 다시 설치하지 않아도 된다.
+**외부 주소는 서버와 같은 설정에서만 온다(#401).** 측정기는 돌 때마다 자기 배포본의 `.env`에서 `PUBLIC_HOST`를 읽는다. 명령에서 주소를 직접 줄 수 없고(`--external`은 오류), 셸의 환경 변수도 보지 않는다. 값이 없거나, 빈 값·예시 도메인·시험용 `.test`·잘못된 모양(빈 마디, 하이픈으로 시작하거나 끝나는 마디, 64자 이상인 마디 등)이면 요청도 기록도 하지 않고 종료 코드 2로 끝난다(`uptime.err.log`에 설정 이름만 남는다). 서버는 `.test` 주소로도 시작하고 마디의 모양은 보지 않지만, 측정기는 거절한다. 안쪽 요청의 주소를 바꾸는 `--local`은 이 컴퓨터의 주소(`127.x.x.x`, `[::1]`, `localhost`)만 받고, 다른 주소면 똑같이 요청 전에 끝난다. 토큰은 외부 요청에만 싣고, 그 주소가 내부 주소로 풀리면 연결하지 않으며(`blocked`), 리다이렉트는 따라가지 않는다(`redirect`). 배포본을 바꾸는 보통의 업데이트에서는 측정 데몬을 다시 설치하지 않아도 된다.
 
 **Access를 켠 뒤(7절)에만 시작한다.** 임시 접속 코드 단계에서는 외부 체크가 코드 화면에 막혀 의미가 없다.
 
@@ -273,7 +273,7 @@ rm ~/.agentlee/probe-headers.txt
 1. `pnpm -s uptime planned start --note host --file $F`
 2. `pnpm -s launchd uninstall-uptime`
 3. **정말 멈췄는지 확인한다.** 제거 명령은 멈추지 못해도 성공으로 끝난다. `launchctl print system/com.agentlee.uptime`이 서비스를 찾지 못한다고 해야 하고, 5분 넘게 기다려도 `$F`에 새 줄이 없어야 한다. **데몬이 남아 있으면 주소를 바꾸지 않고 여기서 멈춘다.**
-4. `shared/.env`의 `PUBLIC_HOST`를 고치고 `pnpm -s release restart`
+4. `~/.chat-agent/shared/.env`의 `PUBLIC_HOST`를 고치고(지금 폴더의 `.env`는 이 파일을 가리키는 링크다) `pnpm -s release restart`
 5. 밖에서(집 Wi-Fi가 아닌 곳) 새 주소로 앱이 열리는지 본다. 열리지 않으면 이전 값으로 돌리고 다시 시작한다.
 6. `pnpm -s launchd install-uptime` → `pnpm -s uptime planned end --file $F` → 다음 기록의 `external.ok`가 `true`인지 본다.
 

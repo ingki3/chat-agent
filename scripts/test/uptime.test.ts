@@ -2,13 +2,15 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { execFileSync, spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { fileURLToPath } from "node:url";
 import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { safeFetch } from "../../apps/server/src/isolation/net.js";
 import {
   computeUptime,
+  DEFAULT_LOCAL,
   formatReport,
   INTERVAL_MS,
   main,
@@ -229,6 +231,34 @@ function tmp(): string {
   dirs.push(d);
   return d;
 }
+/** Runs a command in its own process group under a time limit; fails when it runs over or leaves a process behind. */
+async function runGroup(command: string, args: string[], opts: { cwd?: string; env: NodeJS.ProcessEnv }) {
+  const child = spawn(command, args, { ...opts, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+  const signal = (s: "SIGKILL" | 0) => {
+    try {
+      return process.kill(-child.pid!, s);
+    } catch (e) {
+      return (e as NodeJS.ErrnoException).code === "EPERM";
+    }
+  };
+  let [stdout, stderr, late] = ["", "", false];
+  child.stdout.setEncoding("utf8").on("data", (d: string) => (stdout += d));
+  child.stderr.setEncoding("utf8").on("data", (d: string) => (stderr += d));
+  const timer = setTimeout(() => {
+    late = true;
+    signal("SIGKILL");
+  }, 20_000);
+  try {
+    const [status] = (await once(child, "close")) as [number | null];
+    clearTimeout(timer);
+    expect(late, `over the time limit: ${stderr}`).toBe(false);
+    await expect.poll(() => signal(0), { timeout: 5_000 }).toBe(false);
+    return { status, stdout, stderr };
+  } finally {
+    clearTimeout(timer);
+    signal("SIGKILL");
+  }
+}
 /** A folder with a token file and, unless `env` is undefined, a `.env` of that text. */
 function setup(env: string | undefined) {
   const dir = tmp();
@@ -317,6 +347,14 @@ describe("health probe", () => {
   });
 });
 
+/** Only characters a hostname may have, but no name DNS can hold. */
+const BAD_NAMES: [string, string][] = [
+  ["an empty label", "chat..app.invalid"],
+  ["a leading hyphen", "-chat.app.invalid"],
+  ["a single dot", "."],
+  ["a 64-character label", `${"a".repeat(64)}.app.invalid`],
+];
+
 describe("uptime check (#401 C6)", () => {
   it("asks PUBLIC_HOST of .env, the token to it alone, and never writes the token down", async () => {
     const { tokenFile, envFile, file } = setup(`OTHER=1\nPUBLIC_HOST=${HOST}\n`);
@@ -361,12 +399,21 @@ describe("uptime check (#401 C6)", () => {
     ["an example", "PUBLIC_HOST=chat.example.com\n", []],
     ["a test domain", "PUBLIC_HOST=chat.app.test\n", []],
     ["not a hostname", `PUBLIC_HOST=https://${HOST}\n`, []],
+    ...BAD_NAMES.map(([name, host]): [string, string, string[]] => [name, `PUBLIC_HOST=${host}\n`, []]),
+    ...[
+      `http://${HOST}/api/health`,
+      "http://192.0.2.1:3000/api/health",
+      `http://127.0.0.1@${HOST}/api/health`,
+      `http://localhost.${HOST}/api/health`,
+      "http://[2001:db8::1]:3000/api/health",
+      "127.0.0.1:3000",
+    ].map((url): [string, string, string[]] => [`--local ${url}`, `PUBLIC_HOST=${HOST}\n`, ["--local", url]]),
     ["--external given", `PUBLIC_HOST=${HOST}\n`, ["--external", `https://${HOST}/api/health`]],
     ["--external=… given", `PUBLIC_HOST=${HOST}\n`, [`--external=https://${HOST}/api/health`]],
   ])("stops before any request or record: %s", async (_case, env, extra) => {
     const { tokenFile, envFile, file } = setup(env);
-    let hits = 0;
-    const local = await serve((_q, s) => (hits++, s.end(health)));
+    const local = await serve((_q, s) => s.end(health));
+    const inner = vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response(health));
     const asked: string[] = [];
     vi.stubEnv("PUBLIC_HOST", HOST); // only in the shell: still not set
     const run = main(["check", "--file", file, "--token-file", tokenFile, "--local", local, ...extra], {
@@ -374,9 +421,30 @@ describe("uptime check (#401 C6)", () => {
       request: via(local, asked),
     });
     await expect(run.finally(() => vi.unstubAllEnvs())).rejects.toThrow(
-      extra.length ? /^--external/ : /^PUBLIC_HOST/,
+      new RegExp(`^${/^--[a-z]+/.exec(extra[0] ?? "") ?? "PUBLIC_HOST"}`),
     );
-    expect([hits, asked, fs.existsSync(file)]).toEqual([0, [], false]);
+    expect([inner.mock.calls, asked, fs.existsSync(file)]).toEqual([[], [], false]);
+  });
+
+  it.each([
+    [HOST, DEFAULT_LOCAL],
+    [`${HOST}.`, "http://localhost:3000/api/health"],
+    [`${"a".repeat(63)}.xn--app-x.invalid`, "http://[::1]:3000/api/health"],
+    ["localhost", "http://127.0.0.2:3000/api/health"],
+  ])("still takes the address %s and the local one %s", async (host, local) => {
+    const { tokenFile, envFile, file } = setup(`PUBLIC_HOST=${host}\n`);
+    const inner = vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response(health));
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    const asked: string[] = [];
+    const request: ExternalRequest = async (url) => {
+      asked.push(url);
+      throw new Error("not sent");
+    };
+    const args = ["check", "--file", file, "--token-file", tokenFile];
+    if (local !== DEFAULT_LOCAL) args.push("--local", local);
+    expect(await main(args, { envFile, request })).toBe(0);
+    expect([inner.mock.calls.map((c) => c[0]), asked]).toEqual([[local], [`https://${host}/api/health`]]);
+    expect(readRecords(file)).toHaveLength(1);
   });
 
   it("the token file: mode 600 only, none is fine", () => {
@@ -392,7 +460,7 @@ describe("uptime check (#401 C6)", () => {
    * (`current` → `releases/…`, `.env` → `shared/.env`). Nothing leaves this Mac: `localhost` is refused before a
    * connection, and `fetch` (the local check, 127.0.0.1:3000 in the plist) is replaced in the process.
    */
-  it("a daemon installed once follows a new release and the setting of the moment, and exits 2 without one", () => {
+  it("a daemon installed once follows a new release and the setting of the moment, and exits 2 without one", async () => {
     const { dir: home, tokenFile } = setup(undefined);
     fs.mkdirSync(path.join(home, ".agentlee"), { mode: 0o700 });
     fs.renameSync(tokenFile, path.join(home, ".agentlee", "uptime-token"));
@@ -407,7 +475,9 @@ describe("uptime check (#401 C6)", () => {
         "scripts/sse-probe.ts",
         "apps/server/package.json",
         "apps/server/src/public-host.ts",
+        "apps/server/src/isolation/egress.ts",
         "apps/server/src/isolation/net.ts",
+        "apps/server/src/observability/tunnel.ts",
       ]) {
         fs.mkdirSync(path.dirname(path.join(dir, f)), { recursive: true });
         fs.copyFileSync(path.join(root, f), path.join(dir, f));
@@ -421,7 +491,7 @@ describe("uptime check (#401 C6)", () => {
     };
     release("r1");
 
-    const plist = execFileSync(
+    const { stdout: plist } = await runGroup(
       process.execPath,
       [path.join(root, "scripts/launchd-helper.mjs"), "render", "uptime"],
       {
@@ -432,25 +502,22 @@ describe("uptime check (#401 C6)", () => {
           AL_LOGDIR: logs,
           AL_APP: path.join(home, "current"),
         },
-        encoding: "utf8",
       },
     );
     const args = /<key>ProgramArguments<\/key>\s*<array>([\s\S]*?)<\/array>/.exec(plist)![1]!;
     const [node, ...command] = [...args.matchAll(/<string>(.*?)<\/string>/g)].map((m) => m[1]!);
     const noFetch = path.join(home, "no-fetch.mjs");
     fs.writeFileSync(noFetch, `globalThis.fetch = async () => new Response("{}", { status: 503 });\n`);
-    const run = () =>
-      spawnSync(node!, command, {
+    const run = (...extra: string[]) =>
+      runGroup(node!, [...command, ...extra], {
         cwd: path.join(home, "current"),
         env: { HOME: home, PATH: "/usr/bin:/bin", NODE_OPTIONS: `--import=${noFetch}`, PUBLIC_HOST: HOST },
-        encoding: "utf8",
-        timeout: 60_000,
       });
     const records = () => readRecords(path.join(logs, "uptime.jsonl"));
     const blocked = { local: { status: 503 }, external: { ok: false, status: 0, error: "blocked" } };
 
     env("PUBLIC_HOST=localhost\n");
-    const r1 = run();
+    const r1 = await run();
     expect(r1.status, r1.stderr).toBe(0);
     expect(records()).toMatchObject([blocked]);
 
@@ -458,14 +525,23 @@ describe("uptime check (#401 C6)", () => {
     const r2Dir = release("r2");
     const script = path.join(r2Dir, "scripts/uptime.ts");
     fs.writeFileSync(script, fs.readFileSync(script, "utf8").replace("`uptime: ", "`uptime r2: "));
-    const r2 = run();
+    const r2 = await run();
     expect(r2.status, r2.stderr).toBe(0);
     expect(records()).toMatchObject([blocked, blocked]);
     env("PUBLIC_HOST=chat.example.com\n");
-    const refused = run();
+    const refused = await run();
     expect(refused.status).toBe(2);
     expect(refused.stderr).toMatch(/^uptime r2: PUBLIC_HOST /);
+    for (const [name, host] of BAD_NAMES) {
+      env(`PUBLIC_HOST=${host}\n`);
+      const r = await run();
+      expect([r.status, r.stderr], name).toEqual([2, refused.stderr]);
+    }
+    env("PUBLIC_HOST=localhost\n");
+    const elsewhere = await run("--local", "http://192.0.2.1:3000/api/health");
+    expect(elsewhere.status).toBe(2);
+    expect(elsewhere.stderr).toMatch(/^uptime r2: --local/);
     expect(records()).toHaveLength(2);
-    for (const r of [r1, r2, refused]) expect(r.stdout + r.stderr).not.toContain(SECRET);
+    for (const r of [r1, r2, refused, elsewhere]) expect(r.stdout + r.stderr).not.toContain(SECRET);
   }, 180_000);
 });
