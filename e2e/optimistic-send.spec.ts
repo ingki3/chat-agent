@@ -30,11 +30,31 @@ function gate() {
   return { p, open };
 }
 
+/**
+ * The page's next reads of conversation `id` — its list and its run — answered in full. To be called before what starts
+ * them. An answer tells the server as it was when it answered: one still on its way while a run starts may name that
+ * run, and the page then follows it (다시 보내기 disabled) in a test that means it not to know (#325). Only a read that
+ * succeeded counts: a failed one, or one cut off in its body, is asked again.
+ */
+async function readsOf(page: Page, id: string) {
+  const read = (what: "messages" | "active-run") =>
+    page.waitForEvent("requestfinished", {
+      predicate: async (r) =>
+        r.method() === "GET" &&
+        new URL(r.url()).pathname === `/api/conversations/${id}/${what}` &&
+        ((await r.response())?.ok() ?? false),
+    });
+  await Promise.all([read("messages"), read("active-run")]);
+}
+
+/** A new conversation on screen, its first reads over (`readsOf`): what a test does next is never in their answers. */
 async function openChat(page: Page, baseURL: string, title: string) {
   await useAccount(page, SON);
   const c = await newConversation(page.request, baseURL, `${title} ${tag()}`);
+  const reads = readsOf(page, c.id);
   await page.goto(`/c/${c.id}`);
   await expect(page.locator(".topbar .title")).toHaveText(c.title);
+  await reads;
   return c;
 }
 
@@ -213,8 +233,8 @@ test(
   "written, its answer lost and the list read failing: 다시 보내기 gets the same message back (200) — once",
   { tag: "@slow" },
   async ({ page, baseURL }) => {
-    // Normally quick, but once it stopped at the 30 s limit (a mobile run — #325): with the slow ones, within a limit of
-    // its own, like r11 below (T6, #377).
+    // Quick, but it once stopped at the 30 s limit (a mobile run): it sent before the page's first reads were over
+    // (#325, now waited for in `openChat`). With the slow ones, within a limit of its own, like r11 below (T6, #377).
     test.setTimeout(30_000);
     const c = await openChat(page, baseURL!, "응답 유실");
     const statuses: number[] = [];
@@ -518,67 +538,75 @@ async function openNewChat(page: Page, isMobile: boolean) {
   await expect(page.locator(".topbar .title")).toHaveText("새 대화");
 }
 
-test("unknown, then 다시 보내기 refused (409) while the first request is still on its way: never a new key — one row", async ({
-  page,
-  baseURL,
-}) => {
-  const c = await openChat(page, baseURL!, "순서 역전");
-  const name = `o308-${tag()}`;
-  let first: { key: string; body: unknown } | null = null;
-  const statuses: number[] = [];
-  await page.route(`**/api/conversations/${c.id}/messages`, async (route) => {
-    const req = route.request();
-    if (req.method() !== "POST") return route.fallback();
-    if (!first) {
-      // The first request is held up on the way (it reaches the server only later, below).
-      first = { key: req.headers()["idempotency-key"] ?? "", body: req.postDataJSON() };
-      return route.abort("connectionreset");
-    }
-    const response = await route.fetch();
-    statuses.push(response.status());
-    return route.fulfill({ response });
-  });
-  await box(page).fill("늦게 닿는 질문 배");
-  await box(page).press("Enter");
-  const unknown = page.getByTestId("send-unknown");
-  await expect(unknown).toBeVisible();
-  // Another tab starts a reply: "다시 보내기" is refused with 409 run_in_progress.
-  const other = await page.request.post(`/api/conversations/${c.id}/messages`, {
-    data: { text: `/gate ${name}` },
-    headers: csrf(baseURL!),
-  });
-  expect(other.status()).toBe(201);
-  await unknown.getByRole("button", { name: "다시 보내기" }).click();
-  await expect.poll(() => statuses).toEqual([409]);
-  // Still the same send (the first may still arrive): not given back to the composer for a new key.
-  await expect(unknown).toContainText("아직 답하는 중");
-  await expect(box(page)).toHaveValue("");
-  await expect(pendingRows(page)).toHaveAttribute("data-pending", "unknown");
-  await releaseGate(page, baseURL!, name);
-  await idle(page, c.id);
-  // The first request arrives after all: written.
-  const late = await page.request.post(`/api/conversations/${c.id}/messages`, {
-    data: first!.body,
-    headers: { ...csrf(baseURL!), "idempotency-key": first!.key },
-  });
-  expect(late.status()).toBe(201);
-  await idle(page, c.id);
-  // A list read of the page may already have found it by its send tag; otherwise "다시 보내기" gets it back (200).
-  await unknown
-    .getByRole("button", { name: "다시 보내기" })
-    .click({ timeout: 3_000 })
-    .catch(() => undefined);
-  await expect(pendingRows(page)).toHaveCount(0);
-  await expect(users(page).filter({ hasText: "늦게 닿는 질문 배" })).toHaveCount(1);
-  expect([[409], [409, 200]]).toContainEqual(statuses);
-  const list = (await (await page.request.get(`/api/conversations/${c.id}/messages`)).json()) as {
-    items: { role: string; parts: { type: string; text?: string }[] }[];
-  };
-  expect(
-    list.items.filter((m) => m.role === "user" && m.parts.some((p) => p.text === "늦게 닿는 질문 배")),
-  ).toHaveLength(1);
-  await page.unrouteAll({ behavior: "ignoreErrors" });
-});
+test(
+  "unknown, then 다시 보내기 refused (409) while the first request is still on its way: never a new key — one row",
+  { tag: "@slow" },
+  async ({ page, baseURL }) => {
+    // Quick, but it once stopped at the 30 s limit: with the slow ones, within a limit of its own (T6, #377; the reads
+    // it now waits for: #325).
+    test.setTimeout(30_000);
+    const c = await openChat(page, baseURL!, "순서 역전");
+    const name = `o308-${tag()}`;
+    let first: { key: string; body: unknown } | null = null;
+    const statuses: number[] = [];
+    await page.route(`**/api/conversations/${c.id}/messages`, async (route) => {
+      const req = route.request();
+      if (req.method() !== "POST") return route.fallback();
+      if (!first) {
+        // The first request is held up on the way (it reaches the server only later, below).
+        first = { key: req.headers()["idempotency-key"] ?? "", body: req.postDataJSON() };
+        return route.abort("connectionreset");
+      }
+      const response = await route.fetch();
+      statuses.push(response.status());
+      return route.fulfill({ response });
+    });
+    await box(page).fill("늦게 닿는 질문 배");
+    // No answer: the page reads the list and the run again. Over before the other tab's reply starts — else the page
+    // may follow that one, and 다시 보내기 waits for a reply that waits for it (#325).
+    const reread = readsOf(page, c.id);
+    await box(page).press("Enter");
+    const unknown = page.getByTestId("send-unknown");
+    await expect(unknown).toBeVisible();
+    await reread;
+    // Another tab starts a reply: "다시 보내기" is refused with 409 run_in_progress.
+    const other = await page.request.post(`/api/conversations/${c.id}/messages`, {
+      data: { text: `/gate ${name}` },
+      headers: csrf(baseURL!),
+    });
+    expect(other.status()).toBe(201);
+    await unknown.getByRole("button", { name: "다시 보내기" }).click();
+    await expect.poll(() => statuses).toEqual([409]);
+    // Still the same send (the first may still arrive): not given back to the composer for a new key.
+    await expect(unknown).toContainText("아직 답하는 중");
+    await expect(box(page)).toHaveValue("");
+    await expect(pendingRows(page)).toHaveAttribute("data-pending", "unknown");
+    await releaseGate(page, baseURL!, name);
+    await idle(page, c.id);
+    // The first request arrives after all: written.
+    const late = await page.request.post(`/api/conversations/${c.id}/messages`, {
+      data: first!.body,
+      headers: { ...csrf(baseURL!), "idempotency-key": first!.key },
+    });
+    expect(late.status()).toBe(201);
+    await idle(page, c.id);
+    // A list read of the page may already have found it by its send tag; otherwise "다시 보내기" gets it back (200).
+    await unknown
+      .getByRole("button", { name: "다시 보내기" })
+      .click({ timeout: 3_000 })
+      .catch(() => undefined);
+    await expect(pendingRows(page)).toHaveCount(0);
+    await expect(users(page).filter({ hasText: "늦게 닿는 질문 배" })).toHaveCount(1);
+    expect([[409], [409, 200]]).toContainEqual(statuses);
+    const list = (await (await page.request.get(`/api/conversations/${c.id}/messages`)).json()) as {
+      items: { role: string; parts: { type: string; text?: string }[] }[];
+    };
+    expect(
+      list.items.filter((m) => m.role === "user" && m.parts.some((p) => p.text === "늦게 닿는 질문 배")),
+    ).toHaveLength(1);
+    await page.unrouteAll({ behavior: "ignoreErrors" });
+  },
+);
 
 test("the list shows the message before its answer: an Enter right after the reply's `done` is queued (#141) and sent once", async ({
   page,
@@ -2621,8 +2649,9 @@ test(
   "r11: uncertain for life — its same-key retry refused (503) stays unknown, never put back into the composer; the next retry: stored once",
   { tag: "@slow" },
   async ({ page, baseURL }) => {
-    // About a second, but once it stopped at the 30 s limit (a mobile run — #325): a test that went over 20 s runs with
-    // the slow ones, within a limit of its own (T6, #377).
+    // About a second, but it once stopped at the 30 s limit (a mobile run; the same order of reads makes it stop —
+    // #325, now waited for in `openChat`): a test that went over 20 s runs with the slow ones, within a limit of its
+    // own (T6, #377).
     test.setTimeout(30_000);
     const c = await openChat(page, baseURL!, "503 뒤에도 같은 키");
     const keys: string[] = [];
