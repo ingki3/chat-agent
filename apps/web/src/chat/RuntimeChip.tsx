@@ -21,11 +21,14 @@ export function RuntimeChip(props: {
   pending?: boolean | undefined;
   /** The popover's closing note (default: the conversation's "이 대화에만 적용되고 …"); the schedule form has its own. */
   note?: string | undefined;
+  /** Nothing can be changed for now (the schedule form, while it saves): not opened, nor picked from when open. */
+  locked?: boolean | undefined;
 }) {
   const [open, setOpen] = useState(false);
   // When the popover was opened: usage limits are shown against it (they end on their own).
   const [now, setNow] = useState(0);
-  const [busy, setBusy] = useState(false);
+  const [changing, setChanging] = useState(false);
+  const busy = changing || props.locked === true;
   const [error, setError] = useState<string | null>(null);
   const wrap = useRef<HTMLSpanElement>(null);
   useEffect(() => {
@@ -53,14 +56,14 @@ export function RuntimeChip(props: {
   const option = s ? options?.find((o) => o.runtime === s.runtime) : undefined;
   const model = option?.models.find((m) => m.id === s?.model);
   const change = async (c: ChangeSettingsRequest) => {
-    setBusy(true);
+    setChanging(true);
     setError(null);
     try {
       await props.onChange(c);
     } catch (e) {
       setError(errorText(e));
     } finally {
-      setBusy(false);
+      setChanging(false);
     }
   };
   const label = chipLabel(s, options);
@@ -81,6 +84,7 @@ export function RuntimeChip(props: {
         type="button"
         id="runtime-chip"
         className="rtchip"
+        disabled={props.locked}
         aria-haspopup="dialog"
         aria-expanded={open}
         aria-label={`런타임·모델: ${label}`}

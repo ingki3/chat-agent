@@ -1,5 +1,5 @@
 import { useEffect, useId, useState, type FormEvent } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   SCHEDULE_DEFAULT_TIME_ZONE,
   type ChangeSettingsRequest,
@@ -7,12 +7,12 @@ import {
   type Schedule,
   type ScheduleTiming,
 } from "@agentlee/shared";
-import { errorText, schedules, settings as settingsApi } from "../api.js";
+import { errorCode, errorText, schedules, settings as settingsApi } from "../api.js";
 import { ChipChoice } from "../chat/chip.js";
 import { useOutbox } from "../chat/outbox.js";
 import { RuntimeChip } from "../chat/RuntimeChip.js";
 import { TYPE_LABEL, WEEKDAY_NAMES, whenText } from "./format.js";
-import { formNotes, nextLimitEnd, saveSchedule, skillRows, type Failure } from "./form.js";
+import { formNotes, nextLimitEnd, NO_RUNTIME, saveSchedule, skillRows, type Failure } from "./form.js";
 
 const TIME_ZONES = [
   "Asia/Seoul",
@@ -22,6 +22,7 @@ const TIME_ZONES = [
   "Europe/London",
   "UTC",
 ] as const;
+const DEFAULTS_KEY = ["settings", "defaults"];
 const TYPES = ["once", "daily", "weekdays", "weekly", "cron"] as const;
 
 type Draft = {
@@ -115,7 +116,7 @@ export function ScheduleForm(props: {
   const set = <K extends keyof Draft>(k: K, v: Draft[K]) => setD((x) => ({ ...x, [k]: v }));
   const options = useQuery({ queryKey: ["schedules", "options"], queryFn: schedules.options });
   const usable = useQuery({ queryKey: ["runtimes", "usable"], queryFn: settingsApi.usableRuntimes });
-  const defaults = useQuery({ queryKey: ["settings", "defaults"], queryFn: settingsApi.defaults });
+  const defaults = useQuery({ queryKey: DEFAULTS_KEY, queryFn: settingsApi.defaults });
   const [chosen, setChosen] = useState<ChatSettings | null>(null);
   const [choice] = useState(() => new ChipChoice<ChatSettings>(settingsApi.preview));
   // The chip's change being computed by the server (#326): no save until its answer. `early`: the runtime picked with
@@ -125,6 +126,16 @@ export function ScheduleForm(props: {
   const base = editing?.settings ?? defaults.data?.start ?? null;
   const shown = pending?.early ?? chosen ?? base;
   const [failure, setFailure] = useState<Failure | null>(null);
+  const qc = useQueryClient();
+  const fail = (error: unknown) => {
+    // Nothing to start on: the defaults on their way may have been worked out before that. Dropped, and asked for
+    // again — for every screen that shows them — so the next ones to come were asked for after it.
+    if (errorCode(error) === NO_RUNTIME) {
+      void qc.cancelQueries({ queryKey: DEFAULTS_KEY });
+      void qc.invalidateQueries({ queryKey: DEFAULTS_KEY });
+    }
+    setFailure({ error, at: Date.now(), startRead: qc.getQueryState(DEFAULTS_KEY)?.dataUpdatedAt ?? 0 });
+  };
   // Usage limits end on their own (#326): the lines about the runtime follow them, drawn again when the next one does.
   const [clock, setClock] = useState(() => Date.now());
   const now = Math.max(clock, usable.dataUpdatedAt, failure?.at ?? 0);
@@ -140,8 +151,8 @@ export function ScheduleForm(props: {
     shown: shown !== null,
     options: usable.data,
     optionsFailed: usable.isError,
-    start: defaults.data ? (defaults.data.start ? "ready" : "none") : defaults.isError ? "failed" : "loading",
-    startAt: defaults.dataUpdatedAt,
+    start: defaults.data?.start ? "ready" : defaults.isError ? "failed" : defaults.data ? "none" : "loading",
+    startRead: defaults.dataUpdatedAt,
     failure,
     now,
   });
@@ -165,7 +176,7 @@ export function ScheduleForm(props: {
       // Said here too (the chip's popover may be closed by now), and taken: the chip is back on what it showed, and
       // that is what the next save goes with — no save was waiting for this answer.
       await choice.settled().catch(() => {});
-      setFailure({ error: e, at: Date.now() });
+      fail(e);
       throw e;
     } finally {
       setPending(null);
@@ -194,7 +205,7 @@ export function ScheduleForm(props: {
       );
       props.onSaved(saved);
     } catch (err) {
-      setFailure({ error: err, at: Date.now() });
+      fail(err);
     } finally {
       setSaving(false);
     }
@@ -397,6 +408,7 @@ export function ScheduleForm(props: {
             settings={shown}
             options={usable.data}
             onChange={change}
+            locked={saving}
             note="이 예약에만 적용돼요. 허용된 런타임·모델만 고를 수 있어요."
           />
           {!editing && base && shown === base && <span className="small muted">내 기본값</span>}

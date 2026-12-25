@@ -78,10 +78,13 @@ export async function saveSchedule(
 }
 
 /** The server's refusal of a create with nothing to start on. */
-const NO_RUNTIME = "no_usable_runtime";
+export const NO_RUNTIME = "no_usable_runtime";
 
-/** A pick or a save that failed, and when (#326): never kept as words — `formNotes` says it as things stand now. */
-export type Failure = { error: unknown; at: number };
+/**
+ * A pick or a save that failed, and when (#326): never kept as words — `formNotes` says it as things stand now.
+ * `startRead`: the read of the defaults the form had then.
+ */
+export type Failure = { error: unknown; at: number; startRead: number };
 
 /**
  * What the form says about its runtime (#326), worked out in this one place from what is known now: `chip`, the line
@@ -95,18 +98,20 @@ export function formNotes(q: {
   /** The latest read of `options` failed (the ones read before it may still be there). */
   optionsFailed: boolean;
   /**
-   * The defaults: being read, not readable, or read (`startAt`) with something to start on now or not — there may
-   * still be something to pick then: the shared connection while one's own is at its limit.
+   * The defaults: being read, not readable, or read with something to start on now or not — there may still be
+   * something to pick then: the shared connection while one's own is at its limit. `startRead`: which read this is,
+   * only ever compared for being another one — when an answer came says nothing about when it was worked out.
    */
   start: "loading" | "failed" | "none" | "ready";
-  startAt: number;
+  startRead: number;
   failure: Failure | null;
   now: number;
 }): { chip: string | null; failed: string | null } {
   const { failure } = q;
   const code = failure && errorCode(failure.error);
-  // The server's word on the defaults, until ones read after it can be started on.
-  const refused = code === NO_RUNTIME && !(q.start === "ready" && q.startAt > failure!.at);
+  // The server's word on the defaults, until another read of them can be started on: one asked for after it — the
+  // form drops the read on its way when it is refused.
+  const refused = code === NO_RUNTIME && !(q.start === "ready" && q.startRead !== failure!.startRead);
   const chip = () => {
     if (q.optionsFailed) return "런타임 목록을 불러오지 못했어요 — 화면을 새로 고쳐 주세요.";
     if (q.shown && !refused) return null;

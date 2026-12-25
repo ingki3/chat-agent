@@ -140,14 +140,14 @@ const q: Notes = {
   options: [FREE],
   optionsFailed: false,
   start: "none",
-  startAt: NOW - 1,
+  startRead: 1,
   failure: null,
   now: NOW,
 };
 const PICK = "기본값을 지금 쓸 수 없어요 — 런타임을 골라 주세요.";
 const ADMIN = "쓸 수 있는 런타임이 없어요 — 관리자에게 문의하세요.";
 const LIST = "런타임 목록을 불러오지 못했어요 — 화면을 새로 고쳐 주세요.";
-const failedText = (error: unknown) => formNotes({ ...q, failure: { error, at: NOW } }).failed;
+const failedText = (error: unknown) => formNotes({ ...q, failure: { error, at: NOW, startRead: 1 } }).failed;
 
 describe("the line next to the chip (#326 C2)", () => {
   const line = (over: Partial<Notes>) => {
@@ -184,7 +184,7 @@ describe("the line next to the chip (#326 C2)", () => {
 });
 
 describe("a save refused with nothing to start on (409, #326 C2)", () => {
-  const failure = { error: new ApiError(409, "no_usable_runtime"), at: NOW };
+  const failure = { error: new ApiError(409, "no_usable_runtime"), at: NOW, startRead: 7 };
   const both = (over: Partial<Notes>) => {
     const n = formNotes({ ...q, failure, ...over });
     expect(n.failed).toBe(n.chip);
@@ -201,12 +201,15 @@ describe("a save refused with nothing to start on (409, #326 C2)", () => {
     expect(both({ options: [LIMITED], now: NOW + 1 })).toBe(PICK);
     expect(both({ optionsFailed: true })).toBe(LIST);
   });
-  it("defaults read before it are over; ones read after it can be started on again", () => {
+  it("the defaults the form had then are over; another read of them can be started on again", () => {
     const start = { shown: true, start: "ready" } as const;
-    expect(both({ ...start, startAt: NOW - 1 })).toBe(PICK);
-    expect(both({ ...start, startAt: NOW + 1 })).toBeNull();
+    expect(both({ ...start, startRead: 7 })).toBe(PICK);
+    // Whatever the clock says: another read is another read.
+    for (const startRead of [6, 8]) expect(both({ ...start, startRead })).toBeNull();
+    for (const s of ["none", "failed", "loading"] as const)
+      expect(both({ start: s, startRead: 8 })).toBe(PICK);
     // The list's own failure is not the save's.
-    expect(formNotes({ ...q, ...start, startAt: NOW + 1, failure, optionsFailed: true })).toEqual({
+    expect(formNotes({ ...q, ...start, startRead: 8, failure, optionsFailed: true })).toEqual({
       chip: LIST,
       failed: null,
     });
