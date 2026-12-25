@@ -12,6 +12,7 @@ import { loadConfig } from "../src/config.js";
 import { createTestDb } from "../src/db/client.js";
 import { inProcessDocRunner } from "../src/docgen/runner.js";
 import { DocGenService } from "../src/docgen/service.js";
+import { storeRefusal } from "../src/files/routes.js";
 import { maskedName, type FileStore } from "../src/files/store.js";
 import { inProcessUnzipper, ZIP_INTAKE, ZipIntake, zipFileNames } from "../src/files/zip.js";
 import { PythonScratchpad } from "../src/python/service.js";
@@ -512,7 +513,7 @@ describe("C3: what stays as it was", () => {
 
 describe("C3: a zip's time and places, its names now made inside the lock", () => {
   /** Two entries taken by an intake on the test's clock; `naming` runs as the store asks for their names. */
-  async function take(t: T, o: { lock?: () => Promise<void>; naming?: () => void } = {}) {
+  async function take(t: T, o: { lock?: () => Promise<void>; naming?: () => void; uploadId?: string } = {}) {
     let named = 0;
     // The app's own store, its `names` seen as it asks for them.
     const store = Object.create(t.app.files!, {
@@ -541,7 +542,7 @@ describe("C3: a zip's time and places, its names now made inside the lock", () =
     const outcome = intake.take({
       userId: t.owner,
       conversationId: t.conv,
-      uploadId: crypto.randomUUID(),
+      uploadId: o.uploadId ?? crypto.randomUUID(),
       zip,
       bytes: body.length,
       receivedAt: t.clock.t,
@@ -576,6 +577,27 @@ describe("C3: a zip's time and places, its names now made inside the lock", () =
       named: 0,
     });
     expect([t.app.files!.list(t.conv).length, t.onDisk()]).toEqual([19, 19]);
+  });
+
+  it("in time and its upload id used already: invalid_request before any name is made", async () => {
+    const t = await start();
+    const uploadId = crypto.randomUUID();
+    expect((await t.post("files", "먼저.txt", Buffer.from("메모\n"), uploadId)).statusCode).toBe(201);
+    const named = vi.fn(() => late(t));
+    const refused = await take(t, { uploadId, naming: named }).catch((e: unknown) => e);
+    // As the zip route answers it.
+    expect(storeRefusal(refused)).toBe("invalid_request");
+    expect(named).not.toHaveBeenCalled();
+    expect([t.app.files!.list(t.conv).map((x) => x.name), t.onDisk()]).toEqual([["먼저.txt"], 1]);
+  });
+
+  it("past its 60 seconds behind a backup and its upload id used already: zip_timeout", async () => {
+    const t = await start();
+    const uploadId = crypto.randomUUID();
+    expect((await t.post("files", "먼저.txt", Buffer.from("메모\n"), uploadId)).statusCode).toBe(201);
+    const r = await take(t, { uploadId, lock: async () => late(t) });
+    expect(r).toEqual({ outcome: { ok: false, error: "zip_timeout" }, named: 0 });
+    expect([t.app.files!.list(t.conv).length, t.onDisk()]).toEqual([1, 1]);
   });
 
   it("room, its 60 seconds over as the names are made: zip_timeout, nothing stored", async () => {
@@ -615,8 +637,12 @@ describe("C3: cancelled while the store waits for the file-write lock", () => {
         const [a, b] = await Promise.all([one, two]);
         const [stored, cancelled] = first === "the store" ? [a, b] : [b, a];
         expect(cancelled.statusCode).toBe(200);
-        if (stored.statusCode !== 201)
-          expect([stored.statusCode, stored.json()]).toEqual([409, { error: "upload_cancelled" }]);
+        // Stored first: the rows were there and the answer has them, then the cancel deleted them. Cancelled first:
+        // refused, no row was ever made.
+        if (first === "the store") expect(stored.statusCode).toBe(201);
+        else expect([stored.statusCode, stored.json()]).toEqual([409, { error: "upload_cancelled" }]);
+        const made = first === "the cancel" ? 0 : kind === "files" ? 1 : 2;
+        expect(t.added).toHaveLength(made);
         expect([t.app.files!.list(t.conv).length, t.onDisk()]).toEqual([0, 0]);
         expect(t.db.$client.prepare("SELECT count(*) AS n FROM upload_cancellations").get()).toEqual({
           n: 0,
