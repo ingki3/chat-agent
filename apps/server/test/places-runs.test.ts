@@ -13,6 +13,7 @@ import {
   PLACE_SOURCE_LABEL,
   placeMapUrl,
   placePins,
+  placeTablePart,
   publicParts,
   ReasoningPart,
   REDACTED,
@@ -34,15 +35,24 @@ import { loadConfig } from "../src/config.js";
 import { createTestDb } from "../src/db/client.js";
 import { PLACES_HIDDEN, sandboxedSkillRunner, type SkillRunner } from "../src/mcp/service.js";
 import type { RunIsolatedOptions, RunResult } from "../src/isolation/sandbox.js";
+import type { McpTokens } from "../src/isolation/tokens.js";
 import { RuntimeRegistry } from "../src/runtime/adapter.js";
 import { RunManager } from "../src/runtime/runs.js";
-import { FakeRuntime, defaultScript, type FakeScript } from "../src/runtime/fake.js";
+import {
+  FakeRuntime,
+  defaultScript,
+  fakeGateCount,
+  releaseGate,
+  type FakeScript,
+  type FakeStep,
+} from "../src/runtime/fake.js";
 import { fixturePlaceOutput, fixturePlacesSkill } from "../src/runtime/fake-places.js";
 import { knownSecrets } from "../src/secrets/known.js";
+import { callOurTool } from "./helpers/live-mcp.js";
 import { createFamily } from "./helpers/permission-matrix.js";
 
 /**
- * #362 under the run manager: a place search's list becomes one `table` part of the answer — at the tool's end and
+ * #362 under the run manager: the places the model chose (#429) become one `table` part of the answer — at the tool's end and
  * never twice (C1·C16), the same in a share and a fork and readable by a build from before (C5), none for a failure
  * (C7), cleaned values only (C9), masked like any other part (C15). FakeRuntime `/places` makes the real MCP call; the
  * place search is the scripted one (fake-places.ts) — no python, no key, no network.
@@ -117,12 +127,18 @@ async function ask(app: App, cookie: string, conversationId: string, text: strin
   return waitRun(app, (await post(app, cookie, conversationId, text)).id);
 }
 
+/**
+ * The public index of the place list in a `/places <words>` answer: a text, the search and its result, the choice of
+ * the places (#429) and its result, then the list.
+ */
+const LIST_AT = 5;
+
 const tables = (parts: readonly MessagePart[]) =>
   parts.filter((p): p is Extract<MessagePart, { type: "table" }> => p.type === "table");
 const toolResult = (parts: readonly MessagePart[]) =>
   parts.find((p): p is Extract<MessagePart, { type: "tool_result" }> => p.type === "tool_result");
 
-describe("a place search's list in the answer (#362)", () => {
+describe("the place list in the answer (#362)", () => {
   it("C1·C16 (a): one table part — the places by number, their pins and the server's links; the model got no pin", async () => {
     const { app, f } = await start();
     const c = app.conversations!.create(f.users.owner.id);
@@ -322,6 +338,228 @@ const storedEvents = (db: Db, runId: string) =>
     }[]
   ).map((r) => r.data);
 
+/**
+ * #429: a search finds candidates, the model chooses the answer's one list among them — once. The search and the
+ * choice are real calls of our MCP server; "chosen, not stored yet" is made by such calls beside a run held at a gate
+ * (its own tool end never comes).
+ */
+describe("one place list per answer, of the places the model chose (#429)", () => {
+  const SEARCH: FakeStep = { call: "skill_map-places-skill", input: { query: "서울역 근처 카페" } };
+  const SHOW: FakeStep = { showPlaces: "all" };
+  const names = (l: Extract<MessagePart, { type: "table" }>) => l.rows.map((r) => r.name);
+  let no = 0;
+  /** Starts an answer of `steps` (each `gate` step's name is replaced by one of its own). */
+  const held = async (steps: FakeStep[], run?: SkillRunner) => {
+    const gate = `places-429-${++no}`;
+    const script: FakeScript = (input, memory) =>
+      input.text === "/held" ? steps.map((s) => ("gate" in s ? { gate } : s)) : defaultScript(input, memory);
+    const t = await start({ script, ...(run ? { run } : {}) });
+    const c = t.app.conversations!.create(t.f.users.owner.id);
+    const before = fakeGateCount();
+    const r = await post(t.app, t.f.cookies.owner, c.id, "/held");
+    for (let i = 0; fakeGateCount() === before; i++) {
+      if (i > 500) throw new Error("never at the gate");
+      await new Promise((res) => setTimeout(res, 10));
+    }
+    const parts = () => t.app.conversations!.messageById(r.assistantMessageId)!.parts as MessagePart[];
+    /** The place search called beside the run, for this run (its scope): what the model would get. */
+    const call = async (args: Record<string, unknown>) => {
+      const { url } = await t.app.mcp!.endpoint();
+      const tokens = (t.app.mcp as unknown as { tokens: McpTokens }).tokens;
+      const token = tokens.issue({ userId: t.f.users.owner.id, conversationId: c.id, runId: r.id });
+      const res = await callOurTool(url, token, "skill_map-places-skill", args);
+      return JSON.parse(res.content[0]!.text!) as { places: { n?: number; id: string }[] };
+    };
+    const stop = async () => {
+      const res = await t.app.inject({
+        method: "POST",
+        url: `/api/runs/${r.id}/interrupt`,
+        headers: headers(t.f.cookies.owner),
+        payload: {},
+      });
+      expect(res.statusCode, res.body).toBe(200);
+    };
+    return { ...t, c, run: r, parts, call, stop, release: () => releaseGate(gate) };
+  };
+
+  it("C1: two searches, one place of each — one list, only the chosen, numbered from 1 in the order chosen; streamed once", async () => {
+    const { app, f } = await start();
+    const c = app.conversations!.create(f.users.owner.id);
+    const a = await ask(app, f.cookies.owner, c.id, "/places-pick 서울역 근처 카페");
+    expect(a.run.status).toBe("done");
+    const lists = tables(a.parts);
+    expect(lists).toHaveLength(1);
+    expect(lists[0]!.rows).toEqual([
+      { n: 1, name: "합성 다른 동네 찻집", category: "카페", address: "서울특별시 종로구 예시로 7" },
+      { n: 2, name: "합성 서점", category: "서점", address: "서울특별시 용산구 예시로 22" },
+    ]);
+    expect(placePins(lists[0]!.map!)).toEqual([
+      { n: 1, lat: 37.5721, lng: 126.9794 },
+      { n: 2, lat: 37.5512, lng: 126.9688 },
+    ]);
+    const updates = a.events.filter((e) => (e as { type?: string }).type === "part_update");
+    expect(updates).toEqual([expect.objectContaining({ part: lists[0] })]);
+  });
+
+  it("C2: searched and nothing chosen — no list, the answer's text as it is", async () => {
+    const { app, f } = await start();
+    const c = app.conversations!.create(f.users.owner.id);
+    const a = await ask(app, f.cookies.owner, c.id, "/places-only 서울역 근처 카페");
+    expect(a.run.status).toBe("done");
+    expect(a.parts.map((p) => p.type)).toEqual(["text", "tool_call", "tool_result", "text"]);
+    expect(a.parts.at(-1)).toEqual({ type: "text", text: "찾은 장소를 정리했어요." });
+    expect(a.events.filter((e) => (e as { type?: string }).type === "part_update")).toEqual([]);
+  });
+
+  it("C4: two choices at once — one list, the one both calls were answered with", async () => {
+    const t = await held([{ text: "찾는 중. " }, { gate: "" }, { text: "끝." }]);
+    const ids = (await t.call({ query: "서울역 근처 카페" })).places.map((p) => p.id);
+    const got = await Promise.all([t.call({ show: [ids[0]!] }), t.call({ show: [ids[1]!, ids[2]!] })]);
+    expect(got[0]!.places).toEqual(got[1]!.places);
+    t.release();
+    const a = await waitRun(t.app, t.run.id);
+    expect(tables(a.parts)).toHaveLength(1);
+    const chosen = got[0]!.places.map((p) => ids.indexOf(p.id));
+    expect(names(tables(a.parts)[0]!)).toEqual(
+      chosen.map((i) => ["합성 카페 역앞점", "합성 서점", "합성 빵집"][i]),
+    );
+  });
+
+  it("C5: the list is stored and streamed at the choice's end, while the answer is still written", async () => {
+    const t = await held([SEARCH, SHOW, { gate: "" }, { text: "끝." }]);
+    expect(t.app.runs!.get(t.run.id)!.endedAt).toBeNull();
+    expect(tables(t.parts())).toHaveLength(1);
+    const update = () =>
+      t.app.runs!.eventsAfter(t.run.id, -1).filter((e) => (e.data as StreamEvent).type === "part_update");
+    expect(update()).toHaveLength(1);
+    t.release();
+    const a = await waitRun(t.app, t.run.id);
+    expect(tables(a.parts)).toHaveLength(1);
+    expect(update()).toHaveLength(1);
+  });
+
+  // The state table of the plan: what the answer keeps, by how far its places were when it ended.
+  const PHASES = [
+    { phase: "candidates only", steps: [SEARCH], choose: false, lists: 0, restarted: 0 },
+    { phase: "chosen, not stored yet", steps: [], choose: true, lists: 1, restarted: 0 },
+    { phase: "stored", steps: [SEARCH, SHOW], choose: false, lists: 1, restarted: 1 },
+  ];
+  describe.each(PHASES)("C5: $phase", ({ steps, choose, lists, restarted }) => {
+    const chosen = async (t: Awaited<ReturnType<typeof held>>) => {
+      if (!choose) return;
+      const ids = (await t.call({ query: "서울역 근처 카페" })).places.map((p) => p.id);
+      await t.call({ show: ids });
+      expect(tables(t.parts())).toEqual([]);
+    };
+    const start = (last: FakeStep) => held([{ text: "글. " }, ...steps, { gate: "" }, last]);
+
+    it(`stopped: ${lists} list(s), and none added after it`, async () => {
+      const t = await start({ text: "끝." });
+      await chosen(t);
+      await t.stop();
+      const a = await waitRun(t.app, t.run.id);
+      expect(a.run.status).toBe("interrupted");
+      expect(tables(a.parts)).toHaveLength(lists);
+      // A search and a choice that come after the stop add nothing.
+      await t.call({ query: "다른 동네" });
+      expect(await t.call({ show: ["aaaaaa-1"] })).toEqual({ error: "skill_not_allowed" });
+      expect(tables(t.parts())).toHaveLength(lists);
+      expect(t.app.mcp!.placeLists.take(t.run.id)).toEqual([]);
+    });
+
+    it(`failed: ${lists} list(s)`, async () => {
+      const t = await start({ fail: "fake failure" });
+      await chosen(t);
+      t.release();
+      const a = await waitRun(t.app, t.run.id);
+      expect(a.run.status).toBe("failed");
+      expect(tables(a.parts)).toHaveLength(lists);
+    });
+
+    it(`the server restarted: ${restarted} list(s), the answer failed`, async () => {
+      const t = await start({ text: "끝." });
+      await chosen(t);
+      // The next process: the stored rows, and no memory of the run.
+      const manager = new RunManager(t.db, t.app.conversations!, new RuntimeRegistry(), t.app.appEvents);
+      expect(manager.recover()).toBe(1);
+      expect(manager.get(t.run.id)!.status).toBe("failed");
+      expect(tables(t.parts())).toHaveLength(restarted);
+      t.release();
+    });
+  });
+
+  it("C6: a secret registered between the search and the choice — masked in the list, stored and streamed alike", async () => {
+    const secret = "synthBetween429Kx7";
+    const t = await held([SEARCH, { gate: "" }, SHOW, { text: "끝." }], async () => ({
+      ok: true,
+      output: {
+        ok: true,
+        places: [
+          { name: `합성 ${secret} 가게`, address: "주소 1", roadAddress: "" },
+          { name: "합성 서점", address: "주소 2", roadAddress: "", lat: 37.5512, lng: 126.9688 },
+        ],
+      },
+    }));
+    knownSecrets.add(secret);
+    try {
+      t.release();
+      const a = await waitRun(t.app, t.run.id);
+      const [list] = tables(a.parts);
+      expect(names(list!)).toEqual([`합성 ${REDACTED} 가게`, "합성 서점"]);
+      expect(list!.map!.places.map((p) => isPlaceMapUrl(p.url))).toEqual([false, true]);
+      const updates = a.events.filter((e) => (e as { type?: string }).type === "part_update");
+      expect(updates).toEqual([expect.objectContaining({ part: list })]);
+      expect((await readBack(t.app, t.f.cookies.owner, t.c.id)).body).not.toContain(secret);
+    } finally {
+      knownSecrets.remove(secret);
+    }
+  });
+
+  it("C7: a stored answer with two lists reads as it was; a new answer reads in a build of #362 — the list and its map", async () => {
+    const { app, f } = await start();
+    const c = app.conversations!.create(f.users.owner.id);
+    const place = (name: string) => ({
+      name,
+      category: "카페",
+      address: "주소",
+      roadAddress: "",
+      lat: 37.55,
+      lng: 126.97,
+    });
+    const old: MessagePart[] = [
+      { type: "text", text: "두 곳을 찾았어요." },
+      placeTablePart([place("합성 가"), place("합성 나")], "2026-12-24 10:00 KST"),
+      placeTablePart([place("합성 다")], "2026-12-24 10:01 KST"),
+      { type: "text", text: "두 번째 목록이 좋아요." },
+    ];
+    app.conversations!.append(c.id, { role: "assistant", parts: old });
+    expect((await readBack(app, f.cookies.owner, c.id)).parts).toEqual(old);
+
+    // The `table` part as the build of #362 has it — a copy fixed here, not the shared schema.
+    const cell = z.union([z.string(), z.number(), z.null()]);
+    const Table362 = z.strictObject({
+      type: z.literal("table"),
+      columns: z.array(z.strictObject({ key: z.string(), label: z.string() })),
+      rows: z.array(z.record(z.string(), cell)),
+      source: z.string(),
+      asOf: z.string(),
+      map: z.strictObject({
+        provider: z.literal("naver_local_search"),
+        places: z
+          .array(z.strictObject({ lat: z.number().nullable(), lng: z.number().nullable(), url: z.string() }))
+          .max(5),
+      }),
+    });
+    await ask(app, f.cookies.owner, c.id, "/places-pick 서울역 근처 카페");
+    const lists = (await readBack(app, f.cookies.owner, c.id)).parts.filter((p) => p.type === "table");
+    expect(lists).toHaveLength(1);
+    const read = Table362.parse(lists[0]);
+    expect(read.columns.map((col) => col.key)).toEqual(["n", "name", "category", "address"]);
+    expect(read.rows).toHaveLength(2);
+    expect(read.map.places).toHaveLength(2);
+  });
+});
+
 describe("masking (#362 C15): a known secret in a place's text, its link, its coordinates", () => {
   const SECRET = "synthPlaceSecret9Kq2Wx";
   const NUMBER = "126.9707123";
@@ -488,7 +726,7 @@ describe("masking (#362 C15): a known secret in a place's text, its link, its co
 
   /**
    * #362 round 4 (C15, the reviewer's reproductions): values at the boundaries of the list's real units. The answer's
-   * parts are [text, tool call, tool result, the list, text]: in the message's parts array the list follows a part
+   * parts are [text, the search and its result, the choice and its result, the list, text]: in the message's parts array the list follows a part
    * (`,{"type":"table"…`) and is followed by one (`…},{"type":"text"…`); in its update event it follows `"part":` and is
    * followed by the event's `}`; in a share the tool result before it has no output (`"output":null},`). And two a
    * unit that does not exist would hold — `[` before the list or `]` after it: it is neither the first part nor the last.
@@ -563,7 +801,7 @@ describe("masking (#362 C15): a known secret in a place's text, its link, its co
     value: string,
   ) => {
     const shared = await sharedRead(app, cookie, shareId);
-    expect(shared.parts[3]).toEqual(part);
+    expect(shared.parts[LIST_AT]).toEqual(part);
     expect(shared.body).not.toContain(value);
   };
   /** The list kept everywhere: the message, the share and the whole replay — the table as stored. */
@@ -575,12 +813,12 @@ describe("masking (#362 C15): a known secret in a place's text, its link, its co
     list: MessagePart,
   ) => {
     const read = await readBack(t.app, cookie, conversationId);
-    expect(read.parts[3]).toEqual(list);
+    expect(read.parts[LIST_AT]).toEqual(list);
     const replay = await replayed(t.app, cookie, runId);
     expect(replay.events).toHaveLength(storedEvents(t.db, runId).length);
     expect(replay.events.at(-1)).toMatchObject({ type: "done", status: "complete" });
     expect(replay.events.filter((e) => e.type === "part_update")).toEqual([
-      expect.objectContaining({ partIndex: 3, part: list }),
+      expect.objectContaining({ partIndex: LIST_AT, part: list }),
     ]);
   };
 
@@ -606,12 +844,12 @@ describe("masking (#362 C15): a known secret in a place's text, its link, its co
         knownSecrets.add(value);
         await app.storedRescrub!.idle();
         const stored = app.conversations!.messageById(a.run.assistantMessageId)!.parts as MessagePart[];
-        expect(publicParts(stored)[3]).toEqual({ type: "text", text: REDACTED });
+        expect(publicParts(stored)[LIST_AT]).toEqual({ type: "text", text: REDACTED });
         const after = storedEvents(db, a.run.id);
         expect(after).toHaveLength(before.length);
         expect(
           after.map((d) => JSON.parse(d) as StreamEvent).filter((e) => e.type === "part_update"),
-        ).toEqual([expect.objectContaining({ partIndex: 3, part: { type: "text", text: REDACTED } })]);
+        ).toEqual([expect.objectContaining({ partIndex: LIST_AT, part: { type: "text", text: REDACTED } })]);
         expect([JSON.stringify(stored), ...after].join("")).not.toContain(value);
         await expectHiddenEverywhere(t, f.cookies.owner, c.id, a.run.id, value);
         await expectShared(app, f.cookies.shared, shareId, { type: "text", text: REDACTED }, value);
@@ -661,9 +899,9 @@ describe("masking (#362 C15): a known secret in a place's text, its link, its co
       const manager = new RunManager(db, app.conversations!, new RuntimeRegistry(), app.appEvents);
       expect(manager.recover()).toBe(1);
       const stored = app.conversations!.messageById(a.run.assistantMessageId)!.parts as MessagePart[];
-      expect(publicParts(stored)[3]).toEqual(hidden ? { type: "text", text: REDACTED } : list);
+      expect(publicParts(stored)[LIST_AT]).toEqual(hidden ? { type: "text", text: REDACTED } : list);
       // And read so.
-      expect((await readBack(app, f.cookies.owner, c.id)).parts[3]).toEqual(
+      expect((await readBack(app, f.cookies.owner, c.id)).parts[LIST_AT]).toEqual(
         hidden ? { type: "text", text: REDACTED } : list,
       );
     },
@@ -719,7 +957,10 @@ describe("masking (#362 C15): a known secret in a place's text, its link, its co
       const { copyId } = await forkedCopy(app, db, f, shareId);
       knownSecrets.add(value);
       expect(tables((await readBack(app, f.cookies.shared, copyId)).parts)).toEqual([list]);
-      expect((await readBack(app, f.cookies.owner, c.id)).parts[3]).toEqual({ type: "text", text: REDACTED });
+      expect((await readBack(app, f.cookies.owner, c.id)).parts[LIST_AT]).toEqual({
+        type: "text",
+        text: REDACTED,
+      });
     });
 
     it("a fork's copy (no run): after the background rescrub, the copy is stored as it was", async () => {
@@ -743,7 +984,7 @@ describe("masking (#362 C15): a known secret in a place's text, its link, its co
         const { c, a, shareId, list } = await unitAnswer(t);
         expire(app, db, a.run.id, purged);
         knownSecrets.add(value);
-        expect((await readBack(app, f.cookies.owner, c.id)).parts[3]).toEqual(list);
+        expect((await readBack(app, f.cookies.owner, c.id)).parts[LIST_AT]).toEqual(list);
         await expectShared(app, f.cookies.shared, shareId, list, value);
         expect(await replayStatus(app, f.cookies.owner, a.run.id)).toBe(410);
       },
@@ -766,7 +1007,7 @@ describe("masking (#362 C15): a known secret in a place's text, its link, its co
         const after = storedEvents(db, a.run.id);
         expect(after).toHaveLength(before.length);
         expect(after.join("")).not.toContain(value);
-        expect((await readBack(app, f.cookies.owner, c.id)).parts[3]).toEqual(list);
+        expect((await readBack(app, f.cookies.owner, c.id)).parts[LIST_AT]).toEqual(list);
       },
     );
   });
@@ -781,20 +1022,22 @@ describe("masking (#362 C15): a known secret in a place's text, its link, its co
       const read = await readBack(app, f.cookies.owner, c.id);
       const [list] = tables(read.parts);
       expect(list).toBeDefined();
-      expect(read.parts[3]).toEqual(list);
+      expect(read.parts[LIST_AT]).toEqual(list);
       expect(
-        publicParts(app.conversations!.messageById(a.run.assistantMessageId)!.parts as MessagePart[])[3],
+        publicParts(app.conversations!.messageById(a.run.assistantMessageId)!.parts as MessagePart[])[
+          LIST_AT
+        ],
       ).toEqual(list);
       const replay = await replayed(app, f.cookies.owner, a.run.id);
       expect(replay.events).toHaveLength(storedEvents(db, a.run.id).length);
       expect(replay.events.at(-1)).toMatchObject({ type: "done", status: "complete" });
       const updates = replay.events.filter((e) => e.type === "part_update");
       expect(updates.length).toBeGreaterThan(0);
-      for (const u of updates) expect(u).toMatchObject({ partIndex: 3, part: list });
+      for (const u of updates) expect(u).toMatchObject({ partIndex: LIST_AT, part: list });
       const stored = storedEvents(db, a.run.id)
         .map((d) => JSON.parse(d) as StreamEvent)
         .filter((e) => e.type === "part_update");
-      for (const u of stored) expect(u).toMatchObject({ partIndex: 3, part: list });
+      for (const u of stored) expect(u).toMatchObject({ partIndex: LIST_AT, part: list });
     });
   });
 
@@ -807,7 +1050,9 @@ describe("masking (#362 C15): a known secret in a place's text, its link, its co
       const a = await ask(app, f.cookies.owner, c.id, "/places 나중");
       expect(tables((await readBack(app, f.cookies.owner, c.id)).parts)).toEqual([]);
       expect(
-        publicParts(app.conversations!.messageById(a.run.assistantMessageId)!.parts as MessagePart[])[3],
+        publicParts(app.conversations!.messageById(a.run.assistantMessageId)!.parts as MessagePart[])[
+          LIST_AT
+        ],
       ).toEqual({
         type: "text",
         text: REDACTED,
@@ -833,10 +1078,13 @@ describe("masking (#362 C15): a known secret in a place's text, its link, its co
       const after = storedEvents(db, a.run.id);
       expect(after.length).toBeGreaterThanOrEqual(before.length);
       expect(after.map((d) => JSON.parse(d) as StreamEvent).filter((e) => e.type === "part_update")).toEqual([
-        expect.objectContaining({ partIndex: 3, part: { type: "text", text: REDACTED } }),
+        expect.objectContaining({ partIndex: LIST_AT, part: { type: "text", text: REDACTED } }),
       ]);
       expect(after.join("")).not.toContain(value);
-      expect((await readBack(app, f.cookies.owner, c.id)).parts[3]).toEqual({ type: "text", text: REDACTED });
+      expect((await readBack(app, f.cookies.owner, c.id)).parts[LIST_AT]).toEqual({
+        type: "text",
+        text: REDACTED,
+      });
     },
   );
 
@@ -963,7 +1211,7 @@ describe("through the real runner's masking order (#362 round 1)", () => {
   const NUMBER = "126.9707123";
   afterEach(() => knownSecrets.remove(NUMBER));
 
-  it("C15: a coordinate the runner masked — the mask part, stored and streamed alike; the model is told", async () => {
+  it("C15: a coordinate the runner masked — nothing to choose, so no list and no [숨김] part, stored or streamed (#429); the model is told", async () => {
     knownSecrets.add(NUMBER, { fresh: true });
     const { app, f } = await startReal((query) =>
       JSON.stringify({
@@ -979,7 +1227,9 @@ describe("through the real runner's masking order (#362 round 1)", () => {
     const a = await ask(app, f.cookies.owner, c.id, "/places 숫자");
     expect(JSON.stringify([a.parts, a.events])).not.toContain(NUMBER);
     expect(tables(a.parts)).toEqual([]);
-    expectMaskPart(a);
+    expect(a.parts.map((p) => p.type)).toEqual(["text", "tool_call", "tool_result", "text"]);
+    expect(JSON.stringify(a.parts.filter((p) => p.type === "text"))).not.toContain(REDACTED);
+    expect(a.events.filter((e) => (e as { type?: string }).type === "part_update")).toEqual([]);
     expect(toolResult(a.parts)!.output).toEqual({ count: 0, places: [], shown: PLACES_HIDDEN });
   });
 

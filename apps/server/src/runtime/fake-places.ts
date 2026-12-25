@@ -89,13 +89,25 @@ const ODD_PLACES = [
   place({ name: "합성 여섯 곳 5", lat: 37.555, lng: 126.975 }),
 ];
 
-/** The scenes, by the search words the FakeRuntime's `/places <words>` sends. Any other words: the ordinary scene. */
+/** The scenes, by the search words the FakeRuntime's `/places <words>` (and `/places-pick`, `/places-only`) sends. Any other words: the ordinary scene. */
 export const PLACE_SCENES: Readonly<Record<string, Doc>> = {
   "좌표 없는 장소": ok("좌표 없는 장소", [
     place({ name: "합성 좌표 없는 곳 1", category: "카페", roadAddress: "서울특별시 중구 합성대로 5" }),
     place({ name: "합성 좌표 없는 곳 2", address: "서울특별시 중구 합성동 6-6" }),
   ]),
   "없는 장소": ok("없는 장소", []),
+  // The second search of `/places-pick` (#429): other places than the ordinary scene's.
+  "다른 동네": ok("다른 동네", [
+    place({
+      name: "합성 다른 동네 찻집",
+      category: "카페",
+      address: "서울특별시 종로구 예시동 7-7",
+      roadAddress: "서울특별시 종로구 예시로 7",
+      lat: 37.5721,
+      lng: 126.9794,
+    }),
+    place({ name: "합성 다른 동네 분식", category: "분식", address: "서울특별시 종로구 예시동 8-8" }),
+  ]),
   "이상한 값": ok("이상한 값", ODD_PLACES),
   "실패 401": fail("http_error", 401),
   "실패 403": fail("http_error", 403),
