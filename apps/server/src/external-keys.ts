@@ -13,10 +13,15 @@ export const EXTERNAL_KEY_NAMES: readonly string[] = [
   // The skills' secrets (`SKILL_SECRET_NAMES`).
   "ALPHAVANTAGE_API_KEY",
   "GEMINI_API_KEY",
+  "NAVER_CLIENT_ID",
+  "NAVER_CLIENT_SECRET",
   "OPENDART_API_KEY",
   "OPENROUTER_API_KEY",
   "SEC_USER_AGENT",
   "SERPER_API_KEY",
+  // The answer map's browser key (#362, config.ts): seen by the browser by design, still a provider's key — empty in
+  // every test run like the rest.
+  "NCP_MAPS_CLIENT_ID",
   // Read by the runtime SDKs on their own.
   "ANTHROPIC_API_KEY",
   "OPENAI_API_KEY",

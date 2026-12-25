@@ -249,7 +249,7 @@ export function registerPublicLinkRoutes(app: FastifyInstance, o: PublicLinkRout
   /** The pre-publish check of a stored version (its text as written: a secret registered later is still found). */
   const check = (artifactId: string, version: number): PublicLinkCheck | undefined => {
     const v = store.storedVersion(artifactId, version);
-    return v && checkVersion({ version, title: v.title, content: v.content });
+    return v && checkVersion({ version, title: v.title, content: v.content, kind: v.kind });
   };
 
   app.get(

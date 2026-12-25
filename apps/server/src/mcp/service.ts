@@ -18,6 +18,7 @@ import {
   SKILL_CATALOGUE,
   type BundledSkill,
   type CatalogueStatus,
+  type PlaceListResult,
 } from "@agentlee/mcp-tools/skills";
 import {
   CITE_TOOL,
@@ -46,7 +47,8 @@ import {
 import { SCHEDULE_CREATE_TOOL } from "@agentlee/mcp-tools/schedules";
 import { MEMORY_LIST_TOOL, MEMORY_PROPOSE_TOOL, MEMORY_TOOLS } from "@agentlee/mcp-tools/memory";
 import { MEETING_TOOLS, MEETING_TRANSCRIPT_TOOL } from "@agentlee/mcp-tools/meeting";
-import { MemoryProposeInput } from "@agentlee/shared";
+import { MemoryProposeInput, placeAsOf, SKILL_REDACTED } from "@agentlee/shared";
+import { PlaceLists } from "../places/lists.js";
 import type { MemoryProposals } from "../memory/proposals.js";
 import type { ScheduleProposalStore } from "../schedules/proposals.js";
 import { firstRunAfter, ScheduleInputError } from "../schedules/store.js";
@@ -85,7 +87,7 @@ import type { ServerToolInfo } from "@agentlee/mcp-tools";
 import type { UserStore } from "../auth/users.js";
 import { EgressService } from "../isolation/egress.js";
 import type { McpTokens } from "../isolation/tokens.js";
-import { runIsolated, type RunIsolatedOptions } from "../isolation/sandbox.js";
+import { runIsolated, type RunIsolatedOptions, type RunResult } from "../isolation/sandbox.js";
 import { logEvent, type EventLogger } from "../logging.js";
 import { registerToolNames } from "../observability/policy.js";
 import type { InstallState } from "./install.js";
@@ -266,6 +268,16 @@ export function skillPolicy(
 /** Why a networked skill call failed: a request it was about to send carried a secret (#129). The log's code. */
 export const SKILL_SECRET_BLOCKED = "skill_secret_blocked";
 
+/**
+ * What the model is told with a place search's places (#362, guideline rule G2): the screen already shows them — as a
+ * numbered list with map links and a map — so it does not write them out again.
+ */
+export const PLACES_SHOWN =
+  "These places are already shown to the user under your answer as a numbered list with map links and a map. Do not write their coordinates or links and do not list them again in full: refer to them by number or name.";
+/** What the model is told when a place list held a hidden value where a coordinate was (#362 C15). */
+export const PLACES_HIDDEN =
+  "The places found held a hidden value and are shown to the user only as a hidden-value marker. Say briefly that the place list could not be shown.";
+
 /** Requests one skill call may send at most (each one asked for on the gate); beyond it every send is refused. */
 export const SKILL_SENDS_MAX = 16;
 
@@ -345,7 +357,7 @@ export function skillSendGate(
     // it), no folded continuation line (obs-fold, a line starting with SP or HTAB — review #174 round 2: a fold
     // `X-Debug: x\r\n X-API-KEY: <key>` is the value of X-Debug to a parser, not a header of its own). Names are
     // compared as they are, without any trimming.
-    let headers = lines.slice(1);
+    const headers = lines.slice(1);
     const fields: { name: string; value: string }[] = [];
     for (const h of headers) {
       const f = HEADER_FIELD.exec(h);
@@ -360,6 +372,10 @@ export function skillSendGate(
     const announced = Number(length);
     if (announced > SKILL_BODY_MAX || inline.length > announced) return false;
     let target = m[2]!;
+    // The header lines of declared secrets, by their index in the head as sent (`fields`): taken out together, once
+    // every place has been looked at (#364 — a second header secret on the same host was taken out by an index that
+    // no longer matched once the first one was gone, so its line stayed and the request was refused).
+    const declared = new Set<number>();
     for (const p of places.filter((x) => x.host === host)) {
       if ("param" in p) {
         const removed = withoutParam(target, p.param, p.value);
@@ -370,10 +386,11 @@ export function skillSendGate(
         const named = fields.flatMap((f, j) => (f.name === name ? [j] : []));
         if (named.length > 1) return false;
         const i = named[0];
-        if (i !== undefined && fields[i]!.value === p.value) headers = headers.filter((_, j) => j !== i);
+        if (i !== undefined && fields[i]!.value === p.value) declared.add(i);
       }
     }
-    data = [`${m[1]} ${target} ${m[3]}`, ...headers].join("\r\n") + (eoh < 0 ? "" : "\r\n\r\n");
+    const rest = headers.filter((_, j) => !declared.has(j));
+    data = [`${m[1]} ${target} ${m[3]}`, ...rest].join("\r\n") + (eoh < 0 ? "" : "\r\n\r\n");
     if (carriesSecret([data], { config })) return false;
     if (inline.length === announced) return !inline || bodyOk(inline);
     // Part of a body here and the rest later: not how http.client sends one — refused.
@@ -484,6 +501,12 @@ export type SandboxedRunnerOptions = {
   /** The egress proxy of a skill with hosts (one per skill: each reaches only its own hosts). */
   proxy?: (skill: BundledSkill) => Promise<{ url: string; port: number }>;
   node?: string;
+  /**
+   * Tests only: what runs the prepared process (default `runIsolated`). Everything around it — the checks, the policy
+   * with its secret values, the masking of the output — is this runner's own (#362 C8·C15: the real masking order
+   * without a process).
+   */
+  exec?: (o: RunIsolatedOptions) => Promise<RunResult>;
 };
 
 /** Runs a skill under `skillPolicy`. Input on stdin as JSON, a JSON result on stdout; secrets never come back. */
@@ -515,7 +538,7 @@ export function sandboxedSkillRunner(o: SandboxedRunnerOptions = {}): SkillRunne
     if (skill.verify && !skill.verify()) return { ok: false, code: "skill_changed" };
     let r;
     try {
-      r = await runIsolated({
+      r = await (o.exec ?? runIsolated)({
         ...run,
         stdin: JSON.stringify(input),
         ...limits,
@@ -532,18 +555,28 @@ export function sandboxedSkillRunner(o: SandboxedRunnerOptions = {}): SkillRunne
     if (r.killed) return { ok: false, code: "skill_limit" };
     if (r.code === null || !(skill.okExitCodes ?? [0]).includes(r.code) || !r.stdout.trim())
       return { ok: false, code: "skill_failed" };
-    // A skill must never hand a secret back to the model (an API echoing its key, a debug print): its own
-    // secrets exactly (refused if any is left), then every other secret the server knows (review round 23).
-    const res = redactOutput(r.stdout, secretValues);
+    const res = maskSkillOutput(r.stdout, secretValues);
     if (!res.ok) return res;
-    const output = scrubKnownDeep(res.output);
     // Image results (#307): judged here, on what the skill printed (before masking and normalizing).
-    if (skill.imageHits) noteRawImages(output, r.stdout, secretValues);
-    return { ok: true, output };
+    if (skill.imageHits) noteRawImages(res.output, r.stdout, secretValues);
+    return res;
   };
 }
 
-const REDACTED = "[redacted]";
+/**
+ * A skill's stdout as the model may get it. A skill must never hand a secret back to the model (an API echoing its
+ * key, a debug print): its own secrets exactly, as `[redacted]` (refused if any is left), then every other secret
+ * the server knows, as `[숨김]` (review round 23). The one order every skill result goes through — the scripted place
+ * search of the FakeRuntime mode too (#362).
+ */
+export function maskSkillOutput(stdout: string, secretValues: readonly string[]): SkillResult {
+  const res = redactOutput(stdout, secretValues);
+  if (!res.ok) return res;
+  return { ok: true, output: scrubKnownDeep(res.output) };
+}
+
+/** The runner's own marker for a skill's own secret (shared: a place list shows it as `[숨김]`, #362). */
+const REDACTED = SKILL_REDACTED;
 
 /** Replaces every occurrence of a secret in one string. */
 const scrub = (t: string, secrets: readonly string[]) => {
@@ -661,6 +694,13 @@ export type McpServiceOptions = {
   /** Egress proxy per skill (tests). Default: an `EgressService` for the skill's hosts. */
   egress?: (allow: readonly string[]) => Pick<EgressService, "endpoint" | "close">;
   runSkill?: SkillRunner;
+  /**
+   * Skills answered by a runner of their own, by name (#362: the FakeRuntime mode's scripted place search, no python
+   * and no network) — every other skill keeps the runner it would have had.
+   */
+  fixtureSkills?: { names: ReadonlySet<string>; run: SkillRunner };
+  /** The place lists of running answers (#362). Default: one of its own — the run manager must be given the same. */
+  places?: PlaceLists;
   now?: () => Date;
   timeZone?: string;
   /** Structured log (#46): one `skill.finished` per call — tool name, outcome code, duration, IDs. No content. */
@@ -795,6 +835,8 @@ export class McpService {
   /** Runs whose answered tool calls are being recorded (connection tests, #17). */
   private readonly watched = new Map<string, Set<string>>();
   private readonly runner: SkillRunner;
+  /** The place lists of running answers (#362): recorded here, put into the answers by the run manager. */
+  readonly placeLists: PlaceLists;
   /** Web search and fetch (#50), when configured. */
   readonly web: WebService | undefined;
   /** 답변 안 출처 이미지 (#307), when configured with the web tools. */
@@ -823,7 +865,7 @@ export class McpService {
     private readonly opts: McpServiceOptions = {},
   ) {
     this.skills = (opts.skills ?? BUNDLED_SKILLS).filter((s) => s.kind !== "python" || opts.python);
-    this.runner =
+    const runner =
       opts.runSkill ??
       sandboxedSkillRunner({
         ...(opts.limits ? { limits: opts.limits } : {}),
@@ -831,6 +873,12 @@ export class McpService {
         secrets: opts.secrets,
         proxy: (s) => this.proxyFor(s.name, s.hosts),
       });
+    const fixtures = opts.fixtureSkills;
+    this.runner = fixtures
+      ? (skill, input, scope) =>
+          fixtures.names.has(skill.name) ? fixtures.run(skill, input, scope) : runner(skill, input, scope)
+      : runner;
+    this.placeLists = opts.places ?? new PlaceLists();
     this.web = opts.web ? this.buildWeb(opts.web) : undefined;
     const images = opts.web?.images;
     this.webImages =
@@ -2136,6 +2184,37 @@ export class McpService {
     }
   }
 
+  /**
+   * What a place search answers (#362): a failure as its code; none found as an empty result of the server's own; the
+   * places recorded for the answer's list — not for a run already stopped (its tokens revoked: its answer is being
+   * closed, plan review) — and handed to the model as numbers, names, categories and addresses only.
+   */
+  private placeResult(res: PlaceListResult, scope: ToolScope): SkillResult {
+    if (res.kind === "error") return { ok: false, code: res.code };
+    if (res.kind === "empty") return { ok: true, output: { count: 0, places: [] } };
+    const asOf = placeAsOf((this.opts.now?.() ?? new Date()).getTime());
+    // A mask where a coordinate was (C15): the answer shows the mask in the list's place, the model is told so.
+    if (res.kind === "masked") {
+      if (!this.tokens.wasRevoked(scope.runId)) this.placeLists.record(scope.runId, { asOf, masked: true });
+      return { ok: true, output: { count: 0, places: [], shown: PLACES_HIDDEN } };
+    }
+    if (!this.tokens.wasRevoked(scope.runId))
+      this.placeLists.record(scope.runId, { asOf, places: res.places });
+    return {
+      ok: true,
+      output: {
+        count: res.places.length,
+        places: res.places.map((p, i) => ({
+          n: i + 1,
+          name: p.name,
+          category: p.category,
+          address: p.roadAddress || p.address,
+        })),
+        shown: PLACES_SHOWN,
+      },
+    };
+  }
+
   private async call(
     skill: BundledSkill | undefined,
     input: Record<string, unknown>,
@@ -2166,6 +2245,9 @@ export class McpService {
         : Promise.resolve<SkillResult>({ ok: false, code: "skill_quota" }),
     );
     if (!r) return { ok: false, code: "skill_busy" };
+    // A place search (#362): its output checked again, whatever the skill printed — its own failure is a failure, its
+    // places go to the answer's list, and the model gets only what it may repeat.
+    if (r.ok && skill.placeList) return this.placeResult(skill.placeList(r.output), scope);
     // Image results (#307, review r4): a **new** answer holding only the checked results — nothing else of the
     // provider's output (any field could spell a picture's address). Each result is judged (the executor's raw
     // verdict, its page link) before its page is registered from the server's own values; only this branch registers.

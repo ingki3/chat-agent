@@ -5,6 +5,7 @@ import { and, asc, eq, inArray, isNotNull, lt, sql } from "drizzle-orm";
 import {
   MEMORY_TRIMMED_CODE,
   MEMORY_TRIMMED_TEXT,
+  placeTablePart,
   redactSecrets,
   SEND_TAG_PREFIX,
   utf8Bytes,
@@ -15,6 +16,9 @@ import {
   StreamEvent,
   TableData,
   type MessagePart,
+  INTERNAL_PART_TYPES,
+  publicParts,
+  type PublicPart,
   type Run,
   type RunChoice,
   type RuntimeId,
@@ -22,6 +26,8 @@ import {
 import type { RunSettings, RunSettingsInput } from "../connections/access.js";
 import { RUNTIME_LABEL } from "../connections/store.js";
 import {
+  messageShell,
+  replayableUpdates,
   settingsOf,
   type ConversationStore,
   type MessageRow,
@@ -32,6 +38,7 @@ import type { Db } from "../db/client.js";
 import { runEvents, runs, users } from "../db/schema.js";
 import type { AppEvents } from "../events.js";
 import { McpTokens } from "../isolation/tokens.js";
+import type { PlaceLists } from "../places/lists.js";
 import {
   RuntimeFailure,
   SessionGoneError,
@@ -47,13 +54,24 @@ import {
 import type { UsageAttempt, UsagePurpose } from "../usage/store.js";
 import { logEvent, type EventLogger } from "../logging.js";
 import {
+  knownSecrets,
   scrubEventSequence,
   scrubKnown,
   scrubKnownDeep,
   scrubParts,
   StreamScrubber,
 } from "../secrets/known.js";
-import { SECRET_BLOCKED, storedJson } from "../secrets/serialized.js";
+import { replacementPart, SECRET_BLOCKED, storedJson } from "../secrets/serialized.js";
+import {
+  isPlaceList,
+  isPlaceSlot,
+  judgedUpdatePart,
+  newPlaceScan,
+  placesStored,
+  placeUpdateAsStored,
+  type PlaceScan,
+} from "../conversations/place-lists.js";
+import { EVENT_RETENTION_MS } from "./retention.js";
 import { classifyError, runFailureCategory, type ErrorLog } from "../observability/errors.js";
 import { registerToolNames, toolLabel } from "../observability/policy.js";
 import { OUR_TOOL_PREFIX } from "./lockdown.js";
@@ -125,6 +143,22 @@ type Live = {
   turn?: RuntimeTurn | undefined;
   /** The reply so far (internal parts included) — saved when the run ends, however it ends. */
   parts: MessagePart[];
+  /**
+   * #362 round 5 (design v4 2.2 ③): each place list of the reply as it was made (by its index in `parts`) — `parts`
+   * holds it as last committed, which may hide it (its neighbours so far); the reply as it ends is judged from these.
+   */
+  placeRaw: Map<number, MessagePart>;
+  /**
+   * #362 design v4 2.2 ④: every index of `parts` a place list record was put at — a list (③ too) or the `[숨김]` part of
+   * one masked when made. While there is one, each save of the reply is the judgement's commit (`commitPlaces`).
+   */
+  placeSlots: Set<number>;
+  /** #362 design v5 2.4: what each of `placeSlots` was last streamed as (its JSON text). */
+  placeSent: Map<number, string>;
+  /** #362 design v5 2.4: the judgement's scans, from one save of the reply to the next. */
+  placeScan: PlaceScan;
+  /** #362 round 5: the public indices of the reply whose place list update was stored (a replay can send it). */
+  placeEvents: Set<number>;
   interruptRequested: boolean;
   /** Ended (finished, force-stopped or its conversation deleted): later runtime events are ignored. */
   settled: boolean;
@@ -207,9 +241,15 @@ function rescrub(ctx: StartContext): StartContext {
 }
 
 /** Appends text to the reply; returns the index among the *public* parts (what the message API shows). */
+/**
+ * Text parts the server put into the answer on its own (a place list shown as its mask, #362 C15): the model's next
+ * words never join one — they start a part of their own, as when storage replaces a part with the mask.
+ */
+const standalone = new WeakSet<MessagePart>();
+
 function appendText(parts: MessagePart[], type: "text" | "reasoning", text: string): number {
   const last = parts.at(-1);
-  if (last && last.type === type) last.text += text;
+  if (last && last.type === type && !standalone.has(last)) last.text += text;
   else parts.push({ type, text });
   return parts.filter((p) => p.type !== "reasoning").length - 1;
 }
@@ -263,7 +303,9 @@ function usageTotals(live: Live): { inputTokens: number; outputTokens: number; c
   return { inputTokens, outputTokens, ...(costUsd === undefined ? {} : { costUsd }) };
 }
 
-export const EVENT_RETENTION_MS = 3600_000;
+export { EVENT_RETENTION_MS };
+/** A run's outcome as its answer's status. */
+const MESSAGE_STATUS = { done: "complete", interrupted: "stopped", failed: "error" } as const;
 /** `docVersionsKey` of no documents: what a session from before #144 (no recorded versions) counts as. */
 const NO_DOCS = "{}";
 export const DEFAULT_RUNTIME: RuntimeId = "claude-code";
@@ -399,6 +441,11 @@ export type RunManagerOptions = {
     conversationId: string,
     messageId: string,
   ) => { id: string; name: string; figure?: FileFigure | undefined }[];
+  /**
+   * The place lists a run's place searches recorded (#362, the MCP service's `placeLists`): each becomes a `table` part
+   * of the answer once (`take`), at the tool's end or when the answer ends; a run's lists go when it ends.
+   */
+  placeLists?: Pick<PlaceLists, "take" | "release">;
   /** The conversation's uploaded files for a fresh session's context (#45), from the file store (#22). */
   contextFiles?: (
     conversationId: string,
@@ -578,10 +625,22 @@ export class RunManager {
       // The partial answer kept from before the restart gets its source note (#185: finance #30, citations #25) too.
       const msg = this.conversations.messageById(r.assistantMessageId);
       if (msg) {
-        // Scrubbed again: a secret registered since it was stored (updateMessage scrubs too).
-        const parts = scrubParts(msg.parts as MessagePart[]);
+        // Scrubbed again: a secret registered since it was stored (updateMessage scrubs too) — a place list by its one
+        // judgement (#362 round 4: never a coordinate turned into the mask's text, which its schema refuses), as the
+        // answer it now is (round 5: its real updates, its status "error"), committed as the live answer's are (design
+        // v5 2.4: the judgement and storage to their common fixed point — from what was stored: a list hidden while it
+        // ran stays hidden, its list as made is gone); the run's stored updates follow it.
+        const parts = msg.parts as MessagePart[];
         this.attachNoteTo(r, parts);
-        this.conversations.updateMessage(msg.id, { parts });
+        const fin = parts.some(isPlaceList)
+          ? placesStored(parts, messageShell({ ...msg, status: "error" }), {
+              events: () => replayableUpdates(this.db, msg, this.now()),
+            })
+          : undefined;
+        if (fin?.capped) logEvent(this.opts.log, "warn", "places.judge_capped", { runId: r.id });
+        if (!fin) this.conversations.updateMessage(msg.id, { parts });
+        else if (fin.ok) this.conversations.writeStoredParts(msg.id, fin.value);
+        this.storePlaceUpdates(r);
       }
       this.finish(r, "failed", "server_restart");
     }
@@ -767,6 +826,11 @@ export class RunManager {
         done: new Promise<void>((r) => (executed = r)),
         emitter: new EventEmitter(),
         parts: [],
+        placeRaw: new Map(),
+        placeSlots: new Set(),
+        placeSent: new Map(),
+        placeScan: newPlaceScan(),
+        placeEvents: new Set(),
         interruptRequested: false,
         settled: false,
         attempt: 0,
@@ -901,7 +965,15 @@ export class RunManager {
       .orderBy(asc(runEvents.seq))
       .all()
       .map((e) => ({ seq: e.seq, data: e.data as StreamEvent }));
-    return scrubEventSequence(all).filter((e) => e.seq > afterSeq);
+    // A place list's update carries the part its message holds as read (#362 round 4: the one judgement).
+    const shown = this.placeListsShown();
+    return scrubEventSequence(all)
+      .map((e, k) => {
+        const stored = all[k]!.data;
+        const part = stored.type === "part_update" ? shown(stored) : undefined;
+        return part ? { ...e, data: { ...e.data, part } as StreamEvent } : e;
+      })
+      .filter((e) => e.seq > afterSeq);
   }
 
   /** Live event feed of a running run (undefined once it has ended). */
@@ -962,7 +1034,7 @@ export class RunManager {
 
   // ---- internals ----
 
-  private emit(runId: string, event: StreamEvent): void {
+  private emit(runId: string, event: StreamEvent): boolean {
     // Last net for every event stored and streamed (review round 23): no known secret, whatever produced it.
     // Text deltas were scrubbed with their holdback already; `tail: false` keeps them as they are. #297: and none in the
     // event's JSON text as it is stored and streamed — one that cannot be taken out leaves the event out.
@@ -970,7 +1042,7 @@ export class RunManager {
     const checked = storedJson(StreamEvent.parse(event), { column: "run_events.data", tail: false });
     if (!checked.ok) {
       logEvent(this.opts.log, "warn", "secrets.payload_blocked", { runId, errorCode: SECRET_BLOCKED });
-      return;
+      return false;
     }
     const data = checked.value;
     const seq = this.db.$client
@@ -988,6 +1060,7 @@ export class RunManager {
       })
       .immediate();
     if (seq !== undefined) this.live.get(runId)?.emitter.emit("event", seq, data);
+    return seq !== undefined;
   }
 
   /** Ends a live run exactly once: saves the reply so far and records the outcome. Later calls do nothing. */
@@ -1002,13 +1075,20 @@ export class RunManager {
     if (!row) return this.drop(runId, live);
     this.releaseHeld(row, live);
     this.attachNoteTo(row, live.parts);
+    // #362 rounds 4–5, design v5 2.4: an answer with place lists is committed by their judgement — at its end from the
+    // lists as they were made, with its last neighbours and the status it ends with (a value that only the reply so
+    // far held — the list then last — hides nothing now). A list that changes is streamed again before `done`, so the
+    // stream, the stored answer and its updates agree.
     // #297: an answer a known value could not be taken out of is not stored — then the run did not succeed (whatever
     // part of it was stored before stays as it was): failed, the cause logged with its fixed code.
-    if (!this.conversations.updateMessage(row.assistantMessageId, { parts: live.parts })) {
+    const saved = live.placeSlots.size
+      ? this.commitPlaces(row, live, "end", new Set(), MESSAGE_STATUS[status])
+      : this.conversations.updateMessage(row.assistantMessageId, { parts: live.parts });
+    if (!saved) {
       logEvent(this.opts.log, "warn", "secrets.payload_blocked", { runId, errorCode: SECRET_BLOCKED });
       status = "failed";
       code = "runtime_error";
-    }
+    } else this.storePlaceUpdates(row);
     this.finish(row, status, code);
     void closeSession(live);
   }
@@ -1029,6 +1109,7 @@ export class RunManager {
     this.syncArtifactRefs(row, parts);
     this.syncFileRefs(row, parts);
     this.syncFinanceTables(row, parts);
+    this.syncPlaceLists(row, parts);
     if (!parts.some((p) => p.type === "finance_note")) {
       try {
         const note = financeNote(parts);
@@ -1144,6 +1225,193 @@ export class RunManager {
       const partIndex = parts.filter((p) => p.type !== "reasoning").length - 1;
       this.emit(row.id, { type: "part_update", messageId: row.assistantMessageId, partIndex, part });
     }
+  }
+
+  /**
+   * The place lists of the reply (#362): each list a place search of this run recorded becomes a `table` part (its
+   * rows the places, its `map` field their pins and links) — handed out once by the record (`take`), so the tool's end
+   * and the answer's end never add it twice. Never breaks a reply.
+   */
+  private syncPlaceLists(row: RunRow, parts: MessagePart[]): void {
+    let lists: ReturnType<PlaceLists["take"]>;
+    try {
+      lists = this.opts.placeLists?.take(row.id) ?? [];
+    } catch {
+      return;
+    }
+    if (!lists.length) return;
+    const added = new Set<number>();
+    const live = this.live.get(row.id);
+    const ours = live?.parts === parts ? live : undefined;
+    for (const l of lists) {
+      const part = "masked" in l ? replacementPart() : placeTablePart(l.places, l.asOf);
+      parts.push(part);
+      added.add(parts.length - 1);
+      if (!ours) continue;
+      // Its slot (④, design v4 2.2), and the list as made (③, round 5): what the answer as it ends is judged from.
+      ours.placeSlots.add(parts.length - 1);
+      if (isPlaceList(part)) ours.placeRaw.set(parts.length - 1, part);
+    }
+    // Exactly as they will be stored (C15), by the one judgement every reader takes them from (#362 round 4) — in the
+    // answer as it is now, committed before it is streamed: the stream shows what storage keeps.
+    if (ours) {
+      this.watchPlaces();
+      this.commitPlaces(row, ours, "add", added);
+    }
+  }
+
+  /**
+   * #362 design v5 2.4 — a live answer with place lists, saved: its lists judged and the answer stored as one, then
+   * streamed. At each save (`flush`), a list added (`syncPlaceLists`), a value registered (`watchPlaces`) and its end
+   * (`settle`):
+   * 1. the answer as it is, its lists (③) as last committed — a list hidden stays hidden while it runs; at its `end`,
+   *    as made (`placeRaw`): only then can one come back. A slot masked when made (④ only) is the `[숨김]` part.
+   * 2. the judgement and storage to their common fixed point (`placesStored`) — computed, nothing written yet;
+   * 3. written as it is (`writeStoredParts`): what is stored is what every reader's judgement gives;
+   * 4. then streamed: each slot (④) whose part is not what it was last streamed as, and each one just `added` — the
+   *    `[숨김]` part on its own (the model's next words a part of their own) — its stored updates made that part.
+   * False: storage could not make the answer clean (nothing written, nothing streamed; the row keeps what it had).
+   * One synchronous pass: no value is registered in between.
+   */
+  private commitPlaces(
+    row: RunRow,
+    live: Live,
+    at: "save" | "add" | "notice" | "end",
+    added: ReadonlySet<number> = new Set(),
+    status?: MessageRow["status"],
+  ): boolean {
+    const parts = live.parts;
+    const start = parts.map((p, k): MessagePart => (at === "end" ? (live.placeRaw.get(k) ?? p) : p));
+    // The answer as the API sends it (its row; one always exists while it runs — else its id and conversation).
+    const msg = this.conversations.messageById(row.assistantMessageId);
+    const shell = messageShell({
+      ...(msg ?? {
+        id: row.assistantMessageId,
+        conversationId: row.conversationId,
+        seq: 0,
+        role: "assistant",
+        runtime: null,
+        model: null,
+        effort: null,
+        status: "streaming",
+        revision: 0,
+        replaces: null,
+        createdAt: 0,
+      }),
+      ...(status ? { status } : {}),
+    });
+    // Each part's public index — the one it was streamed with, and (storage never adds nor takes away a public part,
+    // `storedParts`) the one the stored message has it at: one index for every reader (review round 7).
+    const publicAt: number[] = [];
+    let n = 0;
+    for (const p of parts) publicAt.push(INTERNAL_PART_TYPES.has(p.type) ? -1 : n++);
+    const events = new Set<number>(live.placeEvents);
+    for (const k of added) events.add(publicAt[k]!);
+    const fin = placesStored(start, shell, { events, scan: live.placeScan });
+    if (fin.capped) logEvent(this.opts.log, "warn", "places.judge_capped", { runId: row.id });
+    if (!fin.ok) return false;
+    const shown = publicParts(fin.value);
+    this.conversations.writeStoredParts(row.assistantMessageId, fin.value, live.placeScan.stored);
+    const changed: number[] = [];
+    for (const k of [...live.placeSlots].sort((x, y) => x - y)) {
+      const part = shown[publicAt[k]!]!;
+      if (part.type === "text") standalone.add(part);
+      parts[k] = part;
+      const json = JSON.stringify(part);
+      if (!added.has(k) && live.placeSent.get(k) === json) continue;
+      live.placeSent.set(k, json);
+      changed.push(publicAt[k]!);
+      const sent = this.emit(row.id, {
+        type: "part_update",
+        messageId: row.assistantMessageId,
+        partIndex: publicAt[k]!,
+        part,
+      });
+      if (sent) live.placeEvents.add(publicAt[k]!);
+    }
+    if (changed.length) this.storePlaceUpdates(row, new Set(changed));
+    return true;
+  }
+
+  /**
+   * #362 design v5 2.4: a value registered while answers with place lists run — each committed again right away
+   * (before the background rescrub's pass, which only waits for its turn here): its stream, stored answer and updates
+   * never hold a list the value now hides. Watched only while such an answer runs.
+   */
+  private offPlaces: (() => void) | undefined;
+  private watchPlaces(): void {
+    this.offPlaces ??= knownSecrets.onRegistered(() => {
+      let any = false;
+      for (const [id, live] of this.live) {
+        if (live.settled || !live.placeSlots.size) continue;
+        any = true;
+        // Never breaks whoever registered the value: a commit that cannot be made now is made at the next save.
+        try {
+          const row = this.get(id);
+          if (row) this.commitPlaces(row, live, "notice");
+        } catch {
+          // the next save commits it
+        }
+      }
+      if (!any) {
+        this.offPlaces?.();
+        this.offPlaces = undefined;
+      }
+    });
+  }
+
+  /**
+   * #362 round 5: the run's stored place list updates made what its message holds now (as stored: judged) — at the
+   * answer's end, after a restart, and for the slots a live commit streamed anew (`only`, public indices). A replay
+   * sends the message's part anyway (`eventsAfter`); this keeps the rows the same (an update stored while the reply so
+   * far hid the list, or before a restart hid it). Only a place list's slot (design v3 2.2, `isPlaceSlot`). Never one
+   * left out.
+   */
+  private storePlaceUpdates(r: RunRow, only?: ReadonlySet<number>): void {
+    const msg = this.conversations.messageById(r.assistantMessageId);
+    if (!msg) return;
+    const shown = publicParts(msg.parts as MessagePart[]);
+    const rows = this.db.$client
+      .prepare(
+        `select seq, data from run_events where run_id = ? and json_extract(data, '$.type') = 'part_update'`,
+      )
+      .all(r.id) as { seq: number; data: string }[];
+    for (const e of rows) {
+      const data = JSON.parse(e.data) as Extract<StreamEvent, { type: "part_update" }>;
+      if (only && !only.has(data.partIndex)) continue;
+      const part = shown[data.partIndex];
+      if (data.messageId !== msg.id || !part || !isPlaceSlot(data, shown)) continue;
+      const next = placeUpdateAsStored(data, part);
+      if (next !== null && next !== e.data)
+        this.db.$client
+          .prepare("update run_events set data = ? where run_id = ? and seq = ?")
+          .run(next, r.id, e.seq);
+    }
+  }
+
+  /**
+   * The part a place list's update replays with (#362 round 4, design v3 2.2): for an update of a place list's slot
+   * (`isPlaceSlot`: its part a list, or its message's part there as stored), the part its message holds at that index
+   * as read (`ConversationStore.read` — the one judgement); a list's update whose message does not hold that index
+   * yet (a stream replayed before the answer was saved): the list judged in its update alone. Undefined: an update of
+   * another part (replayed as it is). One message read per replay.
+   */
+  private placeListsShown(): (e: Extract<StreamEvent, { type: "part_update" }>) => MessagePart | undefined {
+    const msgs = new Map<string, { stored: PublicPart[]; read: MessagePart[] } | undefined>();
+    return (e) => {
+      if (!msgs.has(e.messageId)) {
+        const m = this.conversations.messageById(e.messageId);
+        msgs.set(
+          e.messageId,
+          m
+            ? { stored: publicParts(m.parts as MessagePart[]), read: this.conversations.read(m).parts }
+            : undefined,
+        );
+      }
+      const m = msgs.get(e.messageId);
+      if (!isPlaceSlot(e, m?.stored)) return undefined;
+      return m?.read[e.partIndex] ?? judgedUpdatePart(e);
+    };
   }
 
   /**
@@ -1282,6 +1550,7 @@ export class RunManager {
   /** Forgets a live run without recording anything (its rows are being deleted with the conversation). */
   private drop(runId: string, live: Live): void {
     this.mcpTokens.revokeRun(runId);
+    this.opts.placeLists?.release(runId);
     if (!live.session) live.abort.abort();
     live.settled = true;
     clearTimeout(live.graceTimer);
@@ -1296,7 +1565,7 @@ export class RunManager {
     // summary divider whose summary was never stored leaves the history (#45).
     if (r.summaryDividerId && !this.summaries.ofRun(r.conversationId, r.id))
       this.conversations.deactivate(r.conversationId, r.summaryDividerId);
-    const messageStatus = status === "done" ? "complete" : status === "interrupted" ? "stopped" : "error";
+    const messageStatus = MESSAGE_STATUS[status];
     this.conversations.updateMessage(r.assistantMessageId, { status: messageStatus });
     if (status === "failed") {
       const code = errorCode ?? "runtime_error";
@@ -1304,6 +1573,8 @@ export class RunManager {
     }
     this.emit(r.id, { type: "done", messageId: r.assistantMessageId, status: messageStatus });
     this.mcpTokens.revokeRun(r.id);
+    // Its place lists are in the answer by now (`attachNoteTo`), or never will be (#362).
+    this.opts.placeLists?.release(r.id);
     this.db.update(runs).set({ status, errorCode, endedAt: this.now() }).where(eq(runs.id, r.id)).run();
     const live = this.live.get(r.id);
     this.live.delete(r.id);
@@ -1905,7 +2176,9 @@ export class RunManager {
     const flush = (force = false) => {
       if (live.settled || (!force && this.now() - lastFlush < this.flushMs)) return;
       lastFlush = this.now();
-      this.conversations.updateMessage(messageId, { parts });
+      // An answer with place lists: each save is their judgement's commit (#362 design v5 2.4).
+      if (live.placeSlots.size) this.commitPlaces(run, live, "save");
+      else this.conversations.updateMessage(messageId, { parts });
     };
 
     let outcome: { status: "done" | "interrupted" | "failed"; code: string | null } = {
@@ -1980,6 +2253,8 @@ export class RunManager {
           // An artifact tool has written by now: its card shows while the reply goes on (#28).
           this.syncArtifactRefs(run, parts);
           this.syncFinanceTables(run, parts);
+          // A place search has recorded its list by now (#362): the list shows while the reply goes on.
+          this.syncPlaceLists(run, parts);
           flush(true);
         } else if (ev.type === "usage") {
           // The attempt's usage so far: replaces the attempt's earlier report, in memory and in storage (#44).

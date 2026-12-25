@@ -21,6 +21,7 @@ PRD §7의 스킬을 하나씩 살펴 실제 진입점, 입출력, 의존성, �
 | `news-search-skill` | 아니오 | 예정 (#50에서 미룸) | `scripts/news_search.py` | 스킬 venv(google-genai, PyYAML) | `GEMINI_API_KEY` | Gemini API |
 | `google-news-search-skill` | 아니오 | **구현** (#50: 결과를 출처로 등록, `web_search` 제공자) | `scripts/google_news_search.py` | python 표준 라이브러리 | 없음 | `news.google.com` |
 | `search-google` (§7 밖, #171) | 아니오 | **구현** (#171: 결과를 출처로 등록, `web_search` 1순위 제공자 `google`) | `scripts/serper_search.py` | python 표준 라이브러리(urllib) | `SERPER_API_KEY`(`X-API-KEY` 헤더로만) | `google.serper.dev` |
+| `map-places-skill` (#362 — PRD §7에 더함) | 아니오 | **구현** (#362: 답변의 장소 목록과 지도 — 서버가 결과를 다시 검사해 답에 붙임) | `scripts/map_places.py` | python 표준 라이브러리(urllib) | `NAVER_CLIENT_ID`·`NAVER_CLIENT_SECRET`(`X-Naver-Client-Id`·`X-Naver-Client-Secret` 헤더로만) | `openapi.naver.com` |
 | `realtime-lookup-skill` | 아니오 | 예정 (#50에서 미룸 — 뉴스 경로는 `web_search`+`web_fetch`로 대체) | `realtime_lookup_skill.py` → `simpleclaw.skills.realtime_lookup` | 스킬 폴더 밖 패키지(`simpleclaw`, 설치 안 됨) | 확인 필요 | Google News RSS, 기사 원문, Naver Sports |
 | `summarize` | 아니오 | 예정 (#50: URL은 `web_fetch`로 대체, 유튜브는 미룸) | Homebrew `summarize` CLI 0.10.0(node) | 외부 CLI, LLM 제공자 | `OPENAI_API_KEY`·`GEMINI_API_KEY` 등 중 하나, 선택 `FIRECRAWL_API_KEY` | URL·유튜브·LLM API |
 | `pdf` | 아니오 | 문서형 #48·#49 | (안내 문서 + 보조 스크립트) | pypdf·pdfplumber 등 | 없음 | 없음 |
@@ -81,6 +82,27 @@ PRD §7 목록에는 없고 관리자 요청으로 더했다(관리자 스킬 �
 - **`web_search` 제공자 `google`:** 기본 순서의 맨 앞(`google,duckduckgo,google-news`). 스킬이 설치되고 키가 있을 때만 있고, 그 사용자가 이 스킬을 쓸 수 있을 때만(서버 스위치·사용자 목록·예약 선택) 부른다. 아니면 다음 제공자. `docs/ops.md` §17.1.
 - **사용자별:** 다른 스킬과 같다. `"all"`이면 켜져 있고(금융 아님 — 청소년 계정도), 목록 방식 사용자는 목록에 `search-google`을 넣어야 한다(§15.4).
 - **확인:** 시험은 목 서버와 합성 키만 쓴다(`apps/server/test/search-google.test.ts` — 이 Mac에 원본 스크립트가 있으면 그 사본을 목 서버로 돌린다). 실호출은 키를 넣은 뒤 `SKILLS_LIVE=1`(`docs/ops.md` §15.5).
+
+### `map-places-skill` (일반, #362)
+사용자 요청(2026-12-14 사용자 결정 — 앱 전용 스킬, 네이버 지역 검색)으로 #362가 PRD §7 표에 더했다. 답변의 장소 목록과 지도(`docs/ops.md` §58, 결정 기록 `docs/decisions/isolation.md` '지도 프레임 (#362)', 규약 항목 `docs/decisions/answer-components.md`).
+- **진입점:** `scripts/map_places.py`(이 파일 하나만 복사). python 표준 라이브러리(urllib)만 쓴다. `GET https://openapi.naver.com/v1/search/local.json` 한 번, 두 키는 `X-Naver-Client-Id`·`X-Naver-Client-Secret` 헤더에만. 실패 응답의 본문은 읽지 않고 상태 숫자만 낸다. 명령은 `search` 하나.
+- **입력**(도구 스키마, 정의에 없는 키는 거부):
+
+  | 필드 | 형식 | 인자 |
+  |---|---|---|
+  | `query` | 공백을 접은 뒤 1–100자, 제어(Cc)·서식(Cf) 문자 거부 — 스킬 자신의 규칙과 같음(`placeQuery`) — 그리고 `SAFE_TEXT`(셸 문자·`-`로 시작 거부). 접기 전 길이의 상한은 따로 없다(MCP 요청 크기 한도 안). 도구 스키마는 아무 글이나 받고 이 규칙은 인자 빌더가 본다 — 어기면 스킬을 띄우기 전에 `skill_bad_input`(MCP의 인자 오류가 아님) | `--query=<값>` |
+  | `count` | 정수 1–5 (기본 5) | `--count=<n>` |
+  | `sort` | `relevance`(기본) · `reviews` | `--sort=<값>` |
+
+  항상 `search`와 `--timeout=10`을 붙인다. 종료 코드 0(0건 포함)·1(실패 문서)을 결과로 읽는다.
+- **출력:** JSON 한 문서 — 성공 `{ok:true, provider:"naver_local_search", query, sort, total, count, places[], warnings[]}`, 장소마다 `name`·`category`·`address`·`roadAddress`·`lat`·`lng`·`mapUrl`·`link`(좌표는 네이버 `mapx`·`mapy`(WGS84 × 10^7)를 도로 바꾼 것, 알아볼 수 없거나 한국 밖이면 `null`). 실패 `{ok:false, error, status?}`.
+- **서버가 다시 검사한다(`placeListOf`):** 결과는 모든 스킬처럼 먼저 가려진다(자기 비밀 `[redacted]` → 서버가 아는 비밀 `[숨김]`, `maskSkillOutput`). 보이는 장소(이름·주소가 있는 처음 다섯 곳)의 좌표 자리에 가림이 있으면 목록 전체를 `[숨김]`으로 보인다. 글의 가림 표시는 `[숨김]` 하나이고, 링크가 쓰는 글(좌표가 없으면 '이름 주소'의 처음 150자 — 먼저 정한다)에 가림이 있으면 링크를 만들지 않는다(그 뒤의 가림이나 좌표 링크는 그대로 — 가린 글이 들어가지 않는다). 좌표는 유한·한국 범위만, 글은 태그·문자 참조 정리·제어 문자 제거·길이(이름·분류 100자, 주소 200자), 이름·주소가 모두 빈 장소는 뺌, 5곳까지. 공급자의 `mapUrl`·`link`는 버리고 링크는 서버가 새로 만든다(Google 지도 `search?api=1` — 좌표, 없으면 이름·주소). 실패는 고정 코드로 실패가 된다: 401·403 `place_auth`, 429 `place_quota`, 5xx·시간 초과·연결 `place_unavailable`, 형식 `place_bad_response`, 키 없음 `skill_unconfigured`, 그 밖 `skill_failed`(로그 `skill.finished`·관리자 실패 목록). 0건은 서버가 만든 빈 결과.
+- **모델에게 가는 것:** `{count, places:[{n, name, category, address}], shown}` — 좌표·링크 없음. 목록·지도는 서버가 답에 붙이므로(`shown`) 모델은 번호·이름으로 가리킨다. 도구 설명(`MAP_PLACES_DESCRIPTION`)에 언제 쓰고(장소·가게·역) 쓰지 않나(경로·거리·이동 시간), 한 답 3번, 좌표·링크를 다시 쓰지 않음, 실패하면 짧게 알림.
+- **비밀:** `NAVER_CLIENT_ID`·`NAVER_CLIENT_SECRET` — `.env`에서, 이 스킬 프로세스 환경에만. 송신 승인(`docs/ops.md` §42)이 `openapi.naver.com`의 두 헤더 줄에서만 허용한다(한 호스트에 헤더 비밀 둘 — #364). 없으면 `skill_unconfigured`.
+- **네트워크:** `openapi.naver.com:443`만(이 스킬 전용 송신 프록시).
+- **비용·한도:** 한 실행(답변 하나)에서 **3번까지**(`maxCallsPerRun`, 넘으면 `skill_quota`), 시간 한도 30초. 네이버 검색 API의 하루 한도는 공급자 콘솔에서 확인한다(스킬 문서 기준 25,000회).
+- **사용자별:** 다른 일반 스킬과 같다. `"all"`이면 켜져 있고(금융 아님 — 청소년 계정도), 목록 방식 사용자는 목록에 `map-places-skill`을 넣어야 한다. 예약 실행은 그 예약이 고른 경우만.
+- **확인:** 시험은 합성 결과만 쓴다(`apps/server/test/places.test.ts`·`places-runs.test.ts`, FakeRuntime의 `/places <장면>` — `apps/server/src/runtime/fake-places.ts`). 실제 네이버를 부르는 시험은 없다.
 
 ### `kr-stock-skill` (금융)
 - **진입점:** `scripts/kr_stock.py`(이 파일만 복사. 같은 폴더의 `config.json`에는 Alpha Vantage 키가 들어 있어 복사하지 않는다).

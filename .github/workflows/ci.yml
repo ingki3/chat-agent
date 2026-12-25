@@ -68,21 +68,30 @@ jobs:
       # A new row: docs/ops.md §57.2.
       matrix:
         include:
-          # The untagged tests, a third each (Vitest shards by file). Left out by path: artifact-export.test.ts (it
-          # needs the real Chrome Headless Shell even to load in CI — the tagged shard runs it) and file-tools.test.ts
-          # (5–6 minutes of its own: a shard to itself keeps every shard within 7:00, T5).
-          - id: 1-of-3
-            args: "--shard=1/3 --tags-filter '!slow && !browser' --exclude apps/server/test/artifact-export.test.ts --exclude apps/server/test/file-tools.test.ts"
-          - id: 2-of-3
-            args: "--shard=2/3 --tags-filter '!slow && !browser' --exclude apps/server/test/artifact-export.test.ts --exclude apps/server/test/file-tools.test.ts"
-          - id: 3-of-3
-            args: "--shard=3/3 --tags-filter '!slow && !browser' --exclude apps/server/test/artifact-export.test.ts --exclude apps/server/test/file-tools.test.ts"
+          # The untagged tests, a quarter each (Vitest shards by file). Left out by path: artifact-export.test.ts (it
+          # needs the real Chrome Headless Shell even to load in CI — the tagged shard runs it), and the files with a
+          # shard of their own below, which keep every shard well within 7:00 (T5).
+          - id: 1-of-4
+            args: "--shard=1/4 --tags-filter '!slow && !browser' --exclude apps/server/test/artifact-export.test.ts --exclude apps/server/test/file-tools.test.ts --exclude apps/server/test/public-links-location-pieces.test.ts --exclude apps/server/test/public-links-location-combos.test.ts"
+          - id: 2-of-4
+            args: "--shard=2/4 --tags-filter '!slow && !browser' --exclude apps/server/test/artifact-export.test.ts --exclude apps/server/test/file-tools.test.ts --exclude apps/server/test/public-links-location-pieces.test.ts --exclude apps/server/test/public-links-location-combos.test.ts"
+          - id: 3-of-4
+            args: "--shard=3/4 --tags-filter '!slow && !browser' --exclude apps/server/test/artifact-export.test.ts --exclude apps/server/test/file-tools.test.ts --exclude apps/server/test/public-links-location-pieces.test.ts --exclude apps/server/test/public-links-location-combos.test.ts"
+          - id: 4-of-4
+            args: "--shard=4/4 --tags-filter '!slow && !browser' --exclude apps/server/test/artifact-export.test.ts --exclude apps/server/test/file-tools.test.ts --exclude apps/server/test/public-links-location-pieces.test.ts --exclude apps/server/test/public-links-location-combos.test.ts"
+          # 5–6 minutes of its own.
           - id: file-tools
             args: "apps/server/test/file-tools.test.ts --tags-filter '!slow && !browser'"
+          # The Markdown reader against the renderer's page, hundreds of thousands of documents (#362).
+          - id: markdown
+            args: "apps/server/test/public-links-location-pieces.test.ts apps/server/test/public-links-location-combos.test.ts --tags-filter '!slow && !browser'"
           # Tests over 20 s (T6, tag `slow`) and the real-browser tests (tag `browser`: the PNG/PDF export, #51).
           - id: tagged
-            args: "--tags-filter 'slow || browser'"
+            args: "--tags-filter 'slow || browser' --exclude apps/server/test/public-links-location.test.ts --exclude apps/server/test/public-links-location-growth.test.ts"
             browser: shell
+          # The tests over 20 s of two files: how the Markdown reader's time grows (#362) — the most of `tagged` before.
+          - id: tagged-markdown
+            args: "apps/server/test/public-links-location.test.ts apps/server/test/public-links-location-growth.test.ts --tags-filter 'slow || browser'"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: ./.github/actions/setup

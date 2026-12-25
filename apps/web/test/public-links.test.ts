@@ -33,6 +33,24 @@ describe("public link dialog", () => {
     expect(n[1]!.text).toContain("이메일 주소 2개, 전화번호 1개");
     expect(n[2]!.text).toContain("cdn.jsdelivr.net");
   });
+
+  it("#362: addresses, coordinates and map links warn in one line — only the kinds found, never a block", () => {
+    const base = { version: 1, secret: false, emails: 0, phones: 0, externalHosts: [], externalHostsMore: 0 };
+    const all = checkNotices({ ...base, addresses: 2, coordinates: 1, mapLinks: 2 });
+    expect(all).toEqual([
+      {
+        level: "warn",
+        text: "위치 정보가 보여요: 주소 2개, 좌표 1개, 지도 링크 2개. 공개해도 되는지 확인하세요.",
+      },
+    ]);
+    expect(checkNotices({ ...base, mapLinks: 1 })[0]!.text).toBe(
+      "위치 정보가 보여요: 지도 링크 1개. 공개해도 되는지 확인하세요.",
+    );
+    // With personal information too: two warnings, the personal one first.
+    const both = checkNotices({ ...base, emails: 1, addresses: 1 });
+    expect(both.map((x) => x.level)).toEqual(["warn", "warn"]);
+    expect(both[1]!.text).toContain("주소 1개");
+  });
 });
 
 describe("public link lists", () => {

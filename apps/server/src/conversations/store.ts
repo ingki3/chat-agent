@@ -12,9 +12,17 @@ import {
 } from "@agentlee/shared";
 import type { Db } from "../db/client.js";
 import { conversations, messages, runtimeSessions } from "../db/schema.js";
-import { PartsScrubCache, scrubKnown, scrubParts } from "../secrets/known.js";
+import {
+  knownSecrets,
+  PartsScrubCache,
+  scrubKnown,
+  scrubParts,
+  type KnownSecrets,
+} from "../secrets/known.js";
 import { finalText, SecretBlocked, storedParts } from "../secrets/serialized.js";
+import { isPlaceList, judgePlaceLists, servedParts, type MessageShell } from "./place-lists.js";
 import { SUMMARY_SWITCH_NOTE } from "../runtime/context.js";
+import { EVENT_RETENTION_MS } from "../runtime/retention.js";
 
 export type ConversationRow = typeof conversations.$inferSelect;
 export type MessageRow = typeof messages.$inferSelect;
@@ -92,23 +100,55 @@ export function toConversation(c: ConversationRow, owned = true): Conversation {
   };
 }
 
-/** Public form of a message: internal parts (reasoning) are removed here, for every API response. */
-export function toMessage(m: MessageRow): Message {
+/** A message as the API sends it, around its parts (`toMessage`'s fields, in its order — #362 `judgePlaceLists`). */
+export function messageShell(
+  m: Pick<
+    MessageRow,
+    | "id"
+    | "conversationId"
+    | "seq"
+    | "role"
+    | "runtime"
+    | "model"
+    | "effort"
+    | "status"
+    | "revision"
+    | "replaces"
+    | "createdAt"
+  >,
+): MessageShell {
   return {
-    id: m.id,
-    conversationId: m.conversationId,
-    seq: m.seq,
-    role: m.role,
-    // Text parts scrubbed as one text: a secret split around a tool call is found too (round 26).
-    parts: scrubParts(publicParts(MessagePart.array().parse(m.parts))),
-    runtime: (m.runtime as RuntimeId | null) ?? null,
-    model: m.model ?? null,
-    effort: m.effort ?? null,
-    status: m.status,
-    revision: m.revision,
-    replaces: m.replaces ?? null,
-    createdAt: m.createdAt,
+    before: { id: m.id, conversationId: m.conversationId, seq: m.seq, role: m.role },
+    after: {
+      runtime: (m.runtime as RuntimeId | null) ?? null,
+      model: m.model ?? null,
+      effort: m.effort ?? null,
+      status: m.status,
+      revision: m.revision,
+      replaces: m.replaces ?? null,
+      createdAt: m.createdAt,
+    },
   };
+}
+
+/**
+ * The public part indices of a stored message that have a place list's update a replay can still send (#362 round 5):
+ * a `part_update` of that message stored for a run of it whose events have not expired (`RunManager.eventsExpired` —
+ * the stream answers 410 after that — and `purgeEvents`). None for a fork's copy (no run of its own).
+ */
+export function replayableUpdates(
+  db: Db,
+  m: Pick<MessageRow, "id" | "conversationId">,
+  now: number,
+): Set<number> {
+  const rows = db.$client
+    .prepare(
+      `select json_extract(e.data, '$.partIndex') as i from run_events e join runs r on r.id = e.run_id
+       where r.conversation_id = ? and r.assistant_message_id = ? and (r.ended_at is null or r.ended_at >= ?)
+         and json_extract(e.data, '$.type') = 'part_update' and json_extract(e.data, '$.messageId') = ?`,
+    )
+    .all(m.conversationId, m.id, now - EVENT_RETENTION_MS, m.id) as { i: unknown }[];
+  return new Set(rows.flatMap((r) => (typeof r.i === "number" ? [r.i] : [])));
 }
 
 const searchTextOf = (parts: MessagePart[]) =>
@@ -140,11 +180,40 @@ export class ConversationStore {
    * #155): its next save scans only what changed. Gone with the array.
    */
   private readonly partsScrub = new WeakMap<object, PartsScrubCache>();
+  /**
+   * #362 round 5: the values not yet applied to every stored row — the background rescrub's (`settlePlacesBy`);
+   * undefined when none. Without one every value may be new to a row.
+   */
+  private unsettled: () => KnownSecrets | undefined = () => knownSecrets;
 
   constructor(
     private readonly db: Db,
     private readonly now: () => number = Date.now,
   ) {}
+
+  /** #362 round 5: where the values not yet applied to every stored row come from (`StoredRescrub.unsettled`). */
+  settlePlacesBy(unsettled: () => KnownSecrets | undefined): void {
+    this.unsettled = unsettled;
+  }
+
+  /**
+   * Public form of a message — for every API response: internal parts (reasoning) removed, text parts scrubbed as one
+   * text (a secret split around a tool call is found too, round 26). Its place lists (#362) are stored as their one
+   * judgement makes them (`judgePlaceLists`: every writer judges) and sent as stored (`servedParts`); while some values
+   * are not yet applied to every stored row and one of them matches anything of the message, judged again with every
+   * value (round 5, design v3 2.3 — the reads in between give what the rescrub will store).
+   */
+  read(m: MessageRow): Message {
+    const shell = messageShell(m);
+    const parts = MessagePart.array().parse(m.parts);
+    const served = parts.some(isPlaceList)
+      ? servedParts(parts, shell, {
+          events: () => replayableUpdates(this.db, m, this.now()),
+          look: this.unsettled(),
+        })
+      : scrubParts(publicParts(parts));
+    return { ...shell.before, parts: served, ...shell.after } as Message;
+  }
 
   onDelete(hook: DeleteHook): void {
     this.deleteHooks.push(hook);
@@ -455,30 +524,37 @@ export class ConversationStore {
     return this.db.$client.transaction(() => {
       const conv = this.get(conversationId);
       if (!conv) throw new Error("conversation not found");
-      // Known secrets are never stored (review round 23): not in a message, not in the title made from it — and not in
-      // the parts' JSON text as stored (#297); one that cannot be taken out is not written.
-      const fin = storedParts(MessagePart.array().parse(m.parts));
-      if (!fin.ok) throw new SecretBlocked();
-      const parts = fin.value;
       const t = this.now();
-      const row: MessageRow = {
+      const draft = {
         id: crypto.randomUUID(),
         conversationId,
         seq: conv.nextSeq,
         role: m.role,
-        parts,
-        searchText: finalText(searchTextOf(parts)),
         runtime: m.runtime ?? null,
         model: m.model ?? null,
         effort: m.effort ?? null,
-        connectionId: m.connectionId ?? null,
         status: m.status ?? "complete",
         revision: conv.revision,
-        active: true,
         replaces: m.replaces ?? null,
+        createdAt: t,
+      };
+      // Known secrets are never stored (review round 23): not in a message, not in the title made from it — and not in
+      // the parts' JSON text as stored (#297); one that cannot be taken out is not written. Its place lists (a fork's
+      // copy) as their one judgement makes them (#362 rounds 4–5: a new message has no update event of its own).
+      const fin = storedParts(
+        judgePlaceLists(MessagePart.array().parse(m.parts), messageShell(draft), { events: new Set() })
+          .stored,
+      );
+      if (!fin.ok) throw new SecretBlocked();
+      const parts = fin.value;
+      const row: MessageRow = {
+        ...draft,
+        parts,
+        searchText: finalText(searchTextOf(parts)),
+        connectionId: m.connectionId ?? null,
+        active: true,
         supersededBy: null,
         archivedAtRevision: null,
-        createdAt: t,
       };
       this.db.insert(messages).values(row).run();
       const firstUserText =
@@ -539,6 +615,16 @@ export class ConversationStore {
     };
     if (Object.keys(set).length) this.db.update(messages).set(set).where(eq(messages.id, id)).run();
     return !patch.parts || parts !== undefined;
+  }
+
+  /**
+   * #362 design v5 2.4 (step 4): a message's parts already as storage writes them — a fixed point of `storedParts`
+   * (`placesStored` made them so: checked again, they would be given back as they are) — written as they are, with
+   * their search text (`finalText`; with `cache`, from where it grew).
+   */
+  writeStoredParts(id: string, parts: MessagePart[], cache?: PartsScrubCache): void {
+    const searchText = finalText(searchTextOf(parts), cache ? { cache, name: "search" } : {});
+    this.db.update(messages).set({ parts, searchText }).where(eq(messages.id, id)).run();
   }
 
   messageById(id: string): MessageRow | undefined {

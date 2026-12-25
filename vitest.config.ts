@@ -22,11 +22,11 @@ export default defineConfig({
     ],
     // Principle T7 (#377): no test is retried by itself — a failure shows.
     retry: 0,
-    // Where a test runs in CI (#377): untagged tests in the four shards, these in the tagged shard. An unknown tag fails.
+    // Where a test runs in CI (#377): untagged tests in the untagged shards, these in the tagged ones. An unknown tag fails.
     tags: [
       {
         name: "slow",
-        description: "Over 20 s (principle T6): runs in CI's tagged shard, with a time limit of its own.",
+        description: "Over 20 s (principle T6): runs in CI's tagged shards, with a time limit of its own.",
       },
       {
         name: "browser",

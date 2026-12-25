@@ -17,6 +17,7 @@ import {
   FileLocator,
   FileViewResponse,
   MessagePart,
+  placeTablePart,
   ResearchPlan,
   type Run,
   type StreamEvent,
@@ -64,6 +65,7 @@ import {
 import { CLEANUP_PENDING_KEY, StoredRescrub } from "../src/secrets/rescrub.js";
 import {
   blockedResult,
+  finalHits,
   maskSerialized,
   MEETING_STREAM_NUMBERS,
   REPLACED_COLUMNS,
@@ -2456,3 +2458,125 @@ describe("the true output boundary: the bytes that leave the process or are stor
     expect(marker()).toBe(0);
   }, 20_000);
 });
+
+/**
+ * #362 C15, design v5 2.0 (row 34): what `storedParts` stores is what it would store again — its masking of the
+ * joined texts goes on to where it stops changing (`settled`'s rule, its cap the same shape), and a result that changed
+ * is checked once more. And an empty incremental scan of a JSON text is an empty final scan (the live judgement's units).
+ */
+describe("storedParts stores a fixed point (#362 C15 v5)", () => {
+  const list = (name: string) =>
+    placeTablePart(
+      [{ name, category: "카페", address: "주소 1", roadAddress: "", lat: 37.5512, lng: 126.9688 }],
+      "2026-12-20 12:00 KST",
+    ) as MessagePart;
+  const once = (parts: MessagePart[], registry: KnownSecrets) => {
+    const r = storedParts(parts, { registry });
+    expect(r.ok).toBe(true);
+    return r.ok ? r.value : [];
+  };
+
+  it.each([2, 17, 40])(
+    "the joined text loses one `abcd` and one `wxyz` each time it is masked — masked to where it stops (n = %i)",
+    (n) => {
+      const registry = new KnownSecrets();
+      registry.add(`abcd${KNOWN_PLACEHOLDER}wxyz`, { fresh: true });
+      const [a, b] = [list("합성 가게"), list("합성 서점")];
+      const s = once(
+        [
+          { type: "text", text: `${"abcd".repeat(n)}${KNOWN_PLACEHOLDER}` },
+          a,
+          { type: "text", text: "wxyz".repeat(n) },
+          b,
+        ],
+        registry,
+      );
+      expect(s).toEqual([{ type: "text", text: KNOWN_PLACEHOLDER }, a, { type: "text", text: "" }, b]);
+      expect(once(s, registry)).toEqual(s);
+    },
+  );
+
+  it("a match across a place list and its neighbour replaces the list only — the neighbour as storage masks it", () => {
+    // Storage alone (no judgement before it): the list is never masked in part, and replaced before anything else.
+    const registry = new KnownSecrets();
+    const a = list("합성 가게");
+    // From the list's last closing characters (no value of it ends in them) into the text after it.
+    registry.add(`"}]}},{"type":"text","text":"이웃 글`, { fresh: true });
+    const s = once([{ type: "text", text: "앞 글" }, a, { type: "text", text: "이웃 글 끝" }], registry);
+    expect(s).toEqual([
+      { type: "text", text: "앞 글" },
+      { type: "text", text: KNOWN_PLACEHOLDER },
+      { type: "text", text: "이웃 글 끝" },
+    ]);
+    expect(once(s, registry)).toEqual(s);
+  });
+
+  it("a part replaced whole that makes a value with the text after it: checked once more, stored as a fixed point", () => {
+    // The tool call's input holds a value only its JSON text spells (replaced by the `[숨김]` text part); that part
+    // and the text after it then join into another value — found only when the result is stored again.
+    const registry = new KnownSecrets();
+    registry.add(`"input":{"q":"zzqq7`, { fresh: true });
+    registry.add(`${KNOWN_PLACEHOLDER}abcd합성`, { fresh: true });
+    const s = once(
+      [
+        { type: "tool_call", id: "c1", name: "t", input: { q: "zzqq7 x" } },
+        { type: "text", text: "abcd합성 글" },
+      ],
+      registry,
+    );
+    expect(s[0]).toEqual({ type: "text", text: KNOWN_PLACEHOLDER });
+    expect(s.map((p) => (p.type === "text" ? p.text : "")).join("")).not.toContain(
+      `${KNOWN_PLACEHOLDER}abcd합성`,
+    );
+    expect(once(s, registry)).toEqual(s);
+  });
+
+  it("random parts and values (the mask's own text among them): stored twice is stored once", () => {
+    const rand = rng(297362);
+    const bits = ["ab", "cd", KNOWN_PLACEHOLDER, "가"];
+    const word = (k: number) => Array.from({ length: k }, () => bits[rand(bits.length)]).join("");
+    for (let round = 0; round < 3000; round++) {
+      const registry = new KnownSecrets();
+      // A value around the mask's text (the shape that made one masking not enough), and others at random.
+      registry.add(`ab${KNOWN_PLACEHOLDER}cd`, { fresh: true });
+      for (let v = 0; v < rand(3); v++) registry.add(word(3 + rand(3)), { fresh: true });
+      const parts: MessagePart[] = Array.from({ length: 2 + rand(4) }, () => {
+        const k = rand(4);
+        if (k === 3) return list(word(2));
+        return { type: k === 2 ? "reasoning" : "text", text: word(1 + rand(8)) } as MessagePart;
+      });
+      const r = storedParts(parts, { registry });
+      if (!r.ok) continue;
+      const again = storedParts(r.value, { registry });
+      expect(again.ok && again.value, JSON.stringify({ round, parts, values: registry.list() })).toEqual(
+        r.value,
+      );
+    }
+  });
+
+  it("random JSON texts: no complete match (`knownMasks`, tail off) exactly when no final hit", () => {
+    const rand = rng(155159);
+    const bits = ["ab", "%61", "\\u0062", "\\", '\\"', "c", "가"];
+    const word = (k: number) => Array.from({ length: k }, () => bits[rand(bits.length)]).join("");
+    for (let round = 0; round < 300; round++) {
+      const registry = new KnownSecrets();
+      registry.add(`ab${word(3)}`, { fresh: true });
+      const text = JSON.stringify([{ type: "text", text: word(2 + rand(12)) }, { n: word(3) }]);
+      expect(knownMasks(text, { tail: false, registry }).length > 0, text).toBe(
+        finalHits(text, registry).length > 0,
+      );
+    }
+  });
+});
+
+/** A seeded generator of integers below `n` (mulberry32, as the incremental scan's random tests). */
+function rng(seed: number) {
+  let a = seed >>> 0;
+  return (n: number) => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return Math.floor((((t ^ (t >>> 14)) >>> 0) / 4294967296) * n);
+  };
+}

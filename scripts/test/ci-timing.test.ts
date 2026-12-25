@@ -293,13 +293,27 @@ describe("the test counts (C7)", () => {
           "export.test.ts": [{ name: "browser", status: "passed", tags: ["browser"] }],
           "tools.test.ts": [{ name: "heavy file", status: "skipped" }], // filtered out here
         }),
+        // A tagged shard by file (the Markdown growth tests have one to themselves, #362): tagged tests belong there too.
+        "tagged-growth": vitestReport({
+          "growth.test.ts": [
+            { name: "grows", status: "passed", tags: ["slow"] },
+            { name: "quick", status: "skipped" }, // filtered out here, run in 3-of-4
+          ],
+        }),
+        "3-of-4": vitestReport({
+          "growth.test.ts": [
+            { name: "grows", status: "skipped", tags: ["slow"] }, // filtered out here
+            { name: "quick", status: "passed" },
+          ],
+        }),
         // An untagged shard by file (file-tools.test.ts has one to itself): untagged tests belong there too.
         "file-tools": vitestReport({ "tools.test.ts": [{ name: "heavy file", status: "passed" }] }),
       },
     });
-    // ran: plain, slow, browser, b's twice, heavy file; originally skipped: 1; filtered: plain, "skipped by itself" and
-    // heavy file in the tagged shard, slow and lost slow in 1-of-4; missing: lost slow; twice: a's twice.
-    expect(markdown).toContain("| vitest | 5 | 1 | 5 | 1 | 1 | 0 |");
+    // ran: plain, slow, browser, b's twice, heavy file, grows, quick; originally skipped: 1; filtered: plain, "skipped by
+    // itself" and heavy file in the tagged shard, slow and lost slow in 1-of-4, quick in tagged-growth, grows in 3-of-4;
+    // missing: lost slow; twice: a's twice.
+    expect(markdown).toContain("| vitest | 7 | 1 | 7 | 1 | 1 | 0 |");
     expect(markdown).toContain("- 확인: a.test.ts › twice");
   });
 
