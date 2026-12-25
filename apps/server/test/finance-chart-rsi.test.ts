@@ -302,6 +302,33 @@ const SecondChartSpec = FirstRsiChartSpec.extend({
     .max(4)
     .optional(),
 });
+/** A finance chart as #402's MACD PR reads it: that, and the MACD panel. A line over the price has no band. */
+const ThirdChartSpec = SecondChartSpec.extend({
+  panes: z
+    .array(
+      z.discriminatedUnion("kind", [
+        FirstRsiChartSpec.shape.panes.unwrap().element,
+        z.strictObject({
+          kind: z.literal("macd"),
+          label: label402(40).min(1),
+          unit: label402(20).min(1),
+          series: z
+            .array(
+              z.strictObject({
+                name: label402(40).min(1),
+                style: z.enum(["solid", "dash", "bar"]),
+                values: z.array(z.number().finite().nullable()).max(500),
+                asOf: z.array(label402(100).nullable()).max(500).optional(),
+              }),
+            )
+            .length(3),
+        }),
+      ]),
+    )
+    .min(1)
+    .max(2)
+    .optional(),
+});
 /** That build's table part (strict here, so a field it does not know fails the test instead of being dropped). */
 const BeforeTablePart = z.strictObject({
   type: z.literal("table"),
@@ -358,16 +385,20 @@ describe("every indicator on every surface (#402 C6, C7, C14)", { timeout: 20_00
   const AVERAGES = ["20일 이동평균", "50일 이동평균", "200일 이동평균"];
   const UNDER = ["RSI(14)", "MACD(12, 26, 9)"];
   const MACD = ["MACD", "MACD 신호선", "MACD 막대"];
+  const BAND = "볼린저(20, 2σ)";
+  const BANDS = ["볼린저 위", "볼린저 가운데", "볼린저 아래"];
   const all = (html: string) => {
-    // Every page has the five buttons, all on (#402 C23), whoever reads it.
+    // Every page has the six buttons, all on (#402 C23), whoever reads it.
     const boxes = [...html.matchAll(/<input type="checkbox"[^>]*>/g)].map((m) => m[0]);
-    expect(boxes.map((b) => /aria-label="([^"]*)"/.exec(b)![1])).toEqual([...AVERAGES, ...UNDER]);
+    expect(boxes.map((b) => /aria-label="([^"]*)"/.exec(b)![1])).toEqual([BAND, ...AVERAGES, ...UNDER]);
     for (const b of boxes) expect(b).toMatch(/ checked>$/);
     drawn(html);
   };
   const drawn = (html: string) => {
     expect(html).toContain('<rect class="candle"');
-    for (const name of AVERAGES) expect(html).toContain(`>${name}</text>`); // the legend
+    for (const name of [BAND, ...AVERAGES]) expect(html).toContain(`>${name}</text>`); // the legend
+    expect(html).toMatch(/<polygon class="band" points="\d/);
+    expect(html.match(/class="line band-edge" points="\d/g)!.length).toBeGreaterThanOrEqual(2);
     expect(html).toMatch(/class="line overlay" points="\d/);
     expect(html).toContain('class="line rsi" points="');
     expect(html).toContain(">RSI(14)</text>");
@@ -376,7 +407,7 @@ describe("every indicator on every surface (#402 C6, C7, C14)", { timeout: 20_00
     expect(html).toContain(">MACD(12, 26, 9) · USD</text>");
   };
 
-  it("the original, the public link, a share, a fork copy, the SVG and the CSV all have the five; a revoke takes it back", async () => {
+  it("the original, the public link, a share, a fork copy, the SVG and the CSV all have the six; a revoke takes it back", async () => {
     const { app, c, part, get, post } = await asked();
     const chart = part.chart!;
     const raw = `/a/${chart.artifactId}/v/${chart.version}/raw`;
@@ -386,14 +417,11 @@ describe("every indicator on every surface (#402 C6, C7, C14)", { timeout: 20_00
     expect(download).not.toMatch(/<input|<label|<g class="(pane )?i\d/); // the SVG: no button, every indicator
     all((await get("owner", raw.replace("/raw", "/download?format=html"))).body);
     const csv = (await get("owner", `/a/${part.artifactId}/v/1/download`)).body.split("\r\n");
-    const columns = AVERAGES.flatMap((name) => [name, `${name}(KRW)`]).concat(
-      "RSI(14)",
-      MACD,
-      "출처",
-      "기준 시각",
-    );
+    const columns = [...BANDS, ...AVERAGES]
+      .flatMap((name) => [name, `${name}(KRW)`])
+      .concat("RSI(14)", MACD, "출처", "기준 시각");
     expect(csv[0]!.split(",").slice(-columns.length)).toEqual(columns);
-    expect(csv.at(-2)).toMatch(/(,\d+(\.\d+)?){7}(,-?\d+(\.\d+)?){3},Yahoo Finance,/);
+    expect(csv.at(-2)).toMatch(/(,\d+(\.\d+)?){13}(,-?\d+(\.\d+)?){3},Yahoo Finance,/);
 
     // A live share: the viewer reads the same page, until it is revoked.
     expect((await get("shared", raw)).statusCode).toBe(403);
@@ -440,7 +468,7 @@ describe("every indicator on every surface (#402 C6, C7, C14)", { timeout: 20_00
     all((await app.inject({ url: `${open}/raw`, headers: { host: "localhost:3000" } })).body);
   });
 
-  it("C6, C7: a snapshot share has the five and is read by an earlier build; a later answer is not in it", async () => {
+  it("C6, C7: a snapshot share has the six and is read by an earlier build; a later answer is not in it", async () => {
     const { f, c, r, part, send, get, post } = await asked();
     const chart = part.chart!;
     const raw = `/a/${chart.artifactId}/v/${chart.version}/raw`;
@@ -462,7 +490,7 @@ describe("every indicator on every surface (#402 C6, C7, C14)", { timeout: 20_00
     expect(tables).toHaveLength(1);
     expect(tables[0]!.chart).toEqual(chart);
     expect(tables[0]!.columns.map((x) => x.label)).toEqual(
-      expect.arrayContaining([...AVERAGES, "RSI(14)", ...MACD]),
+      expect.arrayContaining([...BANDS, ...AVERAGES, "RSI(14)", ...MACD]),
     );
     all((await get("shared", raw)).body);
     expect((await get("shared", `/a/${other.chart!.artifactId}/v/1/raw`)).statusCode).toBe(403);
@@ -477,9 +505,22 @@ describe("every indicator on every surface (#402 C6, C7, C14)", { timeout: 20_00
     expect(BeforeChartSpec.safeParse(JSON.parse(content)).success).toBe(false);
     expect(FirstRsiChartSpec.safeParse(JSON.parse(content)).success).toBe(false);
     expect(SecondChartSpec.safeParse(JSON.parse(content)).success).toBe(false);
-    // Without the MACD panel it is the chart that build made: read there, and not by the one before it.
-    const { panes, ...rest } = JSON.parse(content) as FinanceChartSpec;
-    const four = { ...rest, panes: panes!.slice(0, 1) };
+    expect(ThirdChartSpec.safeParse(JSON.parse(content)).success).toBe(false);
+    // Without the band it is the chart that build made: read there, and not by the one before it.
+    const { panes, overlays, views, ...rest } = JSON.parse(content) as FinanceChartSpec;
+    const lines = (x: FinanceChartSpec["overlays"]) => x!.filter((o) => !o.band);
+    const averages = {
+      ...rest,
+      overlays: lines(overlays),
+      views: views!.map((v) => ({ ...v, overlays: lines(v.overlays) })),
+    };
+    const five = { ...averages, panes };
+    expect(ThirdChartSpec.safeParse(five).success).toBe(true);
+    expect(SecondChartSpec.safeParse(five).success).toBe(false);
+    // Nor with the band in the other basis only: never a chart without it.
+    expect(ThirdChartSpec.safeParse({ ...five, views }).success).toBe(false);
+    // Without the MACD panel too it is the one before's.
+    const four = { ...averages, panes: panes!.slice(0, 1) };
     expect(SecondChartSpec.safeParse(four).success).toBe(true);
     expect(FirstRsiChartSpec.safeParse(four).success).toBe(false);
     // An RSI chart is still read by the build that first drew one, and by nothing before it.
@@ -497,8 +538,8 @@ describe("every indicator on every surface (#402 C6, C7, C14)", { timeout: 20_00
     expect(BeforeChartSpec.safeParse(JSON.parse(before)).success).toBe(true);
   });
 
-  it("C7: 25 days with RSI and MACD asked are read by the build that first drew RSI (no MACD panel is stored), 40 are not", () => {
-    const spec = (days: number) => {
+  it("C7: 25 days with RSI and MACD asked are read by the build that first drew RSI (no MACD panel is stored), 40 are not; 19 and 20 days with a band likewise", () => {
+    const spec = (days: number, indicators = ["rsi14", "macd"]) => {
       const rows = [...Array(days)].map((_, i) => {
         const date = new Date(Date.UTC(2026, 0, 1 + i)).toISOString().slice(0, 10);
         const close = 100 + ((i * 3) % 7);
@@ -514,7 +555,7 @@ describe("every indicator on every surface (#402 C6, C7, C14)", { timeout: 20_00
       });
       return buildFinanceArtifacts({
         kind: "line",
-        indicators: ["rsi14", "macd"],
+        indicators,
         range: "6mo",
         currency: undefined,
         fx: undefined,
@@ -526,6 +567,14 @@ describe("every indicator on every surface (#402 C6, C7, C14)", { timeout: 20_00
     for (const schema of [FirstRsiChartSpec, SecondChartSpec])
       expect(schema.safeParse(spec(40)).success).toBe(false);
     expect(FinanceChartSpec.safeParse(spec(40)).success).toBe(true);
+    const short = spec(19, ["bollinger", "rsi14"]);
+    for (const schema of [FirstRsiChartSpec, SecondChartSpec, ThirdChartSpec])
+      expect(schema.safeParse(short).success).toBe(true);
+    expect(short.notes!.at(1)).toBe("볼린저(20, 2σ)를 계산할 이력이 모자라요.");
+    const band = spec(20, ["bollinger", "rsi14"]);
+    for (const schema of [FirstRsiChartSpec, SecondChartSpec, ThirdChartSpec])
+      expect(schema.safeParse(band).success).toBe(false);
+    expect(FinanceChartSpec.safeParse(band).success).toBe(true);
   });
 
   it("a known secret found in the chart later is masked and the chart is still read, its indicators too (P4)", async () => {
@@ -556,7 +605,10 @@ describe("every indicator on every surface (#402 C6, C7, C14)", { timeout: 20_00
         ...p,
         series: p.series.map((x) => ({ ...x, values: x.values.map(() => null) })),
       })),
-      overlays: spec.overlays!.map((o) => ({ ...o, values: o.values.map(() => null) })),
+      overlays: spec.overlays!.map((o) => {
+        const gaps = o.values.map(() => null);
+        return { ...o, values: gaps, ...(o.band ? { band: { upper: gaps, lower: gaps } } : {}) };
+      }),
     });
     expect(checkStructured("chart", gap)).toBe(gap);
   });
@@ -591,7 +643,7 @@ describe("every indicator on every surface (#402 C6, C7, C14)", { timeout: 20_00
       expect(app.artifacts!.financePairs(scope.runId)).toHaveLength(r.ok ? 1 : 0);
       return r.code ?? "ok";
     };
-    const ALL = { chart: "candle", indicators: ["sma20", "sma50", "sma200", "rsi14", "macd"] };
+    const ALL = { chart: "candle", indicators: ["bollinger", "sma20", "sma50", "sma200", "rsi14", "macd"] };
     const owner = f.users.owner.id;
     expect(await call(kid.id, { symbols: ["AAPL"] })).toBe("finance_not_allowed");
     app.users!.setSkills(kid.id, ["us-stock-skill"]);
@@ -639,7 +691,7 @@ describe("every indicator on every surface (#402 C6, C7, C14)", { timeout: 20_00
         symbols: [symbol],
         range: "1mo",
         chart: "candle",
-        indicators: ["sma20", "sma50", "sma200", "rsi14", "macd"],
+        indicators: ["bollinger", "sma20", "sma50", "sma200", "rsi14", "macd"],
       };
       const r = (await host.runTool("finance_chart", input, scope)) as { ok: boolean; code?: string };
       return [
@@ -696,17 +748,85 @@ describe("every indicator on every surface (#402 C6, C7, C14)", { timeout: 20_00
     const shown = (parts: MessagePart[]) =>
       parts.flatMap((p) => (p.type === "tool_result" ? [(p.output as { shown: string }).shown] : []))[0]!;
     const plain = shown((await send(f.cookies.owner, c.id, "AAPL 6개월 차트")).parts);
-    expect(plain).not.toMatch(/RSI|MACD|moving average/);
+    expect(plain).not.toMatch(/RSI|MACD|moving average|Bollinger/);
     expect(shown(r.parts).startsWith(plain)).toBe(true);
     expect(shown(r.parts)).toContain("do not compute or draw them again");
-    expect(shown(r.parts)).toContain("RSI(14) and MACD(12, 26, 9) under it");
-    expect(shown((await send(f.cookies.owner, c.id, "AAPL 1개월 RSI 차트")).parts)).not.toContain("MACD");
+    expect(shown(r.parts)).toContain(
+      "(moving averages and Bollinger bands (20, 2σ) over the price, RSI(14) and MACD(12, 26, 9) under it)",
+    );
+    const rsi = shown((await send(f.cookies.owner, c.id, "AAPL 1개월 RSI 차트")).parts);
+    expect(rsi).toContain("(moving averages over the price, RSI(14) under it)");
+  });
+
+  it("C10, C15: with the bands or MACD asked, `shown` names what is drawn, no more; without them it is the sentence it was", async () => {
+    let days = 60; // the closes there are
+    const fixture = fixtureFinanceWorker(() => SATURDAY);
+    const { app, f } = await start(new RuntimeRegistry(), {
+      worker: async (job, proxy) => {
+        const r = (await fixture(job, proxy)) as unknown as { responses: { body: string }[] };
+        const responses = r.responses.map((p, k) => {
+          const page = Number(/&page=(\d+)$/.exec(job.steps[k]!.url)?.[1]);
+          const rows = JSON.parse(p.body) as unknown[];
+          return { ...p, body: JSON.stringify(days < 60 ? rows.slice(0, page === 1 ? days : 0) : rows) };
+        });
+        return { ...r, responses } as never;
+      },
+    });
+    const host = (
+      app.mcp! as unknown as { host(): { runTool(n: string, i: unknown, s: unknown): Promise<unknown> } }
+    ).host();
+    const shown = async (...indicators: string[]) => {
+      const c = app.conversations!.create(f.users.owner.id);
+      const scope = { userId: f.users.owner.id, conversationId: c.id, runId: crypto.randomUUID() };
+      const input = { symbols: ["005930"], range: "1mo", ...(indicators.length ? { indicators } : {}) };
+      const r = (await host.runTool("finance_chart", input, scope)) as { output: { shown: string } };
+      return r.output.shown;
+    };
+    const plain = await shown();
+    const said = async (...indicators: string[]) => {
+      const all = await shown(...indicators);
+      expect(all.startsWith(`${plain} The indicators`)).toBe(true);
+      const how =
+        " are the server's own computation: do not compute or draw them again, and quote their values with their 계산값 label (null: the history is too short — say so).";
+      expect(all.endsWith(how)).toBe(true);
+      return all.slice(plain.length + " The indicators".length, -how.length);
+    };
+    const [BANDS, UNDER] = ["Bollinger bands (20, 2σ)", "MACD(12, 26, 9)"];
+    const ALL = ["sma20", "sma50", "sma200", "bollinger", "rsi14", "macd"];
+    const SIX = ` in the chart (moving averages and ${BANDS} over the price, RSI(14) and ${UNDER} under it)`;
+    const BEFORE = " in the chart (moving averages over the price, RSI(14) under it)";
+    for (const [asked, names] of [
+      [["bollinger"], ` in the chart (${BANDS} over the price)`],
+      [["bollinger", "sma20"], ` in the chart (moving averages and ${BANDS} over the price)`],
+      [["bollinger", "rsi14"], ` in the chart (${BANDS} over the price, RSI(14) under it)`],
+      [["macd"], ` in the chart (${UNDER} under the price)`],
+      [["rsi14", "macd"], ` in the chart (RSI(14) and ${UNDER} under the price)`],
+      [["macd", "sma200"], ` in the chart (moving averages over the price, ${UNDER} under it)`],
+      [["bollinger", "macd"], ` in the chart (${BANDS} over the price, ${UNDER} under it)`],
+      [ALL, SIX],
+      [[...ALL].reverse(), SIX],
+      [["sma20"], BEFORE],
+      [["rsi14"], BEFORE],
+      [["sma20", "sma50", "sma200", "rsi14"], BEFORE],
+    ] as const)
+      expect(await said(...asked), asked.join()).toBe(names);
+    // Too few closes for one: it is not in the chart, and its values are null.
+    days = 25;
+    expect(await said(...ALL)).toBe(
+      ` in the chart (moving averages and ${BANDS} over the price, RSI(14) under it)`,
+    );
+    expect(await said("bollinger", "macd")).toBe(` in the chart (${BANDS} over the price)`);
+    days = 16;
+    expect(await said(...ALL)).toBe(" in the chart (RSI(14) under the price)");
+    expect(await said("bollinger")).toBe("");
+    expect(await said("macd", "sma20")).toBe("");
+    expect(await said("sma20")).toBe(BEFORE);
   });
 });
 
 describe("adding an indicator to the chart of the answer before (#402 C20)", { timeout: 20_000 }, () => {
   const ASK =
-    "어떤 차트인지 알 수 없어 그리지 않았어요. 종목과 기간을 알려 주세요. 지표는 20일·50일·200일 이동평균, RSI(14), MACD(12, 26, 9)만, 한 종목의 가격 선이나 봉 차트에 그릴 수 있어요.";
+    "어떤 차트인지 알 수 없어 그리지 않았어요. 종목과 기간을 알려 주세요. 지표는 20일·50일·200일 이동평균, 볼린저(20, 2σ), RSI(14), MACD(12, 26, 9)만, 한 종목의 가격 선이나 봉 차트에 그릴 수 있어요.";
   async function talk(o: { worker?: FinanceWorker; script?: FakeScript } = {}) {
     const runtimes = new RuntimeRegistry();
     runtimes.register(new FakeRuntime({ runTools: true, ...(o.script ? { script: o.script } : {}) }));
@@ -749,6 +869,13 @@ describe("adding an indicator to the chart of the answer before (#402 C20)", { t
     const last = FinanceChartSpec.parse(JSON.parse(stored(more.charts[0]!)));
     expect(last.panes!.map((p) => p.label)).toEqual(["RSI(14)", "MACD(12, 26, 9)"]);
     expect([last.labels, last.series, last.panes![0]]).toEqual([old!.labels, old!.series, old!.panes![0]]);
+    const made = stored(more.charts[0]!);
+    const band = await say("볼린저도 추가해줘");
+    expect(band.calls).toEqual([{ ...input, indicators: ["rsi14", "sma20", "sma200", "macd", "bollinger"] }]);
+    const every = FinanceChartSpec.parse(JSON.parse(stored(band.charts[0]!)));
+    expect(every.overlays!.map((o) => o.name)).toEqual(["볼린저(20, 2σ)", "20일 이동평균", "200일 이동평균"]);
+    expect([every.panes, every.overlays!.slice(1)]).toEqual([last.panes, last.overlays]);
+    expect(stored(more.charts[0]!)).toBe(made);
   });
 
   it("no chart, a failed one or two of them in the answer just before: no call, and it asks which — the symbol named again or not", async () => {
@@ -837,7 +964,7 @@ describe("adding an indicator to the chart of the answer before (#402 C20)", { t
     return calls.length ? calls : steps.flatMap((s) => ("text" in s ? [s.text] : [])).join("");
   };
   const AVERAGES = ["sma20", "sma50", "sma200"];
-  const ALL = [...AVERAGES, "rsi14", "macd"];
+  const ALL = [...AVERAGES, "bollinger", "rsi14", "macd"];
   const chart = (kind: string, range: string, ...indicators: string[]) => ({
     symbols: ["AAPL"],
     chart: kind,
@@ -855,8 +982,10 @@ describe("adding an indicator to the chart of the answer before (#402 C20)", { t
     ["AAPL 차트에 20일선도 추가해줘", ["sma20"]],
     ["MACD도 추가해줘", ["macd"]],
     ["앞 차트에 MACD랑 20일선도 추가해줘", ["macd", "sma20"]],
-    ["지표 모두 추가해줘", [...AVERAGES, "macd"]],
-    ["보조 지표도 추가해줘", [...AVERAGES, "macd"]],
+    ["볼린저도 추가해줘", ["bollinger"]],
+    ["볼린저 밴드랑 20일선도 추가해줘", ["bollinger", "sma20"]],
+    ["지표 모두 추가해줘", [...AVERAGES, "bollinger", "macd"]],
+    ["보조 지표도 추가해줘", [...AVERAGES, "bollinger", "macd"]],
   ])("the shape that adds: %s", (text, more) => {
     expect(said(text, LAST)).toEqual([{ ...LAST, indicators: ["rsi14", ...more] }]);
     expect(said(text, { ...LAST, currency: "KRW" })).toEqual([
@@ -876,6 +1005,8 @@ describe("adding an indicator to the chart of the answer before (#402 C20)", { t
     ["AAPL 20일선, 200일 이동평균 차트에 RSI(14)", chart("line", "6mo", "sma20", "sma200", "rsi14")],
     ["AAPL 6개월 MACD 차트", chart("line", "6mo", "macd")],
     ["AAPL 3개월 RSI와 MACD 봉 차트", chart("candle", "3mo", "rsi14", "macd")],
+    ["AAPL 볼린저 차트", chart("line", "6mo", "bollinger")],
+    ["AAPL 3개월 봉 차트에 볼린저 밴드와 RSI", chart("candle", "3mo", "bollinger", "rsi14")],
     ["AAPL 지표 모두 차트", chart("line", "6mo", ...ALL)],
     ["AAPL 1년 보조 지표 봉 차트", chart("candle", "1y", ...ALL)],
     ["AAPL 1년 봉 차트에 지표 모두", chart("candle", "1y", ...ALL)],
@@ -909,7 +1040,13 @@ describe("adding an indicator to the chart of the answer before (#402 C20)", { t
     "20주 이동평균도 추가해줘",
     "앞 차트에 60일선도 추가해줘",
     "MACD(5, 35, 5)도 추가해줘",
-    "볼린저 밴드랑 20일선도 추가해줘",
+    "볼린저(10, 2σ)도 추가해줘",
+    "볼린저(20, 2σ)도 추가해줘", // its name with its numbers is no word of the two shapes, as MACD's is not
+    "볼린저(20, 3σ)랑 20일선도 추가해줘",
+    "60일 볼린저 밴드도 추가해줘",
+    "AAPL 볼린저(20, 1σ) 차트",
+    "AAPL, NVDA 3개월 볼린저 비교 차트",
+    "볼린저 차트",
     "AAPL 3개월 RSI(20)와 50일선 차트",
     "AAPL 3개월 RSI 20일선 차트",
     "AAPL 3개월 5·20일선 봉 차트",
@@ -930,7 +1067,13 @@ describe("adding an indicator to the chart of the answer before (#402 C20)", { t
   });
 
   it("a text that is not about a chart is left to the other scripts", () => {
-    for (const text of ["우유를 장보기에 추가해줘", "RSI가 뭐야?", "MACD가 뭐야?", "차트가 뭐야?"])
+    for (const text of [
+      "우유를 장보기에 추가해줘",
+      "RSI가 뭐야?",
+      "MACD가 뭐야?",
+      "볼린저 밴드가 뭐야?",
+      "차트가 뭐야?",
+    ])
       expect(said(text, LAST), text).not.toBe(ASK);
   });
 });

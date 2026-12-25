@@ -1,0 +1,26 @@
+{
+ "kr candle 1y": {
+  "result.json": "caa145d38ff341840554a1bee25a06f4d79a199fccc676924bf263299a033c16",
+  "table.json": "c6d0f3c85f192bab2b60cbcc116add3318c347cee1393c77a028d8809d49f986",
+  "chart.json": "99e6ba6ddbe0f55c6676a132552255e501aab288954529db857ae4a89cedd309",
+  "page.html": "a9886d7555a097ab31bcd0628841e283737e6e5033f0ef75b9909e19501d74b3",
+  "served.html": "7a34a63eb1ec651358f452d7932fdd2e70181972e6afd30db96d3c7fa2827cbd",
+  "download.svg": "8d535336a25ba0c51989082fa750b13b1f7e651427700bcb15e6193a5021ef0c"
+ },
+ "us candle 6mo krw": {
+  "result.json": "1b34fc95d5038a72c98bdfdffad3e38ae725d86e8d4b8dc26047f7e5d4a96c8c",
+  "table.json": "6df8d692c88a434a9f748390209d82b3fb5a29408c2b263f30dfe162ee19b8ae",
+  "chart.json": "6e8354586d0b14f36e41842121e9bdd13a13e586e00c07f4aef39d0ac066e4da",
+  "page.html": "809176195ded3e8ec1de83b0e8f535eca71e2becd14c9578e48d9c96af601069",
+  "served.html": "845e55f7facdbe43786ba81227ab70a191fb3e0a7a6c69d7dea285aa49e890dd",
+  "download.svg": "8e4880626d6d710b7e0ac49f1d0ce7619893c64edb77e215476ded8930b1dd90"
+ },
+ "us line 1mo": {
+  "result.json": "06582f824c449ef90af7bac89064044a4786e8cf59ee91703e0ec763192723af",
+  "table.json": "54bbc41185c52706a85c62beba5b1a1c0e59a8d2f7955a4953d81218f8f071a5",
+  "chart.json": "aa04114e572f52bbf85f3a1f2994b3e1f3a0a638bf243f19cbc4b71239e0b64a",
+  "page.html": "9011ea34145cb4d177ad8ae533217230f09fbc6df1c78e6767250ae1fa83095c",
+  "served.html": "8f24c82a94341cb68f47d32225e0ac6bbc880bc7085d70bbf6c52f3bc7bbfe1f",
+  "download.svg": "55a37b3ea172565caae90365ffd4f72020530bdc1bc62b070d5ad5d7b5a5cd62"
+ }
+}

@@ -212,6 +212,33 @@ describe("the finance charts of before #402 are unchanged (C5, C7)", () => {
     );
   });
 
+  it("the charts of #402 with averages, RSI and MACD as they were before Bollinger bands: result, table, chart and every drawing by hash", async () => {
+    const make = await charts();
+    const FIVE = ["sma20", "sma50", "sma200", "rsi14", "macd"];
+    // MACD alone was told to the model with averages and RSI that are not in the chart: the names of the indicators
+    // drawn are all that is new in that result. Put back here — the file of hashes is never regenerated.
+    const [told, before] = [
+      "in the chart (MACD(12, 26, 9) under the price)",
+      "in the chart (moving averages over the price, RSI(14) and MACD(12, 26, 9) under it)",
+    ];
+    const hashes: Record<string, Record<string, string>> = {};
+    for (const [name, input] of Object.entries({
+      "kr candle 1y": { symbols: ["005930"], chart: "candle", range: "1y", indicators: FIVE },
+      "us candle 6mo krw": { symbols: ["AAPL"], chart: "candle", currency: "KRW", indicators: FIVE },
+      "us line 1mo": { symbols: ["AAPL"], range: "1mo", indicators: ["macd"] },
+    }))
+      hashes[name] = Object.fromEntries(
+        Object.entries(await make(input)).map(([file, text]) => {
+          const alone = name === "us line 1mo" && file === "result.json";
+          expect(text.includes(told), `${name} ${file}`).toBe(alone);
+          return [file, crypto.createHash("sha256").update(text.replace(told, before)).digest("hex")];
+        }),
+      );
+    await expect(JSON.stringify(hashes, null, 1) + "\n").toMatchFileSnapshot(
+      `${DIR}/before-bollinger-hashes.json`,
+    );
+  });
+
   it("the MACD charts of #402's third PR: a stored one is read as it is and drawn the same, byte for byte", async () => {
     const make = await charts();
     const files = await make({

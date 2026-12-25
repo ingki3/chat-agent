@@ -233,7 +233,7 @@ type Drawing = {
   unit?: string | undefined;
   labels: readonly string[];
   series: readonly ChartSeries[];
-  /** Lines over the price (#402: moving averages), over the same labels. */
+  /** Lines and bands over the price (#402), over the same labels. */
   overlays?: readonly ChartOverlay[] | undefined;
   /** Panels under the price drawing (#402), over the same labels. */
   panes?: readonly ChartPane[] | undefined;
@@ -257,6 +257,9 @@ const OVERLAY_STYLE: Record<ChartOverlay["style"], { colour: string; dash: strin
   dot: { colour: "currentColor", dash: ' stroke-dasharray="2 3"' },
 };
 
+/** A band over the price (#402: Bollinger): the text's colour, pale between two thin lines, its middle line thinner. */
+const BAND_LOOK = { colour: "currentColor", fill: 0.08, edge: 1, middle: 0.6 };
+
 /**
  * An indicator's line (#402): a day without a value is skipped, as in the price line; a value with none on either side
  * is also a dot — alone it has no line.
@@ -275,6 +278,25 @@ function indicatorLine(
         ? []
         : [`<circle class="dot ${o.cls}" cx="${x(i).toFixed(2)}" cy="${y(v)}" r="2.5" fill="${o.colour}"/>`],
     ),
+  ];
+}
+
+/** The inside of a band and its two edges (#402), under its middle line; a day without both edges is not in the area. */
+function drawBand(
+  band: NonNullable<ChartOverlay["band"]>,
+  x: (i: number) => number,
+  y: (v: number) => string,
+): string[] {
+  const edges = [band.upper, band.lower];
+  const [up, down] = edges.map((edge) =>
+    edge.flatMap((v, i) =>
+      v === null || edges.some((e) => e[i] === null) ? [] : [`${x(i).toFixed(2)},${y(v)}`],
+    ),
+  );
+  const { colour, fill, edge: width } = BAND_LOOK;
+  return [
+    `<polygon class="band" points="${[...up!, ...down!.reverse()].join(" ")}" fill="${colour}" fill-opacity="${fill}"/>`,
+    ...edges.flatMap((edge) => indicatorLine(edge, x, y, { cls: "band-edge", colour, width })),
   ];
 }
 
@@ -412,7 +434,7 @@ function drawSvg(d: Drawing): string {
       ...s.values,
       ...(d.type === "candle" ? (s.ohlc ?? []).flatMap((q) => (q ? [q[1], q[2]] : [])) : []),
     ]),
-    ...overlays.flatMap((o) => o.values),
+    ...overlays.flatMap((o) => [...o.values, ...(o.band ? [...o.band.upper, ...o.band.lower] : [])]),
   ].filter((v): v is number => v !== null);
   let lo: number;
   let hi: number;
@@ -531,13 +553,19 @@ function drawSvg(d: Drawing): string {
   });
   // The lines over the price (#402), each with its own dash in the legend too.
   overlays.forEach((o, oi) => {
-    const { colour, dash } = OVERLAY_STYLE[o.style];
+    const { colour, dash } = o.band ? { colour: BAND_LOOK.colour, dash: "" } : OVERLAY_STYLE[o.style];
+    const width = o.band ? BAND_LOOK.middle : 1.5;
+    const yOf = (v: number) => y(v).toFixed(2);
     const at = m.left + (k + oi) * 130;
     const [open, close] = d.marks ? [`<g class="i${d.marks.indexOf(o.name)}">`, "</g>"] : ["", ""];
     parts.push(
       open,
-      ...indicatorLine(o.values, x, (v) => y(v).toFixed(2), { cls: "overlay", colour, width: 1.5, dash }),
-      `<line class="key" x1="${at}" x2="${at + 24}" y1="${DH - 16}" y2="${DH - 16}" stroke="${colour}" stroke-width="2"${dash}/>`,
+      ...(o.band ? drawBand(o.band, x, yOf) : []),
+      ...indicatorLine(o.values, x, yOf, { cls: "overlay", colour, width, dash }),
+      // In the legend a small band: filled, a line above and below (the dashes leave out its sides).
+      o.band
+        ? `<rect class="key" x="${at}" y="${DH - 22}" width="24" height="12" fill="${colour}" fill-opacity="${BAND_LOOK.fill}" stroke="${colour}" stroke-width="${BAND_LOOK.edge}" stroke-dasharray="24 12"/>`
+        : `<line class="key" x1="${at}" x2="${at + 24}" y1="${DH - 16}" y2="${DH - 16}" stroke="${colour}" stroke-width="2"${dash}/>`,
       `<text x="${at + 28}" y="${DH - 12}" font-size="12">${escapeHtml(o.name.slice(0, 16))}</text>`,
       close,
     );
@@ -573,8 +601,16 @@ function drawSvg(d: Drawing): string {
     });
     const stamp = d.series[0]?.asOf?.[i] ? ` · ${d.series[0].asOf[i]}` : "";
     for (const o of overlays) {
-      const v = o.values[i] ?? null;
-      if (v !== null) lines.push(`${o.name}: ${tip.format(v)}${unit}${stamp}`);
+      // A band's three values in one line.
+      const day: [string, number | null | undefined][] = o.band
+        ? [
+            ["위 ", o.band.upper[i]],
+            ["가운데 ", o.values[i]],
+            ["아래 ", o.band.lower[i]],
+          ]
+        : [["", o.values[i]]];
+      const said = day.flatMap(([name, v]) => (typeof v === "number" ? [`${name}${tip.format(v)}`] : []));
+      if (said.length) lines.push(`${o.name}: ${said.join(" · ")}${unit}${stamp}`);
     }
     for (const p of panes) {
       if (p.kind === "macd") {
@@ -729,7 +765,11 @@ export function chartPage(title: string, spec: FinanceChartSpec): string {
         ...(s.asOf ? { asOf: s.asOf.slice(start) } : {}),
       })),
       // The indicators (#402): the same window — the lines over the price in this basis, the panels the same in every.
-      overlays: set.overlays?.map((o) => ({ ...o, values: o.values.slice(start) })),
+      overlays: set.overlays?.map((o) => ({
+        ...o,
+        values: o.values.slice(start),
+        ...(o.band ? { band: { upper: o.band.upper.slice(start), lower: o.band.lower.slice(start) } } : {}),
+      })),
       panes: spec.panes?.map(
         (p) =>
           ({

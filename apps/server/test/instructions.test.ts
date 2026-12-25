@@ -180,7 +180,7 @@ describe("templates", () => {
     expect(common).toContain("시간에 따라 바뀌는 자료(시세·환율, 뉴스·최신 사실)에는 기준 시각(날짜");
     expect(common).toContain("다시 조회하거나 앞 답변의 출처 번호를 붙인다");
     const finance = defaultTemplates().finance;
-    expect(finance.version).toBe(12);
+    expect(finance.version).toBe(13);
     // #310·#324 (finance@8): on a weekend the latest trading day's value is its close only when a trade after the close
     // confirms it; "조회 기준" is the time asked; the last value of a chart is a close only when its label says so.
     expect(finance.body).toContain(
@@ -224,19 +224,21 @@ describe("templates", () => {
       expect(FINANCE_TOOLS.find((t) => t.name === name)!.description).toContain(
         "A value whose asOf is null is not a confirmed close, even with kind close: do not call it one.",
       );
-    // #402 (finance@12, C10, C19, C20): the server draws the indicators, all asked in one call; one is added to the
+    // #402 (finance@13, C10, C19, C20): the server draws the indicators, all asked in one call; one is added to the
     // chart of the answer just before only when there is exactly one; what cannot be drawn yet is said, never computed.
     for (const said of [
-      "이동평균, RSI, MACD를 차트로 물으면 `finance_chart`의 `line` 또는 `candle`(봉)에 `indicators`를 넣는다(한 종목)",
+      "이동평균, 볼린저 밴드, RSI, MACD를 차트로 물으면 `finance_chart`의 `line` 또는 `candle`(봉)에 `indicators`를 넣는다(한 종목)",
+      "`bollinger`(볼린저 밴드 20일·2σ — 위·가운데·아래를 함께)",
       "`macd`(MACD 12·26·9 — 선·신호선·막대를 함께)",
-      '기간 없이 "이동평균"이면 셋 모두, "보조 지표"나 "지표 모두"면 다섯을 모두 넣는다',
+      '기간 없이 "이동평균"이면 셋 모두, "보조 지표"나 "지표 모두"면 여섯을 모두 넣는다',
       "함께 물은 지표는 한 번의 호출에 모두 넣고, 지표마다 나누어 부르지 않는다",
       "여러 종목의 지표는 한 그림에 그릴 수 없다고 말한다",
       "바로 앞 답에 성공한 차트가 하나일 때만 그 차트에 더한다",
       "차트가 없거나 실패했거나 여럿일 때",
       "부르지 않고 종목과 기간을 다시 묻는다. 더 앞선 답의 차트에서 찾지 않는다",
-      "다른 기간의 이동평균(5·60·120일 등)·MACD와 볼린저 밴드는 아직 차트로 그릴 수 없다고 말하고",
+      "다른 기간의 이동평균(5·60·120일 등)·MACD와 다른 기간·배수의 볼린저 밴드는 아직 차트로 그릴 수 없다고 말하고",
       "미국 종목은 `us_technicals`의 마지막 값을 라벨과 함께 글로 답하고, 한국 종목은 값만 주는 도구가 없으므로 `finance_chart`의 `indicators`로 답한다",
+      "볼린저 밴드는 미국 종목도 이 차트로 답한다",
       "`finance_chart`를 두 번 이상 부르고, 한 답에 3개까지다",
     ])
       expect(finance.body).toContain(said);
@@ -245,9 +247,10 @@ describe("templates", () => {
       "every indicator the user wants in one call",
       "To add one to the chart of the answer just before, call it once",
       "no successful chart, or more than one, ask which symbol and period instead of calling",
+      "bollinger = Bollinger bands (20 days, 2σ) over the price (upper, middle and lower together)",
       "macd = MACD(12, 26, 9) in a panel under that (its line, signal line and histogram together)",
-      "all five when they say 보조 지표 or 지표 모두",
-      "Other moving averages, other MACD periods, Bollinger bands and indicators on a comparison of several symbols cannot be drawn yet: say so",
+      "all six when they say 보조 지표 or 지표 모두",
+      "Other moving averages, other MACD periods, other Bollinger settings and indicators on a comparison of several symbols cannot be drawn yet: say so",
     ])
       expect(FINANCE_CHART_TOOL.description).toContain(said);
     expect(finance.body).not.toContain("관심 종목");
@@ -513,7 +516,7 @@ describe("assembly", () => {
           const r = assembleInstructions({ user, mode, tools, now: NOW });
           expect(r.versions).toEqual([
             "common@17",
-            ...(kind === "finance" ? ["finance@12"] : []),
+            ...(kind === "finance" ? ["finance@13"] : []),
             ...(user.youth ? ["youth@2"] : []),
             ...(mode === "research" ? ["research@4"] : []),
           ]);
@@ -957,7 +960,7 @@ describe("run manager assembles per run", () => {
   it("the finance section follows the run's tools", async () => {
     const { f, claude, reply } = await family({ tools: ["echo_time", FAKE_FINANCE_TOOL] });
     const { run } = await reply(f.users.owner.id);
-    expect(run.instructions).toBe("common@17,finance@12");
+    expect(run.instructions).toBe("common@17,finance@13");
     expect(claude.systemPrompts[0]).toContain(FINANCE_HEADING);
     const plain = await family({ tools: ["echo_time"] });
     expect((await plain.reply(plain.f.users.owner.id)).run.instructions).toBe("common@17");
