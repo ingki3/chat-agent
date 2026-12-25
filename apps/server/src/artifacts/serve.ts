@@ -549,7 +549,10 @@ const footerOf = (spec: ChartSpec) => [
   ...(spec.notes ?? []),
 ];
 
-/** The chart's own series as one SVG (the download and the PNG/PDF), with its sources and notes under it. */
+/**
+ * The chart's own series as one SVG, with its sources and notes under it: the SVG download, and the PNG the browser
+ * draws from it. The server's PNG and PDF are made from the page (`chartPage`), its buttons included.
+ */
 export function chartSvg(spec: FinanceChartSpec): string {
   return drawSvg({ ...spec, footer: footerOf(spec) });
 }

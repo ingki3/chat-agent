@@ -139,7 +139,7 @@ describe("the finance charts of before #402 are unchanged (C5, C7)", () => {
     );
   });
 
-  it("the RSI charts of #402's first PR: stored content, table and drawing; only the hover text of a day may change", async () => {
+  it("the RSI charts of #402's first PR: stored content, table and drawing; only the hover text of a day and the row of indicator buttons may change", async () => {
     const make = await charts();
     const sha = (text: string) => crypto.createHash("sha256").update(text).digest("hex");
     /** The drawing without what a day says when pointed at. */
