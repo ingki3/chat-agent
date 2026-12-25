@@ -3875,7 +3875,9 @@ describe("#186 review 1차: list numbers, the whole snippet, the earlier place",
         url: `/api/files/${fileId}/view?loc=${encodeURIComponent(JSON.stringify(loc))}${cite ? `&cite=${cite}` : ""}`,
         headers: { ...LOCAL, cookie },
       })
-    ).json() as { target: { status: string; start?: true } | null };
+    ).json() as {
+      target: { status: string; start?: true; seqs: number[]; range?: object; focus?: object } | null;
+    };
   /** A stored unit, by a piece of its text. */
   const unitWith = (db: { $client: import("better-sqlite3").Database }, fileId: string, has: string) =>
     db.$client
@@ -4291,13 +4293,14 @@ describe("#186 review 1차: list numbers, the whole snippet, the earlier place",
     const KEPT = "글이 그대로인 행의 문장입니다";
     const CHANGED = "글이 바뀌는 행의 문장입니다";
     const GONE = "_x0007__x0001__x0002_";
+    const CELL = "인용한 칸의_x000D_ 글이 바뀝니다";
     const cites: FakeScript = (input) => {
-      const fileId = /^\/cite3 (\S+)$/.exec(input.text)?.[1];
-      const calls = [KEPT, CHANGED, GONE].map((snippet) => ({
+      const fileId = /^\/cite4 (\S+)$/.exec(input.text)?.[1];
+      const calls = [KEPT, CHANGED, GONE, CELL].map((snippet) => ({
         call: "file_cite",
         input: { fileId, snippet },
       }));
-      return [...(fileId ? calls : []), { text: "첫째예요[1]. 둘째예요[2]. 셋째예요[3]." }];
+      return [...(fileId ? calls : []), { text: "첫째예요[1]. 둘째예요[2]. 셋째예요[3]. 넷째예요[4]." }];
     };
     const { state, runner, workbook } = notation();
     const { app, db, f, upload, send } = await start(fake(cites), { extract: { runner } });
@@ -4306,25 +4309,26 @@ describe("#186 review 1차: list numbers, the whole snippet, the earlier place",
       f.cookies.owner,
       c.id,
       "old.xlsx",
-      workbook([[KEPT, "값"], [CHANGED, "서울_x000D_\n종로"], [GONE], LONG_ROW]),
+      workbook([[KEPT, "값"], [CHANGED, "서울_x000D_\n종로"], [GONE], [CELL, "끝"], LONG_ROW]),
     );
     await app.fileExtracts!.idle();
-    const old = (await send(f.cookies.owner, c.id, `/cite3 ${file.id}`, undefined, [file.id])).note!
+    const old = (await send(f.cookies.owner, c.id, `/cite4 ${file.id}`, undefined, [file.id])).note!
       .citations;
     expect(old.map((x) => [x.status, x.locator?.range])).toEqual([
       ["verified", "A1"],
       ["verified", "A2"],
       ["verified", "A3"],
+      ["verified", "A4"],
     ]);
-    // What the old answer's links open.
+    // What the old answer's links open: the unit, and whether the passage and the cell in it are highlighted.
     const links = () =>
       Promise.all(
         old.map(async (x) => {
           const { target } = await viewAt(app, f.cookies.owner, file.id, x.locator!, x.citationId);
-          return target!.status;
+          return [target!.status, target!.seqs, !!target!.range, !!target!.focus];
         }),
       );
-    expect(await links()).toEqual(["exact", "exact", "exact"]);
+    expect(await links()).toEqual([0, 1, 2, 3].map((seq) => ["exact", [seq], true, true]));
 
     // A secret registered now: a file with a cut unit is extracted again (not for this change — as before it).
     state.old = false;
@@ -4343,11 +4347,18 @@ describe("#186 review 1차: list numbers, the whole snippet, the earlier place",
       ["verified", "A1"],
       ["snippet_not_found", undefined],
       ["snippet_not_found", undefined],
+      ["snippet_not_found", undefined],
     ]);
-    expect(await links()).toEqual(["exact", "unit", "not_found"]);
+    // A changed row — another cell of it, or the cited one: the row only, no cell of it.
+    expect(await links()).toEqual([
+      ["exact", [0], true, true],
+      ["unit", [1], false, false],
+      ["not_found", [], false, false],
+      ["unit", [2], false, false],
+    ]);
     // An older citation, stored without its unit's hash: nothing to hold it to — the row only, not carried.
     db.$client.prepare("UPDATE citations SET unit_hash = NULL WHERE file_id = ?").run(file.id);
-    expect((await links())[0]).toBe("unit");
+    expect((await links())[0]).toEqual(["unit", [0], false, false]);
     expect((await send(f.cookies.owner, c.id, "다시")).note!.citations[0]!.status).toBe("snippet_not_found");
   }, 30_000); // several runs and extractions in a row
 });

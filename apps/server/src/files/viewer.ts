@@ -26,7 +26,7 @@ import type { FileRow } from "./store.js";
  *   the viewer's projection, #29) names this very locator **and** its checked passage is still exactly at that
  *   range. A later secret, hidden now, moves offsets: then the range is not shown (`unverified`).
  * - Otherwise the unit it is in (`unit`, with the reasons) — and one line or cell of it when the locator names
- *   one that the unit's marks still have.
+ *   one that the unit's marks still have. A cell of a workbook only while its row is the one verified (#334).
  * - Nothing for a locator of other bytes (`stale`), of another file or of a unit the file does not have.
  */
 
@@ -150,7 +150,7 @@ const quoteOf = (text: string) => boundText(text.replace(/\s+/g, " ").trim(), CI
  * file's extraction state; `cited` the checked passages of citations of this file the caller may see.
  */
 export function resolveTarget(
-  file: Pick<FileRow, "id" | "sha256">,
+  file: Pick<FileRow, "id" | "sha256"> & Partial<Pick<FileRow, "kind">>,
   extract: Pick<FileExtract, "status">,
   items: readonly ViewSegment[],
   loc: FileLocator,
@@ -254,6 +254,10 @@ export function resolveTarget(
       ...(start ? { start: true as const } : {}),
     };
   }
+  // A workbook's row that is not the one the link's citation was verified in (changed since, or no hash to tell by):
+  // its cells may hold other text now — the row only (#334).
+  if (file.kind === "xlsx" && focus && (!mine?.unitHash || units.get(focus.seq)?.hash !== mine.unitHash))
+    focus = undefined;
   return { status: "unit", reasons: [...reasons], seqs, ...(focus ? { focus } : {}) };
 }
 

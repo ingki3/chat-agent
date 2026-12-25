@@ -201,7 +201,8 @@ function sharedStrings(zip, rels) {
 /**
  * Every sheet in workbook order, one segment per row with a value: `cell_range` with the sheet's name, the row and
  * its range (`A2:C2`); each cell a mark with its column and reference (`B2`). Values as stored (shared and inline
- * strings, numbers, booleans, cached formula results), not formatted; text by `cellText`.
+ * strings, numbers, booleans, cached formula results), not formatted; text by `cellText`, never the phonetic text
+ * (`rPh`) of either kind of string.
  */
 export function xlsx(zip, out) {
   const wbName = mainPart(zip, "xl/workbook.xml");
@@ -230,6 +231,7 @@ export function xlsx(zip, out) {
     let inV = false;
     let inIs = 0;
     let inT = false;
+    let phonetic = 0;
     let nextCol = 1;
     parseXml(xml, {
       open(n, a) {
@@ -243,7 +245,8 @@ export function xlsx(zip, out) {
           nextCol = colNumber(ref) + 1;
         } else if (n === "v") inV = true;
         else if (n === "is") inIs++;
-        else if (n === "t" && inIs) {
+        else if (n === "rPh") phonetic++;
+        else if (n === "t" && inIs && !phonetic) {
           inT = true;
           cell?.is.push("");
         }
@@ -251,6 +254,7 @@ export function xlsx(zip, out) {
       close(n) {
         if (n === "v") inV = false;
         else if (n === "is") inIs--;
+        else if (n === "rPh") phonetic--;
         else if (n === "t") inT = false;
         else if (n === "c" && cell) {
           let value;

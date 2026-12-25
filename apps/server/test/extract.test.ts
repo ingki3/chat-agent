@@ -314,6 +314,36 @@ describe("Excel's _xHHHH_ notation is read as the characters it stands for (#334
     }
   });
 
+  it("phonetic text (`rPh`) is no text of the cell: a shared and an inline string read alike", () => {
+    // [the `<si>` / `<is>` content, the text read]
+    const cases: [string, string][] = [
+      [`<t>가_x000D_\n나</t><rPh sb="0" eb="1"><t>음_x0041_</t></rPh>`, "가\n나"],
+      [`<r><t>서울_x000D_</t></r><rPh sb="0" eb="2"><t>_x0042_</t></rPh><r><t>\n종로</t></r>`, "서울\n종로"],
+      // No notation at all, two readings, and nothing but a reading.
+      [
+        `<t>東京</t><rPh sb="0" eb="1"><t>トウ</t></rPh><rPh sb="1" eb="2"><t>キョウ</t></rPh><phoneticPr/>`,
+        "東京",
+      ],
+      [`<rPh sb="0" eb="1"><t>トウ</t></rPh>`, ""],
+    ];
+    for (const [xml, want] of cases) {
+      const shared = read(`<row r="1"><c r="A1" t="s"><v>0</v></c></row>`, `<si>${xml}</si>`);
+      // The cell after it is read whole: the phonetic part ends with its element.
+      const inline = read(
+        `<row r="1"><c r="A1" t="inlineStr"><is>${xml}</is></c></row>` +
+          `<row r="2"><c r="A2" t="inlineStr"><is><t>다음</t></is></c></row>`,
+      );
+      expect(
+        shared.map((x) => x.text),
+        xml,
+      ).toEqual(want ? [want] : []);
+      expect(
+        inline.map((x) => x.text),
+        xml,
+      ).toEqual(want ? [want, "다음"] : ["다음"]);
+    }
+  });
+
   it("the function itself keeps the space around", () => {
     expect(cellText([" 가_x000D_", "\n_x0020_"])).toBe(" 가\n ");
     expect(cellText([])).toBe("");
