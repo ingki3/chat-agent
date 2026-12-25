@@ -1226,8 +1226,8 @@ describe("round 13 (#362): the text as written, a task's check, one judgment of 
     ["no link inside: the link's own address, one", `[**${G}**](${G})`, 1],
     ["a picture with no address is no link", `[![b](javascript:x)${G}](${G})`, 1],
     ["what comes after the link is the same text", `[![b](y) ${H}](x)/maps`, 1],
-    ["…strikethrough begun before the inner link has no end", `[~a ![b](y) ${H}~/maps](x)`, 1],
-    ["…but ends one around the link", `~~[~a ![b](y) ${H}~/maps](x)~~`, 0],
+    ["…strikethrough begun before the inner link has no end", `[~~a ![b](y) ${H}~~/maps](x)`, 1],
+    ["…but ends one around the link", `~~[~~a ![b](y) ${H}~~/maps](x)~~`, 0],
     ["…emphasis goes on after it", `[*a ![b](y) ${H}*/maps](x)`, 0],
   ])("a link in a link's text: %s", (_, content, n) => {
     expect(md(content)).toEqual({ check: n, page: n });

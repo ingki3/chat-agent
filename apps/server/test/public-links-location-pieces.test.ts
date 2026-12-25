@@ -20,6 +20,7 @@ import {
   SPACED_TEXTS,
   spacedDocuments,
 } from "./fixtures/markdown-combinations.js";
+import { TILDE_CASES } from "./fixtures/tilde-ranges.js";
 
 /**
  * #362 review rounds 12 to 14 (C11): documents drawn at random — lines of a larger grammar, lines where a space
@@ -205,4 +206,26 @@ describe("rounds 12 to 14 (#362): documents drawn at random — the renderer's c
       expect(compared).toBeGreaterThan(n / 4);
     },
   );
+});
+
+describe("one `~` is text, two are a delimiter (#438): the reader as the renderer", () => {
+  const G = "https://www.google.com/maps";
+
+  it("the page's text of every case, a map link beside it", () => {
+    const { differ, compared } = textDifferences(
+      TILDE_CASES.flatMap(([, md]) => [md, `${md}\n\n7~8 ${G} 9~10`]),
+    );
+    expect(differ).toEqual([]);
+    expect(compared).toBe(TILDE_CASES.length * 2);
+  });
+
+  it("every four marks and characters in a row between single `~`s", { timeout: 60_000 }, () => {
+    const parts = ["~", "~~", "*", "**", "_", "a", " ", ".", "\\"];
+    let rows = [""];
+    for (let k = 0; k < 4; k++) rows = rows.flatMap((r) => parts.map((p) => r + p));
+    const documents = rows.flatMap((r) => [`x${r}~a~b`, `x[~${r}~](y)`]);
+    const { differ, compared } = textDifferences(documents);
+    expect(differ.length, JSON.stringify(differ.slice(0, 8))).toBe(0);
+    expect(compared).toBe(documents.length);
+  });
 });
