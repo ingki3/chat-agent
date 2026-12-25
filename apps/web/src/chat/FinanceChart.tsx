@@ -6,7 +6,7 @@ import {
   TableData,
   type ArtifactDetail,
   type ArtifactVersionContent,
-  type ChartSpec,
+  type FinanceChartSpec,
   type PublicPart,
 } from "@agentlee/shared";
 import { artifacts } from "../api.js";
@@ -196,7 +196,7 @@ function ChartFrame({
   const info = r.data?.detail.versions.find((v) => v.version === version);
   const hash = info?.contentHash ?? "";
   const content = r.data?.content;
-  const spec: ChartSpec | undefined = useMemo(
+  const spec: FinanceChartSpec | undefined = useMemo(
     () => (content ? chartOf(content.content) : undefined),
     [content],
   );

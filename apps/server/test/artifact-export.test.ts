@@ -12,7 +12,7 @@ import os from "node:os";
 import path from "node:path";
 import { type Readable, Writable } from "node:stream";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { ARTIFACT_EXPORTS, type ArtifactKind } from "@agentlee/shared";
+import { ARTIFACT_EXPORTS, FinanceChartSpec, type ArtifactKind } from "@agentlee/shared";
 import { buildApp } from "../src/app.js";
 import { loadConfig } from "../src/config.js";
 import { createTestDb } from "../src/db/client.js";
@@ -56,6 +56,7 @@ import {
   DOCUMENT_URL,
   EXPORT_CODES,
   RENDER_EGRESS_HOSTS,
+  RENDER_LIMITS,
   Renderer,
   exportDocument,
   type RenderJob,
@@ -67,6 +68,11 @@ import { EXPORT_CODES as LOGGABLE_EXPORT_CODES } from "../src/observability/poli
 import { buildProfile, runIsolated, snapshot } from "../src/isolation/sandbox.js";
 import { REPO_ROOT } from "../src/config.js";
 import { createFamily } from "./helpers/permission-matrix.js";
+import { FINANCE_TOOLS } from "@agentlee/mcp-tools/finance";
+import { buildFinanceArtifacts, fetchDataset } from "../src/finance/chart.js";
+import { FinanceService } from "../src/finance/service.js";
+import { fixtureFinanceWorker } from "../src/runtime/fake-finance.js";
+import { encodeBody } from "../src/artifacts/store.js";
 
 /**
  * PNG/PDF export (#51). The browser tests start the real Chrome Headless Shell from Playwright's cache: on macOS in
@@ -283,6 +289,42 @@ describe.skipIf(!BROWSER)("isolated renderer (real headless shell)", SLOW, () =>
     expect(isPng(ok(await r.render(job("svg", svg, "png"))))).toBe(true);
     expect(fs.readdirSync(out).sort()).toEqual(["chart.png", "document.pdf"]);
   }, 180_000); // six real renders: their own budget on a loaded machine (#207)
+
+  it("#402 C18: the largest RSI chart (one year, two bases): stored under the limit, PNG and PDF within the product's time and height", async () => {
+    const now = Date.parse("2026-11-14T10:00:00+09:00");
+    const svc = new FinanceService(
+      fixtureFinanceWorker(() => now),
+      async () => ({ url: "http://127.0.0.1:9", port: 9 }),
+      { now: () => now },
+    );
+    const ds = await fetchDataset(
+      { symbols: ["005930"], range: "1y", currency: "USD", indicators: ["rsi14"] },
+      (tool, input) =>
+        svc.run(
+          FINANCE_TOOLS.find((t) => t.name === tool)!,
+          input,
+        ),
+      () => true,
+      now,
+    );
+    if (!ds.ok) throw new Error(ds.code);
+    const b = buildFinanceArtifacts(ds.data);
+    const stored = encodeBody("chart", { chart: b.chart.spec }, FinanceChartSpec).content;
+    const table = encodeBody("table", { table: b.table.data }).content;
+    for (const text of [stored, table]) expect(Buffer.byteLength(text)).toBeLessThanOrEqual(512 * 1024);
+    const { r } = renderer();
+    const t0 = Date.now();
+    const png = ok(await r.render(job("chart", stored, "png")));
+    // The test's own budget is wider (#207); the product's 20 s is what it is measured against.
+    expect(Date.now() - t0).toBeLessThan(RENDER_LIMITS.timeoutMs);
+    expect(pngSize(png).height).toBeLessThanOrEqual(6000);
+    // Taller than the same chart without the panel: the panel is in the picture.
+    const plain = { ...b.chart.spec };
+    delete plain.panes;
+    const without = ok(await r.render(job("chart", JSON.stringify(plain), "png")));
+    expect(pngSize(png).height - pngSize(without).height).toBeGreaterThan(200);
+    expect(isPdf(ok(await r.render(job("chart", stored, "pdf"))))).toBe(true);
+  });
 
   it("an artifact asking for the app (127.0.0.1:<port>/api/…), private IPs, metadata or other hosts gets nothing", async () => {
     app.hits.length = 0;

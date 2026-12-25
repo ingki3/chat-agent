@@ -365,13 +365,13 @@ function financeFxSteps(cited: boolean): FakeStep[] {
   ];
 }
 /**
- * A finance chart request in plain words (#31): "AAPL, 005930 6개월 비교 차트", "NVDA 캔들 차트 3개월". Symbols are
- * 6-digit codes and capital tickers; the rest picks the chart and the range. Undefined for any other text.
+ * A finance chart request in plain words (#31): "AAPL, 005930 6개월 비교 차트", "NVDA 캔들 차트 3개월", "AAPL 1년 RSI
+ * 차트" (#402). Symbols are 6-digit codes and capital tickers; the rest picks the chart, the range and the indicator. Undefined for any other text.
  */
 export function financeChartSteps(t: string): FakeStep[] | undefined {
   if (!/차트/.test(t)) return undefined;
   const symbols = [...new Set(t.match(/\b(\d{6}|[A-Z][A-Z0-9.-]{0,9})\b/g) ?? [])]
-    .filter((x) => x !== "USD" && x !== "KRW")
+    .filter((x) => x !== "USD" && x !== "KRW" && x !== "RSI")
     .slice(0, 5);
   if (!symbols.length) return undefined;
   const range = /1\s*년/.test(t)
@@ -388,7 +388,7 @@ export function financeChartSteps(t: string): FakeStep[] | undefined {
       : /비교|수익률/.test(t) || symbols.length > 1
         ? "compare"
         : "line";
-  const currency = /달러\s*기준|USD/.test(t) ? "USD" : undefined;
+  const currency = /달러\s*기준|USD/.test(t) ? "USD" : /원화\s*기준/.test(t) ? "KRW" : undefined;
   return [
     { text: "표와 차트를 만들게요. " },
     {
@@ -398,6 +398,7 @@ export function financeChartSteps(t: string): FakeStep[] | undefined {
         chart,
         ...(chart === "financials" ? {} : { range }),
         ...(currency ? { currency } : {}),
+        ...(/RSI/.test(t) ? { indicators: ["rsi14"] } : {}),
       },
     },
     {

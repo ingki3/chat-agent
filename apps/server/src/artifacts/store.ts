@@ -6,6 +6,7 @@ import {
   chartShapeOk,
   CodeLanguage,
   DocumentRef,
+  FinanceChartSpec,
   TableData,
   type Artifact,
   type ArtifactKind,
@@ -93,10 +94,12 @@ export function cleanTitle(t: unknown): string {
 /**
  * The stored text of one version: the given text (html, svg, markdown, code) or canonical JSON of the validated
  * data (chart, table, document). Exactly the field of the kind must be present; the byte limit is on the result.
+ * `chartSpec`: what a chart may be — a model's has no panels (#402), `finance_chart`'s own may.
  */
 export function encodeBody(
   kind: ArtifactKind,
   body: ArtifactBody,
+  chartSpec: typeof ChartSpec | typeof FinanceChartSpec = ChartSpec,
 ): { content: string; language: string | null } {
   const field = fieldOf(kind);
   for (const f of FIELDS)
@@ -115,7 +118,7 @@ export function encodeBody(
       language = l.data;
     }
   } else if (field === "chart") {
-    const c = ChartSpec.safeParse(body.chart);
+    const c = chartSpec.safeParse(body.chart);
     if (!c.success || !chartShapeOk(c.data)) throw new ArtifactError("artifact_bad_input");
     content = JSON.stringify(c.data);
   } else if (field === "table") {
@@ -137,12 +140,12 @@ export function encodeBody(
  * Chart, table and document data whose scrub just changed it, checked against the kind's schema again (#53 review): a
  * masked value that leaves invalid data (a candle's OHLC price) makes the version unreadable (`REDACTED_CONTENT`, 409)
  * rather than served wrong (a price drawn as 0). Text kinds and an unknown kind are returned as they are. Also used
- * by the background rescrub, which writes the result.
+ * by the background rescrub, which writes the result. A finance chart's panels (#402) were checked when it was made.
  */
 export function checkStructured(kind: ArtifactKind | undefined, scrubbed: string): string {
   if (isRedactedContent(scrubbed) || !kind || TEXT_KINDS.has(kind)) return scrubbed;
   try {
-    encodeBody(kind, { [fieldOf(kind)]: JSON.parse(scrubbed) as unknown });
+    encodeBody(kind, { [fieldOf(kind)]: JSON.parse(scrubbed) as unknown }, FinanceChartSpec);
     return scrubbed;
   } catch {
     return REDACTED_CONTENT;
@@ -171,8 +174,9 @@ const scrubTitle = (t: unknown): unknown => (typeof t === "string" ? scrubKnown(
 export function encodeScrubbed(
   kind: ArtifactKind,
   body: ArtifactBody,
+  chartSpec?: typeof FinanceChartSpec,
 ): { content: string; language: string | null } {
-  const enc = encodeBody(kind, body);
+  const enc = encodeBody(kind, body, chartSpec);
   return {
     content: scrubStored(kind, enc.content),
     language: enc.language === null ? null : scrubKnown(enc.language),
@@ -243,11 +247,12 @@ export class ArtifactStore {
   create(
     scope: ArtifactScope,
     raw: { kind: ArtifactKind; title: unknown } & ArtifactBody,
+    chartSpec?: typeof FinanceChartSpec,
   ): { artifact: ArtifactRow; version: ArtifactVersionRow } {
     if (!this.owns(scope)) throw new ArtifactError("artifact_not_allowed");
     // A runtime's artifact never stores a known secret (review round 23) — by the same decision as every read.
     const title = cleanTitle(scrubTitle(raw.title));
-    const { content, language } = encodeScrubbed(raw.kind, raw);
+    const { content, language } = encodeScrubbed(raw.kind, raw, chartSpec);
     return this.db.transaction((tx) => {
       const n = tx
         .select({ n: count() })
@@ -554,7 +559,7 @@ export class ArtifactStore {
   } {
     return this.db.transaction(() => {
       const t = this.create(scope, { kind: "table", ...table });
-      const c = this.create(scope, { kind: "chart", ...chart });
+      const c = this.create(scope, { kind: "chart", ...chart }, FinanceChartSpec);
       this.recordFinancePair(
         scope.runId,
         { artifactId: t.artifact.id, version: t.version.version },

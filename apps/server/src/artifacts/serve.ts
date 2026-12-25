@@ -9,7 +9,10 @@ import {
   wrapText,
   type ArtifactKind,
   type ChartSeries,
+  CHART_PANE_HEIGHT,
+  type ChartPane,
   type ChartSpec,
+  type FinanceChartSpec,
   type TableData,
 } from "@agentlee/shared";
 import { MARKDOWN_STYLE, markdownHtml } from "./markdown.js";
@@ -227,6 +230,8 @@ type Drawing = {
   unit?: string | undefined;
   labels: readonly string[];
   series: readonly ChartSeries[];
+  /** Panels under the price drawing (#402), over the same labels. */
+  panes?: readonly ChartPane[] | undefined;
   /** Text lines under the plot (the download carries the sources this way); long ones wrap. */
   footer?: readonly string[];
 };
@@ -239,6 +244,43 @@ function volumeTicks(max: number): [number, string][] {
 }
 
 /**
+ * One panel (#402: RSI) from `top` down, `CHART_PANE_HEIGHT` tall: its own 0–100 axis with the 30 and 70 guides, one
+ * line per series (a day without a value is skipped, as in the price line) and its own hover bands.
+ */
+function drawPane(p: ChartPane, labels: readonly string[], left: number, pw: number, top: number): string[] {
+  const y0 = top + 20;
+  const ph = CHART_PANE_HEIGHT - 40;
+  const y = (v: number) => (y0 + ph - (v / 100) * ph).toFixed(2);
+  const band = pw / labels.length;
+  const x = (i: number) => left + band * (i + 0.5);
+  const parts = [`<text x="${left}" y="${top + 12}" font-size="12">${escapeHtml(p.label)}</text>`];
+  for (const v of [0, 30, 70, 100])
+    parts.push(
+      `<line${v % 100 ? ' class="guide" stroke-dasharray="4 3"' : ""} x1="${left}" x2="${left + pw}" y1="${y(v)}" y2="${y(v)}" stroke="${v % 100 ? "#888" : "#8884"}" stroke-width="1"/>`,
+      `<text x="${left - 6}" y="${Number(y(v)) + 4}" text-anchor="end" font-size="11">${v}</text>`,
+    );
+  p.series.forEach((s, si) => {
+    const pts = s.values.flatMap((v, i) => (v === null ? [] : [`${x(i).toFixed(2)},${y(v)}`])).join(" ");
+    parts.push(
+      `<polyline class="line rsi" points="${pts}" fill="none" stroke="${COLOURS[(si + 4) % COLOURS.length]}" stroke-width="2"/>`,
+    );
+  });
+  labels.forEach((l, i) => {
+    const lines = p.series.flatMap((s) => {
+      const v = s.values[i];
+      return v === null || v === undefined
+        ? []
+        : [`${s.name} ${p.label}: ${tip.format(v)}${s.asOf?.[i] ? ` · ${s.asOf[i]}` : ""}`];
+    });
+    if (lines.length)
+      parts.push(
+        `<rect class="hit" x="${(x(i) - band / 2).toFixed(2)}" y="${y0}" width="${band.toFixed(2)}" height="${ph}" fill="#888" fill-opacity="0"><title>${escapeHtml([l, ...lines].join("\n"))}</title></rect>`,
+      );
+  });
+  return [`<g class="pane">${parts.join("")}</g>`];
+}
+
+/**
  * Draws one chart as an SVG document fragment (no script). Every text — title, labels, series names, tooltips,
  * footer — comes from the spec and is escaped. Tooltips are SVG `<title>`s: one hover band per label naming every
  * series' value there.
@@ -247,10 +289,13 @@ function drawSvg(d: Drawing): string {
   const W = 760;
   // Every source and note in full (#306: a finance source line is never cut) — wrapped to the drawing's width.
   const footer = (d.footer ?? []).flatMap((l) => wrapText(l, FOOTER_FONT, W - 16, FOOTER_LINES));
-  const H = 420 + footer.length * 16;
-  const m = { top: d.title ? 40 : 16, right: 16, bottom: 64 + footer.length * 16, left: 72 };
+  // The drawing itself, then the panels (#402), then the footer: the drawing is the same with and without them.
+  const DH = 420;
+  const panes = d.panes ?? [];
+  const H = DH + panes.length * CHART_PANE_HEIGHT + footer.length * 16;
+  const m = { top: d.title ? 40 : 16, right: 16, bottom: 64, left: 72 };
   const pw = W - m.left - m.right;
-  const ph = H - m.top - m.bottom;
+  const ph = DH - m.top - m.bottom;
   // Candles with volumes (#306): the volume panel takes the plot's lower quarter, on its own axis from 0.
   const volumes =
     d.type === "candle"
@@ -374,8 +419,8 @@ function drawSvg(d: Drawing): string {
       parts.push(`<polyline class="line" points="${pts}" fill="none" stroke="${colour}" stroke-width="2"/>`);
     }
     parts.push(
-      `<rect x="${m.left + si * 130}" y="${H - 22 - footer.length * 16}" width="12" height="12" fill="${d.type === "candle" ? UP : colour}"/>`,
-      `<text x="${m.left + si * 130 + 16}" y="${H - 12 - footer.length * 16}" font-size="12">${escapeHtml(s.name.slice(0, 16))}</text>`,
+      `<rect x="${m.left + si * 130}" y="${DH - 22}" width="12" height="12" fill="${d.type === "candle" ? UP : colour}"/>`,
+      `<text x="${m.left + si * 130 + 16}" y="${DH - 12}" font-size="12">${escapeHtml(s.name.slice(0, 16))}</text>`,
     );
   });
   if (lo <= 0 && hi >= 0)
@@ -419,6 +464,7 @@ function drawSvg(d: Drawing): string {
     parts.push(
       `<text x="${m.left + pw / 2}" y="${m.top + ph + 38}" text-anchor="middle" font-size="12">${escapeHtml(d.xLabel)}</text>`,
     );
+  panes.forEach((p, i) => parts.push(...drawPane(p, d.labels, m.left, pw, DH + i * CHART_PANE_HEIGHT)));
   footer.forEach((l, i) =>
     parts.push(
       `<text x="8" y="${H - 6 - (footer.length - 1 - i) * 16}" font-size="${FOOTER_FONT}">${escapeHtml(l)}</text>`,
@@ -434,7 +480,7 @@ const footerOf = (spec: ChartSpec) => [
 ];
 
 /** The chart's own series as one SVG (the download and the PNG/PDF), with its sources and notes under it. */
-export function chartSvg(spec: ChartSpec): string {
+export function chartSvg(spec: FinanceChartSpec): string {
   return drawSvg({ ...spec, footer: footerOf(spec) });
 }
 
@@ -501,7 +547,7 @@ const CHART_STYLE =
  * zoom switch (#31) — radio buttons and CSS only, so it needs no script (the artifact's CSP allows none but the
  * Escape bridge) and a PNG/PDF export shows the first set over the whole range — then the sources and notes.
  */
-export function chartPage(title: string, spec: ChartSpec): string {
+export function chartPage(title: string, spec: FinanceChartSpec): string {
   const sets = seriesSets(spec);
   const zooms = zoomWindows(spec);
   const draw = (si: number, zi: number) => {
@@ -521,6 +567,15 @@ export function chartPage(title: string, spec: ChartSpec): string {
         ...(s.ohlc ? { ohlc: s.ohlc.slice(start) } : {}),
         ...(s.volume ? { volume: s.volume.slice(start) } : {}),
         ...(s.asOf ? { asOf: s.asOf.slice(start) } : {}),
+      })),
+      // The panels (#402): the same window, the same values in every basis.
+      panes: spec.panes?.map((p) => ({
+        ...p,
+        series: p.series.map((s) => ({
+          ...s,
+          values: s.values.slice(start),
+          ...(s.asOf ? { asOf: s.asOf.slice(start) } : {}),
+        })),
       })),
     });
   };
@@ -642,7 +697,7 @@ export function serveVersion(
     case "table": {
       const body =
         kind === "chart"
-          ? page(title, chartPage(title, JSON.parse(content) as ChartSpec))
+          ? page(title, chartPage(title, JSON.parse(content) as FinanceChartSpec))
           : kind === "table"
             ? page(title, `<h1>${escapeHtml(title)}</h1>${tableHtml(JSON.parse(content) as TableData)}`)
             : kind === "markdown"
@@ -687,7 +742,7 @@ export function downloadVersion(
     case "chart":
       return {
         type: "image/svg+xml; charset=utf-8",
-        body: chartSvg(JSON.parse(content) as ChartSpec),
+        body: chartSvg(JSON.parse(content) as FinanceChartSpec),
         ext: "svg",
       };
     case "table":

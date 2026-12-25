@@ -215,9 +215,15 @@ function krRowTrade(
   return naverTrade(b);
 }
 
+/**
+ * `historyRows` (#402) is `finance_chart`'s own input, never a model's (the public schemas are strict and have no such
+ * field): the Korean history asks this many rows before its `days` and hands every row it got beyond them back as
+ * `earlier`, the `rows` staying what they are without it; the US history keeps up to this many rows instead of
+ * `HISTORY_ROWS`.
+ */
 const krHistory: ToolImpl = {
   plan: (i) => {
-    const days = Number(i.days ?? 20);
+    const days = Number(i.days ?? 20) + Number(i.historyRows ?? 0);
     // Up to 60 a page in one request; longer histories (the 6-month chart, #31) page by 60.
     if (days <= KR_PAGE)
       return { steps: [{ url: `${NAVER_API}/stock/${String(i.code)}/price?pageSize=${days}&page=1` }] };
@@ -239,15 +245,19 @@ const krHistory: ToolImpl = {
     if (!pages.length) return fail("finance_not_found");
     const code = String(i.code);
     const seen = new Set<string>();
-    const found = pages.slice(0, Number(i.days ?? 20)).flatMap((x) => {
-      const o = obj(x);
-      const day = typeof o?.localTradedAt === "string" ? o.localTradedAt.slice(0, 10) : "";
-      // A row whose date is no calendar date (`2026-06-31`) of the source years (`0099-12-11` would be read as 1999)
-      // is left out, as one without a date (#310 review rounds 1–2).
-      if (!o || !isSourceDate(day) || seen.has(day)) return [];
-      seen.add(day);
-      return [{ day, o }];
-    });
+    const daysOf = (part: unknown[]) =>
+      part.flatMap((x) => {
+        const o = obj(x);
+        const day = typeof o?.localTradedAt === "string" ? o.localTradedAt.slice(0, 10) : "";
+        // A row whose date is no calendar date (`2026-06-31`) of the source years (`0099-12-11` would be read as 1999)
+        // is left out, as one without a date (#310 review rounds 1–2).
+        if (!o || !isSourceDate(day) || seen.has(day)) return [];
+        seen.add(day);
+        return [{ day, o }];
+      });
+    const days = Number(i.days ?? 20);
+    const found = daysOf(pages.slice(0, days));
+    const earlier = i.historyRows ? daysOf(pages.slice(days)) : undefined;
     // The price pages give a date per row, no time (#310): the latest trading day's row is judged by the trade time of
     // the quote answer (`basic`, same host) — asked in a second, optional round: without it the history still comes.
     const latest = latestTradingDay("KRX", ctx.now);
@@ -255,7 +265,7 @@ const krHistory: ToolImpl = {
     if (latestRow && rounds.length === 1)
       return { next: { steps: [{ url: `${NAVER_API}/stock/${code}/basic` }], optional: true } };
     const trade = latestRow && krRowTrade(rounds[1]?.[0], code, num(latestRow.o.closePrice));
-    const rows = found.map(({ day, o }) => {
+    const rowOf = ({ day, o }: { day: string; o: Obj }) => {
       const s = historyRowStamp({ market: "KRX", day, now: ctx.now, source: NAVER, trade });
       const meta = rowMeta(s);
       return {
@@ -269,8 +279,18 @@ const krHistory: ToolImpl = {
         volume: num(o.accumulatedTradingVolume),
         ...meta,
       };
-    });
-    return { ok: true, data: { market: "KRX", code, currency: "KRW", unit: "KRW", rows } };
+    };
+    return {
+      ok: true,
+      data: {
+        market: "KRX",
+        code,
+        currency: "KRW",
+        unit: "KRW",
+        rows: found.map(rowOf),
+        ...(earlier ? { earlier: earlier.map(rowOf) } : {}),
+      },
+    };
   },
 };
 
@@ -578,8 +598,9 @@ const usHistory: ToolImpl = {
     const tz = SESSIONS.US.timeZone;
     const interval = String(i.interval ?? "1d");
     const last = yahooTime(meta.regularMarketTime);
+    const max = Number(i.historyRows ?? HISTORY_ROWS);
     const rows: Obj[] = [];
-    for (let k = timestamps.length - 1; k >= 0 && rows.length < HISTORY_ROWS; k--) {
+    for (let k = timestamps.length - 1; k >= 0 && rows.length < max; k--) {
       const close = num(quote.close[k]);
       const t = timestamps[k];
       // A bar without a close, or without a valid time (no day to put it on — #310 review), is left out.
@@ -633,7 +654,7 @@ const usHistory: ToolImpl = {
         currency: txt(meta.currency, 6) ?? null,
         interval,
         rows,
-        ...(timestamps.length > HISTORY_ROWS ? { truncated: true } : {}),
+        ...(timestamps.length > max ? { truncated: true } : {}),
       },
     };
   },
@@ -648,8 +669,8 @@ function emaSeries(xs: number[], n: number): number[] {
   xs.forEach((x, idx) => out.push(idx === 0 ? x : x * k + out[idx - 1]! * (1 - k)));
   return out;
 }
-/** Wilder's RSI. */
-function rsi(xs: number[], n = 14): number | null {
+/** Wilder's RSI — also the chart's panel, day by day (#402). */
+export function rsi(xs: number[], n = 14): number | null {
   if (xs.length <= n) return null;
   let gain = 0;
   let loss = 0;

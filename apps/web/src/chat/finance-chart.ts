@@ -1,7 +1,8 @@
 import {
   ARTIFACT_CHART_READY_MESSAGE,
-  ChartSpec,
+  CHART_PANE_HEIGHT,
   chartShapeOk,
+  FinanceChartSpec,
   textWidth,
   type PublicPart,
 } from "@agentlee/shared";
@@ -34,9 +35,9 @@ export const isChartReady = (data: unknown) =>
   (data as { type?: unknown }).type === ARTIFACT_CHART_READY_MESSAGE;
 
 /** A chart version's stored content as a chart, or undefined (not a chart any more — e.g. a masked value). */
-export function chartOf(content: string): ChartSpec | undefined {
+export function chartOf(content: string): FinanceChartSpec | undefined {
   try {
-    const spec = ChartSpec.safeParse(JSON.parse(content));
+    const spec = FinanceChartSpec.safeParse(JSON.parse(content));
     return spec.success && chartShapeOk(spec.data) ? spec.data : undefined;
   } catch {
     return undefined;
@@ -49,15 +50,15 @@ const lines = (s: string, size: number, width: number) =>
 
 /**
  * The frame's height for the chart page at `width` px (`serve.ts` `chartPage`: 16px padding, the 기준·확대 switches,
- * the 760×420 drawing scaled to the width, the sources list and the notes). Estimated from the spec — the frame's
+ * the 760×420 drawing and its panels (#402) scaled to the width, the sources list and the notes). Estimated from the spec — the frame's
  * document is sandboxed and cannot be measured — and rounded up rather than down.
  */
-export function chartFrameHeight(spec: ChartSpec, width: number): number {
+export function chartFrameHeight(spec: FinanceChartSpec, width: number): number {
   const inner = Math.max(120, width - 32);
   const switches = !!spec.views?.length || (spec.type !== "bar" && spec.labels.length >= 30);
   // Two switch groups side by side need about 430px; narrower, they stack.
   const controls = switches ? (inner < 430 && spec.views?.length ? 68 : 34) : 0;
-  const drawing = Math.ceil((inner * 420) / 760);
+  const drawing = Math.ceil((inner * (420 + (spec.panes?.length ?? 0) * CHART_PANE_HEIGHT)) / 760);
   const sources = spec.sources?.length
     ? 8 + spec.sources.reduce((n, s) => n + lines(s, 12, inner - 18) * 18, 0)
     : 0;

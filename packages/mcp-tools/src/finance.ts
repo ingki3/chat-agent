@@ -264,7 +264,7 @@ export const FINANCE_CHART_TOOL: FinanceComposedToolInfo = {
   name: "finance_chart",
   skills: ["kr-stock-skill", "us-stock-skill"],
   description:
-    "Makes a finance table and a chart from the same data in one call (Korean and US stocks mixed) and saves both as artifacts the user sees: a `table` artifact (sortable, CSV download, a source and as-of column on every row) and a `chart` artifact (tooltips, zoom, 원화/달러 기준 switch with the exchange rate's as-of time). chart: compare = return % from the first day (default for several symbols), line = price (default for one), candle = OHLC of one symbol, financials = US annual/quarterly figures as bars. The server draws a price, comparison or candle chart in the answer itself, above the table — do not draw it again. Use it when the user asks for a chart, a period, a trend or a comparison of stock prices (candle when they say 봉 or 캔들), not for a single current price; do not draw finance charts with artifact_create or a ```chart block. The result has each symbol's first and last value and return with their sources and as-of times — quote them with those labels (the last value is a close only when its label says 종가).",
+    "Makes a finance table and a chart from the same data in one call (Korean and US stocks mixed) and saves both as artifacts the user sees: a `table` artifact (sortable, CSV download, a source and as-of column on every row) and a `chart` artifact (tooltips, zoom, 원화/달러 기준 switch with the exchange rate's as-of time). chart: compare = return % from the first day (default for several symbols), line = price (default for one), candle = OHLC of one symbol, financials = US annual/quarterly figures as bars. indicators: rsi14 = RSI(14), computed by the server and drawn in a panel under the price — only with chart line and one symbol (refused otherwise). For an RSI chart use line with rsi14, never your own calculation; candles, comparisons of several symbols, moving averages, MACD and Bollinger bands cannot be drawn with an indicator yet: say so. The server draws a price, comparison or candle chart in the answer itself, above the table — do not draw it again. Use it when the user asks for a chart, a period, a trend or a comparison of stock prices (candle when they say 봉 or 캔들), not for a single current price; do not draw finance charts with artifact_create or a ```chart block. The result has each symbol's first and last value and return with their sources and as-of times — quote them with those labels (the last value is a close only when its label says 종가).",
   input: {
     symbols: z.array(chartSymbol).min(1).max(5),
     chart: z.enum(["compare", "line", "candle", "financials"]).optional(),
@@ -278,6 +278,12 @@ export const FINANCE_CHART_TOOL: FinanceComposedToolInfo = {
       .optional()
       .describe("financials: which figure (default revenue)."),
     period: z.enum(["annual", "quarterly"]).optional().describe("financials: default annual."),
+    // Plain strings: the server checks them against its own list, so an unknown name is `finance_bad_input` (#402).
+    indicators: z
+      .array(z.string().max(20))
+      .max(5)
+      .optional()
+      .describe("line of one symbol only: rsi14 = RSI(14). No other value."),
     title: z.string().min(1).max(120).regex(SAFE_TEXT).optional(),
   },
 };
