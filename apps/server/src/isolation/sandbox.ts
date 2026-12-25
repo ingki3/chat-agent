@@ -502,7 +502,10 @@ export function spawnIsolated(o: SpawnIsolatedOptions): ChildProcessWithoutNullS
     exited = true;
     clearInterval(monitor);
   });
-  child.on("error", () => clearInterval(monitor));
+  // An error after it started (a signal that could not be sent) is not its end: the monitor goes on until `exit` (#294).
+  child.on("error", () => {
+    if (!pid) clearInterval(monitor);
+  });
   return child;
 }
 
