@@ -4,7 +4,7 @@
 
 **사전 조건**
 
-- Cloudflare Access가 켜져 있고(`docs/ops.md` §7) `https://chat.2prostream.com`으로 접속된다. 웹 푸시는 HTTPS에서만 된다(임시 접속 코드 단계에서도 HTTPS라 시험은 가능하지만, 3번 "Access 만료"는 Access를 켠 뒤에 한다).
+- Cloudflare Access가 켜져 있고(`docs/ops.md` §7) `https://chat.example.com`으로 접속된다. 웹 푸시는 HTTPS에서만 된다(임시 접속 코드 단계에서도 HTTPS라 시험은 가능하지만, 3번 "Access 만료"는 Access를 켠 뒤에 한다).
 - 서버는 운영 빌드로 돈다(`pnpm build`, LaunchDaemon). 개발 모드는 서비스 워커가 없어 알림이 안 된다.
 - 시험할 계정에 예약 기능이 없으므로 알림은 설정 → 알림 → **"테스트 알림"** 으로 만든다(알림함에도 남고, 누르면 설정 화면이 열린다). 다른 주소로의 이동은 아래 4번처럼 알림함에서 확인한다.
 
@@ -16,7 +16,7 @@
 
 ## A. Android (Chrome)
 
-1. [ ] Chrome에서 `https://chat.2prostream.com` → Access 로그인 → 앱 로그인.
+1. [ ] Chrome에서 `https://chat.example.com` → Access 로그인 → 앱 로그인.
 2. [ ] 설정 → 알림: 이 기기 상태가 "꺼짐", 페이지를 열기만 했을 때 **권한 창이 뜨지 않는다**.
 3. [ ] "이 기기에서 알림 켜기" → Chrome 권한 창 → 허용 → 상태 "켜짐", 기기 이름 "Android · Chrome".
 4. [ ] "테스트 알림" → 몇 초 안에 알림 표시(제목 "테스트 알림", 본문 2줄 이내, Agent Lee 아이콘).

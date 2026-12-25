@@ -538,7 +538,7 @@ MCP 도구 `kr_quote`·`kr_index`·`kr_history`·`kr_search`·`kr_etf`·`fx_usdk
 ## 공개 링크 (#204)
 아티팩트의 한 버전을 가족 밖 사람에게 로그인 없이 보여 준다(PRD FR-14.7 v0.7 개정, 운영 절차 `docs/ops.md` 49절). 코드는 `apps/server/src/public-links/`(저장 `store.ts`, 공개 전 확인 `check.ts`, 경로 `routes.ts`), 예외 판정은 `auth/plugin.ts`의 `isPublicLinkRequest`, 경로 모양은 `paths.ts`의 `isPublicLinkPath`, 화면은 `apps/web/src/public-links/PublicLinkDialog.tsx`·`admin/PublicLinksAdmin.tsx`.
 
-- **결정(2026-11-18 사용자):** 같은 호스트 `chat.2prostream.com/artifact/<토큰>`. 이슈 본문이 권장한 별도 호스트·두 번째 리스너는 쓰지 않는다. 그 대신 경계를 서버와 Cloudflare 양쪽에서 **경로 접두 하나**로 고정한다.
+- **결정(2026-11-18 사용자):** 같은 호스트 `chat.example.com/artifact/<토큰>`. 이슈 본문이 권장한 별도 호스트·두 번째 리스너는 쓰지 않는다. 그 대신 경계를 서버와 Cloudflare 양쪽에서 **경로 접두 하나**로 고정한다.
 - **Access 예외는 정확히 이것뿐:** `PUBLIC_LINKS_ENABLED=1` **그리고** GET/HEAD **그리고** 경로가 `^/artifact/[A-Za-z0-9_-]{43}(/raw|/download)?$`(쿼리 제외, 라우터처럼 퍼센트 디코딩) **그리고** 맞은 라우트가 `config.publicLink`인 세 라우트 중 하나. 넷 중 하나라도 아니면 지금처럼 Access JWT가 필요하다. `/artifacts`(앱 목록), `/artifact`, `/artifact/`, 다른 접미사, 잘못된 토큰, `/a/:id`, `/api/*`는 예외가 아니다. 시험(`public-links.test.ts`)은 Fastify 경로 표의 **모든 다른 경로**를 JWT 없이 보내 403을 확인한다 — 새 경로가 실수로 예외가 될 수 없다.
 - **요구하지도 쓰지도 않는다:** 예외 요청은 Access JWT를 검증하지 않고(위조 JWT도 같은 응답, 알려진 비밀로 등록하지 않음), 세션 쿠키를 읽지 않으며(`registerSession`이 건너뜀 — `req.ctx.user`는 늘 없음), 임시 코드 게이트도 건너뛴다. 응답에는 `Set-Cookie`를 지운다(`onSend`). #178 자동 로그인은 명시적 API 호출이라 여기서 일어날 수 없다.
 - **같은 출처라서 격리가 더 중요:** 원본(`/artifact/<토큰>/raw`)은 `/a/:id/v/:ver/raw`와 같은 `serveVersion` 결과와 CSP(`sandbox allow-scripts` → 불투명 출처, `connect-src 'none'`, 인라인은 해시·외부는 허용 CDN 정확한 URL+SRI, 정책 B)로만 서빙한다. 그래서 가족이 로그인한 브라우저로 열어도 아티팩트 스크립트는 `document.cookie`·`localStorage`(SecurityError), 부모 문서, `/api`(connect-src)에 닿지 못한다(e2e). Esc 다리 스크립트는 넣지 않는다(둘러싼 앱이 없다).

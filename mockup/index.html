@@ -288,7 +288,7 @@ section[data-screen].on{display:block}
       <div>
         <div class="small muted" style="margin-bottom:6px">① 집 밖 접속: Cloudflare Access <span class="ref">FR-1.3</span></div>
         <div class="cf">
-          <div style="font-weight:700;margin-bottom:4px">chat.2prostream.com</div>
+          <div style="font-weight:700;margin-bottom:4px">chat.example.com</div>
           <div class="small" style="color:#555;margin-bottom:12px">Agent Lee에 접속하려면 이메일을 확인하세요.</div>
           <label style="color:#555">이메일</label>
           <input value="wife@example.com" style="background:#fff;color:#222;border-color:#ccc">
@@ -328,7 +328,7 @@ section[data-screen].on{display:block}
         <div class="card" style="width:320px">
           <h2>Agent Lee 설치</h2>
           <div class="small muted">처음 한 번만 보이는 화면이에요.</div>
-          <label>관리자 이메일</label><input value="ingki3@gmail.com">
+          <label>관리자 이메일</label><input value="admin@example.com">
           <label>관리자 아이디</label><input value="dad">
           <label>비밀번호</label><input type="password" value="••••••••••">
           <label>비밀번호 확인</label><input type="password" value="••••••••••">
@@ -956,7 +956,7 @@ plt.show()</pre>
           </table>
           <div data-only="denied" class="notice err small" style="margin-top:10px">🚫 이 브라우저에서 Agent Lee 알림을 <b>차단</b>했어요. 앱에서는 다시 물어볼 수 없어요. 주소창 왼쪽 🔒 → 사이트 설정 → 알림을 ‘허용’으로 바꾼 뒤 ‘다시 확인’을 눌러 주세요. 그동안 알림은 🔔 알림함에만 쌓여요. <span class="ref">FR-13.1 · 13.3</span></div>
           <div data-only="unsupported" class="notice warn small" style="margin-top:10px">⚠ 지금 화면(Safari 탭)에서는 웹 푸시를 받을 수 없어요. iPhone은 공유 버튼 → “홈 화면에 추가” → 추가된 앱에서 알림을 켜야 해요(iOS 16.4 이상). 그보다 낮은 버전은 지원하지 않아요. 알림은 🔔 알림함에서 볼 수 있어요. <span class="ref">FR-13.1</span></div>
-          <div data-only="ask on" class="notice info small" style="margin-top:10px">📱 iPhone: Safari에서 chat.2prostream.com 열기 → 공유 버튼 → “홈 화면에 추가” → 추가된 앱을 열고 알림 허용 (iOS 16.4 이상). Android: Chrome에서 바로 허용. <span class="ref">FR-13.1</span></div>
+          <div data-only="ask on" class="notice info small" style="margin-top:10px">📱 iPhone: Safari에서 chat.example.com 열기 → 공유 버튼 → “홈 화면에 추가” → 추가된 앱을 열고 알림 허용 (iOS 16.4 이상). Android: Chrome에서 바로 허용. <span class="ref">FR-13.1</span></div>
           <label>방해 금지 시간</label><div class="row wrap"><input value="23:00" style="width:100px"> ~ <input value="07:00" style="width:100px"><span class="small muted">이 시간에는 알림함에만 쌓이고, 끝나면 모아서 한 번 보내요 <span class="ref">FR-13.4</span></span></div>
           <label>받을 알림</label>
           <div class="row wrap"><span class="toggle"><span class="sw on"></span> 예약 결과 (공유받은 예약 포함)</span><span class="toggle"><span class="sw on"></span> 가족이 공유함</span><span class="toggle"><span class="sw on"></span> 내 연결 끊김</span></div>
@@ -998,7 +998,7 @@ plt.show()</pre>
           <div class="row sp"><h2>사용자 <span class="ref">FR-1 · FR-15.1</span></h2><button class="primary" data-open="userModal" data-arg="add" data-only="manual auto">+ 사용자 추가</button><span class="small muted" data-only="drift">가족 3명 모두 등록됨</span></div>
           <table>
             <tr><th>이름</th><th>이메일</th><th>역할</th><th>허용 런타임·모델</th><th>Access</th><th></th></tr>
-            <tr><td>아빠</td><td>ingki3@gmail.com</td><td><span class="badge">admin</span></td><td>전체 · Claude 구독(본인)</td>
+            <tr><td>아빠</td><td>admin@example.com</td><td><span class="badge">admin</span></td><td>전체 · Claude 구독(본인)</td>
               <td><span data-only="auto drift"><span class="badge ok">반영됨</span></span><span data-only="manual"><span class="badge gray">수동 관리</span></span><div class="small muted">현재 관리자 — 삭제 불가</div></td>
               <td><button class="small" data-open="adminEmailModal">이메일 변경…</button></td></tr>
             <tr data-only="drift"><td>엄마</td><td>wife@example.com</td><td>member</td><td>Claude Code(Opus·Sonnet·Haiku) · Codex 전체</td><td><span class="badge ok">반영됨</span></td>
@@ -1028,11 +1028,11 @@ plt.show()</pre>
                 <h3>수동 모드 안내 <span class="ref">FR-15.4</span></h3>
                 <div class="small muted">토큰 없이 쓰는 동안에는 아래 목록을 Cloudflare 대시보드에 직접 넣어 주세요.</div>
                 <label>Access에 넣을 이메일 (앱 활성 사용자)</label>
-                <div class="diff">ingki3@gmail.com<br>son@example.com</div>
+                <div class="diff">admin@example.com<br>son@example.com</div>
                 <button class="small" style="margin-top:6px">⧉ 목록 복사</button>
                 <ol class="small" style="padding-left:18px;margin:10px 0">
                   <li>Cloudflare 대시보드 → Zero Trust → Access → Applications</li>
-                  <li>「Agent Lee — chat.2prostream.com」 → Policies → 허용 정책 편집</li>
+                  <li>「Agent Lee — chat.example.com」 → Policies → 허용 정책 편집</li>
                   <li>Include → Emails에 위 목록을 그대로 붙여넣기 (목록에 없는 이메일은 지우기)</li>
                   <li>저장 후 여기서 ‘대시보드에 반영했어요’ 누르기</li>
                 </ol>
@@ -1045,13 +1045,13 @@ plt.show()</pre>
           <div data-only="auto" class="grid2" style="margin-top:10px">
             <div>
               <label>Cloudflare API 토큰</label><div class="row"><input value="····k3Qz · 2026-11-02 등록" disabled><button class="small">교체…</button><button class="small danger">삭제</button></div>
-              <label>Access 애플리케이션</label><select><option>Agent Lee — chat.2prostream.com</option></select>
+              <label>Access 애플리케이션</label><select><option>Agent Lee — chat.example.com</option></select>
               <label>Access 로그인 방식</label><div class="row wrap"><span class="toggle"><span class="sw on"></span> 이메일 일회용 코드</span><span class="toggle"><span class="sw"></span> Google 로그인</span></div>
             </div>
             <div>
               <label>허용 목록 비교 (Access ↔ 앱 활성 사용자)</label>
               <table><tr><th>이메일</th><th>앱</th><th>Access</th></tr>
-                <tr><td>ingki3@gmail.com</td><td>✓</td><td>✓</td></tr><tr><td>son@example.com</td><td>✓</td><td>✓</td></tr></table>
+                <tr><td>admin@example.com</td><td>✓</td><td>✓</td></tr><tr><td>son@example.com</td><td>✓</td><td>✓</td></tr></table>
               <div class="notice ok small">✓ 일치해요 · 마지막 확인 오늘 10:05</div>
             </div>
           </div>
@@ -1060,12 +1060,12 @@ plt.show()</pre>
           <div data-only="drift" class="grid2" style="margin-top:10px">
             <div>
               <label>Cloudflare API 토큰</label><div class="row"><input value="····k3Qz · 2026-11-02 등록" disabled><button class="small">교체…</button></div>
-              <label>Access 애플리케이션</label><select><option>Agent Lee — chat.2prostream.com</option></select>
+              <label>Access 애플리케이션</label><select><option>Agent Lee — chat.example.com</option></select>
             </div>
             <div>
               <label>허용 목록 비교 (Access ↔ 앱 활성 사용자)</label>
               <table><tr><th>이메일</th><th>앱</th><th>Access</th></tr>
-                <tr><td>ingki3@gmail.com</td><td>✓</td><td>✓</td></tr><tr><td>wife@example.com</td><td>✓</td><td>✓</td></tr>
+                <tr><td>admin@example.com</td><td>✓</td><td>✓</td></tr><tr><td>wife@example.com</td><td>✓</td><td>✓</td></tr>
                 <tr><td>son@example.com</td><td>✓</td><td><span class="badge warn">없음</span></td></tr>
                 <tr><td>old@example.com</td><td>—</td><td><span class="badge err">남아 있음</span></td></tr></table>
               <div class="notice warn small">⚠ 앱과 Access 허용 목록이 달라요 (대시보드에서 직접 바뀌었을 수 있어요). <span class="ref">FR-15.3</span></div>
@@ -1089,7 +1089,7 @@ plt.show()</pre>
           <div class="row sp wrap"><h2>개인 연결 현황</h2><button data-open="connModal" data-arg="self">+ 내 개인 연결 (관리자 본인)</button></div>
           <div class="row" style="margin-bottom:6px"><span class="toggle"><span class="sw on"></span> 가족이 직접 개인 연결(API 키 · ChatGPT 로그인)을 추가할 수 있게 허용</span><span class="ref">FR-10.2</span></div>
           <table><tr><th>사용자</th><th>런타임</th><th>방식</th><th>계정</th><th>상태</th><th></th></tr>
-            <tr><td>아빠</td><td><span class="dot claude"></span> Claude Code</td><td>Claude 구독 (장기 토큰)</td><td>ingki3@gmail.com (Max)</td><td><span class="badge ok">정상</span></td><td><button class="small danger">해제</button> <span class="small muted">관리자 본인만 가능 (D2)</span></td></tr>
+            <tr><td>아빠</td><td><span class="dot claude"></span> Claude Code</td><td>Claude 구독 (장기 토큰)</td><td>admin@example.com (Max)</td><td><span class="badge ok">정상</span></td><td><button class="small danger">해제</button> <span class="small muted">관리자 본인만 가능 (D2)</span></td></tr>
             <tr><td>아들</td><td><span class="dot codex"></span> Codex</td><td>ChatGPT 로그인</td><td>son@example.com</td><td><span class="badge err">만료</span></td><td><button class="small danger">삭제</button> <span class="small muted">원문 보기 불가</span></td></tr>
             <tr><td>엄마</td><td>—</td><td>—</td><td>—</td><td class="small muted">없음</td><td><button class="small" data-open="connModal" data-arg="forwife">대신 등록</button></td></tr></table>
         </div>
@@ -1156,7 +1156,7 @@ plt.show()</pre>
       <div class="tabpane" data-pane="ad-sys">
         <div class="grid3">
           <div class="card"><div class="small muted">서버</div><div class="stat">가동 5일</div><div class="small muted">127.0.0.1:3000 · 11-04 09:12 재시작</div></div>
-          <div class="card"><div class="small muted">Cloudflare 터널</div><div class="stat" style="color:var(--ok)">연결됨</div><div class="small muted">chat.2prostream.com</div></div>
+          <div class="card"><div class="small muted">Cloudflare 터널</div><div class="stat" style="color:var(--ok)">연결됨</div><div class="small muted">chat.example.com</div></div>
           <div class="card"><div class="small muted">디스크</div><div class="stat">18 GB</div><div class="small muted">파일 14 GB · DB 0.6 GB</div></div>
         </div>
         <div class="card" style="margin-top:14px"><h2>런타임 상태 · 최근 오류 <span class="ref">FR-10.4</span></h2>
@@ -1334,7 +1334,7 @@ plt.show()</pre>
   <div class="row sp"><h2>앱 사용자 목록을 Access에 반영 <span class="ref">FR-15.2 · 15.3</span></h2><button class="ghost" data-close>✕</button></div>
   <div class="small muted">전체 목록 맞추기(복구)예요. 사용자 추가·수정과 별개로, 지금 다른 부분을 모두 앱 기준으로 고쳐요.</div>
   <div class="diff" style="margin-top:10px">
-    &nbsp; ingki3@gmail.com <span class="muted">(현재 관리자 — 삭제 불가)</span><br>
+    &nbsp; admin@example.com <span class="muted">(현재 관리자 — 삭제 불가)</span><br>
     &nbsp; wife@example.com<br>
     <span class="add">+ son@example.com</span> <span class="muted">(앱 활성 사용자인데 Access에 없음)</span><br>
     <span class="del">− old@example.com</span> <span class="muted">(앱에 없는데 Access에 남아 있음)</span>
@@ -1345,17 +1345,17 @@ plt.show()</pre>
 
 <div class="modal-bg" id="adminEmailModal"><div class="modal">
   <div class="row sp"><h2>관리자 이메일 변경 <span class="ref">FR-15.7</span></h2><button class="ghost" data-close>✕</button></div>
-  <label>현재 이메일</label><input value="ingki3@gmail.com" disabled>
-  <label>새 이메일</label><input value="ingki3.lee@example.com">
+  <label>현재 이메일</label><input value="admin@example.com" disabled>
+  <label>새 이메일</label><input value="new-admin@example.com">
   <h3 style="margin-top:14px">진행 상태 <span class="badge warn">대기</span></h3>
   <ol class="steps">
     <li><span class="n done">✓</span><div>변경 요청을 <b>대기</b>로 저장 <div class="small muted">11-09 10:20</div></div></li>
-    <li><span class="n done">✓</span><div>새 이메일을 Access 허용 목록에 추가 <div class="small muted">ingki3@gmail.com은 그대로 둠</div></div></li>
-    <li><span class="n cur">3</span><div><b>새 이메일로 Access 통과 확인</b><div class="small muted">이 세션에서 아래 버튼을 눌러 chat.2prostream.com을 새 이메일로 다시 통과하세요(일회용 코드가 새 이메일로 가요).</div><button class="small primary" style="margin-top:4px">새 이메일로 Access 확인하기</button></div></li>
+    <li><span class="n done">✓</span><div>새 이메일을 Access 허용 목록에 추가 <div class="small muted">admin@example.com은 그대로 둠</div></div></li>
+    <li><span class="n cur">3</span><div><b>새 이메일로 Access 통과 확인</b><div class="small muted">이 세션에서 아래 버튼을 눌러 chat.example.com을 새 이메일로 다시 통과하세요(일회용 코드가 새 이메일로 가요).</div><button class="small primary" style="margin-top:4px">새 이메일로 Access 확인하기</button></div></li>
     <li><span class="n">4</span><div>앱 계정 이메일과 로그인 세션을 새 이메일로 전환</div></li>
-    <li><span class="n">5</span><div>이전 이메일(ingki3@gmail.com)을 허용 목록에서 제거</div></li>
+    <li><span class="n">5</span><div>이전 이메일(admin@example.com)을 허용 목록에서 제거</div></li>
   </ol>
-  <div class="notice info small">어느 단계든 실패하거나 서버가 재시작되면 <b>이전 이메일(ingki3@gmail.com)을 그대로</b> 써요. 이 창에서 대기 상태부터 다시 시도할 수 있어요.</div>
+  <div class="notice info small">어느 단계든 실패하거나 서버가 재시작되면 <b>이전 이메일(admin@example.com)을 그대로</b> 써요. 이 창에서 대기 상태부터 다시 시도할 수 있어요.</div>
   <div class="row" style="margin-top:14px"><button class="danger">변경 요청 취소</button><span class="grow"></span><button data-close>닫기 (대기 유지)</button></div>
 </div></div>
 
@@ -1598,12 +1598,12 @@ plt.show()</pre>
     const btn=add||changed||diff?'<button class="primary" data-open="previewModal">다음: Access 변경 확인</button>':'<button class="primary" data-close>저장</button>';
     $('#userModal [data-ufoot]').innerHTML=`${note}<span class="grow"></span><button data-close>취소</button>${btn}`;
   }
-  const EMAIL={dad:'ingki3@gmail.com',son:'son@example.com',wife:'wife@example.com'};
+  const EMAIL={dad:'admin@example.com',son:'son@example.com',wife:'wife@example.com'};
   // 저장 후 목표 목록(앱 활성 사용자 이메일) vs 지금 Access 목록 — 목업 상태별 (FR-15.2)
   function accessPlan(){
     const st=$('#adminUsers').dataset.state, manual=st==='manual';
     const app0=st==='drift'?['dad','wife','son']:['dad','son'];
-    const access=st==='drift'?['ingki3@gmail.com','wife@example.com','old@example.com']:['ingki3@gmail.com','son@example.com'];
+    const access=st==='drift'?['admin@example.com','wife@example.com','old@example.com']:['admin@example.com','son@example.com'];
     const em=Object.fromEntries(app0.map(k=>[k,EMAIL[k]]));
     const e=ud.email.trim();
     if(ud.mode==='dis') delete em[ud.id]; else em[ud.id]=e;
