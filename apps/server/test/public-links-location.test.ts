@@ -1382,6 +1382,61 @@ describe("round 13 (#362): the text as written, a task's check, one judgment of 
   });
 });
 
+/**
+ * #362 review round 14: a blank line that goes on in fewer quotes than the list is in ends that list before its own marks
+ * (micromark's `document.js` closes the containers a lazy line leaves after the line before), so the blank line above is
+ * outside the list — but the text's last line, with nothing after its marks, is read after them, and it is inside.
+ */
+describe("round 14 (#362): blank lines in fewer quotes, a definition's spaces before a task's look-alike", () => {
+  const md = (content: string) => ({
+    check: checkVersion({ version: 1, title: "t", kind: "markdown", content }).mapLinks ?? 0,
+    page: countMapLinks(markdownHtml(content), "html"),
+  });
+  /** An item's HTML over two lines, `next` before the second: a link only when the list is loose, or only when tight. */
+  const looseOnly = (mark: string, next: string) => `${mark}a\n${next}<div> ${G}\n${next}y\n`;
+  const tightOnly = (mark: string, next: string) =>
+    `${mark}a\n${next}<div> https://www.google.com/\n${next}maps\n`;
+
+  it.each([
+    ["one quote fewer on the next line (the review's)", "> > - ", "> > \n>\n본문", "tight"],
+    ["…the text ending with that line's ending", "> > - ", "> >\n>\n", "tight"],
+    ["…the text ending with a space left after its mark", "> > - ", "> >\n>  ", "tight"],
+    ["…two quotes fewer", "> > > - ", "> > >\n>\nc", "tight"],
+    ["…from three to two", "> > > - ", "> > >\n> >\nc", "tight"],
+    ["…a quote in an item", "> - > - ", ">   >\n>\nc", "tight"],
+    ["…more quotes again after it", "> > - ", "> >\n>\n> >\nc", "tight"],
+    ["…indented code before it", "> > - ", "> >   # h\n> >       x\n> >\n>\nc", "tight"],
+    ["the same quotes on both lines", "> > - ", "> >\n> >\nc", "loose"],
+    ["…on two of three lines", "> > - ", "> >\n> >\n>\nc", "loose"],
+    ["…in one quote", "> - ", ">\n>\nc", "loose"],
+    ["the text ending right after the mark of the quote left", "> > - ", "> >\n>", "loose"],
+    ["…after its one space", "> > - ", "> >\n> ", "loose"],
+    ["an empty item before it, the list's last", "> > - ", "> > -\n> >\n>\nc", "tight"],
+    ["…the same quotes on both lines", "> > - ", "> > -\n> >\n> >\nc", "loose"],
+    ["…the text ending right after the mark of the quote left", "> > - ", "> > -\n> >\n>", "loose"],
+    ["one blank line in the quotes, then text in fewer", "> > - ", "> >\n> c", "tight"],
+    ["…then a list in fewer", "> > - ", "> >\n> 1. c", "loose"],
+    ["a line of no quote after it", "> > - ", "> >\n\nc", "tight"],
+  ])("a list in quotes: %s", (_, mark, after, list) => {
+    const next = mark.replaceAll("-", " ");
+    const loose = list === "loose" ? 1 : 0;
+    const written = [looseOnly(mark, next) + after, tightOnly(mark, next) + after].map(md);
+    expect(written).toEqual([
+      { check: loose, page: loose },
+      { check: 1 - loose, page: 1 - loose },
+    ]);
+  });
+
+  /** A definition takes the spaces of the line after it: what is there is a reference, not the item's own check. */
+  it.each([
+    ["one more space than the item's", `- [r]: x\n   [x] a\n\n[x]: ${G}`, 0],
+    ["two more", `- [r]: x\n    [x] a\n\n[x]: ${G}`, 0],
+    ["after two definitions", `- [r]: x\n  [s]: x\n   [x] a\n\n[x]: ${G}`, 0],
+  ])("a task's check after a definition: %s", (_, content, n) => {
+    expect(md(content)).toEqual({ check: n, page: n });
+  });
+});
+
 describe("a text version and a title: an address in its text", () => {
   it("a string in code: the address ends at its quote", () => {
     expect(countMapLinks(`{"url":"${G}"}`)).toBe(1);

@@ -409,6 +409,13 @@ export const HTML_LINKS: readonly (readonly [string, number])[] = [
   [`<select><select><a href="${G}">x</a></select><a href="${G}">x</a>`, 2],
   [`<template><select><a href="${G}">x</a><option><a href="${G}">x</a></template><a href="${G}">x</a>`, 3],
   [`<select><table><a href="${G}">x</a><select><a href="${G}">x</a></table></select>`, 2],
+  // Review round 14: what a select in a select, an option, an optgroup and an hr close in an open select. The `b`'s end
+  // then finds nothing open that keeps it from ending the `a` too, which is opened again for the text after (2); with
+  // that element left open the adoption agency drops the `a`, the fourth it passes (1).
+  [`<select><b><a href="${G}"><i><u><s><select></b>x`, 2],
+  [`<select><b><a href="${G}"><i><u><s><p><option></b>x`, 2],
+  [`<select><b><a href="${G}"><i><u><s><p><optgroup></b>x`, 2],
+  [`<select><b><a href="${G}"><i><u><s><li><hr></b>x`, 2],
   [`<a href="${G}"><b><a href="${G}">y</a>`, 2],
   [`<html foo="${G}"><body src="${G}"><html href="${G}"><body cite="${G}">`, 3],
   [`<b title="${"x".repeat(2048)}">${"<div>".repeat(8)}<a href="${G}">x</a>${"</b>".repeat(8)}`, 1],

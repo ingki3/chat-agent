@@ -319,6 +319,12 @@ export function piecedDocuments(count: number, seed: number): string[] {
   return out;
 }
 
+/** An item's HTML over two lines: a link in a loose list only (a tight one joins the lines), and in a tight one only. */
+const SPLIT = [
+  [`${H}/maps`, "y"],
+  [`${H}/`, "maps"],
+] as const;
+
 /**
  * #362 review round 13: up to eight short lines of blocks — lists, items' ends and HTML blocks (`listed`), tables and
  * the lines after them (`tabled`). Few words, so the same containers go on and end next to each other often.
@@ -404,14 +410,76 @@ export const BLOCK_LINES = {
       },
     ),
   },
-} satisfies Record<string, { texts: string[]; marks: string[]; tails?: string[]; heads?: string[] }>;
+  /**
+   * Review round 14: quotes in quotes, more and fewer of them from line to line — blank lines the most, with lists and
+   * HTML blocks inside — after a list whose text tells whether it is loose, or before one; the text's end with a line
+   * ending, without one, and with spaces left after the marks.
+   */
+  requoted: {
+    texts: [
+      ...["", "", "", "", "", "", "", "", "", "a", "    a", "      a", "# h", "***", "~~~", "- c", "1. c"],
+      ...["<div>", "<!-- a", "-->", `<!A>${H}`, "/maps", "[^n]", "  ", "     "],
+    ],
+    marks: [
+      ...[">", ">", ">", "> >", "> >", "> >", "> > >", "> ", "> > ", "> > > ", ">   ", "> >   ", "> > >   "],
+      ...["", "", "  ", "    ", "- ", "> - ", "> > - ", "> - > ", "- > ", ">   >", ">   > ", ">   >   "],
+      ...[
+        "  >",
+        "  > >",
+        "  > > ",
+        "  > >   ",
+        "    >",
+        "    > >",
+        "[^n]: > ",
+        "> [^n]: ",
+        "> > -",
+        "> > - - ",
+      ],
+    ],
+    tails: ["> > - ", "> - > - ", "> - ", ">   > - ", "  > > - ", "- ", "> > > - "].flatMap((mark) => {
+      const next = mark.replaceAll("-", " ");
+      return SPLIT.flatMap(([a, b]) => {
+        const list = `\n${mark}b\n${next}<!A>${a}\n${next}${b}`;
+        return [list, `${list}\n`];
+      });
+    }),
+    heads: [
+      ...[
+        "> > - ",
+        "> > - ",
+        "> - > - ",
+        "> > > - ",
+        "> > - > - ",
+        "- > > - ",
+        "> > - - ",
+        "> > - a\n> >   - ",
+      ],
+      ...["> - > > - ", "[^n]: > > - ", "> [^n]: > - ", "> > [^n]: - ", "> > - a\n> > # h\n> > - "],
+    ].flatMap((mark) => {
+      const next = mark
+        .slice(mark.lastIndexOf("\n") + 1)
+        .replace("[^n]:", "    ")
+        .replaceAll("-", " ");
+      return SPLIT.map(([a, b]) => `[^m]: [r]: x\n${mark}b\n${next}<!A>${a}\n${next}${b}\n`);
+    }),
+    ends: ["", "\n", "\n>", "\n>\n", "\n> >", "\n> >\n", "\n>   ", "\n> >   ", "\n>\nc", "\n\n[^n][^m]"],
+  },
+} satisfies Record<
+  string,
+  { texts: string[]; marks: string[]; tails?: string[]; heads?: string[]; ends?: string[] }
+>;
 export type BlockLines = keyof typeof BLOCK_LINES;
 
 export function blockLineDocuments(of: BlockLines, count: number, seed: number): string[] {
   const next = draws(seed);
-  const lines: { texts: string[]; marks: string[]; tails?: readonly string[]; heads?: readonly string[] } =
-    BLOCK_LINES[of];
-  const { texts, marks, tails = MORE_TAILS, heads } = lines;
+  const lines: {
+    texts: string[];
+    marks: string[];
+    tails?: readonly string[];
+    heads?: readonly string[];
+    ends?: readonly string[];
+  } = BLOCK_LINES[of];
+  const { texts, marks, tails = MORE_TAILS, heads, ends = ["", "\n>", "\n>\n>"] } = lines;
   const out: string[] = [];
   for (let k = 0; k < count; k++) {
     const drawn = Array.from(
@@ -420,7 +488,7 @@ export function blockLineDocuments(of: BlockLines, count: number, seed: number):
     );
     const text = drawn.join("\n");
     if (heads && k % 2)
-      out.push(heads[next(heads.length)]! + (next(2) ? ">\n" : "") + text + ["", "\n>", "\n>\n>"][next(3)]!);
+      out.push(heads[next(heads.length)]! + (next(2) ? ">\n" : "") + text + ends[next(ends.length)]!);
     else out.push(text + tails[next(tails.length)]!);
   }
   return out;

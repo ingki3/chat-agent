@@ -22,7 +22,7 @@ import {
 } from "./fixtures/markdown-combinations.js";
 
 /**
- * #362 review rounds 12 and 13 (C11): documents drawn at random — lines of a larger grammar, lines where a space
+ * #362 review rounds 12 to 14 (C11): documents drawn at random — lines of a larger grammar, lines where a space
  * decides, short pieces joined — counted as the renderer's page of each counts them, and, for those of pieces, the text
  * the reader hands out compared with the page's own: a difference in the text shows long before it changes a count.
  * A file of its own (CI's shards take files, T5): each test a few seconds (T6: under 20 s).
@@ -35,6 +35,7 @@ const BLOCKED = [
   ["listed", 362, 20_000],
   ["tabled", 363, 20_000],
   ["loosened", 362, 20_000],
+  ["requoted", 362, 20_000],
 ] as const satisfies [BlockLines, number, number][];
 
 const counts = (content: string) => {
@@ -135,7 +136,7 @@ const textDifferences = (documents: string[]) => {
   return { differ, compared };
 };
 
-describe("rounds 12 and 13 (#362): documents drawn at random — the renderer's count and text of each", () => {
+describe("rounds 12 to 14 (#362): documents drawn at random — the renderer's count and text of each", () => {
   it("the generators: their lines and documents, as many as they say", () => {
     expect([MORE_TEXTS.length, MORE_MARKS.length, MORE_LINES.length, MORE_TAILS.length]).toEqual([
       164, 22, 3608, 8,
@@ -148,6 +149,7 @@ describe("rounds 12 and 13 (#362): documents drawn at random — the renderer's 
       [31, 23],
       [29, 18],
       [22, 23],
+      [25, 35],
     ]);
     const spaced = Array.from({ length: SPACED_PARTS }, (_, k) => spacedDocuments(k, SPACED_PARTS)).flat();
     const many = MANY.flatMap(([seed, n]) => manyLineDocuments(n, seed));
@@ -185,7 +187,7 @@ describe("rounds 12 and 13 (#362): documents drawn at random — the renderer's 
   );
 
   it.each(BLOCKED)(
-    "round 13: two to eight short lines of blocks (%s), their text too — seed %i, %i documents",
+    "rounds 13 and 14: two to eight short lines of blocks (%s), their text too — seed %i, %i documents",
     { timeout: 60_000 },
     (of, seed, n) => {
       const { differ, compared } = textDifferences(blockLineDocuments(of, n, seed));
