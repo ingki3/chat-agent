@@ -28,6 +28,7 @@ class McpCallingRuntime implements RuntimeAdapter {
       models: [{ id: "m1", label: "M1", efforts: [] }],
       canSwitchModelInSession: true,
       canResume: false,
+      usesTools: false,
     };
   }
   async resume(): Promise<RuntimeSession> {

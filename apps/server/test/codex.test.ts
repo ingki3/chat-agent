@@ -1232,7 +1232,9 @@ describe.skipIf(!realBin)("Codex adapter (#16): the pinned binary in the sandbox
     });
     expect(r.code).toBe(0);
     const union = fs.readFileSync(path.join(out, "ServerNotification.ts"), "utf8");
-    const entries = [...union.matchAll(/"method": "([^"]+)", "params": (\w+)/g)].map((m) => [m[1]!, m[2]!]);
+    const entries = [...union.matchAll(/"method": "([^"]+)", "params": (\w+)/g)].map(
+      (m): [string, string] => [m[1]!, m[2]!],
+    );
     expect(entries.length).toBeGreaterThan(50);
     const derived: Record<string, string> = {};
     for (const [method, type] of entries) {

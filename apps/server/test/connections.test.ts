@@ -556,7 +556,7 @@ describe("run checks and connection choice (#17, FR-1.6 / FR-11.3, acceptance 9â
     const r = await t.send(t.owner, conv.id, { text: "ì•ˆë…•", connectionId: theirs.id });
     expect(r.statusCode).toBe(403);
     expect(r.json()).toEqual({ error: "connection_not_allowed" });
-    expect(t.app.conversations!.messages(conv.id, {})).toEqual([]);
+    expect(t.app.conversations!.messages(conv.id, { limit: 50 })).toEqual([]);
     // Unknown ids and untested ones of my own are refused the same way.
     expect(
       (await t.send(t.owner, conv.id, { text: "a", connectionId: crypto.randomUUID() })).statusCode,
@@ -612,13 +612,13 @@ describe("run checks and connection choice (#17, FR-1.6 / FR-11.3, acceptance 9â
       expect(r.statusCode).toBe(403);
       expect(r.json()).toEqual({ error: code });
     }
-    expect(t.app.conversations!.messages(conv.id, {})).toEqual([]);
+    expect(t.app.conversations!.messages(conv.id, { limit: 50 })).toEqual([]);
     // Allowed: the run uses the allowed effort, and the implicit effort falls back to an allowed one.
     const ok = await t.send(t.owner, conv.id, { text: "a", model: "fake-large", effort: "low" });
     expect(ok.statusCode).toBe(201);
     const run = await t.waitRun(t.runOf(ok).id);
     expect(run).toMatchObject({ status: "done", model: "fake-large", effort: "low", connectionId: c.id });
-    const msgs = t.app.conversations!.messages(conv.id, {});
+    const msgs = t.app.conversations!.messages(conv.id, { limit: 50 });
     const reply = msgs.at(-1)!;
     expect(reply.connectionId).toBe(c.id);
     const regen = await t.owner.post(`/api/conversations/${conv.id}/messages/${reply.id}/regenerate`, {
@@ -679,7 +679,7 @@ describe("run checks and connection choice (#17, FR-1.6 / FR-11.3, acceptance 9â
     expect(limited).toMatchObject({ status: "failed", errorCode: "usage_limit", connectionId: mine.id });
     const notice = t.events(limited.id).find((e) => e.type === "notice" && e.code === SHARED_OFFER_CODE);
     expect(notice).toBeDefined();
-    const reply = t.app.conversations!.messages(conv.id, {}).at(-1)!;
+    const reply = t.app.conversations!.messages(conv.id, { limit: 50 }).at(-1)!;
     const again = await t.owner.post(`/api/conversations/${conv.id}/messages/${reply.id}/regenerate`, {
       useShared: true,
     });
@@ -747,11 +747,11 @@ describe("disconnects and expiry (#17, FR-11.8 / 11.9)", () => {
     expect(sessions()).toEqual([]);
     expect(t.app.connections!.store.get(mine.id)).toMatchObject({ secret: null });
     // The history stays; the next run goes to the shared connection with a fresh session.
-    const before = t.app.conversations!.messages(conv.id, {}).length;
+    const before = t.app.conversations!.messages(conv.id, { limit: 50 }).length;
     const run = await t.waitRun(t.runOf(await t.send(t.owner, conv.id, { text: "ì…‹" })).id);
     expect(run).toMatchObject({ status: "done", connectionId: shared.id });
     expect(t.fake.resumed).toBe(1);
-    expect(t.app.conversations!.messages(conv.id, {}).length).toBe(before + 2);
+    expect(t.app.conversations!.messages(conv.id, { limit: 50 }).length).toBe(before + 2);
     // A disconnected connection is gone from every route.
     expect((await t.owner.get(`/api/connections/${mine.id}`)).statusCode).toBe(404);
     expect((await t.send(t.owner, conv.id, { text: "ë„·", connectionId: mine.id })).statusCode).toBe(403);
@@ -899,7 +899,7 @@ describe("review #84 round 1", () => {
     const done = await t.waitRun(
       t.runOf(await t.send(t.owner, conv.id, { text: "a", model: "fake-large" })).id,
     );
-    const msgs = t.app.conversations!.messages(conv.id, {});
+    const msgs = t.app.conversations!.messages(conv.id, { limit: 50 });
     // fake-large takes an effort, but none of its values is allowed: it is not runnable at all.
     await t.admin.put(
       `/api/admin/users/${t.f.users.owner.id}/runtime-policies`,
@@ -912,7 +912,7 @@ describe("review #84 round 1", () => {
       await t.owner.post(`/api/conversations/${conv.id}/messages/${msgs[1]!.id}/regenerate`, {}),
     ])
       expect(r.statusCode).toBe(403);
-    expect(t.app.conversations!.messages(conv.id, {})).toHaveLength(2);
+    expect(t.app.conversations!.messages(conv.id, { limit: 50 })).toHaveLength(2);
     expect(t.app.runs!.get(done.id)!.effort).toBe("medium");
     // Explicitly named: refused for its effort.
     expect((await t.send(t.owner, conv.id, { text: "b", model: "fake-large" })).json()).toEqual({

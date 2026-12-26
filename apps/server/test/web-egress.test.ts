@@ -9,6 +9,7 @@ import type { Duplex } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { GOOGLE_NEWS_SKILL, SELFTEST_SKILL } from "@agentlee/mcp-tools/skills";
 import { UserStore } from "../src/auth/users.js";
+import { AppEvents } from "../src/events.js";
 import { ConversationStore } from "../src/conversations/store.js";
 import { createTestDb } from "../src/db/client.js";
 import { FINANCE_TOOLS } from "@agentlee/mcp-tools/finance";
@@ -171,7 +172,7 @@ afterEach(async () => {
 
 function scope() {
   const db = createTestDb();
-  const users = new UserStore(db);
+  const users = new UserStore(db, new AppEvents());
   const mom = users.create({ email: "mom@example.com", name: "엄마", role: "member", passwordHash: "x" });
   const c = new ConversationStore(db).create(mom.id);
   return {

@@ -50,11 +50,13 @@ import { FileLists, useBigUploads, type ChatSlot } from "../chat/big-upload.js";
 import { NewChatTarget } from "../chat/new-chat-target.js";
 import { ChipChoice, differs, noticeText, takeFallbackNotice, withoutNotice } from "../chat/chip.js";
 import { CopyButton } from "../chat/CopyButton.js";
+import { handoverOf, SPEECH_NOTE, type Handover, type HandoverState } from "../chat/handover.js";
 import { useDropTarget } from "../chat/FileDrop.js";
 import { rereadQuery } from "../chat/reread.js";
 import { listBusy, olderStep, type OlderAsk } from "../chat/older-pages.js";
 import {
   forgetReadsAfterEnd,
+  limitedSignal,
   nextEnding,
   pageSignal,
   settleEnd,
@@ -121,14 +123,6 @@ export const TARGET_EDITED_TEXT = "확인하는 동안 입력이 바뀌어 보�
 export const TARGET_READING_TEXT = "이어 쓸 대화를 확인하는 중이에요. 확인되면 보낼 수 있어요.";
 const time = new Intl.DateTimeFormat("ko-KR", { hour: "numeric", minute: "2-digit" });
 const dotClass = (r: string | null) => (r === "codex" ? "codex" : r === "claude-code" ? "claude" : "none");
-
-/** What the new chat's composer held when it moved to its conversation (#308). */
-type Handover = { text: string; chips: readonly Attachment[]; restored?: readonly string[] };
-type HandoverState = { handover: Handover };
-const handoverOf = (state: unknown): Handover | undefined => {
-  const h = (state as Partial<HandoverState> | null)?.handover;
-  return h && typeof h.text === "string" && Array.isArray(h.chips) ? h : undefined;
-};
 
 const LOCKED_TEXT = "로그인을 확인하는 중이에요. 잠시 뒤에 보내 주세요.";
 const CHECK_FILES_TEXT = "첨부 파일을 확인하지 못했어요. '입력창으로'를 눌러 다시 확인해 주세요.";
@@ -198,11 +192,18 @@ export function ChatPage() {
     },
     [qc],
   );
+  const { state: navState, pathname, search: query, hash: navHash } = useLocation();
+  // Opened with a request for speech (#478 C3): what was known of a run here may be from before another screen started
+  // one — read again now, and until that answer an Enter is taken as while a reply is written.
+  const [runUnread, setRunUnread] = useState(() => !!handoverOf(navState)?.speech);
   const active = useQuery({
     queryKey: ["active-run", id],
+    refetchOnMount: runUnread ? "always" : true,
     queryFn: async ({ signal }) => {
       const asked = Date.now();
-      const r = await conversations.activeRun(id, signal);
+      // That read is given up when it is never answered (the next Enter reads again); any other waits as long as it takes.
+      const limited = runUnread ? limitedSignal(signal) : { signal, done: () => {} };
+      const r = await conversations.activeRun(id, limited.signal).finally(limited.done);
       const cached = qc.getQueryData<Run | null>(["active-run", id]) ?? null;
       const mine = outbox.startedIn(id);
       if (mine && mine.at >= asked && r?.id !== mine.runId) return cached;
@@ -250,6 +251,12 @@ export function ChatPage() {
     },
     () => void qc.invalidateQueries({ queryKey: ["active-run", id] }),
   );
+  // (A run found: known once it is followed — the composer is busy from then on.)
+  if (runUnread && active.isFetchedAfterMount && active.isSuccess && (active.data?.endedAt !== null || live))
+    setRunUnread(false);
+  const readRun = () => {
+    if (!active.isFetching) void active.refetch();
+  };
   // No run in progress, yet the latest reply reads as unfinished: opened as its run ended (the messages read before
   // the end, the run after it), or a reply sent from another tab — settled like any end (#103 review).
   const lastAssistant = list?.findLast((m) => m.role === "assistant");
@@ -367,7 +374,6 @@ export function ChatPage() {
   // The new chat moved here as soon as this conversation was made (#308): what its composer held comes along, once —
   // taken out of the history entry at once (going back or reloading never brings it again).
   const navigate = useNavigate();
-  const { state: navState, pathname, search: query, hash: navHash } = useLocation();
   // Taken once, by the first composer: a composer mounted again later (the conversation read again) starts empty.
   const [handedOver, setHandedOver] = useState(() => handoverOf(navState));
   useEffect(() => {
@@ -820,6 +826,7 @@ export function ChatPage() {
         key={id}
         busy={busy}
         finishing={finishing}
+        readRun={runUnread ? readRun : undefined}
         onSend={send}
         // Before the owner is known too: an Enter then is held in the account's outbox (sent once it is known).
         outgoing={!conv.data || conv.data.owned === true ? { target: id, draft: null, go } : undefined}
@@ -1622,6 +1629,11 @@ function Composer(props: {
   /** Busy only until the ended run is confirmed (#141): an Enter is queued instead of ignored. */
   finishing?: boolean;
   /**
+   * Given while it is not known yet whether a reply is being written here (#478): an Enter sends nothing, as while one
+   * is, and has it read again (the read may have failed).
+   */
+  readRun?: (() => void) | undefined;
+  /**
    * Without `outgoing` (a reader of a shared conversation, or before ownership is known): sent as before — the text
    * stays in the composer until the server has it.
    */
@@ -1693,6 +1705,10 @@ function Composer(props: {
   // What the new chat's screen held when it moved here (#308): this conversation's composer starts with it.
   const [text, setText] = useState(() => props.initial?.text ?? "");
   const tookInitial = !!props.initial;
+  // …from an artifact's "음성으로 만들기" (#478): what sending it means, said until that text is sent or cleared.
+  const [speechNote, setSpeechNote] = useState(() => !!props.initial?.speech);
+  if (speechNote && !text.trim()) setSpeechNote(false);
+  const box = useRef<HTMLTextAreaElement>(null);
   const { onInitialTaken } = props;
   /** This composer instance (#308): its own sends' refusals come back to it by itself; the tray may hand it others. */
   const [composerId] = useState(() => `c-${crypto.randomUUID()}`);
@@ -1701,6 +1717,9 @@ function Composer(props: {
     // What the new chat's composer held that had been put back into it: this composer holds it now.
     for (const k of initialRestored) outbox.markRestored(k, composerId);
     if (tookInitial) onInitialTaken?.();
+    // Asked for on an artifact's page (#478): the user writes on at the end of what it filled in.
+    if (speechNote) box.current?.setSelectionRange(text.length, text.length);
+    if (speechNote) box.current?.focus();
     // Once, on mount: the hand-over is this composer's from now on.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -2084,13 +2103,16 @@ function Composer(props: {
     // (#376 review 3, spec ⑥).
     if (checkingRef.current) return;
     if (props.target && (props.target.reading || !attach.settled())) return setTargetHint(true);
+    // (Offline, as `deliverNow` sees it: said there as ever — nothing goes, nor can be read.)
+    const unread = !!props.readRun && navigator.onLine;
+    if (unread) props.readRun?.();
     const step = enter(deferred, {
       text,
       fileIds: attach.ready,
       sending: sending || inFlight.current || ownSending(),
       uploading: attach.uploading,
-      busy: props.busy,
-      finishing: !!props.finishing,
+      busy: props.busy || unread,
+      finishing: !!props.finishing && !unread,
     });
     setDeferred(step.next);
     if (step.send) deliver(step.send);
@@ -2098,7 +2120,8 @@ function Composer(props: {
   // Free again (the run confirmed ended, and the owner known): a queued Enter goes now, as it was — only if the
   // composer still holds it.
   // Not while locked (#308 RY8): the queue stays as it is until the account is known again.
-  const ready = !props.busy && !sending && !attach.uploading && !props.ownerUnknown && !outbox.locked;
+  const ready =
+    !props.busy && !props.readRun && !sending && !attach.uploading && !props.ownerUnknown && !outbox.locked;
   const onReady = useEffectEvent(() => {
     if (outbox.locked) return;
     const step = free(deferred, { text, fileIds: attach.ready });
@@ -2134,7 +2157,7 @@ function Composer(props: {
   const onKey = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault();
-      submit();
+      if (!e.repeat) submit();
     }
   };
   const onPaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
@@ -2145,11 +2168,17 @@ function Composer(props: {
   };
   return (
     <div className="composer">
+      {speechNote && (
+        <p className="speech-note muted small" role="status" data-testid="speech-note">
+          {SPEECH_NOTE}
+        </p>
+      )}
       {/* Files dropped on the box, or anywhere else on the screen, come through `useDropTarget` above (#361). */}
       <div className="box" data-testid="composer">
         <AttachmentChips items={attach.items} onRemove={removeFile} />
         <ZipNotes notes={attach.notes} onDismiss={attach.dismissNote} />
         <textarea
+          ref={box}
           onPaste={onPaste}
           id={COMPOSER_INPUT}
           aria-label="메시지 입력"
@@ -2240,7 +2269,7 @@ function Composer(props: {
               </button>
             </span>
           )}
-          {deferred.hint === "busy" && (props.busy || sending) && (
+          {deferred.hint === "busy" && (props.busy || sending || props.readRun) && (
             <span className="muted small" role="status" data-testid="busy-hint">
               답변이 끝난 뒤에 보낼 수 있어요.
             </span>

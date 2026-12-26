@@ -924,7 +924,7 @@ describe("the worker self-check and gates (#122)", () => {
       ["c@1", "c"],
       ["b@1", "b"],
       ["b@2", "b"],
-    ])
+    ] as const)
       pkg(id, name);
     const link = (from: string, to: string) => {
       const l = path.join(store, from, "node_modules", "b");
@@ -1315,7 +1315,7 @@ describe.skipIf(!MAC)("the worker launcher (relaxed test copy on a real bundle, 
             const j = JSON.parse(chunk) as Record<string, unknown>;
             stdin = JSON.stringify({ ...j, modules: { docx: pathToFileURL(evil).href } });
             return write(stdin);
-          }) as typeof child.stdin.end;
+          }) as NonNullable<typeof child.stdin>["end"];
           return child;
         },
         clean: cleanDirect(r),

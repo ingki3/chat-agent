@@ -750,14 +750,17 @@ for (const [who, what, symbol, unit] of [
 // @heavy: five symbols over a year, twice in a row, load the one server for seconds — beside other tests, the second
 // answer once came after its 5 s (#402 review).
 test(
-  "#402: five symbols over a year, compared, with RSI — one panel, a line a symbol in its colour; button, zoom, basis, table",
+  "#402: five symbols over a year, compared, with RSI and MACD — a line a symbol, a panel a symbol in its colour; a day's words, buttons, zoom, basis, table",
   { tag: "@heavy" },
-  async ({ page, baseURL }) => {
+  async ({ page, baseURL, hasTouch }) => {
+    test.setTimeout(90_000); // about 25 s in CI
+    // A narrower phone, so that the chart itself is 360 px wide (its frame: the screen less the answer's margins).
+    if (hasTouch) await page.setViewportSize({ width: 386, height: 780 });
     const symbols = ["005930", "000660", "005380", "AAPL", "NVDA"];
     await ask(page, baseURL!, `${symbols.join(", ")} 1년 비교 차트`);
-    const reply = await askNext(page, "지표 모두 추가해줘"); // of a comparison: RSI
+    const reply = await askNext(page, "지표 모두 추가해줘"); // of a comparison: RSI and MACD
     const made = { symbols, chart: "compare", range: "1y" };
-    expect(await chartCalls(page)).toEqual([[made], [{ ...made, indicators: ["rsi14"] }]]);
+    expect(await chartCalls(page)).toEqual([[made], [{ ...made, indicators: ["rsi14", "macd"] }]]);
     await expect(reply.getByTestId("finance-chart-part")).toHaveCount(1);
     const frame = await answerChart(reply); // as tall as its page, nothing cut off
     const all = frame.locator(".v0.z0");
@@ -766,42 +769,124 @@ test(
     const over = await colours(".v0.z0 svg > polyline.line");
     expect(new Set(over).size).toBe(5);
     expect(await colours(".v0.z0 g.pane polyline.rsi")).toEqual(over);
-    await expect(all.locator("g.pane")).toHaveCount(1);
+    // Each MACD in its symbol's colour, its signal line in the text's.
+    expect(await colours(".v0.z0 g.pane polyline.macd")).toEqual(over.flatMap((c) => [c, "currentColor"]));
+    await expect(all.locator("g.pane")).toHaveCount(6);
     await expect(all.locator("circle.dot")).toHaveCount(0); // a day between two holidays is no dot
-    // Tall enough to read on a phone, every text inside the drawing.
-    const pane = await all.locator("svg").evaluate((svg) => {
-      const box = svg.getBoundingClientRect();
-      const texts = [...svg.querySelectorAll("text")].map((t) => t.getBoundingClientRect());
-      return {
-        height: svg.querySelector("g.pane rect.hit")!.getBoundingClientRect().height,
-        outside: texts.filter(
-          (r) => r.left < box.left - 1 || r.right > box.right + 1 || r.bottom > box.bottom + 1,
-        ).length,
-      };
+    // Tall enough to read on a phone — the returns and each of the six panels — every text inside the drawing. The day
+    // looked at is the last one with all five (the last of all may be one market's alone).
+    const regions = await all.locator("svg").evaluate((svg) => {
+      const words = (r: Element) => r.querySelector("title")!.textContent!;
+      return [
+        ":scope > rect.hit",
+        ...[...Array(6).keys()].map((i) => `g.pane:nth-of-type(${i + 1}) rect.hit`),
+      ].map((at) => {
+        const day = [...svg.querySelectorAll(at)]
+          .filter((r) => words(r).split(" MACD(").length === 6)
+          .at(-1)!;
+        const { x, y, width, height } = day.getBoundingClientRect();
+        return { x: x + width / 2, y: y + height / 2, height };
+      });
     });
-    expect(pane.height).toBeGreaterThanOrEqual(40);
-    expect(pane.outside).toBe(0);
-    // One button for the panel, kept over basis and zoom; the returns stay.
-    await expect(frame.getByRole("checkbox")).toHaveCount(1);
+    expect(regions).toHaveLength(7);
+    if (hasTouch) expect(await frame.evaluate(() => window.innerWidth)).toBe(360);
+    for (const r of regions) expect(r.height).toBeGreaterThanOrEqual(40);
+    const outside = await all.locator("svg").evaluate((svg) => {
+      const box = svg.getBoundingClientRect();
+      return [...svg.querySelectorAll("text")]
+        .map((t) => ({ text: t.textContent, r: t.getBoundingClientRect() }))
+        .filter(({ r }) => r.left < box.left - 1 || r.right > box.right + 1 || r.bottom > box.bottom + 1)
+        .map((t) => t.text);
+    });
+    expect(outside).toEqual([]);
+    /** What pointing at that day says in each region: nothing where its panel is off. */
+    const said = () =>
+      frame.evaluate(
+        (at) =>
+          at.map(({ x, y }) => {
+            const el = document.elementFromPoint(x, y);
+            return el?.matches("rect.hit") ? el.querySelector("title")!.textContent! : null;
+          }),
+        regions,
+      );
+    const day = (await said())[0]!;
+    expect(
+      day
+        .split("\n")
+        .map((l) => l.split(":")[0])
+        .slice(1),
+    ).toEqual([
+      ...symbols,
+      ...symbols.map((s) => `${s} RSI(14)`),
+      ...symbols.map((s) => `${s} MACD(12, 26, 9)`),
+    ]);
+    expect(await said()).toEqual(Array(7).fill(day));
+    // A button for the RSI and one for the five MACDs, each its own and kept over basis and zoom.
+    await expect(frame.getByRole("checkbox")).toHaveCount(2);
+    // The panels of a view on the screen, read in one go: every step over a page this big is slow on a busy machine.
+    const shown = (view: string, { rsi = true, macd = true } = {}) =>
+      expect
+        .poll(() =>
+          frame.locator(`${view} svg`).evaluate((svg) => {
+            const on = (of: string) =>
+              [...svg.querySelectorAll(`g.pane.${of}`)].map((g) => {
+                const { width, height } = g.getBoundingClientRect();
+                return width > 0 && height > 0;
+              });
+            return { returns: svg.getBoundingClientRect().height > 0, rsi: on("i0"), macd: on("i1") };
+          }),
+        )
+        .toEqual({ returns: true, rsi: [rsi], macd: Array(5).fill(macd) });
+    await shown(".v0.z0");
+    // The RSI's: the returns and the five MACDs stay, and still say the RSI of the day.
     await frame.locator("label[for=ci0]").click();
-    await expect(all.locator("g.pane")).toBeHidden();
+    await shown(".v0.z0", { rsi: false });
+    expect(await said()).toEqual([day, null, day, day, day, day, day]);
     await expect(all.locator("svg > polyline.line")).toHaveCount(5);
     await frame.locator("label[for=cv1]").click();
     await frame.locator("label[for=cz2]").click();
     await expect(frame.locator(".v1.z2 svg")).toBeVisible();
-    await expect(frame.locator(".v1.z2 g.pane")).toBeHidden();
+    await shown(".v1.z2", { rsi: false });
     await frame.locator("label[for=ci0]").click();
-    await expect(frame.locator(".v1.z2 g.pane")).toBeVisible();
+    await shown(".v1.z2");
     // The last day may be Korea's alone: the RSI is read on the days both US symbols have a return — there are some.
-    const days = await frame.locator(".v1.z2 g.pane rect.hit title").allTextContents();
-    const names = days.map((day) => day.split("\n").map((l) => l.split(":")[0]));
-    const both = names.filter((day) => day.includes("AAPL") && day.includes("NVDA"));
+    const days = await frame.locator(".v1.z2 g.pane.i0 rect.hit title").allTextContents();
+    const names = days.map((d) => d.split("\n").map((l) => l.split(":")[0]));
+    const both = names.filter((d) => d.includes("AAPL") && d.includes("NVDA"));
     expect(both.length).toBeGreaterThan(0);
-    for (const day of both) expect(day).toEqual(expect.arrayContaining(["AAPL RSI(14)", "NVDA RSI(14)"]));
+    for (const d of both) expect(d).toEqual(expect.arrayContaining(["AAPL RSI(14)", "NVDA RSI(14)"]));
+    await frame.locator("label[for=cv0]").click();
+    await frame.locator("label[for=cz0]").click();
+    await shown(".v0.z0");
+    // The MACDs': the returns and the RSI stay, and still say the MACD of the day.
+    await frame.locator("label[for=ci1]").click();
+    await shown(".v0.z0", { macd: false });
+    expect(await said()).toEqual([day, day, null, null, null, null, null]);
+    await expect(all.locator("svg > polyline.line")).toHaveCount(5);
+    await frame.locator("label[for=cv1]").click();
+    await frame.locator("label[for=cz2]").click();
+    await expect(frame.locator(".v1.z2 svg")).toBeVisible();
+    await shown(".v1.z2", { macd: false });
+    await frame.locator("label[for=ci1]").click();
+    await shown(".v1.z2");
+    await frame.locator("label[for=cv0]").click();
+    await frame.locator("label[for=cz0]").click();
+    await shown(".v0.z0");
+    expect(await said()).toEqual(Array(7).fill(day));
+    if (hasTouch) {
+      // A finger dragging over the chart, taller than the screen, scrolls the conversation.
+      const thread = page.getByTestId("thread");
+      const top = () => thread.evaluate((el) => el.scrollTop);
+      await reply.getByTestId("finance-chart").evaluate((el) => el.scrollIntoView({ block: "center" }));
+      const from = await top();
+      await dragUpOver(page, reply.getByTestId("finance-chart"), 150);
+      await expect.poll(top).toBeGreaterThan(from + 20);
+    }
     await reply.getByTestId("finance-chart-table-toggle").click();
-    await expect(
-      reply.getByTestId("table-part").getByRole("columnheader", { name: "RSI(14)", exact: true }),
-    ).toBeVisible();
+    for (const name of ["RSI(14)", "MACD", "MACD 신호선", "MACD 막대"])
+      await expect(
+        reply.getByTestId("table-part").getByRole("columnheader", { name, exact: true }),
+      ).toBeVisible();
   },
 );
 

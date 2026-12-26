@@ -158,7 +158,7 @@ export const joinedRows = (t: App, id: string) =>
   rows(t, id)
     .map((r) => r.text ?? "")
     .join("");
-export const joinedShown = (s: Record<string, { text?: string }>) =>
+export const joinedShown = (s: Record<string, { text?: string; state?: string }>) =>
   Object.entries(s)
     .sort(([a], [b]) => {
       const [as, ai] = a.split(".").map(Number);

@@ -2,6 +2,7 @@ import { afterEach, expect } from "vitest";
 import { CSRF_HEADER, type FinanceNotePart, type MessagePart, type Run } from "@agentlee/shared";
 import { SELFTEST_SKILL } from "@agentlee/mcp-tools/skills";
 import { buildApp } from "../../src/app.js";
+import type { Renderer } from "../../src/artifacts/export.js";
 import { loadConfig } from "../../src/config.js";
 import { createTestDb } from "../../src/db/client.js";
 import type { FinanceWorker } from "../../src/finance/service.js";
@@ -25,13 +26,19 @@ export const SATURDAY = Date.parse("2026-11-14T10:00:00+09:00");
 
 export async function start(
   runtimes: RuntimeRegistry,
-  o: { worker?: FinanceWorker; graceMs?: number; now?: () => number } = {},
+  o: {
+    worker?: FinanceWorker;
+    graceMs?: number;
+    now?: () => number;
+    renderer?: Pick<Renderer, "render">;
+  } = {},
 ) {
   const db = createTestDb();
   const app = await buildApp(loadConfig({ NODE_ENV: "test", PUBLIC_LINKS_ENABLED: "1" }), {
     db,
     logger: false,
     runtimes,
+    ...(o.renderer ? { renderer: o.renderer } : {}),
     runs: { flushMs: 0, ...(o.graceMs ? { interruptGraceMs: o.graceMs } : {}) },
     mcp: {
       skills: [SELFTEST_SKILL],

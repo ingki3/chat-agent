@@ -289,7 +289,7 @@ describe("the viewer and the share projection (#29)", () => {
     const loc = r.note!.citations[0]!.locator!;
     const citeQ = `&cite=${r.note!.citations[0]!.citationId}`;
     const userMessage = app.runs!.get(r.run.id)!.userMessageId;
-    const boundary = app.conversations!.messageById(userMessage)!;
+    const boundary = app.conversations!.messageById(userMessage!)!;
     app.sharing!.store.create({
       ownerId: f.users.owner.id,
       itemKind: "conversation",

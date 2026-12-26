@@ -172,7 +172,7 @@ const statuses = (r: Result) => r.note?.citations.map((c) => [c.n, c.status] as 
 const missingText = (r: Result) => r.note?.missing.map((m) => r.text.slice(m.start, m.end));
 
 /** What each scenario must come to, whichever runtime wrote it. */
-function expectScenario(name: CitationScenarioName | "reuse-fresh", r: Result, label = name) {
+function expectScenario(name: CitationScenarioName | "reuse-fresh", r: Result, label: string = name) {
   expect(r.run.status, label).toBe("done");
   expect(r.note, label).toBeDefined();
   // What the browser parses (Message schema): a note that does not fit would break the whole message list.

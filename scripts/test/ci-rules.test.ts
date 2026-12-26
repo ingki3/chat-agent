@@ -370,16 +370,22 @@ describe("the test configs (#377)", () => {
   });
 
   // TypeScript takes `x.d.ts` (`.d.mts`, `.d.cts`) and `x.d.<anything>.ts` for declarations, which `skipLibCheck`
-  // leaves unchecked.
-  it("#349: no server test file is named like a declaration, which `pnpm typecheck` would pass over", () => {
-    const entries = fs.readdirSync(path.join(root, "apps/server/test"), {
-      recursive: true,
-      withFileTypes: true,
-    });
-    const files = entries
-      .filter((e) => e.isFile())
-      .map((e) => path.relative(root, path.join(e.parentPath, e.name)));
-    expect(files.length).toBeGreaterThan(100);
+  // leaves unchecked. The same holds for the tests of `scripts` and `e2e`.
+  it("#349: no test file of the server, the shared package, scripts or e2e is named like a declaration, which `pnpm typecheck` would pass over", () => {
+    const filesIn = (dir: string) =>
+      fs
+        .readdirSync(path.join(root, dir), { recursive: true, withFileTypes: true })
+        .filter((e) => e.isFile())
+        .map((e) => path.relative(root, path.join(e.parentPath, e.name)));
+    const server = filesIn("apps/server/test");
+    const shared = filesIn("packages/shared/test");
+    expect(server.length).toBeGreaterThan(100);
+    expect(shared.length).toBeGreaterThan(0);
+    const scripts = filesIn("scripts/test");
+    const e2e = filesIn("e2e");
+    expect(scripts.length).toBeGreaterThan(0);
+    expect(e2e.length).toBeGreaterThan(0);
+    const files = [...server, ...shared, ...scripts, ...e2e];
     const unchecked = files.filter((f) => /\.d\.([cm]?ts|[^/]*\.ts)$/.test(f));
     expect(unchecked, 'rename these files without ".d." — their types are not checked').toEqual([]);
   });
@@ -489,9 +495,10 @@ describe("the test configs (#377)", () => {
       "e2e/thread-follow.spec.ts",
       "e2e/thread-follow.spec.ts",
     ]);
-    // Not over 20 s, but it loads the one server for seconds (#402 review): in the heavy shard, on a server of its own.
+    // Over 20 s with its MACD panels, and it loads the one server for seconds (#402 review): in the heavy shard, on a
+    // server of its own, with a limit of its own.
     expect(read("e2e/finance-chart.spec.ts")).toMatch(
-      /"#402: five symbols over a year, compared, with RSI [^\n]*",\s*\{ tag: "@heavy" \},/,
+      /"#402: five symbols over a year, compared, with RSI [^\n]*",\s*\{ tag: "@heavy" \},\s*async [^\n]*\n\s*test\.setTimeout\(/,
     );
   });
 });

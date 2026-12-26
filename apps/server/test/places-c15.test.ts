@@ -141,7 +141,7 @@ async function start(o: { rescrubDelayMs?: number } = {}): Promise<T> {
 /** The background rescrub's pass, now (the apps here wait 10 minutes for it): every value pending. */
 async function rescrubNow(app: App) {
   const r = app.storedRescrub! as unknown as {
-    timer?: ReturnType<typeof setTimeout>;
+    timer?: ReturnType<typeof setTimeout> | undefined;
     schedule(o: object, delay: number): void;
   };
   clearTimeout(r.timer);

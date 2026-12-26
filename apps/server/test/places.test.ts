@@ -19,6 +19,7 @@ import {
   type BundledSkill,
 } from "@agentlee/mcp-tools/skills";
 import { UserStore } from "../src/auth/users.js";
+import { AppEvents } from "../src/events.js";
 import { ConversationStore } from "../src/conversations/store.js";
 import { createTestDb } from "../src/db/client.js";
 import { McpTokens } from "../src/isolation/tokens.js";
@@ -263,7 +264,7 @@ describe("McpService: the place search tool (#362)", () => {
       ]),
     ) as unknown as EventLogger;
     const errors = new ErrorLog(db);
-    const users = new UserStore(db);
+    const users = new UserStore(db, new AppEvents());
     const adult = users.create({ email: "a@example.com", name: "어른", role: "member", passwordHash: "x" });
     const teen = users.create({ email: "t@example.com", name: "청소년", role: "member", passwordHash: "x" });
     users.setYouth(teen.id, true);
@@ -935,7 +936,7 @@ describe("the FakeRuntime's scripted place search (#362 plan review)", () => {
     };
     const { skill, run } = fixturePlacesSkill();
     const db = createTestDb();
-    const users = new UserStore(db);
+    const users = new UserStore(db, new AppEvents());
     const u = users.create({ email: "a@example.com", name: "어른", role: "member", passwordHash: "x" });
     const c = new ConversationStore(db).create(u.id);
     const tokens = new McpTokens();

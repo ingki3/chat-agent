@@ -12,7 +12,7 @@ import { openZip, resolvePart, safeEntryName } from "../extract/zip.mjs";
 import { parseXml } from "../extract/xml.mjs";
 import { cellText, xlsx } from "../extract/ooxml.mjs";
 import { escapeCellText } from "../docgen/xlsx-fill.mjs";
-import { Segments } from "../extract/segments.mjs";
+import { SEGMENT_LIMITS, Segments } from "../extract/segments.mjs";
 import {
   extractRunOptions,
   keptSegments,
@@ -516,7 +516,7 @@ describe("hostile fixtures are refused (#48)", () => {
     const good = fs.readFileSync(fixture("sample.docx"));
     const eocd = good.lastIndexOf(Buffer.from([0x50, 0x4b, 0x05, 0x06]));
     const cd = good.readUInt32LE(eocd + 16);
-    const code = (b: Buffer, limits?: object) => {
+    const code = (b: Buffer, limits?: Parameters<typeof openZip>[1]) => {
       try {
         const z = openZip(b, limits);
         for (const n of z.names) z.read(n);
@@ -545,10 +545,10 @@ describe("hostile fixtures are refused (#48)", () => {
 
   it("text limits: only the file's total cuts (its text ends there), and says so; a unit is never cut otherwise", () => {
     // A unit longer than the server's 200k display cap is kept whole: the server scrubs before it caps (review #107 6차).
-    const whole = new Segments({ maxChars: 1_000_000, maxSegments: 5 });
+    const whole = new Segments({ ...SEGMENT_LIMITS, maxChars: 1_000_000, maxSegments: 5 });
     whole.add(1, { kind: "line", line: 1 }, "y".repeat(300_000));
     expect([whole.items[0]!.text.length, whole.truncated]).toEqual([300_000, false]);
-    const out = new Segments({ maxChars: 10, maxSegments: 2 });
+    const out = new Segments({ ...SEGMENT_LIMITS, maxChars: 10, maxSegments: 2 });
     expect(out.add(1, { kind: "line", line: 1 }, "abcd")).toBe(true);
     expect(out.add(2, { kind: "line", line: 2 }, "efghijklm", [[0, 9, { line: 2 }]])).toBe(false);
     expect(out.items[1]).toEqual({
@@ -561,7 +561,7 @@ describe("hostile fixtures are refused (#48)", () => {
     });
     expect(out.truncated).toBe(true);
     // Never half a surrogate pair.
-    const pair = new Segments({ maxChars: 3, maxSegments: 5 });
+    const pair = new Segments({ ...SEGMENT_LIMITS, maxChars: 3, maxSegments: 5 });
     pair.add(1, { kind: "line", line: 1 }, "ab😀c");
     expect(pair.items[0]!.text).toBe("ab");
   });

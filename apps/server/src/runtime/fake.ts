@@ -459,7 +459,7 @@ const indicatorsIn = (...lists: (string | undefined)[]) =>
 /** The indicators a chart can have (#402), as the tool's description says. */
 const drawable = ({ symbols, chart }: Pick<ChartInput, "symbols" | "chart">) =>
   chart === "compare"
-    ? ["rsi14"]
+    ? ["rsi14", "macd"]
     : symbols.length === 1 && chart !== "financials"
       ? [...AVERAGES, "bollinger", "rsi14", "macd"]
       : [];
@@ -505,7 +505,7 @@ function financeChartSteps(t: string, last: LastChart | undefined): FakeStep[] |
   if (!asksNew && !(/차트|추가해/.test(t) && names)) return undefined;
   return [
     {
-      text: "어떤 차트인지 알 수 없어 그리지 않았어요. 종목과 기간을 알려 주세요. 지표는 20일·50일·200일 이동평균, 볼린저(20, 2σ), RSI(14), MACD(12, 26, 9)만, 한 종목의 가격 선이나 봉 차트에 그릴 수 있어요. 여러 종목 비교에는 RSI만 그릴 수 있어요.",
+      text: "어떤 차트인지 알 수 없어 그리지 않았어요. 종목과 기간을 알려 주세요. 지표는 20일·50일·200일 이동평균, 볼린저(20, 2σ), RSI(14), MACD(12, 26, 9)만, 한 종목의 가격 선이나 봉 차트에 그릴 수 있어요. 여러 종목 비교에는 RSI와 MACD만 그릴 수 있어요.",
     },
   ];
 }

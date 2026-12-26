@@ -39,6 +39,7 @@ const stuck: RuntimeAdapter = {
     models: [{ id: "stuck", label: "Stuck", efforts: [] }],
     canSwitchModelInSession: false,
     canResume: false,
+    usesTools: false,
   }),
   start: async () => ({
     externalSessionId: "stuck",
@@ -274,7 +275,7 @@ describe("a run with nothing to run it with (PR #447 review 1)", () => {
           // The same key: that run again, nothing written twice. Another question: a run of its own.
           const again = await t.owner.send({ text: "질문" }, key);
           expect([again.statusCode, again.json().run.id]).toEqual([200, run.id]);
-          expect(t.app.conversations!.messages(t.id, {})).toHaveLength(2);
+          expect(t.app.conversations!.messages(t.id, { limit: 50 })).toHaveLength(2);
           expect(t.state(await t.ask("다음"))).toEqual(["error", "failed", code]);
         });
 
@@ -440,7 +441,7 @@ describe("the end refused on and on", () => {
     t.end.left.set("run", Infinity);
     const run = await t.ask();
     await t.idle();
-    shareWithShared({ app: t.app, ...t.f }, t.id);
+    shareWithShared(t.f, t.id);
     t.end.left.clear();
     const stored = () => JSON.stringify([t.state(run), t.parts(run), t.events(run)]);
     const before = stored();

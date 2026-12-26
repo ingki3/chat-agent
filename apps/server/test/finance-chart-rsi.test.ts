@@ -20,8 +20,9 @@ import {
 import { z } from "zod";
 import { checkStructured } from "../src/artifacts/store.js";
 import { buildFinanceArtifacts } from "../src/finance/chart.js";
+import type { FinanceWorker } from "../src/finance/service.js";
 import { RuntimeRegistry } from "../src/runtime/adapter.js";
-import { FakeRuntime } from "../src/runtime/fake.js";
+import { defaultScript, FakeRuntime, type FakeScript } from "../src/runtime/fake.js";
 import { fixtureFinanceWorker } from "../src/runtime/fake-finance.js";
 import { knownSecrets } from "../src/secrets/known.js";
 import { SATURDAY, start } from "./helpers/finance-chart-app.js";
@@ -135,6 +136,21 @@ const ThirdChartSpec = SecondChartSpec.extend({
     .max(2)
     .optional(),
 });
+/**
+ * A finance chart as the build before a comparison's MACD reads it (#402): a MACD panel may name its symbol, and there
+ * are up to six. An install may be put back to that build and to none before it, so what is stored now must be read by
+ * this — pinned here, never changed with the code. (A band is not on a comparison.)
+ */
+const [rsiPane, macdPane] = ThirdChartSpec.shape.panes.unwrap().element.options;
+const ReadingChartSpec = ThirdChartSpec.extend({
+  panes: z
+    .array(
+      z.discriminatedUnion("kind", [rsiPane, macdPane.extend({ symbol: label402(100).min(1).optional() })]),
+    )
+    .min(1)
+    .max(6)
+    .optional(),
+});
 /** That build's table part (strict here, so a field it does not know fails the test instead of being dropped). */
 const BeforeTablePart = z.strictObject({
   type: z.literal("table"),
@@ -169,10 +185,13 @@ const BeforeMessage = Message.extend({
 const BeforeSharedView = SharedView.extend({ messages: z.array(BeforeMessage) });
 
 describe("every indicator on every surface (#402 C6, C7, C14)", { timeout: 20_000 }, () => {
-  async function asked(text = "AAPL 6개월 봉 차트에 지표 모두 원화 기준") {
+  async function asked(
+    text = "AAPL 6개월 봉 차트에 지표 모두 원화 기준",
+    o: { script?: FakeScript; worker?: FinanceWorker } = {},
+  ) {
     const runtimes = new RuntimeRegistry();
-    runtimes.register(new FakeRuntime({ runTools: true }));
-    const s = await start(runtimes);
+    runtimes.register(new FakeRuntime({ runTools: true, ...(o.script ? { script: o.script } : {}) }));
+    const s = await start(runtimes, o.worker ? { worker: o.worker } : {});
     const c = s.app.conversations!.create(s.f.users.owner.id);
     const r = await s.send(s.f.cookies.owner, c.id, text);
     expect(r.run.status).toBe("done");
@@ -214,8 +233,40 @@ describe("every indicator on every surface (#402 C6, C7, C14)", { timeout: 20_00
   };
 
   // First in the file: each test's app leaves its registered secrets behind, and this one stores the most (#407).
-  it("C9 (C6, C7, C17): a comparison with RSI: the original, a share, a fork, a public link, the SVG and the CSV; the builds since the first RSI panel read it — and one stored with a MACD panel a symbol", async () => {
-    const { app, db, f, c, r, get, post, send } = await asked("005930, AAPL 1개월 비교 차트에 RSI");
+  it("C9 (C6, C7, C17): a comparison with RSI: the original, a share, a fork, a public link, the SVG and the CSV; the builds since the first RSI panel read it — and with a MACD panel a symbol, read by the build before those were drawn and by none before it", async () => {
+    // One answer's three comparisons with MACD: five symbols under RSI, two alone, and one of two (the other's history
+    // too short for a panel). `names`: the symbols with a panel.
+    const forms = [
+      { symbols: ["005930", "000660", "005380", "AAPL", "NVDA"], indicators: ["rsi14", "macd"] },
+      { symbols: ["005930", "AAPL"], indicators: ["macd"] },
+      { symbols: ["035420", "AAPL"], indicators: ["macd"], names: ["AAPL"] },
+    ].map((x) => ({ names: x.symbols, ...x }));
+    const fixture = fixtureFinanceWorker(() => SATURDAY);
+    const { app, db, f, c, r, get, post, send } = await asked("005930, AAPL 1개월 비교 차트에 RSI", {
+      script: (input, memory, last) =>
+        input.text === "셋"
+          ? forms.map(({ symbols, indicators }) => ({
+              call: "finance_chart",
+              input: { symbols, chart: "compare", range: "1mo", indicators },
+            }))
+          : defaultScript(input, memory, last),
+      worker: async (job, proxy) => {
+        // 035420, a stock listed 20 trading days ago: the first of 005930's rows, and no more.
+        const steps = job.steps.map((s) => ({ ...s, url: s.url.replace("035420", "005930") }));
+        const r = (await fixture({ ...job, steps }, proxy)) as unknown as {
+          responses: { body: string }[];
+        };
+        const responses = r.responses.map((p, k) => {
+          const page = /\/035420\/price\?.*&page=(\d+)$/.exec(job.steps[k]!.url)?.[1];
+          if (!page) return p;
+          return {
+            ...p,
+            body: JSON.stringify((JSON.parse(p.body) as unknown[]).slice(0, page === "1" ? 20 : 0)),
+          };
+        });
+        return { ...r, responses } as never;
+      },
+    });
     const part = r.parts.find((p) => p.type === "table")!;
     const chart = part.chart!;
     const content = JSON.parse(app.artifacts!.version(chart.artifactId, 1)!.content) as FinanceChartSpec;
@@ -273,42 +324,7 @@ describe("every indicator on every surface (#402 C6, C7, C14)", { timeout: 20_00
     const { path: open } = link.json() as { path: string };
     page((await app.inject({ url: `${open}/raw`, headers: { host: "localhost:3000" } })).body);
 
-    // A panel a symbol, each with its symbol's name: nothing here writes it yet (a later build will), so one answer's
-    // chart is given such panels on the way into the store — five symbols under RSI, two alone, and one of two (the
-    // other's history too short for a panel). `names`: the symbols with a panel.
-    const forms = [
-      { symbols: ["005930", "000660", "005380", "AAPL", "NVDA"], rsi: true },
-      { symbols: ["005930", "AAPL"], rsi: false },
-      { symbols: ["005930", "AAPL"], rsi: false, names: ["AAPL"] },
-    ].map((x) => ({ names: x.symbols, ...x }));
-    const store = app.artifacts!;
-    const create = store.createFinanceSet.bind(store);
-    store.createFinanceSet = (scope, table, chart, inline) => {
-      const spec = chart.chart as FinanceChartSpec;
-      const sets = forms.map(({ symbols, rsi, names }) => {
-        const own = (all: FinanceChartSpec["series"]) => all.filter((s) => symbols.includes(s.name));
-        const series = own(spec.series);
-        const views = spec.views?.map((v) => ({ ...v, series: own(v.series) }));
-        const sources = spec.sources!.filter((s) => symbols.some((name) => s.startsWith(name)));
-        const macd = series
-          .filter((s) => names.includes(s.name))
-          .map((s) => ({
-            kind: "macd",
-            label: "MACD(12, 26, 9)",
-            symbol: s.name,
-            unit: /^\d/.test(s.name) ? "KRW" : "USD",
-            series: ["solid", "dash", "bar"].map((style, i) => ({
-              name: ["선", "신호선", "막대"][i],
-              style,
-              values: s.values.map((v) => v && v / (i + 1)),
-            })),
-          }));
-        const panes = [...(rsi ? spec.panes! : []), ...macd];
-        const kept = { ...spec, series, panes, sources, ...(views && { views }) };
-        return create(scope, table, { ...chart, chart: kept }, inline);
-      });
-      return sets[0]!;
-    };
+    // A panel a symbol, each with its symbol's name.
     /** The row itself: the store masks a known secret on every read, stored or not. */
     const row = (id: string) =>
       (
@@ -317,22 +333,48 @@ describe("every indicator on every surface (#402 C6, C7, C14)", { timeout: 20_00
         }
       ).content;
     const talk = app.conversations!.create(f.users.owner.id);
-    const five = await send(
-      f.cookies.owner,
-      talk.id,
-      `${forms[0]!.symbols.join(", ")} 1개월 비교 차트에 RSI`,
-    );
-    store.createFinanceSet = create;
-    const charts = five.parts
-      .flatMap((p) => (p.type === "table" ? [p.chart!.artifactId] : []))
-      .map((id, i) => ({
+    const three = await send(f.cookies.owner, talk.id, "셋");
+    const charts = three.parts
+      .flatMap((p) => (p.type === "table" ? [{ id: p.chart!.artifactId, table: p.artifactId! }] : []))
+      .map(({ id, table }, i) => ({
         id,
+        table,
         names: forms[i]!.names,
         spec: JSON.parse(row(id)) as FinanceChartSpec,
       }));
     expect(
       charts.map(({ spec }) => spec.panes!.map((p) => (p.kind === "macd" ? p.symbol : p.label))),
     ).toEqual([["RSI(14)", "005930", "000660", "005380", "AAPL", "NVDA"], ["005930", "AAPL"], ["AAPL"]]);
+    // Whatever build an install is put back to that may be: it reads all three as they are. The ones before it refuse
+    // each — never a part of it.
+    for (const { spec } of charts) {
+      expect(ReadingChartSpec.parse(spec)).toEqual(spec);
+      expect(FinanceChartSpec.parse(spec)).toEqual(spec);
+      for (const schema of [BeforeChartSpec, FirstRsiChartSpec, SecondChartSpec, ThirdChartSpec])
+        expect(schema.safeParse(spec).success).toBe(false);
+    }
+    // An earlier build's tab reads the messages, in the conversation and in a snapshot of it; taken back, nothing.
+    const labels = (messages: z.infer<typeof BeforeMessage>[]) =>
+      messages
+        .flatMap((m) => m.parts)
+        .flatMap((p) =>
+          p.type === "table" ? [p.columns.map((x) => x.label).filter((l) => /RSI|MACD/.test(l))] : [],
+        );
+    const columns = [["RSI(14)", ...MACD], MACD, MACD];
+    const list = (await get("owner", `/api/conversations/${talk.id}/messages`)).json() as { items: unknown };
+    expect(labels(z.array(BeforeMessage).parse(list.items))).toEqual(columns);
+    const snapshot = await post("owner", `/api/conversations/${talk.id}/shares`, {
+      target: { audience: "family" },
+      mode: "snapshot",
+      boundaryMessageId: three.run.assistantMessageId,
+    });
+    const { id: snapshotId } = snapshot.json() as { id: string };
+    const view = await get("shared", `/api/shares/${snapshotId}/view`);
+    expect(labels(BeforeSharedView.parse(view.json()).messages)).toEqual(columns);
+    const first = `/a/${charts[0]!.id}/v/1/raw`;
+    expect((await get("shared", first)).statusCode).toBe(200);
+    expect((await post("owner", `/api/shares/${snapshotId}`, {}, "DELETE")).statusCode).toBeLessThan(300);
+    expect((await get("shared", first)).statusCode).toBe(403);
     const named = (html: string, names: string[]) => {
       const titles = names.map((s) => `${s} MACD(12, 26, 9)`);
       const heads = [...html.matchAll(/<text[^>]*>([^<]*MACD\([^)]*\) · [A-Z]{3})<\/text>/g)].map(
@@ -363,7 +405,12 @@ describe("every indicator on every surface (#402 C6, C7, C14)", { timeout: 20_00
           limit: 50,
         })
         .flatMap((m) => m.parts as MessagePart[])
-        .flatMap((p) => (p.type === "table" ? [p.chart!.artifactId] : []));
+        .flatMap((p) => {
+          if (p.type !== "table") return [];
+          for (const { id, table } of charts)
+            for (const x of [id, table]) expect(JSON.stringify(p)).not.toContain(x);
+          return [p.chart!.artifactId];
+        });
       expect(forked).toHaveLength(charts.length);
       for (const [i, { id, names, spec }] of charts.entries()) {
         await read(get("owner", `/a/${id}/v/1/raw`), names);
@@ -650,7 +697,10 @@ describe("every indicator on every surface (#402 C6, C7, C14)", { timeout: 20_00
     expect(await call(kid.id, { symbols: ["AAPL"] })).toBe("ok");
     expect(await call(owner, { symbols: ["AAPL", "NVDA"], chart: "compare" })).toBe("finance_bad_input");
     const compared = { symbols: ["AAPL", "005930"], chart: "compare", indicators: ["rsi14"] };
-    expect(await call(owner, { ...compared, indicators: ["rsi14", "sma20"] })).toBe("finance_bad_input");
+    for (const more of ["sma20", "bollinger"])
+      expect(await call(owner, { ...compared, indicators: ["rsi14", "macd", more] })).toBe(
+        "finance_bad_input",
+      );
     expect(await call(kid.id, compared)).toBe("finance_not_allowed"); // the Korean symbol is not theirs
     expect(await call(owner, compared)).toBe("ok");
     expect(await call(owner, { symbols: ["AAPL"], indicators: ["sma60"] })).toBe("finance_bad_input");
@@ -871,10 +921,14 @@ describe("every indicator on every surface (#402 C6, C7, C14)", { timeout: 20_00
     },
   );
 
-  it("C7 (C10, C17): `shown` on a comparison: a line a symbol under the returns; nothing drawn, nothing named", async () => {
+  it("C7 (C10, C17): `shown` on a comparison: a line a symbol under the returns, or a panel a symbol, each indicator once; nothing drawn, nothing named", async () => {
     const both = ["005930", "000660"];
     const drawn = await teller(60, both);
-    expect(await drawn("rsi14")).toBe(" in the chart (RSI(14) under the returns, a line a symbol)");
+    const RSI_TOLD = "RSI(14) under the returns, a line a symbol";
+    expect(await drawn("rsi14")).toBe(` in the chart (${RSI_TOLD})`);
+    expect(await drawn("macd", "rsi14")).toBe(
+      ` in the chart (${RSI_TOLD}; ${MACD_TOLD} under the returns, a panel a symbol)`,
+    );
     const none = await teller(14, both);
     expect(await none("rsi14")).toBe("");
   });

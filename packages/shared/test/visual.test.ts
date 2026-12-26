@@ -472,7 +472,7 @@ describe("chart table, CSV and the SVG file", () => {
       series: [{ name: "a'b", values: [1, 2] }],
     });
     const p = chartPaints(false);
-    const svg = svgMarkup(chartLayout(spec, 640), (x) => p[x], { background: "#ffffff", titles: true });
+    const svg = svgMarkup(chartLayout(spec, 640), (x) => p[x]!, { background: "#ffffff", titles: true });
     // Hostile text is text: no element of it, no event attribute on any tag.
     expect(svg).not.toMatch(/<script|<img|javascript:/i);
     expect(svg).not.toMatch(/<[^>]*\son\w+\s*=/i);
@@ -492,7 +492,7 @@ describe("chart table, CSV and the SVG file", () => {
       // Text inside a slice (white or near-black) reads at 4.5:1 or more… or 3:1 for the bold 11px share labels.
       const paints = chartPaints(mode === "dark");
       for (let i = 0; i < CHART_SERIES_MAX; i++)
-        expect(contrastRatio(paints[`on${i}`], paints[`s${i}`])).toBeGreaterThanOrEqual(3);
+        expect(contrastRatio(paints[`on${i}`]!, paints[`s${i}`]!)).toBeGreaterThanOrEqual(3);
     }
   });
 });

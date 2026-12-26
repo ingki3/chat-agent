@@ -7,6 +7,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SELFTEST_SKILL } from "@agentlee/mcp-tools/skills";
 import { UserStore } from "../src/auth/users.js";
+import { AppEvents } from "../src/events.js";
 import { findSnippet, GAP_MARK, PAGE_GAP } from "../src/citations/verify.js";
 import { ConversationStore } from "../src/conversations/store.js";
 import { createTestDb } from "../src/db/client.js";
@@ -106,7 +107,7 @@ async function makePdf(pages: (string | { scan: true })[], o: { title?: string }
 
 function family() {
   const db = createTestDb();
-  const users = new UserStore(db);
+  const users = new UserStore(db, new AppEvents());
   const mom = users.create({ email: "mom@example.com", name: "엄마", role: "member", passwordHash: "x" });
   const son = users.create({ email: "son@example.com", name: "아들", role: "member", passwordHash: "x" });
   const conversations = new ConversationStore(db);

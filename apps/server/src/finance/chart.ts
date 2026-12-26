@@ -201,10 +201,10 @@ export async function fetchDataset(
   const skillOf = (m: StockMarket) => (m === "KR" ? "kr-stock-skill" : "us-stock-skill");
   if (markets.some((m) => !allows(skillOf(m!)))) return fail("finance_not_allowed");
   // Indicators (#402): only the known ones, and only where they can be drawn — every one on the price line or the
-  // candles of one symbol, on a comparison those with the RSI panel — before any provider request.
+  // candles of one symbol, on a comparison those with a panel under it — before any provider request.
   const indicators = !!input.indicators?.length;
   const single = (kind === "line" || kind === "candle") && symbols.length === 1;
-  const drawable = INDICATORS.filter((d) => single || (kind === "compare" && d.place === "rsi"));
+  const drawable = INDICATORS.filter((d) => single || (kind === "compare" && d.place !== "price"));
   if (indicators && !input.indicators!.every((x) => drawable.some((d) => d.id === x)))
     return fail("finance_bad_input");
   const get = async (tool: string, args: Record<string, unknown>) => {
@@ -454,7 +454,7 @@ const bollinger = (side: 1 | -1) =>
 const macdOf = (of: keyof ReturnType<typeof macd>) => (closes: number[]) =>
   closes.length < MACD_ROWS ? closes.map(() => null) : macd(closes)[of].map((v) => round(v));
 /** In the order they are drawn, whatever order they are asked in. */
-const INDICATORS: readonly Indicator[] = [
+export const INDICATORS: readonly Indicator[] = [
   // First, so the averages are drawn over it: its middle line is where the 20-day one is.
   {
     id: "bollinger",
@@ -519,14 +519,21 @@ function dayIndicators(d: SymbolData, asked: readonly string[] = []): DayIndicat
  * few closes is not, its values are null and the chart's note says so. "" when none is.
  */
 export function indicatorsTold(kind: ChartKind, spec: FinanceChartSpec): string {
+  const panes = new Map((spec.panes ?? []).map((p) => [p.label, p.kind]));
+  // A comparison has panels only: RSI's one with a line a symbol, MACD's one a symbol — named once.
+  if (kind === "compare")
+    return [...panes]
+      .map(([label, k]) => `${label} under the returns, a ${k === "rsi" ? "line" : "panel"} a symbol`)
+      .join("; ");
   const lines = [spec, ...(spec.views ?? [])].flatMap((v) => v.overlays ?? []);
   const over = [
     ...(lines.some((o) => !o.band) ? ["moving averages"] : []),
     ...(lines.some((o) => o.band) ? ["Bollinger bands (20, 2σ)"] : []),
   ].join(" and ");
-  const under = (spec.panes ?? []).map((p) => p.label).join(" and ");
-  const above = kind === "compare" ? "the returns, a line a symbol" : over ? "it" : "the price";
-  return [over && `${over} over the price`, under && `${under} under ${above}`].filter(Boolean).join(", ");
+  const under = [...panes.keys()].join(" and ");
+  return [over && `${over} over the price`, under && `${under} under ${over ? "it" : "the price"}`]
+    .filter(Boolean)
+    .join(", ");
 }
 
 export type BuiltArtifacts = {
@@ -759,16 +766,16 @@ function buildPrices(
       );
   }
   // The panels (#402): the table's column over the same labels, whatever the basis. RSI has a line a symbol, in the
-  // order of the lines over it.
+  // order of the lines over it; MACD a panel a symbol, in that order, but for one too short of history for it.
   const asOf = seriesFor(first).map((s) => s.asOf);
   const panes = drawn.flatMap((x): ChartPane[] => {
     const { label, place } = x;
-    const line = (i: number, of = x, si = 0) => ({
+    const line = (i: number, of: DayIndicator, si: number) => ({
       values: labels.map((d) => valueOn(of, d, i)),
       ...(asOf[si] ? { asOf: asOf[si] } : {}),
     });
-    if (place === "rsi") {
-      const k = indicators.indexOf(x);
+    const k = indicators.indexOf(x);
+    if (place === "rsi")
       return [
         {
           kind: place,
@@ -776,16 +783,20 @@ function buildPrices(
           series: computed.map((c, si) => ({ name: c.s.symbol, ...line(0, c.indicators[k]!, si) })),
         },
       ];
-    }
     if (place === "macd")
-      return [
-        {
-          kind: place,
-          label,
-          unit: one.currency,
-          series: x.lines.map((l, i) => ({ name: l.part, style: l.style, ...line(i) })),
-        },
-      ];
+      return computed.flatMap(({ s, indicators }, si) => {
+        const own = indicators[k]!;
+        if (!some(own)) return [];
+        return [
+          {
+            kind: place,
+            label,
+            ...(ds.kind === "compare" ? { symbol: s.symbol } : {}),
+            unit: s.currency,
+            series: x.lines.map((l, i) => ({ name: l.part, style: l.style, ...line(i, own, si) })),
+          },
+        ];
+      });
     return [];
   });
   const spec: FinanceChartSpec = {

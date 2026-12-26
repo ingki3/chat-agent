@@ -969,7 +969,7 @@ describe("the resident worker's protocol (Q5, contract)", () => {
     await until(() => gone);
     // A child that never started (no pid): its `error` is its end.
     const g = fakeChild();
-    (g.child as { pid?: number }).pid = undefined;
+    (g.child as { pid?: number | undefined }).pid = undefined;
     const w2 = sandboxedLiveWorker({
       spawn: () => g.child,
       kill: () => undefined,

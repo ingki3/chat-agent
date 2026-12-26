@@ -23,7 +23,8 @@ export type SettleResult = "final" | "running" | "unfinished";
 
 /**
  * A request of the settle loop (a messages page, the run's state) that never answers is given up after this; the next
- * try reads again. Only the loop's own reads: the screen's first load and older pages wait as long as it takes.
+ * try reads again. Only the loop's own reads, and the first read of the run's state after "make it speech" opened the
+ * chat (#478): the screen's other first loads and older pages wait as long as it takes.
  */
 export const READ_TIMEOUT_MS = 10_000;
 /** The settle loop's wait after an unsettled try, doubling up to the cap. */

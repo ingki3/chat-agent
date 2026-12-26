@@ -100,7 +100,9 @@ describe("conversations", () => {
     const seen: string[] = [];
     let cursor: string | null = null;
     do {
-      const r = (await mom.get(`/api/conversations?limit=2${cursor ? `&cursor=${cursor}` : ""}`)).json();
+      const r: unknown = (
+        await mom.get(`/api/conversations?limit=2${cursor ? `&cursor=${cursor}` : ""}`)
+      ).json();
       seen.push(...parseList(r).map((c) => c.id));
       cursor = (r as { nextCursor: string | null }).nextCursor;
     } while (cursor);

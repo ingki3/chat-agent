@@ -784,7 +784,7 @@ describe("ChatGPT credentials (#18)", () => {
       BlockedRequestError,
     );
     // Allowed (test override): a POST with the JSON body; a redirect answer is returned, not followed.
-    const seen: { method?: string; body: string }[] = [];
+    const seen: { method?: string | undefined; body: string }[] = [];
     const server = http.createServer((req, res) => {
       let body = "";
       req.on("data", (c: Buffer) => (body += c.toString()));

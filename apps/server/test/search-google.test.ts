@@ -17,6 +17,7 @@ import {
   type BundledSkill,
 } from "@agentlee/mcp-tools/skills";
 import { UserStore } from "../src/auth/users.js";
+import { AppEvents } from "../src/events.js";
 import { isWebTool } from "../src/citations/checker.js";
 import { loadConfig } from "../src/config.js";
 import { ConversationStore } from "../src/conversations/store.js";
@@ -298,7 +299,7 @@ describe("search results: real links only (#171)", () => {
 /** A database with an adult who may use every skill, one with a list, and the adult's conversation. */
 function family() {
   const db = createTestDb();
-  const users = new UserStore(db);
+  const users = new UserStore(db, new AppEvents());
   const mom = users.create({ email: "mom@example.com", name: "엄마", role: "member", passwordHash: "x" });
   const son = users.create({ email: "son@example.com", name: "아들", role: "member", passwordHash: "x" });
   users.setSkills(son.id, ["google-news-search-skill"]);
@@ -770,7 +771,7 @@ describe.skipIf(!PYTHON)("through a CONNECT proxy, as in production (#174 review
     asked.map((a) => (/^CONNECT /.test(a.data) ? "CONNECT" : /^POST /.test(a.data) ? "head" : "body"));
 
   it("the CONNECT is asked for before the head, never between the head and its body", async () => {
-    const got: { host?: string; key?: string; body: string }[] = [];
+    const got: { host?: string | undefined; key?: string; body: string }[] = [];
     const mock = http.createServer((req, res) => {
       let b = "";
       req.on("data", (d: Buffer) => (b += d.toString()));
@@ -884,7 +885,7 @@ describe.skipIf(!PYTHON)("through a CONNECT proxy, as in production (#174 review
         "-extfile",
         "leaf.ext",
       );
-      const got: { url?: string; key?: string; body: string }[] = [];
+      const got: { url?: string | undefined; key?: string; body: string }[] = [];
       const mock = https.createServer(
         {
           key: fs.readFileSync(path.join(dir, "leaf.key")),

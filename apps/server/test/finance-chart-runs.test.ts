@@ -65,7 +65,7 @@ const SATURDAY = Date.parse("2026-11-14T10:00:00+09:00");
 
 async function start(
   runtimes: RuntimeRegistry,
-  o: { db?: Db; env?: Record<string, string>; worker?: FinanceWorker } = {},
+  o: { db?: Db; env?: Record<string, string>; worker?: FinanceWorker; masterKey?: Buffer } = {},
 ) {
   const db = o.db ?? createTestDb();
   const app = await buildApp(loadConfig({ NODE_ENV: "test", ...o.env }), {
@@ -559,9 +559,9 @@ describe("the answer's chart is the table's pair (#306)", () => {
     ],
   };
   /** The synthetic worker, plus one synthetic Yahoo fundamentals answer (financials, never real numbers). */
-  const worker: FinanceWorker = async (job) => {
+  const worker: FinanceWorker = async (job, proxy) => {
     if (!job.steps.some((st) => !st.mode && /fundamentals-timeseries/.test(st.url)))
-      return fixtureFinanceWorker(() => SATURDAY)(job);
+      return fixtureFinanceWorker(() => SATURDAY)(job, proxy);
     const point = (asOfDate: string, raw: number) => ({
       asOfDate,
       currencyCode: "USD",

@@ -1545,7 +1545,7 @@ describe("run events a re-mask cannot keep are left out — the page's own reduc
     expect(replay.parts.map((p) => p.type)).toEqual(["tool_call", "tool_result", "text"]);
     // The same as the stream without that event.
     expect(replay.parts).toEqual(
-      [events[0], events[1], events[3]].reduce(applyEvent, emptyLive("run1", "m1")).parts,
+      [events[0]!, events[1]!, events[3]!].reduce(applyEvent, emptyLive("run1", "m1")).parts,
     );
   });
 });

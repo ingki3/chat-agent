@@ -13,7 +13,7 @@ import { SATURDAY, start } from "./helpers/finance-chart-app.js";
 
 describe("adding an indicator to the chart of the answer before (#402 C20)", { timeout: 20_000 }, () => {
   const ASK =
-    "어떤 차트인지 알 수 없어 그리지 않았어요. 종목과 기간을 알려 주세요. 지표는 20일·50일·200일 이동평균, 볼린저(20, 2σ), RSI(14), MACD(12, 26, 9)만, 한 종목의 가격 선이나 봉 차트에 그릴 수 있어요. 여러 종목 비교에는 RSI만 그릴 수 있어요.";
+    "어떤 차트인지 알 수 없어 그리지 않았어요. 종목과 기간을 알려 주세요. 지표는 20일·50일·200일 이동평균, 볼린저(20, 2σ), RSI(14), MACD(12, 26, 9)만, 한 종목의 가격 선이나 봉 차트에 그릴 수 있어요. 여러 종목 비교에는 RSI와 MACD만 그릴 수 있어요.";
   async function talk(o: { worker?: FinanceWorker; script?: FakeScript } = {}) {
     const runtimes = new RuntimeRegistry();
     runtimes.register(new FakeRuntime({ runTools: true, ...(o.script ? { script: o.script } : {}) }));
@@ -132,7 +132,7 @@ describe("adding an indicator to the chart of the answer before (#402 C20)", { t
     expect([spec!.labels, spec!.series]).toEqual([old!.labels, old!.series]);
   });
 
-  it("C8: several symbols without a kind are kept as the server's comparison: RSI is added to the whole of it, an average is not", async () => {
+  it("C8: several symbols without a kind are kept as the server's comparison: RSI, then MACD, is added to the whole of it, an average is not", async () => {
     const { say, stored } = await talk({
       script: (input, memory, last) =>
         input.text === "여러"
@@ -150,7 +150,16 @@ describe("adding an indicator to the chart of the answer before (#402 C20)", { t
     const [old, spec] = [content, stored(r.charts[0]!)].map((x) => FinanceChartSpec.parse(JSON.parse(x)));
     expect([spec!.labels, spec!.series]).toEqual([old!.labels, old!.series]);
     expect(spec!.panes![0]!.series.map((s) => s.name)).toEqual(["AAPL", "NVDA"]);
-    expect(stored(before.charts[0]!)).toBe(content);
+    const made = stored(r.charts[0]!);
+    const more = await say("MACD도 추가해줘");
+    expect(more.calls).toEqual([
+      { symbols: ["AAPL", "NVDA"], chart: "compare", range: "1mo", indicators: ["rsi14", "macd"] },
+    ]);
+    expect([more.pairs, more.charts.length]).toEqual([1, 1]);
+    const both = FinanceChartSpec.parse(JSON.parse(stored(more.charts[0]!)));
+    expect([both.labels, both.series, both.panes![0]]).toEqual([spec!.labels, spec!.series, spec!.panes![0]]);
+    expect(both.panes!.slice(1).map((p) => p.kind === "macd" && p.symbol)).toEqual(["AAPL", "NVDA"]);
+    expect([stored(before.charts[0]!), stored(r.charts[0]!)]).toEqual([content, made]);
     const no = await say("20일선만 추가해줘");
     expect([no.calls, no.text]).toEqual([[], ASK]);
   });
@@ -191,29 +200,35 @@ describe("adding an indicator to the chart of the answer before (#402 C20)", { t
     ]);
     expect(said(text, undefined)).toBe(ASK);
     expect(said(text, { ...LAST, symbols: ["AAPL", "NVDA"], chart: "line" })).toBe(ASK);
-    // To a comparison only what it can have: every one of them is RSI there, and an average named is not left out.
+    // To a comparison only what it can have: every one of them is RSI and MACD there, and an average named is not left
+    // out without a word.
     const compared = { ...LAST, symbols: ["AAPL", "NVDA"], chart: "compare" };
-    expect(said(text, compared)).toEqual(/지표 모두|보조 지표/.test(text) ? [compared] : ASK);
+    expect(said(text, compared)).toEqual(
+      /^MACD도|지표 모두|보조 지표/.test(text) ? [{ ...compared, indicators: ["rsi14", "macd"] }] : ASK,
+    );
   });
 
   const COMPARED = { symbols: ["AAPL", "005930"], chart: "compare", range: "1y", currency: "USD" };
-  it.each([
-    "RSI도 추가해줘",
-    "RSI(14) 추가해줘",
-    "앞 차트에 RSI도 추가해줘",
-    "지표 모두 추가해줘",
-    "보조 지표도 추가해줘",
-    "지표 모두랑 RSI 추가해줘",
-  ])("C8, C10: added to a comparison, the whole of it, with RSI only: %s", (text) => {
-    expect(said(text, COMPARED)).toEqual([{ ...COMPARED, indicators: ["rsi14"] }]);
+  it.each<[string, string[]]>([
+    ["RSI도 추가해줘", ["rsi14"]],
+    ["RSI(14) 추가해줘", ["rsi14"]],
+    ["앞 차트에 RSI도 추가해줘", ["rsi14"]],
+    ["MACD도 추가해줘", ["macd"]],
+    ["RSI랑 MACD도 추가해줘", ["rsi14", "macd"]],
+    ["지표 모두 추가해줘", ["rsi14", "macd"]],
+    ["보조 지표도 추가해줘", ["rsi14", "macd"]],
+    ["지표 모두랑 RSI 추가해줘", ["rsi14", "macd"]],
+  ])("C8, C10: added to a comparison, the whole of it, with RSI and MACD only: %s", (text, indicators) => {
+    expect(said(text, COMPARED)).toEqual([{ ...COMPARED, indicators }]);
   });
   it.each([
-    "MACD도 추가해줘",
-    "RSI랑 MACD도 추가해줘",
+    "MACD랑 20일선도 추가해줘",
+    "볼린저도 추가해줘",
     "지표 모두랑 20일선도 추가해줘",
     "이동평균도 추가해줘",
     // One of its symbols alone, the first or another: a chart of that one, or the comparison? It asks.
     "앞 AAPL 차트에 RSI도 추가해줘",
+    "앞 AAPL 차트에 MACD도 추가해줘",
     "AAPL 차트에 지표 모두 추가해줘",
     "앞 005930 차트에 RSI도 추가해줘",
   ])("C8, C10: asked about after a comparison, not drawn without a word: %s", (text) => {
@@ -235,17 +250,19 @@ describe("adding an indicator to the chart of the answer before (#402 C20)", { t
     ["AAPL 1년 보조 지표 봉 차트", chart("candle", "1y", ...ALL)],
     ["AAPL 1년 봉 차트에 지표 모두", chart("candle", "1y", ...ALL)],
     ["AAPL,NVDA 차트", { symbols: ["AAPL", "NVDA"], chart: "compare", range: "6mo" }],
-    // A comparison (C17): RSI, and every one it can have is RSI.
+    // A comparison (C17): RSI and MACD, and every one it can have is the two.
     ...(
       [
-        ["AAPL, NVDA 3개월 RSI 비교 차트", "3mo"],
-        ["AAPL, NVDA 차트에 RSI(14)", "6mo"],
-        ["AAPL, NVDA 1년 지표 모두 비교 차트", "1y"],
-        ["AAPL, NVDA 1년 비교 차트에 보조 지표", "1y"],
+        ["AAPL, NVDA 3개월 RSI 비교 차트", "3mo", "rsi14"],
+        ["AAPL, NVDA 차트에 RSI(14)", "6mo", "rsi14"],
+        ["AAPL, NVDA 3개월 MACD 비교 차트", "3mo", "macd"],
+        ["AAPL, NVDA 3개월 RSI와 MACD 비교 차트", "3mo", "rsi14", "macd"],
+        ["AAPL, NVDA 1년 지표 모두 비교 차트", "1y", "rsi14", "macd"],
+        ["AAPL, NVDA 1년 비교 차트에 보조 지표", "1y", "rsi14", "macd"],
       ] as const
-    ).map(([text, range]): [string, object] => [
+    ).map(([text, range, ...indicators]): [string, object] => [
       text,
-      { symbols: ["AAPL", "NVDA"], chart: "compare", range, indicators: ["rsi14"] },
+      { symbols: ["AAPL", "NVDA"], chart: "compare", range, indicators },
     ]),
     ["AAPL 재무 차트", { symbols: ["AAPL"], chart: "financials" }],
     // A ticker that only begins like an indicator's name is a stock.
@@ -286,7 +303,7 @@ describe("adding an indicator to the chart of the answer before (#402 C20)", { t
     "AAPL 3개월 RSI(20)와 50일선 차트",
     "AAPL 3개월 RSI 20일선 차트",
     "AAPL 3개월 5·20일선 봉 차트",
-    "AAPL, NVDA 3개월 MACD 비교 차트",
+    "AAPL, NVDA 3개월 MACD와 20일선 비교 차트",
     // An indicator's word with a number is no stock, and a stock by its Korean name is asked about, not repeated.
     "RSI20 차트",
     "RSI 차트",
@@ -296,7 +313,6 @@ describe("adding an indicator to the chart of the answer before (#402 C20)", { t
     // A new chart that no shape has, or that takes no indicator.
     "AAPL 5년 RSI 차트",
     "AAPL 1년 차트 3개월",
-    "AAPL, NVDA 3개월 RSI와 MACD 비교 차트",
     "AAPL, NVDA 3개월 비교 차트에 지표 모두와 20일선",
     "AAPL, NVDA 가격 차트에 RSI",
     "AAPL, NVDA 가격 차트에 지표 모두",

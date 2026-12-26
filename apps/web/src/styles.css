@@ -598,6 +598,11 @@ h2 {
   gap: 8px;
   flex-wrap: wrap;
 }
+/* What sending a request for speech means (#478): in line with the box below it. */
+.composer .speech-note {
+  max-width: 760px;
+  margin: 0 auto 6px;
+}
 /* A sent message's notices (#308): a line of their own above the buttons — never squeezed between them. */
 .composer .bar > [data-testid="send-refused"],
 .composer .bar > [data-testid="research-maybe-asked"] {
