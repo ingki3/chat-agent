@@ -186,7 +186,7 @@ export function overflows(slides: string[]): Overflow[] {
 }
 
 /** Each table column's text over all slides, in order (cells of one column joined; paragraphs by "\n"). */
-export function tableColumns(slides: string[]): string[][] {
+export function tableColumns(slides: string[]): string[][][] {
   const tables: string[][][] = [];
   for (const xml of slides)
     for (const gf of xml.matchAll(/<a:tbl>([\s\S]*?)<\/a:tbl>/g))

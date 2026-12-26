@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import zlib from "node:zlib";
 import type { AddressInfo } from "node:net";
 import { startEgressProxy, type RunningEgress } from "../../src/isolation/egress.js";
-import type { WebWorker } from "../../src/web/service.js";
+import type { WebWorker, WorkerOutput } from "../../src/web/service.js";
 // The worker itself (plain JS), run in-process here; the macOS test runs it in the sandbox.
 import { run as runWorker } from "../../../../packages/mcp-tools/web/worker.mjs";
 
@@ -255,8 +255,9 @@ export async function startWebFixture(): Promise<WebFixture> {
       return net.connect(1, "127.0.0.1");
     },
   });
-  const worker: WebWorker = (job, p) => runWorker(job, { proxy: p.url });
-  const tlsWorker: WebWorker = (job, p) => runWorker(job, { proxy: p.url, ca: TEST_CA });
+  const worker: WebWorker = (job, p) => runWorker(job, { proxy: p.url }) as Promise<WorkerOutput>;
+  const tlsWorker: WebWorker = (job, p) =>
+    runWorker(job, { proxy: p.url, ca: TEST_CA }) as Promise<WorkerOutput>;
   return {
     proxy,
     worker,
