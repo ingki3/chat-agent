@@ -251,7 +251,7 @@ describe("C3 · C8 a full conversation — normal or forked — refuses every wa
           output: { error: "doc_too_many_files", hint: DOC_TOO_MANY_FILES_HINT },
         });
       }
-      // python_run: its output is not stored (conversation_full).
+      // python_run: its output is not stored (conversation_full), with the same hint (#351).
       t.py.outputs = { "결과.txt": "합계 1\n" };
       const py = await t.send(cookie, conversationId, "/py");
       expect(py.results).toHaveLength(1);
@@ -259,6 +259,7 @@ describe("C3 · C8 a full conversation — normal or forked — refuses every wa
       expect(py.results[0]!.output).toMatchObject({
         files: [],
         skipped: [{ name: "결과.txt", reason: "conversation_full" }],
+        hint: DOC_TOO_MANY_FILES_HINT,
       });
       expect(t.app.files!.count(conversationId)).toBe(FILE_LIMITS.perConversation);
       expect(conversations()).toBe(before);

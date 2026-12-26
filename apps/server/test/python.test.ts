@@ -11,6 +11,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { SDKMessage } from "@anthropic-ai/claude-agent-sdk";
 import {
   CSRF_HEADER,
+  DOC_TOO_MANY_FILES_HINT,
+  FILE_LIMITS,
   PYTHON_CODES,
   PYTHON_LIMITS,
   type MessagePart,
@@ -570,7 +572,52 @@ describe("python_run: working folder, inputs and outputs (scripted runner)", () 
       { name: "o2.txt", reason: "conversation_full" },
       { name: "o3.txt", reason: "conversation_full" },
     ]);
+    expect(out).toMatchObject({ status: "ok", hint: DOC_TOO_MANY_FILES_HINT });
     expect(t.app.files!.count(c.id)).toBe(20);
+  });
+
+  it("no place left: the hint of the document tools — also past the 20 listed skips, and for the long output's file; none while places remain (#351)", async () => {
+    const long = "가".repeat(PYTHON_LIMITS.stdoutChars + 10);
+    /** `free` places left in the conversation; the run writes `files` and prints `stdout`. */
+    const run = async (free: number, names: string[], stdout = "") => {
+      const s = scripted((job) => {
+        for (const n of names) fs.writeFileSync(path.join(job.workdir, n), "x\n");
+        return report({ stdout });
+      });
+      const t = await start({ runner: s.runner });
+      const c = t.app.conversations!.create(t.f.users.owner.id);
+      for (let i = 0; i < FILE_LIMITS.perConversation - free; i++)
+        await t.upload(t.f.cookies.owner, c.id, `n${i}.txt`, "n\n");
+      const r = outputOf(await t.send(t.f.cookies.owner, c.id, "/python sum"));
+      expect(r.isError).toBe(false);
+      return r.output as {
+        files: { name: string }[];
+        skipped: { name: string; reason: string }[];
+        outputFile?: { name: string };
+        hint?: string;
+      };
+    };
+    // 20 entries of another kind come first and fill the list: the full conversation is no longer in it.
+    const pngs = Array.from(
+      { length: PYTHON_LIMITS.skippedListed },
+      (_, i) => `a${String(i).padStart(2, "0")}.png`,
+    );
+    const cut = await run(0, [...pngs, "z.txt"]);
+    expect(cut.files).toEqual([]);
+    expect(cut.skipped.map((x) => x.reason)).toEqual(pngs.map(() => "unsupported_kind"));
+    expect(cut.hint).toBe(DOC_TOO_MANY_FILES_HINT);
+    // The code's file takes the last place; only the whole of the long output finds none.
+    const output = await run(1, ["a.txt"], long);
+    expect(output.files.map((x) => x.name)).toEqual(["a.txt"]);
+    expect(output.skipped).toEqual([{ name: "python-output.txt", reason: "conversation_full" }]);
+    expect(output.outputFile).toBeUndefined();
+    expect(output.hint).toBe(DOC_TOO_MANY_FILES_HINT);
+    // Exactly enough places, and a file left out for another reason: no hint.
+    const fits = await run(2, ["a.txt", "b.png"], long);
+    expect(fits.files.map((x) => x.name)).toEqual(["a.txt"]);
+    expect(fits.outputFile?.name).toBe("python-output.txt");
+    expect(fits.skipped).toEqual([{ name: "b.png", reason: "unsupported_kind" }]);
+    expect(fits).not.toHaveProperty("hint");
   });
 
   it("an output file owned by a third uid is rejected (injected fstat; server and account uids accepted) (#121 round 3)", async () => {
