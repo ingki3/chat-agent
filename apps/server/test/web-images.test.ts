@@ -1968,6 +1968,15 @@ describe("review r9 (#307)", () => {
         `<svg><![CDATA[ <meta property="og:image" content="/example.png"> ]]></svg><meta property="og:image" content="/cover.png">`,
         base,
       ).map((i) => i.raw),
+    ).toEqual([]);
+    // Read on for the names to hide (#315): the same tokenizer.
+    expect(
+      pageImages(
+        `<svg><![CDATA[ <meta property="og:image" content="/example.png"> ]]></svg><meta property="og:image" content="/cover.png">`,
+        base,
+        false,
+        true,
+      ).map((i) => i.raw),
     ).toEqual(["/cover.png"]);
     expect(
       pageImages(`<script src="a.js"/><meta name="twitter:image" content="/tw.png">`, base, true).map(
@@ -2054,6 +2063,15 @@ describe("review r10 (#307)", () => {
       pageImages(
         `<template><svg><title/></svg></template><meta property="og:image" content="/cover.png">`,
         base,
+      ).map((i) => i.raw),
+    ).toEqual([]);
+    // Read on for the names to hide (#315): the same tokenizer.
+    expect(
+      pageImages(
+        `<template><svg><title/></svg></template><meta property="og:image" content="/cover.png">`,
+        base,
+        false,
+        true,
       ).map((i) => i.raw),
     ).toEqual(["/cover.png"]);
     expect(
@@ -2284,6 +2302,82 @@ describe("review r13 (#307)", () => {
  * message says no (`refusesPictures`), besides the exclusions it had — a youth account, a scheduled run, no decoder
  * (web/images.ts `denial`, the one decision of candidates, image search and the attach).
  */
+describe("a page's declarations end at its first drawing (#315)", () => {
+  const base = new URL("https://news.test/a.html");
+  const M = `<meta property="og:image" content="/x.png">`;
+  const raws = (html: string, xhtml = false) => pageImages(html, base, xhtml).map((i) => i.raw);
+
+  it("text after a drawing's start is no declaration", () => {
+    const forms = [
+      `<svg><foreignObject><title>${M}</title></foreignObject></svg>`,
+      `<svg><foreignObject><style>${M}</style></foreignObject></svg>`,
+      `<svg><foreignObject><textarea>${M}</textarea></foreignObject></svg>`,
+      `<svg><foreignObject><script>"${M}"</script></foreignObject></svg>`,
+      `<svg><foreignObject><title></svg>${M}</title></foreignObject></svg>`,
+      `<svg><p><title></svg>${M}</title>`,
+      `<math><mtext><title>${M}</title></mtext></math>`,
+      `<SVG viewBox="0 0 1 1"><desc>${M}</desc></SVG>`,
+    ];
+    for (const f of forms) {
+      expect(raws(f), f).toEqual([]);
+      expect(raws(f, true), f).toEqual([]);
+      // The page's own declaration before it stays the only one, also against a kind that goes first.
+      const secure = f.replace("og:image", "og:image:secure_url");
+      expect(raws(`<meta property="og:image" content="/own.png">${secure}`), f).toEqual(["/own.png"]);
+    }
+  });
+
+  it("a declaration before the first drawing is read as before; an empty one or its name in a value ends nothing", () => {
+    expect(raws(`<head>${M}</head><body><svg><path d="M0 0"/></svg><p>글</p></body>`)).toEqual(["/x.png"]);
+    expect(raws(`<svg/><math />${M}`)).toEqual(["/x.png"]);
+    expect(raws(`<meta name="description" content="<svg><math>"><p title='<svg>'>${M}`)).toEqual(["/x.png"]);
+    expect(raws(`<!-- <svg> --><title><svg></title><script>"<svg>"</script>${M}`)).toEqual(["/x.png"]);
+    expect(raws(`<svgx>${M}`)).toEqual(["/x.png"]);
+  });
+
+  it("an address left out as a candidate still counts where a title or site name spells it", async () => {
+    const fx = await startWebFixture();
+    closers.push(() => fx.close());
+    const t = await start({ fixture: fx });
+    const text = `<article><p>${"글이에요. ".repeat(40)}</p></article>`;
+    const named = (shot: string) =>
+      `<meta property="og:title" content="http://public.test/pics/${shot}.png"><meta property="og:site_name" content="public.test/pics/${shot}.png">`;
+    const page = (path: string, body: string) =>
+      fx.routes.set(path, {
+        headers: { "content-type": "text/html; charset=utf-8" },
+        body: `<!doctype html><html>${body}</html>`,
+      });
+    const drawing = `<svg><path d="M0 0"/></svg>`;
+    page(
+      "/after.html",
+      `<head>${named("left-out")}</head><body>${drawing}<meta property="og:image" content="/pics/left-out.png">${text}</body>`,
+    );
+    // Six others after the drawing, of the kind that goes first: the page's own is the candidate, and counts too.
+    const six = Array.from(
+      { length: 6 },
+      (_, i) => `<meta property="og:image:secure_url" content="/pics/other-${i}.png">`,
+    ).join("");
+    page(
+      "/own.html",
+      `<head>${named("own-shot")}<meta property="og:image" content="/pics/own-shot.png"></head><body>${drawing}${six}${text}</body>`,
+    );
+    const c = t.app.conversations!.create(t.f.users.owner.id);
+    const r = await t.send(
+      c.id,
+      t.steps([
+        { call: "web_fetch", input: { url: "http://public.test/after.html" } },
+        { call: "web_fetch", input: { url: "http://public.test/own.html" } },
+        { call: "sources_list", input: {} },
+        { text: "끝" },
+      ]),
+    );
+    for (const o of r.outputs) expect(JSON.stringify(o)).not.toMatch(/left-out|own-shot/);
+    expect(r.outputs[0]).toMatchObject({ site: "public.test" });
+    expect(r.outputs[0]).not.toHaveProperty("imageHandle");
+    expect(r.outputs[1]).toMatchObject({ site: "public.test", imageHandle: "w1" });
+  });
+});
+
 describe("#328: pictures unless the turn refuses them", () => {
   const html = (head: string) =>
     `<!doctype html><html><head><meta charset="utf-8"><title>글</title>${head}</head><body><article><p>${"산은 높고 물은 깊다. ".repeat(20)}</p></article></body></html>`;
