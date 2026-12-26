@@ -19,6 +19,7 @@ import { CITE_TOOL } from "@agentlee/mcp-tools/web";
 import { FILE_CITE_TOOL } from "@agentlee/mcp-tools/files";
 import { z } from "zod";
 import { UserStore } from "../src/auth/users.js";
+import { AppEvents } from "../src/events.js";
 import { citationNote, type CitationCarry, type OwnArtifact } from "../src/citations/checker.js";
 import { CitationStore, CiteRefused, snippetKey } from "../src/citations/store.js";
 import { findSnippet, normalizeSnippet, normalizeWithMap, verifyStats } from "../src/citations/verify.js";
@@ -912,7 +913,7 @@ describe("snippet check: normalisation without fuzzy matches", () => {
 // ---- the store: scope from the token only ----------------------------------------------------------------------
 
 function family(db: Db = createTestDb()) {
-  const users = new UserStore(db);
+  const users = new UserStore(db, new AppEvents());
   const mom = users.create({ email: "mom@example.com", name: "엄마", role: "member", passwordHash: "x" });
   const dad = users.create({ email: "dad@example.com", name: "아빠", role: "admin", passwordHash: "x" });
   const conversations = new ConversationStore(db);

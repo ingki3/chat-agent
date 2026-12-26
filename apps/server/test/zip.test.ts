@@ -1643,7 +1643,7 @@ describe("one intake for files and zips (review 1): the same early refusals, the
 
 describe("the receiver's deadline, turns and failures", () => {
   /** A zip received into a file of its own (the route's temporary file). */
-  function received(dir: string, body = fixture("c11-two.zip")) {
+  function received(dir: string, body: Buffer = fixture("c11-two.zip")) {
     const file = path.join(dir, crypto.randomUUID());
     fs.writeFileSync(file, body);
     return { zip: file, bytes: body.length };
@@ -2087,8 +2087,10 @@ describe("the run: what it may touch, and what its answer may say", () => {
     ];
     for (const [name, size, want] of cases) expect(entryVerdict({ name, size }), name).toEqual(want);
     // The worker's list says names and sizes only — no kind, no verdict.
-    return unzip({ mode: "list" }, { buffer: fixture("c8.zip") }).then((r: { entries: object[] }) => {
-      for (const e of r.entries) expect(Object.keys(e).sort()).toEqual(["i", "name", "size"]);
+    return unzip({ mode: "list" }, { buffer: fixture("c8.zip") }).then((r) => {
+      const entries: object[] | undefined = r.entries;
+      if (!Array.isArray(entries)) throw new Error("the worker gave no list");
+      for (const e of entries) expect(Object.keys(e).sort()).toEqual(["i", "name", "size"]);
     });
   });
 

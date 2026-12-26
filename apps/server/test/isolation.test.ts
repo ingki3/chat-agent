@@ -308,7 +308,7 @@ describe.skipIf(!darwin)("process sandbox (macOS sandbox-exec)", () => {
         read: [],
         trusted: [nodeHome],
         write: [],
-        network,
+        ...(network === undefined ? {} : { network }),
         timeoutMs: 6000,
         maxOutputBytes: 10_000,
       });

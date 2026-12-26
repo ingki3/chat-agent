@@ -39,6 +39,7 @@ describe("깊이 조사: fewer gaps — note repair and the automatic retry (#23
       questions: {
         id: string;
         question: string;
+        status: string;
         retried?: boolean;
         unverified?: { key: string; claim: string }[];
         found: { quote: string; sourceId?: string; sourceType?: string }[];
@@ -1179,7 +1180,7 @@ describe("깊이 조사: live progress — activity, phase, last activity (#232)
       await statusIs(t.app, job.id, "done");
       return (await view(t, job.id)).questions[0]!;
     };
-    const [Pa, Pb] = FIXTURE_PAGES as [{ url: string }, { url: string }];
+    const [Pa, Pb] = FIXTURE_PAGES as [FixturePage, FixturePage];
     // One verified note from one page (so retried); the retry finds the same passage again: kept once, 제외 1.
     const dup = await run({
       first: [

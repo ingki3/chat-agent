@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { z } from "zod";
 import {
   COMPOSE_LIMITS,
   CSRF_HEADER,
@@ -2224,10 +2225,11 @@ describe("review r1: the plan (pure)", () => {
       },
     );
     // The tool's own schema takes such a trim (the 5-minute cap is the output's).
+    const { timeline } = COMPOSE_VIDEO_TOOL.input;
+    expect(timeline).toBeDefined();
     expect(
-      COMPOSE_VIDEO_TOOL.input.timeline.safeParse({
-        clips: [{ fileId: "x", trim: { startSec: 301, endSec: 302 } }],
-      }).success,
+      timeline &&
+        z.safeParse(timeline, { clips: [{ fileId: "x", trim: { startSec: 301, endSec: 302 } }] }).success,
     ).toBe(true);
   });
 

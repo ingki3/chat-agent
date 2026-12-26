@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import zlib from "node:zlib";
 import { afterEach, describe, expect, it } from "vitest";
+import { z } from "zod";
 import {
   CSRF_HEADER,
   FileRefPart,
@@ -348,7 +349,7 @@ describe("checks of a fetched picture (#307)", () => {
     const text = JSON.stringify(shaped);
     for (const gone of ["img.test", "gstatic", "t.test", "google.com", "other.jpg", "산", "page.test/a"])
       expect(text).not.toContain(gone);
-    expect(SEARCH_GOOGLE_SKILL.input.type!.safeParse("images").success).toBe(true);
+    expect(z.safeParse(SEARCH_GOOGLE_SKILL.input.type!, "images").success).toBe(true);
     expect(SEARCH_GOOGLE_SKILL.args({ query: "q", type: "images" })).toContain("--type=images");
   });
 
@@ -833,7 +834,7 @@ describe("shared answers with web pictures (#307 확정 3·4)", () => {
       itemKind: "conversation",
       itemId: c.id,
       conversationId: c.id,
-      target: { audience: "all" },
+      target: { audience: "family" },
       mode: "live",
       boundaryMessageId: null,
       snapshot: [],
@@ -1217,7 +1218,7 @@ describe("review round 2 (#307)", () => {
       itemKind: "conversation",
       itemId: c.id,
       conversationId: c.id,
-      target: { audience: "all" },
+      target: { audience: "family" },
       mode: "live",
       boundaryMessageId: null,
       snapshot: [],
@@ -1296,7 +1297,7 @@ describe("replan RZ3·RZ4 (#307): redirects as written, and every response a you
       itemKind: "conversation",
       itemId: c.id,
       conversationId: c.id,
-      target: { audience: "all" },
+      target: { audience: "family" },
       mode: "live",
       boundaryMessageId: null,
       snapshot: [],

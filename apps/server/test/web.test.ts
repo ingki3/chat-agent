@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { GOOGLE_NEWS_SKILL, SELFTEST_SKILL, type BundledSkill } from "@agentlee/mcp-tools/skills";
 import { WEB_WORKER_DIR, WEB_WORKER_ENTRY } from "@agentlee/mcp-tools/web";
 import { UserStore } from "../src/auth/users.js";
+import { AppEvents } from "../src/events.js";
 import { ConversationStore } from "../src/conversations/store.js";
 import { createTestDb, type Db } from "../src/db/client.js";
 import { isPrivateName, parseTarget, startEgressProxy } from "../src/isolation/egress.js";
@@ -52,12 +53,12 @@ afterEach(() => {
 
 const fetchVia = (url: string, limits?: Record<string, number>) =>
   runWorker({ op: "fetch", url }, { proxy: fx.proxy.url, ...(limits ? { limits } : {}) }) as Promise<
-    { ok: true; [k: string]: unknown } | { ok: false; code: string }
+    { ok: true; text?: string; [k: string]: unknown } | { ok: false; code: string }
   >;
 
 /** A database with one user and their conversation — the scope a run's token would carry. */
 function family(db: Db = createTestDb()) {
-  const users = new UserStore(db);
+  const users = new UserStore(db, new AppEvents());
   const mom = users.create({ email: "mom@example.com", name: "엄마", role: "member", passwordHash: "x" });
   const son = users.create({ email: "son@example.com", name: "아들", role: "member", passwordHash: "x" });
   const conversations = new ConversationStore(db);

@@ -319,7 +319,7 @@ describe("crash recovery at each step (the run left running, then a new process)
     const w = world();
     const s = schedule(w, { type: "daily", time: "08:00" });
     const outbox = fakeOutbox();
-    const a = proc(w, { outbox, hang, ...(script ? { script } : {}) });
+    const a = proc(w, { outbox, ...(hang ? { hang } : {}), ...(script ? { script } : {}) });
     a.engine.start();
     await advanceTo(at8(0) + (script ? RETRY_MS : 0) + 1000);
     await a.engine.stop(); // the process dies: its pending step never returns

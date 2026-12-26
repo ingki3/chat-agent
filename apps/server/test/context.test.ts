@@ -959,7 +959,6 @@ describe("attachments in the runtime's input and history (#149)", () => {
       ({ role, parts: withFile("보고서.docx") }) as unknown as MessageRow;
     const prior = renderPriorContext({
       history: [row("user"), row("assistant")].map((m) => ({ role: m.role, parts: m.parts as never })),
-      summary: null,
     });
     expect(prior).toContain(`[사용자]\n내용 요약해줘.\n\n[첨부 파일: 보고서.docx (file:${FILE_ID})]`);
     expect(prior).toContain("[assistant]\n내용 요약해줘.\n</earlier_conversation>");
