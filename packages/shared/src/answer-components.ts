@@ -4,9 +4,9 @@ import { PLACE_LIMITS } from "./places.js";
  * 답변 구성 요소 레지스트리 (#367 규약 v1 — docs/decisions/answer-components.md). A component made to the convention
  * has an entry here: where it lives in a message (F2), whose values it draws (F3), its policies (F7), the security
  * bounds it is an agreed exception to (F6), and the tests behind each line of the common test template T1–T6 (F9) —
- * checked by apps/server/test/answer-components.test.ts. The first entry is the map (#362); the four earlier
- * components are in the document's gap table and come in when they are next changed (#367 Q1·Q2). Kept small on
- * purpose: what the code can check, not the whole document.
+ * checked by apps/server/test/answer-components.test.ts. The first entry is the map (#362), the second the finance
+ * chart (#306, #402); the other three earlier components are in the document's gap table and come in when they are
+ * next changed (#367 Q1·Q2). Kept small on purpose: what the code can check, not the whole document.
  */
 export const ANSWER_COMPONENT_CONVENTION = "v1";
 
@@ -24,13 +24,13 @@ export type AnswerComponent = {
   message: { kind: "optional-field"; part: string; field: string } | { kind: "fence"; lang: string };
   /** F3: (가) only values the server checked from a tool's result, or (나) values the model wrote. */
   values: "server" | "model";
-  /** F7: P1 youth accounts, P2 scheduled runs, P3 most per answer and who enforces it, P4 the switch's name. */
+  /** F7: P1 youth accounts, P2 scheduled runs, P3 most per answer and who enforces it, P4 the switches (any one on). */
   policy: {
     youth: "on" | "hidden" | "off";
     scheduled: "on" | "chosen" | "off";
     maxPerAnswer: number;
     enforcedBy: "server" | "instructions";
-    switchName: string;
+    switchNames: readonly string[];
   };
   /** F6: the bounds (B1–B7) and principles (S7) this component is an agreed exception to — each in the document. */
   exceptions: readonly ("B1" | "B2" | "B3" | "B4" | "B5" | "B6" | "B7" | "S7")[];
@@ -50,7 +50,7 @@ export const MAP_COMPONENT: AnswerComponent = {
     scheduled: "chosen",
     maxPerAnswer: PLACE_LIMITS.perAnswer,
     enforcedBy: "server",
-    switchName: "map-places-skill",
+    switchNames: ["map-places-skill"],
   },
   exceptions: ["B1", "B2", "B4", "S7"],
   tests: {
@@ -107,5 +107,89 @@ export const MAP_COMPONENT: AnswerComponent = {
   },
 };
 
+/**
+ * `finance-chart` — 금융 차트 (#306), with its indicators and comparisons (#402): the `table` part's optional `chart`
+ * field, the exact version of a chart artifact the server drew. An indicator is a part of this component, never one of
+ * its own: a new one adds its tests to T1 and T6 here.
+ */
+export const FINANCE_CHART_COMPONENT: AnswerComponent = {
+  id: "finance-chart",
+  name: "금융 차트",
+  issue: 306,
+  message: { kind: "optional-field", part: "table", field: "chart" },
+  values: "server",
+  policy: {
+    youth: "hidden",
+    scheduled: "chosen",
+    maxPerAnswer: 3,
+    enforcedBy: "instructions",
+    switchNames: ["kr-stock-skill", "us-stock-skill"],
+  },
+  exceptions: [],
+  tests: {
+    // T1 every surface: the chat and the artifact page (S1, S4, S7), shares and forks (S2, S3), the original and a
+    // public link (S5), PNG and PDF (S6) — one symbol with every indicator, a comparison with its two.
+    T1: [
+      { file: "e2e/finance-chart.spec.ts", test: '6개월 비교 차트": the chart in the answer' },
+      { file: "e2e/finance-chart.spec.ts", test: "line, then candles, with every indicator in one chart" },
+      { file: "e2e/finance-chart.spec.ts", test: "five symbols over a year, compared, with RSI and MACD" },
+      { file: "e2e/finance-chart.spec.ts", test: "a live share of an RSI chart" },
+      { file: "apps/server/test/finance-chart-rsi.test.ts", test: "the original, the public link, a share" },
+      { file: "apps/server/test/finance-chart-rsi.test.ts", test: "a comparison with RSI: the original" },
+      { file: "apps/server/test/artifact-export.test.ts", test: "the largest chart (one year of candles" },
+      { file: "apps/server/test/artifact-export.test.ts", test: "a comparison of five over a year" },
+    ],
+    // T2 the notice and the table in its place: a chart this build refuses, no access, a masked version, a failed load.
+    T2: [
+      { file: "e2e/finance-chart.spec.ts", test: "a panel this build does not know" },
+      { file: "e2e/finance-chart.spec.ts", test: "a version no longer readable drops the frame" },
+      { file: "e2e/finance-chart.spec.ts", test: "an original refused when the frame loads it" },
+      { file: "e2e/finance-chart.spec.ts", test: "a table no longer readable is a notice" },
+      { file: "e2e/finance-chart.spec.ts", test: "offline when the tab comes back" },
+    ],
+    // T3 a build from before the component, and those from before each of its indicators.
+    T3: [
+      { file: "apps/server/test/finance-chart-rsi.test.ts", test: "T3: a build from before the chart" },
+      { file: "apps/server/test/finance-chart-rsi.test.ts", test: "is read by an earlier build" },
+      { file: "apps/server/test/finance-chart-rsi.test.ts", test: "its schema refuses the whole chart" },
+    ],
+    // T4 names, the table by keyboard, the indicator buttons.
+    T4: [
+      { file: "e2e/finance-chart.spec.ts", test: "T4, T5: the chart in the answer" },
+      { file: "e2e/finance-chart.spec.ts", test: "an indicator off and on by pointer and keyboard" },
+    ],
+    // T5 no request outside, masks, the check before a public link, youth accounts and scheduled runs.
+    T5: [
+      { file: "e2e/finance-chart.spec.ts", test: "T4, T5: the chart in the answer" },
+      {
+        file: "apps/server/test/finance-chart-runs.test.ts",
+        test: "a secret registered later is masked there",
+      },
+      { file: "apps/server/test/finance-chart-rsi.test.ts", test: "a known secret found in the chart later" },
+      { file: "apps/server/test/finance-chart-rsi.test.ts", test: "the original, the public link, a share" },
+      {
+        file: "apps/server/test/finance-chart-runs.test.ts",
+        test: "(youth, finance hidden) gets neither tool",
+      },
+      { file: "apps/server/test/schedule-run.test.ts", test: "only the selected skills" },
+    ],
+    // T6 what is not drawn, and why: unsupported requests, too short a history, a stored chart that does not fit.
+    T6: [
+      { file: "apps/server/test/finance-chart.test.ts", test: "what it does not support is refused" },
+      {
+        file: "apps/server/test/finance-chart-compare.test.ts",
+        test: "a comparison takes exactly RSI and MACD",
+      },
+      { file: "apps/server/test/finance-chart.test.ts", test: "10 and 150 trading days with every one" },
+      {
+        file: "apps/server/test/finance-chart-compare.test.ts",
+        test: "the symbols that are short of history",
+      },
+      { file: "apps/server/test/finance-chart.test.ts", test: "only the finance tool stores a panel" },
+      { file: "apps/web/test/finance-chart.test.ts", test: "one that does not fit is a notice" },
+    ],
+  },
+};
+
 /** The registry: components made to the convention. */
-export const ANSWER_COMPONENTS: readonly AnswerComponent[] = [MAP_COMPONENT];
+export const ANSWER_COMPONENTS: readonly AnswerComponent[] = [MAP_COMPONENT, FINANCE_CHART_COMPONENT];

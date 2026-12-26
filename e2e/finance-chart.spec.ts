@@ -243,6 +243,13 @@ test("offline when the tab comes back: the chart and '크게 보기' stay away u
     timeout: 10_000,
   });
   await expect(reply.getByTestId("finance-chart-open")).toBeVisible();
+  // Online, and the read of the chart fails (#367 T2): the notice, and the table is still there.
+  await page.route(/\/api\/artifacts\/[^/?]+$/, (route) => route.abort("connectionrefused"));
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(reply.getByTestId("finance-chart-off")).toContainText("표로 보기", { timeout: 10_000 });
+  await expect(reply.getByTestId("finance-chart")).toHaveCount(0);
+  await reply.getByTestId("finance-chart-table-toggle").click();
+  await expect(reply.getByTestId("table-part")).toBeVisible();
 });
 
 test("'표로 보기' reads the table again: a table no longer readable is a notice, never the rows given before", async ({
@@ -1125,6 +1132,33 @@ test("#402: a live share of an RSI chart shows the panel; revoked, neither the c
   await expect(vpage.getByTestId("finance-chart")).toHaveCount(0, { timeout: 15_000 });
   await expect(vpage.getByTestId("table-part")).toHaveCount(0);
   await ctx.close();
+});
+
+test("#367 T4, T5: the chart in the answer — its frame named, the table by keyboard, no request to another origin", async ({
+  page,
+  baseURL,
+}) => {
+  const { host } = new URL(baseURL!);
+  // From before the first page: every request of the tab and its frames (`data:` and `blob:` leave nothing).
+  const requests: URL[] = [];
+  page.on("request", (r) => requests.push(new URL(r.url())));
+  page.on("websocket", (w) => requests.push(new URL(w.url())));
+  const reply = await ask(page, baseURL!, "AAPL 6개월 봉 차트에 지표 모두 원화 기준");
+  const name = await (await answerChart(reply)).locator("svg").first().getAttribute("aria-label");
+  expect(name).toMatch(/^AAPL 6개월/);
+  await expect(reply.getByTestId("finance-chart")).toHaveAttribute("title", name!);
+  const toggle = reply.getByTestId("finance-chart-table-toggle");
+  await toggle.focus();
+  await page.keyboard.press("Enter");
+  await expect(toggle).toHaveAttribute("aria-pressed", "true");
+  await expect(reply.getByTestId("table-part")).toBeVisible();
+  await expect(toggle).toBeFocused();
+  await page.keyboard.press("Enter");
+  await answerChart(reply);
+  // The record has the chart's own page (twice: drawn again after the table), and nothing outside the app.
+  expect(requests.filter((u) => /^\/a\/[^/]+\/v\/1\/raw$/.test(u.pathname)).length).toBeGreaterThanOrEqual(2);
+  const outside = requests.filter((u) => !["data:", "blob:"].includes(u.protocol) && u.host !== host);
+  expect(outside.map((u) => u.origin)).toEqual([]);
 });
 
 test("관심 종목 is gone (#187): no sidebar shortcut, and the old address goes home", async ({ page }) => {
