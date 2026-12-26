@@ -78,10 +78,12 @@ import { buildProfile, runIsolated, snapshot } from "../src/isolation/sandbox.js
 import { REPO_ROOT } from "../src/config.js";
 import { createFamily } from "./helpers/permission-matrix.js";
 import { readPdf } from "./helpers/doc-parse.js";
+import { start } from "./helpers/finance-chart-app.js";
 import { buildDiagramBundle } from "./helpers/diagram-bundle.js";
 import { FINANCE_TOOLS } from "@agentlee/mcp-tools/finance";
 import { buildFinanceArtifacts, fetchDataset } from "../src/finance/chart.js";
 import { FinanceService } from "../src/finance/service.js";
+import { RuntimeRegistry } from "../src/runtime/adapter.js";
 import { fixtureFinanceWorker } from "../src/runtime/fake-finance.js";
 import { encodeBody } from "../src/artifacts/store.js";
 
@@ -387,41 +389,43 @@ describe.skipIf(!BROWSER)("isolated renderer (real headless shell)", SLOW, () =>
     expect(text.split("볼린저(20,2σ)").length - 1).toBeGreaterThanOrEqual(3);
   });
 
-  it("#402 C18: a comparison of five over a year with RSI: PNG and PDF within the product's time and height", async () => {
-    const now = Date.parse("2026-11-14T10:00:00+09:00");
-    const svc = new FinanceService(
-      fixtureFinanceWorker(() => now),
-      async () => ({ url: "http://127.0.0.1:9", port: 9 }),
-      { now: () => now },
-    );
-    const symbols = ["005930", "000660", "005380", "AAPL", "NVDA"];
-    const ds = await fetchDataset(
-      { symbols, range: "1y", indicators: ["rsi14"] },
-      (tool, input) =>
-        svc.run(
-          FINANCE_TOOLS.find((t) => t.name === tool)!,
-          input,
-        ),
-      () => true,
-      now,
-    );
-    if (!ds.ok) throw new Error(ds.code);
-    const { chart } = buildFinanceArtifacts(ds.data);
-    const stored = encodeBody("chart", { chart: chart.spec }, FinanceChartSpec).content;
+  it("#402 C18: a comparison of five over a year with RSI and MACD, asked of the tool and saved over HTTP: PNG and PDF within the product's time and height", async () => {
     const { r } = renderer();
-    const t0 = Date.now();
-    const png = ok(await r.render(job("chart", stored, "png")));
-    expect(Date.now() - t0).toBeLessThan(RENDER_LIMITS.timeoutMs);
-    expect(pngSize(png).height).toBeLessThanOrEqual(6000);
-    const plain = { ...chart.spec };
-    delete plain.panes;
-    const without = ok(await r.render(job("chart", JSON.stringify(plain), "png")));
-    expect(pngSize(png).height - pngSize(without).height).toBeGreaterThan(200); // the panel is in the picture
-    const t1 = Date.now();
-    const text = await pdfText(ok(await r.render(job("chart", stored, "pdf"))));
-    expect(Date.now() - t1).toBeLessThan(RENDER_LIMITS.timeoutMs);
-    expect(text).toContain("수익률비교·RSI");
-    for (const symbol of symbols) expect(text).toContain(symbol);
+    const { app: a, f } = await start(new RuntimeRegistry(), { renderer: r });
+    const host = (
+      a.mcp! as unknown as { host(): { runTool(n: string, i: unknown, s: unknown): Promise<unknown> } }
+    ).host();
+    const symbols = ["005930", "000660", "005380", "AAPL", "NVDA"];
+    /** The stored chart's file, as its owner's browser gets it. */
+    const save = async (input: object, formats: ("png" | "pdf")[]) => {
+      const c = a.conversations!.create(f.users.owner.id);
+      const made = (await host.runTool(
+        "finance_chart",
+        { symbols, range: "1y", ...input },
+        { userId: f.users.owner.id, conversationId: c.id, runId: crypto.randomUUID() },
+      )) as { ok: boolean; output: { chartArtifact: { artifactId: string } } };
+      expect(made.ok, JSON.stringify(made)).toBe(true);
+      const files: Buffer[] = [];
+      for (const format of formats) {
+        const t0 = Date.now();
+        const res = await a.inject({
+          url: `/a/${made.output.chartArtifact.artifactId}/v/1/${format}`,
+          headers: { host: "localhost:3000", cookie: f.cookies.owner },
+        });
+        expect(res.statusCode, res.body.slice(0, 200)).toBe(200);
+        expect(Date.now() - t0).toBeLessThan(RENDER_LIMITS.timeoutMs);
+        files.push(res.rawPayload);
+      }
+      return files;
+    };
+    const [png, pdf] = await save({ indicators: ["rsi14", "macd"] }, ["png", "pdf"]);
+    const [without] = await save({}, ["png"]);
+    expect(pngSize(png!).height).toBeLessThanOrEqual(6000);
+    expect(pngSize(png!).height - pngSize(without!).height).toBeGreaterThan(6 * 200); // the six panels are in it
+    const text = await pdfText(pdf!);
+    expect(text).toContain("수익률비교·RSI·MACD");
+    for (const symbol of symbols)
+      expect(text).toContain(`${symbol}MACD(12,26,9)·${symbol.startsWith("0") ? "KRW" : "USD"}`);
     // The button, the panel's own name and the note.
     expect(text.split("RSI(14)").length - 1).toBeGreaterThanOrEqual(3);
   });

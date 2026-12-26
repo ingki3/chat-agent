@@ -1,10 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { chartIndicators, FinanceChartSpec } from "@agentlee/shared";
+import { chartIndicators, FinanceChartSpec, type TableData } from "@agentlee/shared";
 import { encodeBody } from "../src/artifacts/store.js";
 import { chartPage, chartSvg, zoomWindows } from "../src/artifacts/serve.js";
 import {
   buildFinanceArtifacts,
   fetchDataset,
+  INDICATORS,
   indicatorsTold,
   type BuiltArtifacts,
   type ChartInput,
@@ -28,14 +29,19 @@ import {
  */
 
 const RSI = { indicators: ["rsi14"] };
+const BOTH = { indicators: ["rsi14", "macd"] };
+const MACD = ["MACD", "MACD 신호선", "MACD 막대"];
+const MACD_LABEL = "MACD(12, 26, 9)";
 
-describe("RSI under a comparison: one panel, a line a symbol (C17)", () => {
+describe("indicators under a comparison: RSI one panel, a line a symbol; MACD a panel a symbol (C17)", () => {
   const FIVE = ["005930", "000660", "005380", "AAPL", "NVDA"];
   type Pane = NonNullable<FinanceChartSpec["panes"]>[number];
   const panesOf = (b: BuiltArtifacts): Pane[] => b.chart.spec.panes ?? [];
-  /** The RSI(14) cells of the table by symbol and day. */
-  const cells = (b: BuiltArtifacts) => {
-    const [dates, symbols, values] = ["날짜", "종목", "RSI(14)"].map((name) => column(b, name));
+  type MacdPane = Extract<Pane, { kind: "macd" }>;
+  const macdOf = (b: BuiltArtifacts) => panesOf(b).filter((p): p is MacdPane => p.kind === "macd");
+  /** The cells of a column, RSI(14) unless named, by symbol and day. */
+  const cells = (b: BuiltArtifacts, name = "RSI(14)") => {
+    const [dates, symbols, values] = ["날짜", "종목", name].map((name) => column(b, name));
     return new Map(
       dates!.map((d, i) => [`${String(symbols![i])} ${String(d)}`, values![i] as number | null]),
     );
@@ -277,5 +283,275 @@ describe("RSI under a comparison: one panel, a line a symbol (C17)", () => {
     for (const part of ["AAPL?range=1y", "005930/price", "NVDA?range=1mo", "NVDA?range=1y", "KRW%3DX"])
       expect(await failing(part), part).toBe("finance_http_error");
     expect(await failing("005930/basic")).toBe("ok");
+  });
+
+  /** What each panel draws of MACD's value `i`, by symbol and day. */
+  const drawnMacd = (b: BuiltArtifacts, i: number) =>
+    new Map<string, number>(
+      macdOf(b).flatMap((p) =>
+        p.series[i]!.values.flatMap((v, d) =>
+          v === null ? [] : [[`${p.symbol} ${b.chart.spec.labels[d]}`, v] as const],
+        ),
+      ),
+    );
+  /** Each MACD panel of a drawing: its name, and the colours of its line and its signal line, there and in its legend. */
+  const drawnPanes = (svg: string) =>
+    [...svg.matchAll(/<g class="pane[^"]*">(.*?)<\/g>/gs)].flatMap(([, g]) =>
+      g!.includes("line macd")
+        ? [
+            {
+              name: />([^<]*)<\/text>/.exec(g!)![1]!,
+              colours: strokes(g!, "line macd"),
+              keys: [...g!.matchAll(/<line class="key"[^>]* stroke="([^"]*)"/g)].map((m) => m[1]!),
+            },
+          ]
+        : [],
+    );
+  /** The words of each day, once for each region that says them. */
+  const said = (svg: string) => [...svg.matchAll(/<title>(\d{4}-[^<]*)<\/title>/g)].map((m) => m[1]!);
+
+  it.each(["KRW", "USD"] as const)(
+    "MACD B1, B2, B5, B7: five symbols over a year, %s first: five panels in the order and colours of the returns, every value a table cell; the rest as with RSI alone",
+    async (currency) => {
+      const [before, both] = [
+        await asked({ symbols: FIVE, range: "1y", currency, ...RSI }),
+        await asked({ symbols: FIVE, range: "1y", currency, indicators: ["macd", "rsi14"] }),
+      ];
+      if (!before.r.ok || !both.r.ok) throw new Error("no data");
+      expect(both.urls).toEqual(before.urls); // the same history serves both
+      const [rsi, b] = [before.r.data, both.r.data].map((d) => buildFinanceArtifacts(d)) as [
+        BuiltArtifacts,
+        BuiltArtifacts,
+      ];
+      const { panes, notes, title, ...rest } = b.chart.spec;
+      const { panes: rsiPanes, notes: rsiNotes, title: rsiTitle, ...without } = rsi.chart.spec;
+      expect(rest).toEqual(without);
+      expect(panes![0]).toEqual(rsiPanes![0]);
+      expect(title).toBe(`${rsiTitle}·MACD`);
+      expect(notes).toEqual([
+        ...rsiNotes!.slice(0, -1),
+        rsiNotes!
+          .at(-1)!
+          .replace("RSI(14):", `RSI(14)·${MACD_LABEL}:`)
+          .replace(
+            "(와일더 방식, 소수점 아래 2자리)",
+            "(RSI: 와일더 방식, 소수점 아래 2자리; MACD: EMA는 첫 종가부터, 소수점 아래 4자리)",
+          ),
+      ]);
+      expect(panes!.slice(1).map((p) => p.kind === "macd" && [p.label, p.symbol, p.unit])).toEqual(
+        FIVE.map((s) => [MACD_LABEL, s, s.startsWith("0") ? "KRW" : "USD"]),
+      );
+      for (const p of macdOf(b))
+        expect(p.series.map((s) => [s.name, s.style])).toEqual([
+          ["선", "solid"],
+          ["신호선", "dash"],
+          ["막대", "bar"],
+        ]);
+      for (const [i, name] of MACD.entries()) {
+        const table = cells(b, name);
+        expect([...table.values()].every((v) => typeof v === "number")).toBe(true);
+        expect(drawnMacd(b, i)).toEqual(table);
+      }
+      const table: TableData = rsi.table.data;
+      const at = table.columns.indexOf("출처");
+      expect(b.table.data.columns).toEqual(table.columns.toSpliced(at, 0, ...MACD));
+      expect(b.table.data.rows.map((r) => r.toSpliced(at, 3))).toEqual(table.rows);
+
+      const page = chartPage(title!, b.chart.spec);
+      const views = page.split('<div class="cv ').slice(1);
+      expect(views).toHaveLength(6);
+      const names = FIVE.map((s) => `${s} ${MACD_LABEL}`);
+      for (const svg of [chartSvg(b.chart.spec), ...views]) {
+        // The line in its symbol's colour, the signal line in none of the symbols'.
+        const lines = strokes(svg, "line");
+        expect(new Set(lines).size).toBe(5);
+        expect(drawnPanes(svg)).toEqual(
+          FIVE.map((s, i) => ({
+            name: `${names[i]} · ${s.startsWith("0") ? "KRW" : "USD"}`,
+            colours: [lines[i], "currentColor"],
+            keys: [lines[i], "currentColor"],
+          })),
+        );
+        expect(
+          svg.match(/<polyline class="line macd"[^>]*stroke="currentColor"[^>]* stroke-dasharray/g),
+        ).toHaveLength(5);
+        expect(svg).not.toContain('class="dot');
+        // Over the returns and each of the six panels, a day says the same.
+        const days = said(svg);
+        const day = days.slice(0, days.length / 7);
+        expect(days).toEqual(Array(7).fill(day).flat());
+      }
+      // One button for the five, hiding all of them and nothing of RSI's.
+      expect(chartIndicators(b.chart.spec)).toEqual(["RSI(14)", MACD_LABEL]);
+      expect(page.match(/<input type="checkbox"/g)).toHaveLength(2);
+      expect([...views[0]!.matchAll(/<g class="(pane[^"]*)">/g)].map((m) => m[1])).toEqual([
+        "pane i0",
+        ...FIVE.map(() => "pane i1"),
+      ]);
+      const stored = [
+        encodeBody("chart", { chart: b.chart.spec }, FinanceChartSpec).content,
+        encodeBody("table", { table: b.table.data }).content,
+      ];
+      expect(JSON.parse(stored[0]!)).toEqual(b.chart.spec);
+      for (const text of stored) expect(Buffer.byteLength(text)).toBeLessThan(400 * 1024);
+    },
+  );
+
+  it("MACD B1, B2: alone it has no RSI panel; a symbol's values are those of its own chart, whatever the basis, the other symbols and their order", async () => {
+    const ask = { range: "3mo" as const, indicators: ["macd"] };
+    const b = await built({ symbols: FIVE, ...ask });
+    expect(panesOf(b).map((p) => p.kind)).toEqual(FIVE.map(() => "macd"));
+    expect(b.table.data.columns).not.toContain("RSI(14)");
+    const { items } = b.summary as { items: Record<string, { value: number }>[] };
+    const back = await built({ symbols: [...FIVE].reverse(), ...ask });
+    for (const [k, symbol] of FIVE.entries()) {
+      const own = await built({ symbols: [symbol], ...ask });
+      for (const [i, name] of MACD.entries()) {
+        const table = cells(own, name);
+        expect(table.size).toBeGreaterThan(50);
+        for (const [key, v] of table)
+          expect(
+            [cells(b, name).get(key), cells(back, name).get(key), drawnMacd(b, i).get(key)],
+            key,
+          ).toEqual([v, v, v]);
+        const key = ["macd", "macdSignal", "macdHistogram"][i]!;
+        expect(items[k]![key]).toEqual((own.summary as { items: typeof items }).items[0]![key]);
+      }
+    }
+    expect(macdOf(back).map((p) => p.symbol)).toEqual([...FIVE].reverse());
+    const usd = await built({ symbols: FIVE, currency: "USD", ...ask });
+    expect(panesOf(usd)).toEqual(panesOf(b));
+    expect(usd.chart.spec.series).not.toEqual(b.chart.spec.series);
+  });
+
+  it("MACD B2: a day only one market traded: no value and no bar of the other, no dot, and none is called short", async () => {
+    const b = await built(
+      { symbols: ["005930", "AAPL"], range: "3mo", ...BOTH },
+      Date.parse("2026-06-13T10:00:00+09:00"),
+    );
+    const { labels, notes, series } = b.chart.spec;
+    const at = (d: string) => macdOf(b).map((p) => p.series.map((s) => typeof s.values[labels.indexOf(d)]));
+    const [none, all] = [Array(3).fill("object"), Array(3).fill("number")];
+    expect(["2026-05-01", "2026-05-04", "2026-05-05", "2026-04-03"].map(at)).toEqual([
+      [none, all],
+      [all, all],
+      [none, all],
+      [all, none],
+    ]);
+    const svg = chartSvg(b.chart.spec);
+    expect(svg).not.toContain('class="dot');
+    expect(svg.match(/class="macd-bar"/g)).toHaveLength(
+      series.flatMap((s) => s.values).filter((v) => v !== null).length,
+    );
+    const may1 = said(svg)
+      .find((t) => t.startsWith("2026-05-01"))!
+      .split("\n");
+    expect(may1.map((l) => l.split(":")[0])).toEqual([
+      "2026-05-01",
+      "AAPL",
+      "AAPL RSI(14)",
+      `AAPL ${MACD_LABEL}`,
+    ]);
+    expect(notes!.join()).not.toContain("모자라");
+  });
+
+  it("MACD B2: a dot only where a line has one value in the view, in its line's colour", () => {
+    const gaps = symbolOf("GAPS", wave(40, 2), { step: 2 }); // every value alone between two days without one
+    const ends = symbolOf("ENDS", wave(52, 4)); // its last day is the first one of the last month
+    const { spec } = buildFinanceArtifacts({ ...compareOf(gaps, ends), indicators: ["macd"] }).chart;
+    expect(zoomWindows(spec).map((z) => [z.label, spec.labels[z.start]])).toEqual([
+      ["전체", day(0)],
+      ["1개월", day(51)],
+    ]);
+    const [all, month] = chartPage("t", spec).split('<div class="cv ').slice(1);
+    const macdDots = (svg: string) =>
+      [...svg.matchAll(/<circle class="dot macd"[^>]* fill="([^"]*)"/g)].map((m) => m[1]!);
+    expect(macdDots(all!)).toEqual([]);
+    expect(macdDots(month!)).toEqual([strokes(all!, "line")[1], "currentColor"]);
+  });
+
+  it("MACD B1: a comparison of one symbol has its own chart's panel, with the symbol's name", async () => {
+    const [b, line] = [
+      await built({ symbols: ["AAPL"], chart: "compare", range: "1mo", ...BOTH }),
+      await built({ symbols: ["AAPL"], range: "1mo", ...BOTH }),
+    ];
+    const [rsi, macd] = panesOf(line);
+    expect(panesOf(b)).toEqual([rsi, { ...macd, symbol: "AAPL" }]);
+  });
+
+  it("MACD B3, B6: 29 days of history: no panel of that symbol, one line for all such, null for the model; all short: no MACD at all", () => {
+    const of = (indicators: string[], ...symbols: ReturnType<typeof symbolOf>[]) => {
+      const b = buildFinanceArtifacts({ ...compareOf(...symbols), indicators });
+      encodeBody("chart", { chart: b.chart.spec }, FinanceChartSpec);
+      const items = (b.summary as { items: Record<string, { value: number | null }>[] }).items;
+      return {
+        b,
+        notes: b.chart.spec.notes!.slice(1),
+        last: items.map((x) => ["macd", "macdSignal", "macdHistogram"].map((k) => typeof x[k]!.value)),
+        told: indicatorsTold("compare", b.chart.spec),
+      };
+    };
+    const full = symbolOf("FULL", wave(230), { at: -200, before: 200 });
+    const [enough, short] = [symbolOf("D30", wave(30)), symbolOf("D29", wave(29))];
+    const [none, all] = [Array(3).fill("object"), Array(3).fill("number")];
+    const TOLD = {
+      rsi: "RSI(14) under the returns, a line a symbol",
+      macd: `${MACD_LABEL} under the returns, a panel a symbol`,
+    };
+    // The short one first: the others keep their own names and colours.
+    const some = of(["rsi14", "macd"], short, full, enough);
+    expect(macdOf(some.b).map((p) => p.symbol)).toEqual(["FULL", "D30"]);
+    expect(some.last).toEqual([none, all, all]);
+    expect(some.notes.slice(1)).toEqual([
+      "RSI(14)를 계산할 이력이 모자라 빈칸이 있어요: D29 앞쪽 14거래일, D30 앞쪽 14거래일.",
+      `${MACD_LABEL}를 계산할 이력이 모자라 빈칸이 있어요: D29 전체.`,
+    ]);
+    const svg = chartSvg(some.b.chart.spec);
+    const lines = strokes(svg, "line");
+    expect(drawnPanes(svg).map((p) => p.colours[0])).toEqual([lines[1], lines[2]]);
+    expect([...cells(some.b, "MACD")].filter(([k, v]) => k.startsWith("D29") && v !== null)).toEqual([]);
+    expect(some.told).toBe(`${TOLD.rsi}; ${TOLD.macd}`);
+    expect(of(["macd"], short, full).told).toBe(TOLD.macd);
+    const alone = of(["macd"], short, symbolOf("NEW", wave(10)));
+    expect([alone.b.chart.spec.panes, alone.last, alone.told]).toEqual([undefined, [none, none], ""]);
+    expect(alone.notes).toEqual([`${MACD_LABEL}를 계산할 이력이 모자라 빈칸이 있어요: D29 전체, NEW 전체.`]);
+    const rsi = of(["rsi14", "macd"], short, symbolOf("D20", wave(20)));
+    expect([rsi.told, macdOf(rsi.b)]).toEqual([TOLD.rsi, []]);
+    // The longest names the tool takes: every line still fits the store.
+    for (const n of [29, 30, 40])
+      for (const note of of(
+        ["rsi14", "macd"],
+        ...[1, 2, 3, 4, 5].map((i) => symbolOf(`ABCDEFGH-${i}`, wave(n))),
+      ).notes)
+        expect(note.length).toBeLessThan(300);
+  });
+
+  it("MACD B2: a running last day is named at its own symbol only", () => {
+    const ds = {
+      ...compareOf(symbolOf("DONE", wave(40)), symbolOf("RUNS", wave(40, 4))),
+      indicators: ["macd"],
+    };
+    const last = ds.symbols[1]!.rows.at(-1)!;
+    const now = `${last.date} 10:12 ET 장중 (지연)`;
+    Object.assign(last.meta, { kind: "intraday", delayed: true, label: `Yahoo Finance · ${now}` });
+    const b = buildFinanceArtifacts(ds);
+    const line = (symbol: string) => {
+      const [a, s, h] = MACD.map((name) => cells(b, name).get(`${symbol} ${last.date}`));
+      return `${symbol} ${MACD_LABEL}: 선 ${a} · 신호선 ${s} · 막대 ${h} USD`;
+    };
+    expect(said(chartSvg(b.chart.spec)).at(-1)!.split("\n").slice(-2)).toEqual([
+      line("DONE"),
+      `${line("RUNS")} · ${now}`,
+    ]);
+  });
+
+  it("MACD B4: of all the indicators there are, a comparison takes exactly RSI and MACD", async () => {
+    const taken: string[] = [];
+    for (const { id } of INDICATORS) {
+      const { r, urls } = await asked({ symbols: ["AAPL", "NVDA"], range: "1mo", indicators: [id] });
+      if (r.ok) taken.push(id);
+      else expect([r.code, urls]).toEqual(["finance_bad_input", []]);
+    }
+    expect(taken).toEqual(["rsi14", "macd"]);
   });
 });

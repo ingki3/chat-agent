@@ -2150,18 +2150,18 @@ describe("indicators on the price line and the candles (#402)", () => {
       { symbols: ["AAPL"], indicators: ["bollinger", "bollingerUpper"] },
       { symbols: ["AAPL", "NVDA"], indicators: ["bollinger"] },
       { symbols: ["AAPL"], chart: "financials", indicators: ["bollinger"] },
-      { symbols: ["AAPL", "NVDA"], indicators: ["macd"] },
       { symbols: ["AAPL"], chart: "financials", indicators: ["macd"] },
       { symbols: ["AAPL"], chart: "candle", indicators: ["sma20", "SMA50"] },
       { symbols: ["AAPL", "005930"], indicators: ["sma20"] },
       { symbols: ["AAPL", "NVDA"], chart: "candle", ...RSI },
-      // On a comparison RSI only: another with it refuses the whole request.
+      // On a comparison RSI and MACD only: another with them refuses the whole request.
       { symbols: ["AAPL", "005930"], indicators: ["rsi14", "sma20"] },
-      { symbols: ["AAPL", "005930"], indicators: ["macd", "rsi14"] },
+      { symbols: ["AAPL", "005930"], indicators: ["macd", "sma20"] },
       { symbols: ["AAPL", "NVDA"], chart: "compare", indicators: ["rsi14", "bollinger"] },
       { symbols: ["AAPL", "NVDA"], indicators: ALL },
       { symbols: ["AAPL"], chart: "compare", indicators: ["sma50"] },
       { symbols: ["AAPL", "NVDA"], chart: "line", ...RSI },
+      { symbols: ["AAPL", "NVDA"], chart: "line", indicators: ["macd"] },
       { symbols: ["AAPL"], chart: "financials", ...RSI },
     ] as ChartInput[]) {
       const { r, urls } = await asked(input);
