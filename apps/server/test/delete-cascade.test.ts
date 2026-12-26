@@ -15,11 +15,13 @@ import { inProcessExtractor, ocrCapability } from "../src/files/extract.js";
 import { SourceStore } from "../src/web/sources.js";
 import { CitationStore } from "../src/citations/store.js";
 import { createFamily } from "./helpers/permission-matrix.js";
-import { createBackup, deletedFolders } from "../src/backup/backup.js";
+import { createBackup, DB_FILE, deletedFolders } from "../src/backup/backup.js";
+import { restoreBackup } from "../src/backup/restore.js";
 import { ConversationPurge, RECONCILE_PENDING_KEY } from "../src/conversations/purge.js";
 import { ConversationStore } from "../src/conversations/store.js";
 import { noteStarted } from "../src/runtime/forget.js";
 import { readKey } from "../src/secrets/markers.js";
+import { caseInsensitive } from "../src/storage/data-lock.js";
 import { CODEX_MODELS, CodexAdapter } from "../src/runtime/codex.js";
 import { replayQuery, sdk, type ReplayLog } from "./helpers/claude-replay.js";
 import { cx, neverCreated, newLog, replaySpawn } from "./helpers/codex-replay.js";
@@ -1143,6 +1145,76 @@ describe("runtime sessions past 48 hours (#470)", () => {
       await b.purge!.idle();
       expect([there(s), rows(db).length, b.purge!.pendingFor()], file).toEqual([left, left / 2, 0]);
     }
+  });
+
+  const masterKey = crypto.randomBytes(32); // the same after the database is opened again
+  /** A folder a server ran on, with a session past its limit; the server and the database are closed. */
+  const stopped = async (before?: (w: World) => Promise<void>) => {
+    const { dataDir, db } = folder(DB_FILE);
+    const a = await world({ dataDir, db, extra: { masterKey } });
+    const s = a.session(conversation(a), "x");
+    startedAt(db, Date.now() - H48);
+    await before?.(a);
+    await a.app.close();
+    db.$client.close();
+    return { dataDir, s };
+  };
+  /** A server started on `dataDir` with the database opened at `file`: what is left of the session in the folder. */
+  const leftAfter = async (dataDir: string, from: { dataDir: string; s: Planted }, file?: string) => {
+    const db = openDb(file ?? path.join(dataDir, DB_FILE));
+    cleanups.push(() => db.$client.close());
+    const at = (f: string) => path.join(dataDir, path.relative(from.dataDir, f));
+    const s = { ...from.s, file: at(from.s.file), meta: at(from.s.meta) };
+    expect(there(s)).toBe(2);
+    const app = await restart(dataDir, db, { masterKey });
+    await app.purge!.idle();
+    return [there(s), rows(db).length];
+  };
+
+  it("a folder that was moved, is reached through a link, or was restored from a backup still has its own database", async () => {
+    const moved = await stopped();
+    const to = `${moved.dataDir}-moved`;
+    cleanups.push(() => fs.rmSync(to, { recursive: true, force: true }));
+    fs.renameSync(moved.dataDir, to);
+    expect(await leftAfter(to, moved), "moved").toEqual([0, 0]);
+
+    const linked = await stopped();
+    const alias = `${linked.dataDir}-alias`;
+    cleanups.push(() => fs.rmSync(alias, { force: true }));
+    fs.symlinkSync(linked.dataDir, alias);
+    // As the server does: DATA_DIR is the link, the database is opened on the folder's real path (`openServerStorage`).
+    const real = path.join(linked.dataDir, DB_FILE);
+    expect(await leftAfter(alias, linked, real), "linked folder").toEqual([0, 0]);
+
+    const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "agentlee-retire-"));
+    cleanups.push(() => fs.rmSync(root, { recursive: true, force: true }));
+    const [backupDir, target] = [path.join(root, "backups"), path.join(root, "data")];
+    const saved = await stopped(async (w) => {
+      const lock = w.app.fileWrites;
+      const o = { sqlite: w.db.$client, dataDir: w.dataDir, backupDir, masterKey, lock, now: Date.now };
+      restoreBackup({ backup: path.join(backupDir, (await createBackup(o)).id), target, key: masterKey });
+    });
+    // A backup holds no runtime folder; the rows are there.
+    fs.cpSync(path.join(saved.dataDir, "runtimes"), path.join(target, "runtimes"), { recursive: true });
+    expect(await leftAfter(target, saved), "restored").toEqual([0, 0]);
+  });
+
+  it("its database file spelled in another case is still its own (a file system that ignores case)", async (ctx) => {
+    const from = await stopped();
+    if (!caseInsensitive(from.dataDir)) return ctx.skip();
+    const db = path.join(from.dataDir, DB_FILE);
+    fs.renameSync(db, path.join(from.dataDir, "AgentLee.db"));
+    expect(fs.readdirSync(from.dataDir)).toContain("AgentLee.db");
+    expect(await leftAfter(from.dataDir, from)).toEqual([0, 0]);
+  });
+
+  it("another folder's database is not this one's, even as a hard link under its name here", async () => {
+    const from = await stopped();
+    const second = `${from.dataDir}-second`;
+    cleanups.push(() => fs.rmSync(second, { recursive: true, force: true }));
+    fs.cpSync(path.join(from.dataDir, "runtimes"), path.join(second, "runtimes"), { recursive: true });
+    fs.linkSync(path.join(from.dataDir, DB_FILE), path.join(second, DB_FILE));
+    expect(await leftAfter(second, from, path.join(from.dataDir, DB_FILE))).toEqual([2, 1]);
   });
 
   it("at one instant a session is either resumed or cleared: the limit itself is over", async () => {

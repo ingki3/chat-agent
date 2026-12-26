@@ -816,6 +816,7 @@ export class CodexAdapter implements RuntimeAdapter {
       void exitedP.then(() => noteEnded(resumeId));
       ctx.sessionStarted?.(resumeId, () => exitedP); // a failed resume stops waiting for it, the caller does not (#470)
     }
+    /** Waits for the exit, but no longer than `ms`: it may settle with the process still there — `exitedP` tells. */
     const gone = (ms = 2000) => Promise.race([exitedP, new Promise<void>((r) => setTimeout(r, ms).unref())]);
     // A cancel while the session opens kills the process: the pending request fails, the open throws below.
     const onAbort = () => kill();
@@ -1027,7 +1028,7 @@ export class CodexAdapter implements RuntimeAdapter {
     } catch (e) {
       kill();
       ctx.signal?.removeEventListener("abort", onAbort);
-      await gone(); // the open has failed only once the process is gone
+      await gone(); // for at most 2 s: a process that takes longer is still followed through `sessionStarted` (#470)
       if (e instanceof RpcError)
         throw new RuntimeFailure(e.method === "account/login/start" ? "runtime_auth" : "runtime_error");
       throw e;

@@ -22,7 +22,7 @@ import { createFamily } from "./helpers/permission-matrix.js";
 /**
  * #146 completion criterion (PRD FR-16.5, AC-14): a 기억 정리 run through both real runtimes' recorded protocols —
  * the Claude Agent SDK replay and the codex app-server replay — answering a tool-less JSON completion: a proposal in
- * 검토 후 반영, applied in 자동 반영, the session opened without our MCP server or tools and forgotten afterwards. And the
+ * 검토 후 반영, applied in 자동 반영, the session opened without our MCP server or tools and handed over to be forgotten. And the
  * connection rule (spec §7): only the admin's shared API key connection, for the target user's folder, whatever the
  * user's own allow-list says — never a personal connection or a subscription.
  */
@@ -215,8 +215,15 @@ describe("기억 정리 through both runtimes' recorded protocols (#146)", () =>
         .prepare("select purpose, runtime from usage_records where user_id = ? and purpose = 'dreaming'")
         .all(t.f.users.owner.id);
       if (runtime === "codex") expect(u).toContainEqual({ purpose: "dreaming", runtime });
-      // The one-off session is handed to the deletion jobs to be forgotten.
-      await t.app.purge!.idle();
+      // Each round's one-off session is handed over as a deletion job. The jobs themselves run on no database in memory
+      // (#470): that they remove what the runtime kept is tested in delete-cascade.test.ts.
+      const jobs = t.db.$client
+        .prepare(
+          "select runtime, user_id as user, external_session_id as id from deletion_jobs where kind = ?",
+        )
+        .all("runtime_session") as { runtime: string; user: string; id: string }[];
+      expect(jobs.map((j) => [j.runtime, j.user])).toEqual(Array(2).fill([runtime, t.f.users.owner.id]));
+      expect(new Set(jobs.map((j) => j.id)).size).toBe(2);
     });
 });
 

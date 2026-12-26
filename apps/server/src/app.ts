@@ -155,7 +155,6 @@ import {
 } from "./workers/selfcheck.js";
 import { AccountSelfCheckGate, selfCheckAccount, type SelfCheckResult } from "./python/selfcheck.js";
 import { storagePaths } from "./storage/paths.js";
-import { isInside } from "./fs-safety.js";
 import type { Db } from "./db/client.js";
 import { SettingsStore } from "./db/settings-store.js";
 import { KEY_LEN } from "./crypto/secrets.js";
@@ -559,17 +558,17 @@ function heldForE2e(runner: ExtractRunner, on: boolean, stored: (fileId: string)
 }
 
 /**
- * The database is DATA_DIR's own `agentlee.db`: the opened file itself, links resolved (review #102 — an
- * `agentlee.db` that is a link to another database is not this folder's), is the real `<DATA_DIR>/agentlee.db`.
+ * The database is DATA_DIR's own `agentlee.db`: the opened file, links resolved, is the plain file at that place
+ * (review #102 — an `agentlee.db` that is a link to another database is not this folder's). Both as the disk spells
+ * them: a name in other letter case is the same file (#470). By path, not inode: a hard link elsewhere is not it.
  * "memory" for an in-memory database, "other" for any other file.
  */
 function databaseOf(db: Db, dataDir: string): "own" | "memory" | "other" {
   if (db.$client.memory) return "memory";
   try {
-    const opened = fs.realpathSync.native(db.$client.name);
-    // The folder resolved, the file name not: a link named agentlee.db resolves to somewhere else than this.
-    const own = path.join(fs.realpathSync.native(dataDir), path.basename(storagePaths(dataDir).db));
-    return opened === own && isInside(opened, dataDir) ? "own" : "other";
+    const own = storagePaths(dataDir).db;
+    const real = fs.realpathSync.native;
+    return fs.lstatSync(own).isFile() && real(db.$client.name) === real(own) ? "own" : "other";
   } catch {
     return "other";
   }
