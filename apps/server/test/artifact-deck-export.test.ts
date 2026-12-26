@@ -1,0 +1,166 @@
+// @module-tag browser
+// Every test here carries the tag `browser` (#377): in CI they run in the tagged shard, which installs the Chrome
+// Headless Shell (the other shards filter the tag out; loading this file needs no browser).
+import zlib from "node:zlib";
+import { afterAll, describe, expect, it } from "vitest";
+import { findBrowser, sandboxedLauncher, unsandboxedLauncher } from "../src/artifacts/browser.js";
+import { deckHtml } from "../src/artifacts/deck.js";
+import { exportDocument, RENDER_LIMITS, Renderer } from "../src/artifacts/export.js";
+import { readPdf } from "./helpers/doc-parse.js";
+
+/**
+ * #478 C5: a deck's PDF and PNG as the product's renderer makes them — a 16:9 page to a slide, its overflow on the next
+ * page; the slides one under the other in the picture, up to its height limit. Synthetic slides only.
+ */
+const BROWSER = findBrowser();
+// Defined in every CI shard, so that the one with the browser runs it.
+if (process.env.CI) it("CI has the headless shell", () => expect(BROWSER).toBeDefined());
+/** Each render's charts as they are laid out when it is captured, CSS px: how high, and how high its smallest letters. */
+const measured: { chart: number; letters: number }[] = [];
+const MEASURE = `JSON.stringify([...document.querySelectorAll(".vz-n svg")].map((s) => ({
+  chart: Math.round(s.getBoundingClientRect().height),
+  letters: Math.round(Math.min(...[...s.querySelectorAll("text")].map((t) => t.getBoundingClientRect().height))),
+})))`;
+const renderer = new Renderer({
+  browser: BROWSER,
+  launcher: process.platform === "darwin" ? sandboxedLauncher : unsandboxedLauncher,
+  // The tests' own budget on a loaded machine (#207), not the product's.
+  limits: { timeoutMs: 60_000, sampleTimeoutMs: 15_000 },
+  test: {
+    afterLoad: async (send) => {
+      const r = (await send("Runtime.evaluate", { expression: MEASURE })) as { result: { value: string } };
+      measured.splice(0, Infinity, ...(JSON.parse(r.result.value) as typeof measured));
+    },
+  },
+});
+afterAll(() => renderer.close());
+const render = async (format: "png" | "pdf", slides: string[]) => {
+  const doc = exportDocument("html", "deck", deckHtml("deck", slides))!;
+  const r = await renderer.render({ format, doc, scripts: true });
+  if (!r.ok) throw new Error(`render failed: ${r.code}`);
+  return r.body;
+};
+
+/** A picture's size and, a row at a time, how many of its pixels are dark (8-bit RGB or RGBA, as Chrome writes it). */
+function darkRows(png: Buffer): { width: number; rows: number[] } {
+  const width = png.readUInt32BE(16);
+  const height = png.readUInt32BE(20);
+  const n = png[25] === 6 ? 4 : 3;
+  expect([png[24], png[28]]).toEqual([8, 0]);
+  const data: Buffer[] = [];
+  for (let at = 8; at < png.length; at += 12 + png.readUInt32BE(at))
+    if (png.toString("latin1", at + 4, at + 8) === "IDAT")
+      data.push(png.subarray(at + 8, at + 8 + png.readUInt32BE(at)));
+  const raw = zlib.inflateSync(Buffer.concat(data));
+  const stride = width * n;
+  let above = Buffer.alloc(stride);
+  const rows: number[] = [];
+  for (let y = 0; y < height; y++) {
+    const filter = raw[y * (stride + 1)]!;
+    const line = Buffer.from(raw.subarray(y * (stride + 1) + 1, (y + 1) * (stride + 1)));
+    for (let x = 0; x < stride; x++) {
+      const a = x < n ? 0 : line[x - n]!;
+      const b = above[x]!;
+      const c = x < n ? 0 : above[x - n]!;
+      const [pa, pb, pc] = [Math.abs(b - c), Math.abs(a - c), Math.abs(a + b - 2 * c)];
+      const paeth = pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+      line[x] = line[x]! + [0, a, b, (a + b) >> 1, paeth][filter]!;
+    }
+    let dark = 0;
+    for (let x = 0; x < stride; x += n) if (line[x]! + line[x + 1]! + line[x + 2]! < 300) dark++;
+    rows.push(dark);
+    above = line;
+  }
+  return { width, rows };
+}
+
+describe.skipIf(!BROWSER)("a deck's files (real headless shell)", { timeout: 120_000 }, () => {
+  it("PDF: every slide starts a 16:9 page, a long one goes on to its last line; no page is empty", async () => {
+    const lines = Array.from({ length: 40 }, (_, i) => `- row${i + 1}end of the long slide`);
+    const pdf = await render("pdf", ["# first", "## second", `## long\n\n${lines.join("\n")}`, "## last"]);
+    // 13.333 × 7.5 in, in points.
+    expect(new Set(pdf.toString("latin1").match(/\/MediaBox \[[^\]]+\]/g))).toEqual(
+      new Set(["/MediaBox [0 0 960 540]"]),
+    );
+    const { pages } = await readPdf(pdf);
+    expect(pages.map((p) => p.trim()).filter((p) => /^(first|second|long|last)/.test(p))).toHaveLength(4);
+    expect(pages.slice(0, 2).map((p) => p.trim())).toEqual(["first", "second"]);
+    expect(pages[2]!.trim()).toMatch(/^long/);
+    expect(pages.at(-1)!.trim()).toBe("last");
+    expect(pages.length).toBeGreaterThan(4);
+    const long = pages.slice(2, -1).join(" ");
+    for (let i = 1; i <= 40; i++) expect(long.split(`row${i}end`).length, `row ${i}`).toBe(2);
+    for (const p of pages) {
+      expect(p.trim()).not.toBe("");
+      expect(p).not.toContain("‹"); // the paging buttons are for the screen
+    }
+  });
+
+  it("PNG: the slides one under the other in their order, up to the height limit", async () => {
+    // Slide n has a word of n wide letters: the darker its part of the picture, the later the slide.
+    const word = (n: number) => `${n === 1 ? "#" : "##"} ${"M".repeat(n)}`;
+    const band = 900; // 450 CSS px at scale 2
+    const bands = (rows: number[]) =>
+      Array.from({ length: Math.ceil(rows.length / band) }, (_, i) =>
+        // Without the line under each slide.
+        rows.slice(i * band, (i + 1) * band - 4).reduce((a, b) => a + b, 0),
+      );
+    const few = darkRows(await render("png", [2, 3, 4].map(word)));
+    expect([few.width, few.rows.length]).toEqual([1600, 3 * band]);
+
+    const many = darkRows(
+      await render(
+        "png",
+        Array.from({ length: 20 }, (_, i) => word(i + 2)),
+      ),
+    );
+    expect([many.width, many.rows.length]).toEqual([1600, RENDER_LIMITS.maxHeight * 2]);
+    // 13 whole slides, and the top of the 14th with its word.
+    const ink = bands(many.rows);
+    expect(ink).toHaveLength(14);
+    expect(ink[0]).toBeGreaterThan(0);
+    expect(ink).toEqual([...ink].sort((a, b) => a - b));
+    expect(new Set(ink).size).toBe(14);
+  });
+
+  it("a chart can be read in the picture, its letters as large as on a phone; its slide is no taller for it", async () => {
+    const values = [310, 295, 330, 342, 351, 340];
+    const labels = values.map((_, i) => `${i + 1}`);
+    const spec = {
+      type: "bar",
+      title: "chart",
+      labels,
+      series: [{ name: "v", values }],
+      source: "synthetic",
+    };
+    const slides = ["# first", `## chart\n\n${"```"}chart\n${JSON.stringify(spec)}\n${"```"}`, "## last"];
+    const { rows } = darkRows(await render("png", slides));
+    expect(rows).toHaveLength(3 * 900);
+    expect(measured).toHaveLength(1);
+    expect(measured[0]!.chart).toBeGreaterThanOrEqual(290);
+    expect(measured[0]!.letters).toBeGreaterThanOrEqual(12);
+    // On paper as before: up to 4.6 in.
+    await render("pdf", slides);
+    expect(measured.map((m) => m.chart)).toEqual([442]);
+  });
+
+  it("a tall chart is as high as its letters need, up to a limit that keeps the slides after it", async () => {
+    const bars = (rows: number, series: number) =>
+      `## bars\n\n${"```"}chart\n${JSON.stringify({
+        type: "hbar",
+        labels: Array.from({ length: rows }, (_, i) => `row ${i + 1}`),
+        series: Array.from({ length: series }, (_, k) => ({
+          name: `s${k + 1}`,
+          values: Array.from({ length: rows }, (_, i) => 100 + i + k),
+        })),
+      })}\n${"```"}`;
+    const { rows } = darkRows(await render("png", [bars(12, 3), bars(60, 1), bars(60, 8), "## last"]));
+    const [some, long, huge] = measured;
+    expect(some!.letters).toBeGreaterThanOrEqual(10);
+    expect(long!.letters).toBeGreaterThanOrEqual(10);
+    // The largest a chart can be: its letters give way, the slide after it does not.
+    expect(huge!.chart).toBe(1800);
+    expect(rows.length).toBeLessThan(RENDER_LIMITS.maxHeight * 2);
+    expect(rows.slice(-900, -4).some((dark) => dark > 0)).toBe(true);
+  });
+});

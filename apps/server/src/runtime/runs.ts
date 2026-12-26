@@ -1229,7 +1229,11 @@ export class RunManager {
     const tool = name.replace(OUR_TOOL_PREFIX, "");
     if (tool !== ARTIFACT_CREATE_TOOL.name && tool !== ARTIFACT_UPDATE_TOOL.name) return input;
     if (!input || typeof input !== "object" || !this.artifacts.callShowsKnown(run, input)) return input;
-    return { ...input, content: KNOWN_PLACEHOLDER };
+    return {
+      ...input,
+      ...("content" in input ? { content: KNOWN_PLACEHOLDER } : {}),
+      ...("slides" in input ? { slides: [KNOWN_PLACEHOLDER] } : {}),
+    };
   }
 
   /**

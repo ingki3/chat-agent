@@ -1710,7 +1710,9 @@ export class McpService {
     const parsed = z.strictObject(tool.input).safeParse(input);
     if (!parsed.success) {
       // Too long a content is its own code (the model should split or shorten, not fix a field).
-      const long = parsed.error.issues.some((i) => i.code === "too_big" && i.path[0] === "content");
+      const long = parsed.error.issues.some(
+        (i) => i.code === "too_big" && (i.path[0] === "content" || i.path[0] === "slides"),
+      );
       return { ok: false, code: long ? "artifact_too_large" : "artifact_bad_input" };
     }
     const data = parsed.data as ArtifactBody & {
