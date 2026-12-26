@@ -88,7 +88,7 @@ type Watched = {
  * — a move either way, whenever it comes; nothing after that point moves it. Where the move ended depends on how its
  * input ends: `held` (a drag or a finger held still before it lets go — the thread has caught up when it does) — the
  * thread as it is at the input's end, taken then (a finger's in the page itself, as it has the `touchend`); `scrolls`
- * (the wheel, a key, a jump's smooth scroll — its scroll comes after the input returns, at once or animated) — the
+ * (the wheel, a key, a jump — its scroll comes after the input returns, at once or animated) — the
  * frame where that scroll came to rest: from the input's end, the
  * frames once the thread has gone up from where the move began, up to the last one before the first frame that goes no
  * further up (the thread at the input's end, should it not go up within 2 s). `placeResult(n)` judges the frames up to
@@ -1136,7 +1136,7 @@ type Probe = {
 /**
  * C3·C4b: the reading place after a move up. `move(act, ends)`: the move's input — the test's own, or the click that has
  * the page move the thread — made by `act`; `ends` says how it ends: `held` (a drag or a finger held still before it lets
- * go: the place is the thread at that moment) or `scrolls` (the wheel, a key, a jump's smooth scroll: the place is where
+ * go: the place is the thread at that moment) or `scrolls` (the wheel, a key, a jump: the place is where
  * that scroll came to rest). Called again for another move, the place is taken again after that one. `over(n)`: the
  * largest move (px), either way, of the message shown at the thread's top, from where the last move ended through the
  * first frame showing `n` more words of `answerId` (none: the first answer not shown yet when armed), every frame
@@ -1595,4 +1595,122 @@ export async function readUpThenBack(
       wordsAfter: [50, 100],
     },
   );
+}
+
+/** What `citationPressedTwice` saw. */
+export type PressedTwice = {
+  /** The button under the second press, by its text (null: none — nothing there but the thread). */
+  under: string | null;
+  /** The paragraph's top edge at the second press and once all was still (px, the page): the same when it moved at once. */
+  atSecond: number;
+  atRest: number;
+  /** The distance from the bottom at rest, and in the last frame looked at. */
+  gap: number;
+  gapAfter: number;
+  /** The paragraph's largest move from rest through the frame 50 words of the new answer were shown in (px), its frames. */
+  max: number;
+  frames: number;
+};
+/**
+ * #356 C2: a conversation open at its end whose last answer has two paragraphs without a source (`/cite partial`), a
+ * question on its way (held, so nothing grows during the presses): its "⚠️ 출처 표시 없는 문단" pressed (`warning`), or
+ * "다음 ↓" beside it once that is open (`next`), and 0.12 s later a second press — on the thread's margin, or at the same
+ * place on the screen. Then the question is let go and its answer grows by 50 words: how far the paragraph moved.
+ * Needs `instrument`.
+ */
+export async function citationPressedTwice(
+  page: Page,
+  id: string,
+  { entry, second, mobile }: { entry: "warning" | "next"; second: "margin" | "same"; mobile: boolean },
+): Promise<PressedTwice> {
+  const last = page.getByTestId("assistant").last();
+  await expect(last.getByTestId("citation-missing-warning")).toHaveJSProperty("tagName", "BUTTON", {
+    timeout: 15_000,
+  });
+  // By its id: the question's own answer comes after it.
+  const cited = page.locator(`[id="${await last.getAttribute("id")}"]`);
+  const warning = cited.getByTestId("citation-missing-warning");
+  await settled(page, id);
+  await expect.poll(() => gap(page)).toBeLessThanOrEqual(2);
+  const press = (p: { x: number; y: number }) =>
+    mobile ? page.touchscreen.tap(p.x, p.y) : page.mouse.click(p.x, p.y);
+  let button = warning;
+  if (entry === "next") {
+    await (mobile ? warning.tap() : warning.click());
+    button = cited.getByTestId("citation-missing-next");
+    await expect(button).toBeVisible();
+    await still(page);
+  }
+  const mark = cited.getByTestId("citation-missing").nth(entry === "warning" ? 0 : 1);
+  const top = () => mark.evaluate((el) => el.getBoundingClientRect().top);
+
+  let go!: () => void;
+  const gate = new Promise<void>((r) => (go = r));
+  const url = `**/api/conversations/${id}/messages`;
+  await page.route(url, async (route) => {
+    if (route.request().method() === "POST") await gate;
+    return route.fallback();
+  });
+  await box(page).fill("/long 60");
+  await box(page).press("Enter");
+  await expect(page.getByTestId("user-message").last()).toHaveAttribute("data-pending", "sending");
+  await still(page);
+  // The button brought to just above "↓ 맨 아래로", which floats over the thread's last 44 px.
+  const t = (await thread(page).boundingBox())!;
+  const b = (await button.boundingBox())!;
+  await scrollUp(page, Math.round(t.y + t.height - 48 - (b.y + b.height)), mobile);
+  await still(page);
+  const now = (await button.boundingBox())!;
+  const at = { x: now.x + now.width / 2, y: now.y + now.height / 2 };
+  const under = (p: { x: number; y: number }) =>
+    page.evaluate(
+      (q) => document.elementFromPoint(q.x, q.y)?.closest("button")?.textContent?.trim() ?? null,
+      p,
+    );
+  expect(await under(at), "the button under the first press").toBe((await button.textContent())!.trim());
+  await press(at);
+  await expect(mark).toBeFocused();
+  await page.waitForTimeout(120);
+  const point = second === "same" ? at : { x: t.x + 5, y: t.y + t.height / 2 };
+  const seen = await under(point);
+  const atSecond = await top();
+  await press(point);
+  await still(page);
+  // The paragraph's place in every painted frame from here (the instrument's log).
+  const name = `cite-target-${Date.now()}`;
+  await mark.evaluate((el, n) => {
+    el.id = n;
+    (window as unknown as { __followTarget: string }).__followTarget = n;
+  }, name);
+  const atRest = await top();
+  const gap0 = await gap(page);
+  const from = await pageNow(page);
+  await frameAfter(page, from);
+  go();
+  await expect(page.getByTestId("assistant").last()).toContainText("단어51", { timeout: 20_000 });
+  await frameAfter(page, await pageNow(page));
+  const log = await logSince(page, from);
+  await runEnded(page.request, id);
+  await page.unroute(url);
+  return {
+    under: seen,
+    atSecond,
+    atRest,
+    gap: gap0,
+    gapAfter: log.at(-1)!.gap,
+    max: Math.max(...log.map((f) => (f.targetTop === null ? Infinity : Math.abs(f.targetTop - atRest)))),
+    frames: log.length,
+  };
+}
+/** …the paragraph stayed (≤ 2 px) while the answer grew under it, having been moved to before the second press. */
+export function expectParagraphKept(r: PressedTwice) {
+  test.info().annotations.push({ type: "citation pressed twice", description: JSON.stringify(r) });
+  // "다음 ↓" or "↓ 맨 아래로" there would be a move asked for, not a press that moves nothing.
+  expect(r.under, "no button under the second press").toBeNull();
+  expect(r.max, "the paragraph's largest move through 50 more words (px)").toBeLessThanOrEqual(2);
+  expect(r.gapAfter - r.gap, "the answer grew below (px)").toBeGreaterThan(50);
+  expect(
+    Math.abs(r.atRest - r.atSecond),
+    "how far the thread still had to go at the second press (px)",
+  ).toBeLessThanOrEqual(2);
 }
