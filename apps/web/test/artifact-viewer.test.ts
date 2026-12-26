@@ -162,6 +162,32 @@ describe("a redacted version (#53 review)", () => {
     expect(html).toContain("· 가림");
   });
 
+  it("tells its owner what to ask for, naming the document and version on screen (#423)", () => {
+    const shown = (o: { id?: string; version: number; rewritable?: true }) => {
+      const { id = "a1", version, rewritable } = o;
+      const versions = [{ ...ver(1, true), ...(rewritable ? { rewritable } : {}) }, ver(2, true)];
+      const html = render({
+        data: { ...base, id, kind: "html", versions },
+        version,
+        title: "표",
+        owner: true,
+        confirmed: true,
+        revert: { isPending: false, isError: false },
+      } as never);
+      expect(html).toContain('data-testid="artifact-redacted"');
+      expect(html).not.toContain("artifact-frame");
+      expect(html).not.toContain("artifact-download");
+      return /data-testid="artifact-redacted"><p>(.*?)<\/p>/.exec(html)![1]!.replaceAll("&quot;", '"');
+    };
+    expect(shown({ version: 1, rewritable: true })).toBe(
+      '이 버전에는 지켜야 할 비밀 값이 보이는 곳이 있어 가렸어요. 문서는 지워지지 않았어요. 이 문서를 만든 대화에서 이렇게 부탁해 보세요: "아티팩트 /a/a1?v=1 (버전 1)에서 비밀 값을 빼고 다시 써 줘."',
+    );
+    expect(shown({ id: "copy-9", version: 1, rewritable: true })).toContain("/a/copy-9?v=1 (버전 1)");
+    // Someone it is shared with, and a version whose text is not kept: as before.
+    expect(shown({ version: 1 })).toBe(ARTIFACT_REDACTED_NOTICE);
+    expect(shown({ version: 2, rewritable: true })).toBe(ARTIFACT_REDACTED_NOTICE);
+  });
+
   it("another version of the same artifact still opens in the frame", () => {
     const html = render({
       data,

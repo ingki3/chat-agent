@@ -1,9 +1,10 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { createHash } from "node:crypto";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ArtifactKind } from "@agentlee/shared";
 import { parse } from "parse5";
 import { SaxesParser } from "saxes";
 import { markdownHtml } from "../src/artifacts/markdown.js";
-import { showsKnown as judged } from "../src/artifacts/shown.js";
+import { showsKnown as judged, versionShowsKnown } from "../src/artifacts/shown.js";
 import { knownMasks, knownSecrets, MAX_KNOWN_LENGTH, scrubKnown } from "../src/secrets/known.js";
 
 /**
@@ -273,5 +274,51 @@ describe("a document that shows a whole known value (#423)", () => {
     for (const kind of ["html", "svg", "markdown"])
       for (const want of [true, false])
         expect(seen[`${kind} ${want}`], `${kind} ${want}`).toBeGreaterThan(50);
+  });
+});
+
+describe("a stored version's judgement is remembered (#423)", () => {
+  const of = (content: string) => ({
+    content,
+    contentHash: createHash("sha256").update(content).digest("hex"),
+  });
+
+  it("by kind and text, until a value is registered or forgotten", () => {
+    register(VALUES[1]!);
+    // Asked once by every judgement that reads the text.
+    const read = vi.spyOn(knownSecrets, "wholes");
+    const text = of(`<p>${decimal(VALUES[0]!)}</p>`);
+    const ask = (kind: ArtifactKind, shows: boolean, reads: number) => {
+      read.mockClear();
+      expect(versionShowsKnown(kind, text)).toBe(shows);
+      expect(read).toHaveBeenCalledTimes(reads);
+    };
+    ask("html", false, 1);
+    ask("html", false, 0);
+    // Another kind reads the same text its own way: as written in code, and in markdown's raw HTML.
+    register(VALUES[0]!);
+    ask("html", true, 1);
+    ask("code", false, 0);
+    ask("markdown", false, 1);
+    ask("html", true, 0);
+    knownSecrets.remove(VALUES[0]!);
+    ask("html", false, 1);
+    ask("html", false, 0);
+    read.mockRestore();
+  });
+
+  it("at most so many: past 4,096 all are forgotten, up to there none", () => {
+    register(VALUES[0]!);
+    const read = vi.spyOn(knownSecrets, "wholes");
+    const texts = Array.from({ length: 4097 }, (_, i) => of(`<p>&amp; ${i}</p>`));
+    for (const t of texts) versionShowsKnown("html", t);
+    expect(read).toHaveBeenCalledTimes(4097);
+    versionShowsKnown("html", texts[4096]!);
+    expect(read).toHaveBeenCalledTimes(4098);
+    versionShowsKnown("html", texts[4096]!);
+    expect(read).toHaveBeenCalledTimes(4098);
+    versionShowsKnown("html", texts[0]!);
+    expect(read).toHaveBeenCalledTimes(4099);
+    read.mockRestore();
   });
 });

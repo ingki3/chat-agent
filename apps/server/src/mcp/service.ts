@@ -2408,6 +2408,9 @@ export class McpService {
 /** What the model is told of a document not saved because it would show a known value (#423): never which one. */
 const ARTIFACT_SECRET_HINT = `Not saved: the document shows a secret value this server protects, written with character references or backslash escapes. Write ${KNOWN_PLACEHOLDER} in place of that value and call the tool again with the whole document. Do not write the value in any other form, and do not repeat it in your answer. If you cannot tell which value it is, tell the user why the document could not be saved.`;
 
+/** What the model is told as it reads a stored version nobody is given for that reason (#423): never which value. */
+const ARTIFACT_HIDDEN_HINT = `Nobody can open this version: its page would show a secret value this server protects, written with character references or backslash escapes. Use this text for one thing only: when the user asks, read this version to its end, then call artifact_update with the whole document and ${KNOWN_PLACEHOLDER} in place of that value. Make no audio, slides, file or other artifact from this version: for those it counts as redacted. If you cannot tell which value it is, or the update is refused (artifact_limit: the artifact has all the versions it may have), tell the user why. Do not write the value in any other form, and do not repeat it in your answer.`;
+
 /**
  * `artifact_read` (#53, FR-3.5): one version of an artifact of the token's own conversation — the store checks that
  * the token's user owns it — so a runtime that did not write it (after a runtime switch, in a fork) can make the next
@@ -2420,7 +2423,7 @@ function artifactRead(
   scope: ToolScope,
   input: { artifactId?: string; version?: number; offset?: number },
 ): SkillResult {
-  const { artifact, version } = store.readFor(scope, input.artifactId!, input.version);
+  const { artifact, version, shows } = store.readFor(scope, input.artifactId!, input.version);
   // The whole stored text through the secrets known now, as one string, before it is cut (#53 review): a secret is
   // masked wherever it is — across JSON syntax or across the place a page ends.
   const text = scrubKnown(version.content);
@@ -2444,6 +2447,7 @@ function artifactRead(
         chars: text.length,
         offset: from,
         next: end < text.length ? { offset: end } : null,
+        ...(shows ? { hint: ARTIFACT_HIDDEN_HINT } : {}),
         title: frameExternal({ source: "artifact-title", content: version.title }),
         content: frameExternal({ source: "artifact", content: page }),
       },

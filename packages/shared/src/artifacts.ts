@@ -257,7 +257,7 @@ export type Artifact = z.infer<typeof Artifact>;
 
 export const ArtifactVersionInfo = z.object({
   version: z.number().int().positive(),
-  /** SHA-256 (hex) of the stored content. */
+  /** SHA-256 (hex) of the content as given out: of the placeholder, on a redacted version. */
   contentHash: z.string(),
   bytes: z.number().int().nonnegative(),
   title: z.string(),
@@ -268,15 +268,20 @@ export const ArtifactVersionInfo = z.object({
   revertedFrom: z.number().int().positive().nullable(),
   createdAt: z.number(),
   /**
-   * This version's content cannot be read (#53 review): a known secret spans its JSON, so every content path answers
-   * 409 `artifact_redacted`. Absent otherwise.
+   * This version's content cannot be read, so every content path answers 409 `artifact_redacted`: a known secret spans
+   * its JSON (#53 review), or its page would show one (#423). Absent otherwise.
    */
   redacted: z.literal(true).optional(),
+  /** Its owner's own detail, on a redacted version whose text is kept (#423): a new version can be written from it. */
+  rewritable: z.literal(true).optional(),
   /** A 깊이 조사 report as the server wrote it, or a copy of one by a revert (#386): its name and frame. Computed, never stored. */
   report: z.literal(true).optional(),
 });
 /** What the viewer shows in place of a redacted version (#53 review). */
 export const ARTIFACT_REDACTED_NOTICE = "이 버전은 알려진 비밀이 들어 있어 가렸어요. 내용을 볼 수 없어요.";
+/** The same for its owner while the text is kept (#423): what to ask for, naming the very version on screen. */
+export const artifactRewriteNotice = (id: string, version: number) =>
+  `이 버전에는 지켜야 할 비밀 값이 보이는 곳이 있어 가렸어요. 문서는 지워지지 않았어요. 이 문서를 만든 대화에서 이렇게 부탁해 보세요: "아티팩트 ${artifactPath(id)}?v=${version} (버전 ${version})에서 비밀 값을 빼고 다시 써 줘."`;
 export type ArtifactVersionInfo = z.infer<typeof ArtifactVersionInfo>;
 
 export const ArtifactDetail = Artifact.extend({

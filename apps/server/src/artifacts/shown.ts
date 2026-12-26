@@ -26,3 +26,26 @@ export function showsKnown(kind: ArtifactKind | undefined, content: string): boo
   const all = [...pieces].join("\n");
   return knownSecrets.wholes().some((v) => all.includes(v) && [...pieces].some((p) => p.includes(v)));
 }
+
+/** What `versionShowsKnown` answered since a value was last registered or forgotten, by kind and the text's hash. */
+const judged = new Map<string, boolean>();
+let judgedAt = -1;
+
+/**
+ * `showsKnown` of a stored version (#423), asked at every read of it: remembered, so a text is read by its parser once
+ * until the registered values change. In memory only — nothing is stored of it, and a value forgotten opens the version
+ * again. `v` is what the scrub left, its hash with it.
+ */
+export function versionShowsKnown(
+  kind: ArtifactKind | undefined,
+  v: { content: string; contentHash: string },
+): boolean {
+  if (judgedAt !== knownSecrets.generation || judged.size > 4096) {
+    judged.clear();
+    judgedAt = knownSecrets.generation;
+  }
+  const key = `${kind}:${v.contentHash}`;
+  let shows = judged.get(key);
+  if (shows === undefined) judged.set(key, (shows = showsKnown(kind, v.content)));
+  return shows;
+}
