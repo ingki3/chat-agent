@@ -1050,6 +1050,8 @@ const CLIENT_MESSAGES: Record<string, string> = {
   response_json: "서버 응답을 읽지 못했어요.",
   response_schema: "서버 응답의 형식이 예상과 달라요.",
   connection_failed: "서버에 연결하지 못했어요.",
+  // The sign-in being read again (#301): the meeting was not started.
+  account_unsure: "로그인을 다시 확인하고 있어요. 잠시 뒤 다시 시작해 주세요.",
 };
 /**
  * What went wrong, as a code, by the step that failed: the server's refusal (its code), an answer this page could
@@ -1215,7 +1217,10 @@ export const files = {
  */
 export const meetingsApi = {
   state: async () => read(MeetingsState, await ask("GET", "/api/meetings")),
-  /** #287: the source language (fixed) and the translation target (off: null or left out); #465: the place. */
+  /**
+   * #287: the source language (fixed) and the translation target (off: null or left out); #465: the place. `account`:
+   * the signed-in account it is started for (#301 — another session's is refused, nothing made).
+   */
   create: async (
     settings?: ChangeSettingsRequest,
     langs: {
@@ -1223,15 +1228,21 @@ export const meetingsApi = {
       targetLang?: MeetingTargetLang | null;
       place?: MeetingPlace;
     } = {},
+    account?: string,
   ) =>
     read(
       CreateMeetingResponse,
-      await ask("POST", "/api/meetings", {
-        ...(settings ? { settings } : {}),
-        ...(langs.sourceLang && langs.sourceLang !== "ko" ? { sourceLang: langs.sourceLang } : {}),
-        ...(langs.targetLang ? { targetLang: langs.targetLang } : {}),
-        ...(langs.place && langs.place !== "usual" ? { place: langs.place } : {}),
-      }),
+      await ask(
+        "POST",
+        "/api/meetings",
+        {
+          ...(settings ? { settings } : {}),
+          ...(langs.sourceLang && langs.sourceLang !== "ko" ? { sourceLang: langs.sourceLang } : {}),
+          ...(langs.targetLang ? { targetLang: langs.targetLang } : {}),
+          ...(langs.place && langs.place !== "usual" ? { place: langs.place } : {}),
+        },
+        accountHeader(account),
+      ),
     ),
   /** `signal`: the live panel's look after its stream failed gives up at its deadline or when the page goes. */
   view: async (id: string, signal?: AbortSignal) =>

@@ -184,13 +184,19 @@ export class Outbox {
   readonly ended = new Set<string>();
   #closed = false;
   readonly #now: () => number;
+  readonly #signedIn: () => boolean;
 
-  /** `account`: the user id it belongs to — every write of its sends says so (the server refuses another one's). */
+  /**
+   * `account`: the user id it belongs to — every write of its sends says so (the server refuses another one's).
+   * `signedIn`: whether the page's sign-in read says this account now, and is not being checked again.
+   */
   constructor(
     readonly account?: string,
     now: () => number = Date.now,
+    signedIn: () => boolean = () => true,
   ) {
     this.#now = now;
+    this.#signedIn = signedIn;
   }
 
   /** Conversations known deleted (its menu here, or a read that answered 404 `not_found`). */
@@ -355,6 +361,13 @@ export class Outbox {
   #unlocked: (() => void)[] = [];
   get locked() {
     return this.#locked || this.#mismatch;
+  }
+  /**
+   * This browser's sign-in is known to be this account's (#301, C9) — asked each time, never kept: `closed` and
+   * `locked` say nothing yet while the sign-in is read again after another tab's change.
+   */
+  get sure() {
+    return !this.#closed && !this.locked && this.#signedIn();
   }
   #mismatchGen = 0;
   /** A 409 `account_mismatch`: locked, and a new generation — only a sign-in read started after it may unlock. */
