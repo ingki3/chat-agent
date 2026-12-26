@@ -634,6 +634,9 @@ function scriptEnd(html, i) {
   return n;
 }
 
+/** `_s:svg`, `그림:math` — a drawing's name with a prefix that does not start with an ASCII letter. */
+const ODD_PREFIX_DRAWING = /[_\u0080-\uffff][^\t\n\f\r <>/:]*:(?:svg|math)(?=[\t\n\f\r />])/iy;
+
 /**
  * The live `<meta>` elements of an HTML page (#307 review r8), each as its attributes (names lower case, exact —
  * `data-property` is not `property`; values with entities decoded), in document order. A small tokenizer, no
@@ -654,9 +657,7 @@ export function liveMetaTags(html, xhtml = false, whole = false) {
   let foreign = 0;
   let tags = 0;
   const isSpace = isHtmlSpace;
-  // XML names, and so prefixes, may also start with "_" or a letter that is not ASCII.
   const prefixes = xhtml && !whole;
-  const nameStart = prefixes ? /[A-Za-z_\u0080-\uffff]/ : /[A-Za-z]/;
   while (i < n && tags < MAX_TAGS) {
     const lt = html.indexOf("<", i);
     if (lt < 0) break;
@@ -677,7 +678,10 @@ export function liveMetaTags(html, xhtml = false, whole = false) {
     }
     const end = html[i + 1] === "/";
     let j = i + (end ? 2 : 1);
-    if (!nameStart.test(html[j] ?? "")) {
+    // An XML prefix may also start with "_" or a letter that is not ASCII: only a drawing by such a name is looked at.
+    ODD_PREFIX_DRAWING.lastIndex = j;
+    const odd = prefixes && !end && ODD_PREFIX_DRAWING.test(html);
+    if (!odd && !/[A-Za-z]/.test(html[j] ?? "")) {
       i += 1;
       continue;
     }
@@ -727,6 +731,11 @@ export function liveMetaTags(html, xhtml = false, whole = false) {
     if ((local === "svg" || local === "math") && !selfClosing) {
       if (!whole) break;
       foreign++;
+    }
+    // Empty: passed over like every other tag that does not start with a letter — what follows is read as before #315.
+    if (odd) {
+      i = lt + 1;
+      continue;
     }
     // XHTML: `<script …/>` is an empty element — nothing after it is its text.
     if (name === "script" && !inForeign && !xhtml) {

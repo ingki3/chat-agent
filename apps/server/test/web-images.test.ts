@@ -2353,6 +2353,8 @@ describe("a page's declarations end at its first drawing (#315)", () => {
           pageImages(own, base, true, true).map((i) => i.raw),
           own,
         ).toEqual(["/x.png"]);
+        // A tag by another name takes nothing with it that was passed over before: the comment stays one.
+        expect(raws(`<${p}:x <!-- >${M} -->`, true), f).toEqual(/^[a-z]/.test(p) ? ["/x.png"] : []);
         // An empty one, and other names, end nothing.
         expect(raws(`<${p}:${name} a="1"/>${M}`, true), f).toEqual(["/x.png"]);
         expect(raws(`<${p}:x${name}/><${p}:g></${p}:g><${name}:p></${name}:p>${M}`, true), f).toEqual([
