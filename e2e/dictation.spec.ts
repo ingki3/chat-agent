@@ -44,8 +44,10 @@ async function open(page: Page, baseURL: string) {
 }
 async function listen(page: Page) {
   await button(page, "음성으로 입력").click();
-  await expect(page.getByTestId("voice")).toContainText("듣는 중 0:01");
+  await expect(page.getByTestId("voice")).toContainText("듣는 중");
   expect(await tracks(page)).toEqual(["live"]);
+  // Longer than what is taken for a slip (half a second).
+  await page.waitForTimeout(600);
 }
 
 test("typed, then said: the words come after it, corrected and sent by hand", async ({
@@ -56,6 +58,7 @@ test("typed, then said: the words come after it, corrected and sent by hand", as
   await open(page, baseURL!);
   await box(page).fill("먼저 친 글");
   await listen(page);
+  await expect(page.getByTestId("voice")).toContainText("듣는 중 0:01");
   // While it listens nothing is sent, and the text stays as it is.
   await expect(box(page)).toHaveAttribute("readonly", "");
   await box(page).press("Enter");
@@ -371,8 +374,9 @@ async function finger(page: Page) {
   };
   return { down, move, up, tap, tapAt };
 }
-/** Nothing sent by a finger, and by now a new press of one is taken: it is not within half a second of the end. */
-const past = (page: Page) => page.waitForTimeout(600);
+/** Long enough for a send to be seen — and, after a finger's press, for its next one to be taken (0.5 s). */
+const past = (page: Page, way = "a finger") => page.waitForTimeout(way.startsWith("a finger") ? 600 : 300);
+const PHONE = "a finger's rule is the same on the desktop: once is enough";
 async function middle(on: Locator): Promise<At> {
   const b = (await on.boundingBox())!;
   return { x: b.x + b.width / 2, y: b.y + b.height / 2 };
@@ -435,7 +439,7 @@ test.describe("a press begun while it is held", () => {
         await expect(button(page, "음성으로 입력")).toBeVisible({ timeout: 300 });
         for (let i = 0; i < 5; i++) await it.again();
         await it.up();
-        await past(page);
+        await past(page, way);
         expect(seen).toEqual([]);
         // The words and nothing after them (no space typed); 🎤 not pressed either.
         await expect(box(page)).toHaveValue(/^(쓰던 글 )?가짜 받아쓰기 \d+의 .*문장이에요\.$/);
@@ -502,7 +506,9 @@ test.describe("a press begun while it is held", () => {
     test(`C2: a finger held on ${from}, let go once the words are in and ${name} is there, sends nothing`, async ({
       page,
       baseURL,
+      isMobile,
     }) => {
+      test.skip(!isMobile, PHONE);
       await open(page, baseURL!);
       const seen = await countedSends(page);
       const answer = await madeUpAnswer(page);
@@ -556,7 +562,9 @@ test.describe("a press begun while it is held", () => {
     test(`C2: a finger down before the words, heard of ${after} ms after them, does not press ${name}; one down 0.4 s after them neither, 0.6 s does`, async ({
       page,
       baseURL,
+      isMobile,
     }) => {
+      test.skip(!isMobile, PHONE);
       await open(page, baseURL!);
       const seen = await countedSends(page);
       // The answer is given within the page, in the very task that keeps it busy: nothing comes between.
@@ -741,7 +749,7 @@ test.describe("a press begun while it is held", () => {
     baseURL,
     isMobile,
   }) => {
-    test.skip(!isMobile, "once is enough: the rule is the same on the desktop");
+    test.skip(!isMobile, PHONE);
     await open(page, baseURL!);
     const seen = await countedSends(page);
     await box(page).fill("쓰던 글");
@@ -845,7 +853,9 @@ test.describe("a press begun while it is held", () => {
     test(`C2: a wide finger just beside ${name} until the words are in, then lifted, sends nothing; a new one does`, async ({
       page,
       baseURL,
+      isMobile,
     }) => {
+      test.skip(!isMobile, PHONE);
       await open(page, baseURL!);
       const seen = await countedSends(page);
       const answer = await madeUpAnswer(page);
@@ -937,7 +947,7 @@ test.describe("a press begun while it is held", () => {
         );
         for (let i = 0; i < 5; i++) await it.again();
         await it.up();
-        await past(page);
+        await past(page, way);
         expect(seen).toEqual([]);
         await expect(box(page)).toHaveValue(said ? /^쓰던 글 가짜 받아쓰기 .*문장이에요\.$/ : "쓰던 글");
         // Pressed anew: that one sends, once.
