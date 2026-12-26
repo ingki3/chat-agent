@@ -753,8 +753,8 @@ test(
   "#402: five symbols over a year, compared, with RSI and MACD — a line a symbol, a panel a symbol in its colour; a day's words, buttons, zoom, basis, table",
   { tag: "@heavy" },
   async ({ page, baseURL, hasTouch }) => {
-    // A narrow phone: the panels are the lowest there.
-    if (hasTouch) await page.setViewportSize({ width: 360, height: 780 });
+    // A narrower phone, so that the chart itself is 360 px wide (its frame: the screen less the answer's margins).
+    if (hasTouch) await page.setViewportSize({ width: 386, height: 780 });
     const symbols = ["005930", "000660", "005380", "AAPL", "NVDA"];
     await ask(page, baseURL!, `${symbols.join(", ")} 1년 비교 차트`);
     const reply = await askNext(page, "지표 모두 추가해줘"); // of a comparison: RSI and MACD
@@ -788,6 +788,7 @@ test(
       });
     });
     expect(regions).toHaveLength(7);
+    if (hasTouch) expect(await frame.evaluate(() => window.innerWidth)).toBe(360);
     for (const r of regions) expect(r.height).toBeGreaterThanOrEqual(40);
     const outside = await all.locator("svg").evaluate((svg) => {
       const box = svg.getBoundingClientRect();
