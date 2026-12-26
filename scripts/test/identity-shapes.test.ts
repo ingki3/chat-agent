@@ -77,8 +77,8 @@ const unread = { status: 2, stdout: "", stderr: UNREAD };
 const caught = (...lines: string[]) => ({ status: 1, stdout: lines.join("\n") + "\n", stderr: "" });
 
 /** The rules each line breaks, all lines in one file of one pull request: [line, "rule rule"] in, the same out. */
-function judged(rows: readonly (readonly [string, string])[], file = "notes.txt") {
-  const { stdout } = check({}, { [file]: rows.map(([line]) => line + "\n").join("") });
+function judged(rows: readonly (readonly [string, string])[], file = "notes.txt", end = "\n") {
+  const { stdout } = check({}, { [file]: rows.map(([line]) => line + end).join("") });
   const rules = rows.map(() => [] as string[]);
   for (const line of stdout.split("\n")) {
     const hit = /^(.+):(\d+) (\S+)$/.exec(line);
@@ -118,6 +118,11 @@ describe("the three rules (C9 ①)", () => {
       [`t${at}example.com ${MAIL}`, "email"], // the second one on the line
       [`https://x.example/?to=${MAIL}`, "email"], // in a URL, not its user part
       [`https://x.example,${MAIL}`, "email"],
+      ...["!", "'", "=", "}", "/", "|", "?#"].map(
+        (end) => [`kim${end}${at}maple-house.kr`, "email"] as const,
+      ),
+      [`"kim lee"${at}maple-house.kr {\\"to\\": \\"\\"kim\\"${at}maple-house.kr\\"}`, "email"], // a quoted local part
+      ...[".mp3", ".2024", ".k", "."].map((end) => [`${MAIL}${end}`, "email"] as const), // a file's name
       [`["https://x.example","${MAIL}"]`, "email"],
       // Reserved domains.
       ...["example.com", "example.net", "example.org", "mail.example.com", "EXAMPLE.com"].map(
@@ -132,6 +137,10 @@ describe("the three rules (C9 ①)", () => {
       [`logo${at}2x.png logo${at}1.5x.webp`, ""],
       [`vite${at}5.4.1 x${at}1.0.0-beta.4 x${at}maple.k`, ""],
       [`"${at}scope/name" ${at}media`, ""],
+      [
+        `from "${at}maple.js-x/y"; f('${at}maple.js-x/y', x === "a" && y === "${at}maple.js") \`${at}maple.route\``,
+        "",
+      ], // nothing before the @
     ] as const;
     expect(judged(rows)).toEqual(rows);
   });
@@ -144,6 +153,17 @@ describe("the three rules (C9 ①)", () => {
       [`${HOME}/kim/x`, "home-path"],
       [`HOME=${HOME}/kim`, "home-path"],
       [`/var${HOME}/kim`, "home-path"],
+      // Right after an option of a command.
+      ...["-I", "-L", "-isystem", "-Wl,-rpath,", "--prefix=", "cc -I"].map(
+        (option) => [`${option}${HOME}/kim/include`, "home-path"] as const,
+      ),
+      [`-I${USERS}/kim/include`, "home-path"],
+      // Windows without a drive; `/` escaped.
+      ...["", "%SystemDrive%", "\\\\server", "-I"].map(
+        (before) => [`${before}\\Us` + "ers\\kim\\x", "home-path"] as const,
+      ),
+      ["\\us" + "ers\\kim", "home-path"],
+      ["\\/Us" + "ers\\/kim \\/", "home-path"],
       ["C:\\Us" + "ers\\kim\\x", "home-path"],
       ["c:\\\\us" + "ers\\\\홍길동\\\\x", "home-path"], // escaped, any case
       ["D:/Us" + "ers/kim", "home-path"],
@@ -162,6 +182,7 @@ describe("the three rules (C9 ①)", () => {
       [`${USERS}/…/x ${USERS}/.../x ${USERS}/*/x ${USERS}/`, ""],
       // A folder of a project, an address.
       [`src${HOME}/Page.tsx https://x.example${HOME}/page nav-ho` + "me-button", ""],
+      [`my-app${HOME}/Page.tsx \${ROOT}${HOME}/page ~${HOME}/page ..${HOME}/page`, ""],
     ] as const;
     expect(judged(rows)).toEqual(rows);
   });
@@ -174,7 +195,13 @@ describe("the three rules (C9 ①)", () => {
       [`const h = process.env.PUBLIC_HOST ?? "${HOST}";`, "setting-default"],
       [`const h = process.env["PUBLIC_HOST"] || '${HOST}';`, "setting-default"],
       [`const h = env.A?.trim() ?? env.B ?? "${HOST}";`, "setting-default"],
+      ...["env?.A", 'env?.["A"]', "env!.A", 'env.get("A")', "(env.A as string)", 'env.A ?? ""'].map(
+        (read) => [`const h = ${read} ?? "${HOST}";`, "setting-default"] as const,
+      ),
       [`HOST="\${PUBLIC_HOST:-${HOST}}"`, "setting-default"],
+      ...["${B}", "${B:-x}", "${B:-${C:-x}}", "$(f ${B}).${C}"].map(
+        (inner) => [`A="\${A:-${inner}.${HOST}}"`, "setting-default"] as const,
+      ),
       [`export const EXAMPLE_HOST = "${HOST}";`, "setting-default"],
       [`const DEFAULT_HOSTS: string[] = ["x.example", "${HOST}"];`, "setting-default"],
       [`DEFAULT_HOST=${HOST}`, "setting-default"],
@@ -183,6 +210,14 @@ describe("the three rules (C9 ①)", () => {
       [`if (DEFAULT_HOST === "${HOST}") return;`, ""],
       [`PUBLIC_HOST=${HOST}`, ""], // only in a settings sample (below)
       [`const DEFAULT_LIMIT = config.limits.daily;`, ""],
+      [`f(env.A, b); g(c ?? "${HOST}")`, ""],
+      [`curl "\${A:-\${B:-x}}" https://${HOST}/\${C}`, ""],
+      // After the default: another statement, a comment.
+      [`const DEFAULT_LIMIT = 3; open("${HOST}");`, ""],
+      [`const DEFAULT_LIMIT = 3 // "${HOST}"`, ""],
+      [`DEFAULT_LIMIT = "a" # '${HOST}'`, ""],
+      [`const DEFAULT_LIMIT = 3; const DEFAULT_HOST = "${HOST}";`, "setting-default"],
+      [`const DEFAULT_TEXT = "a; b // c # ${HOST}";`, "setting-default"],
     ] as const;
     expect(judged(rows)).toEqual(rows);
 
@@ -193,9 +228,16 @@ describe("the three rules (C9 ①)", () => {
       ["# PUBLIC_HOST=chat.example.com", ""],
       ["DATA_DIR=./data", ""],
       [`# 주소는 ${HOST}`, ""],
+      [`LIMIT=3 # ${HOST}`, ""],
+      [`# NAME="a # b" # ${HOST}`, ""],
+      [`NAME="a # ${HOST}"`, "setting-default"],
+      [`NAME="chat".${HOST}`, "setting-default"],
     ] as const;
     expect(judged(sample, ".env.example")).toEqual(sample);
     expect(judged(sample, "ops/server.env")).toEqual(sample);
+    // Lines that end as Windows ends them.
+    expect(judged(rows, "notes.txt", "\r\n")).toEqual(rows);
+    expect(judged(sample, ".env.example", "\r\n")).toEqual(sample);
     expect(judged([sample[0]], "src/env.ts")).toEqual([[sample[0][0], ""]]);
   });
 
@@ -211,7 +253,14 @@ describe("the three rules (C9 ①)", () => {
       [value("192.168.0.7"), "setting-default"],
       [value("http://10.0.0.7:3000"), "setting-default"],
       [value("0.0.0.0"), "setting-default"],
-      [value("http://[fe80::1]:3000"), "setting-default"],
+      ...[
+        "http://[fe80::1]:3000",
+        "http://[fe80::]:3000",
+        "fe80::",
+        "2a00:1:2:3::",
+        "x:fe80::1",
+        "fe80::1.",
+      ].map((text) => [value(text), "setting-default"] as const),
       [value(MAIL), "email setting-default"],
       [value(FOLDER), "home-path setting-default"],
       // `.test` and `.invalid` are reserved for an email, but no example for a setting (as the server sees it).
@@ -230,21 +279,37 @@ describe("the three rules (C9 ①)", () => {
         "::1",
         "[::1]:3000",
       ].map((text) => [value(text), ""] as const),
-      ...["192.0.2.1", "198.51.100.7", "203.0.113.9", "2001:db8::1"].map(
+      ...["192.0.2.1", "198.51.100.7", "203.0.113.9", "2001:db8::1", "2001:db8::"].map(
         (text) => [value(text), ""] as const,
       ),
       ...["./data/a.b/run.sh", "/opt/maple.app/x", "C:\\\\x\\\\maple.app", "server.log", "master.key"].map(
         (text) => [value(text), ""] as const,
       ),
-      ...["app.db", "index.js", "a.b.json", "3000", "off", "12:30", "1.2.3", "::", ""].map(
-        (text) => [value(text), ""] as const,
-      ),
+      ...[
+        "app.db",
+        "index.js",
+        "a.b.json",
+        "3000",
+        "off",
+        "12:30",
+        "1.2.3",
+        "::",
+        "[::]:3000",
+        "std::fe",
+        "a::before",
+        "",
+      ].map((text) => [value(text), ""] as const),
     ] as const;
     expect(judged(rows)).toEqual(rows);
+  });
+
+  it("a long line takes no longer than its length: 200,000 letters in a default", () => {
+    expect(check({}, { "a.ts": `x.default("${"maple".repeat(40_000)}")\n` })).toEqual(passed);
   });
 });
 
 describe("every added line, and only those", () => {
+  const BINARY = Buffer.from(`\0\x01\n${MAIL}\n`);
   const list = "a\nb\nc\nd\ne\nf\n";
   it.each<[string, Files, Files, string[]]>([
     [
@@ -296,6 +361,12 @@ describe("every added line, and only those", () => {
       ["a.md:1 email", "a.txt:1 email"],
     ],
     [
+      "a file that was not text and now is",
+      { "a.dat": Buffer.from("x\0\ny\n") },
+      { "a.dat": `x\n${MAIL}\n` },
+      ["a.dat:2 email"],
+    ],
+    [
       "lines that look like a diff's own",
       { "a.md": "-- x\n" },
       { "a.md": `@@ -1 +1 @@\n++ b/x\ndiff --git a b\n${MAIL}` },
@@ -316,9 +387,27 @@ describe("every added line, and only those", () => {
     ["the file deleted", { "a.md": `${MAIL}\n` }, { "a.md": null }],
     ["another line of the file changed", { "a.md": `${MAIL}\nx\ny` }, { "a.md": `${MAIL}\nx\nz` }],
     ["no file changed", { "a.md": `${MAIL}\n` }, {}],
-    ["an empty file, and one that is not text", {}, { "a.md": "", "a.bin": Buffer.from(`\0\x01${MAIL}\n`) }],
+    [
+      "empty files, and files that are not text: new, changed, deleted, once a text",
+      { "b.md": "x\n", "b.bin": BINARY, "c.bin": BINARY, "d.bin": "x\n" },
+      {
+        "a.md": "",
+        "b.md": "",
+        "a.bin": BINARY,
+        "b.bin": Buffer.concat([BINARY, BINARY]),
+        "c.bin": null,
+        "d.bin": BINARY,
+      },
+    ],
   ])("passes: %s", (_name, base, change) => {
     expect(check(base, change)).toEqual(passed);
+  });
+
+  it("passes: only a file's permissions changed", () => {
+    const repo = pullRequest({ "a.sh": `${MAIL}\n` }, {});
+    fs.chmodSync(path.join(repo, "a.sh"), 0o755);
+    gitIn(repo, "commit", "-qam", "mode");
+    expect(run(repo, ["HEAD^"])).toEqual(passed);
   });
 
   it("the check and this test are checked like any other file (C9 ④)", () => {
@@ -340,7 +429,7 @@ describe("what the log shows (C9 ②): the whole output", () => {
         "::error::x.md": text,
         "a b_c-d.md": text,
         "a\nb.md": text,
-        [`b/${MAIL}.md`]: "x\n",
+        [`b/${MAIL}.mp3`]: "x\n",
         [`c${USERS}/kim/x.md`]: text,
         "d/안내.md": text,
         "e.md": "x\n",
@@ -387,16 +476,20 @@ describe("what the log shows (C9 ②): the whole output", () => {
   it.each([
     [
       "the list of files",
-      `[[ "$*" == *--name-status* ]] && { echo "$SAID" >&2; printf 'A\\0a.md\\0'; exit 128; }`,
+      `[[ "$*" == *--numstat* ]] && { echo "$SAID" >&2; printf '1\\t0\\ta.md\\0'; exit 128; }`,
     ],
-    ["the list, cut short", `[[ "$*" == *--name-status* ]] && { printf 'A\\0a.md'; exit 0; }`],
-    ["the lines of one file", `[[ "$*" == *-U0*b.md ]] && { echo "$SAID" | tee /dev/stderr; exit 128; }`],
-    ["the lines, with nothing said", `[[ "$*" == *-U0*b.md ]] && exit 0`],
-    ["the lines, cut short", `[[ "$*" == *-U0*b.md ]] && { "$REAL" "$@" | head -n 6; exit 0; }`],
+    ["the list, cut short", `[[ "$*" == *--numstat* ]] && { printf '1\\t0\\ta.md'; exit 0; }`],
+    ["the lines of one file", `[[ "$*" == *--patch*b.md ]] && { echo "$SAID" | tee /dev/stderr; exit 128; }`],
+    ["the lines, with nothing said", `[[ "$*" == *--patch*b.md ]] && exit 0`],
+    // Of 11 lines: a head (4), a hunk (3), another (4).
+    ...[10, 7, 4, 2].map((lines) => [
+      `the lines, only ${lines} of them`,
+      `[[ "$*" == *--patch*b.md ]] && { "$REAL" "$@" | head -n ${lines}; exit 0; }`,
+    ]),
   ])(
     "Git cannot read %s: the same line, nothing of Git's own words or of what was found",
     (_name, script) => {
-      const repo = pullRequest({}, { "a.md": `${MAIL}\n`, "b.md": "1\n2\n3\n" });
+      const repo = pullRequest({ "b.md": "1\n2\n3\n" }, { "a.md": `${MAIL}\n`, "b.md": "x\n2\ny\nz\n" });
       const env = { ...withGit(script), SAID: `fatal: ${FOLDER}` };
       expect(run(repo, [], env)).toEqual(unread);
     },
