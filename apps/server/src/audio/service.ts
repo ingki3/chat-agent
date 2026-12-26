@@ -25,7 +25,7 @@ import {
 } from "../files/store.js";
 import { removeTree, writeInputCopy } from "../python/service.js";
 import { scrubKnown, scrubKnownDeep } from "../secrets/known.js";
-import { storagePaths } from "../storage/paths.js";
+import { scratchEntries, storagePaths } from "../storage/paths.js";
 import { mergeTranscript, splitLong, transcriptMarkdown, type TranscriptSegment } from "./merge.js";
 import { folderUsage } from "../python/runner.js";
 import type { FallbackClient } from "./openrouter.js";
@@ -169,12 +169,8 @@ export class AudioTranscriber {
   /** Removes the working folders left by an earlier process (server start). Never throws. */
   sweep(): boolean {
     const root = storagePaths(this.opts.dataDir).audioScratch;
-    let names: string[];
-    try {
-      names = fs.readdirSync(root);
-    } catch {
-      return true;
-    }
+    const names = scratchEntries(this.opts.dataDir, root);
+    if (!names) return false;
     let ok = true;
     for (const n of names) if (!removeTree(path.join(root, n))) ok = false;
     return ok;
