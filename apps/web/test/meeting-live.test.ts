@@ -209,7 +209,10 @@ function fakeAudio(o: { addModuleFails?: boolean } = {}) {
     createAnalyser() {
       return { fftSize: 0, getFloatTimeDomainData() {} };
     }
-    createMediaStreamSource() {
+    /** The streams tapped. */
+    sources: unknown[] = [];
+    createMediaStreamSource(stream: unknown) {
+      this.sources.push(stream);
       return { connect() {}, disconnect: vi.fn() };
     }
   }
@@ -408,9 +411,10 @@ describe("the sender", () => {
 
 describe("in the recorder", () => {
   function recorders() {
-    const made: { state: string; stop: () => void }[] = [];
+    const made: { state: string; stream: unknown; stop: () => void }[] = [];
     class FakeRecorder {
       state = "inactive";
+      constructor(readonly stream: unknown) {}
       ondataavailable?: (e: { data: Blob }) => void;
       onstop?: () => void;
       start() {
@@ -438,6 +442,17 @@ describe("in the recorder", () => {
     };
   };
   const opts = { conversationId: "m1", session: "s1", pieceSeconds: 30, maxSeconds: 7200 };
+  /** A capture as `capture.ts` hands it over: the mix is a stream of its own, never a source's. */
+  const mixed = (ctx: unknown, mode: "tab_mic" | "system_mic" | "system") => {
+    const share = track();
+    const mic = track();
+    const mix = track();
+    const stream = { getAudioTracks: () => [mix], getTracks: () => [mix] };
+    const withMic = mode !== "system";
+    const levels = () => ({ mic: withMic ? 0.1 : null, tab: 0.1 });
+    const cap = { mode, stream, mic: withMic ? mic : null, tab: share, levels, close: vi.fn(), context: ctx };
+    return { cap: cap as unknown as Capture, stream, share, mic };
+  };
 
   it("microphone: the meter's context is tapped after the first start; each piece's start is noted; 회의 종료 stops it at once", async () => {
     vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
@@ -510,23 +525,16 @@ describe("in the recorder", () => {
   it("tab + microphone: the mix is tapped in the capture's context; the tab's end keeps it going; the microphone's end stops it", async () => {
     vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
     const a = fakeAudio();
-    recorders();
+    const made = recorders();
     const { recorder } = await import("../src/meeting/recorder.js");
-    const tab = track();
-    const mic = track();
-    const mixTrack = track();
     const ctx = new a.FakeCtx();
-    const cap = {
-      mode: "tab_mic",
-      stream: { getAudioTracks: () => [mixTrack], getTracks: () => [mixTrack] },
-      mic,
-      tab,
-      levels: () => ({ mic: 0.1, tab: 0.1 }),
-      close: vi.fn(),
-      context: ctx,
-    } as unknown as Capture;
+    const { cap, stream, share: tab, mic } = mixed(ctx, "tab_mic");
     recorder.begin(cap, opts);
     await waitFor(() => a.nodes.length === 1, "the tap");
+    // The very stream the recorder records.
+    expect(made[0]!.stream).toBe(stream);
+    expect(ctx.sources).toHaveLength(1);
+    expect(ctx.sources[0]).toBe(stream);
     // The capture's own context, not a new one (no meter in the tab modes).
     expect(a.ctxs).toHaveLength(1);
     tab.end();
@@ -537,5 +545,39 @@ describe("in the recorder", () => {
     mic.end();
     await vi.advanceTimersByTimeAsync(100);
     expect(a.nodes[0]!.port.postMessage).toHaveBeenCalledWith("stop");
+  });
+
+  it("#301 T7: the system's sound — the mix is tapped; with the microphone its share's end keeps it going, alone it stops it", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    for (const mode of ["system_mic", "system"] as const) {
+      const a = fakeAudio();
+      const made = recorders();
+      calls.live.mockClear();
+      const { recorder } = await import("../src/meeting/recorder.js");
+      const ctx = new a.FakeCtx();
+      const { cap, stream, share, mic } = mixed(ctx, mode);
+      recorder.begin(cap, opts);
+      await waitFor(() => a.nodes.length === 1, "the tap");
+      expect(made[0]!.stream).toBe(stream);
+      expect(ctx.sources).toHaveLength(1);
+      expect(ctx.sources[0]).toBe(stream);
+      expect(a.ctxs).toHaveLength(1);
+      a.second(0);
+      a.second(48_000);
+      await waitFor(() => calls.live.mock.calls.length === 1, "sending");
+      share.end();
+      await vi.advanceTimersByTimeAsync(100);
+      const stop = expect(a.nodes[0]!.port.postMessage);
+      if (mode === "system") stop.toHaveBeenCalledWith("stop");
+      else {
+        stop.not.toHaveBeenCalledWith("stop");
+        a.second(2 * 48_000);
+        a.second(3 * 48_000);
+        await waitFor(() => calls.live.mock.calls.length > 1, "still sending");
+        mic.end();
+        await vi.advanceTimersByTimeAsync(100);
+        expect(a.nodes[0]!.port.postMessage).toHaveBeenCalledWith("stop");
+      }
+    }
   });
 });

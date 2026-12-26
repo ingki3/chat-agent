@@ -1,26 +1,32 @@
 /**
  * 회의록 모드's sound sources (#277 stage ②): the microphone alone, the meeting tab with the microphone, or the meeting
- * tab alone. The microphone alone is today's path (lock L2): the raw microphone stream goes to the recorder as before.
- * The tab modes ask for a browser tab's audio (`getDisplayMedia`, its video stopped at once), and mix what they got in
- * one AudioContext — a gain of 1.0 per source into one destination, an analyser per source for the level bars (L5).
+ * tab alone; #301: the whole Mac's sound (a shared screen's) with the microphone, or alone. The microphone alone is
+ * today's path (lock L2): the raw microphone stream goes to the recorder as before. The others ask for a share's
+ * audio (`getDisplayMedia`, its video stopped at once), and mix what they got in one AudioContext — a gain of 1.0 per
+ * source into one destination, an analyser per source for the level bars (L5).
  * Nothing else is done to the sound: no processing of our own, no speaker hints (확정 사항 3).
  *
  * Whatever is opened is closed again on any failure before the recording takes it (L7); `close()` stops every source
  * and display track (the video too) and the destination's, and closes the context, once.
  */
 
-export type SourceMode = "mic" | "tab_mic" | "tab";
-export type TabMode = Exclude<SourceMode, "mic">;
+export type SourceMode = "mic" | "tab_mic" | "tab" | "system_mic" | "system";
+export type ShareMode = Exclude<SourceMode, "mic">;
+/** Whether the mode records the microphone. */
+export const hasMic = (mode: SourceMode): boolean => mode !== "tab" && mode !== "system";
+/** Whether the mode's shared sound is the system's (#301) — otherwise, with a share, a tab's. */
+export const isSystem = (mode: SourceMode): boolean => mode === "system" || mode === "system_mic";
+/** `tab`: the shared sound's — a tab's or the system's. */
 export type Levels = { mic: number | null; tab: number | null };
 
-/** The tab modes' sources, mixed: what the recorder records (`stream`) and the original tracks it watches. */
+/** A share's sources, mixed: what the recorder records (`stream`) and the original tracks it watches. */
 export type Capture = {
-  mode: TabMode;
+  mode: ShareMode;
   /** The mix (the destination's stream). */
   stream: MediaStream;
-  /** The microphone's own track (tab + microphone), or null. */
+  /** The microphone's own track (the modes with it), or null. */
   mic: MediaStreamTrack | null;
-  /** The tab's own audio track. */
+  /** The shared sound's own audio track (a tab's or the system's). */
   tab: MediaStreamTrack;
   /** Each source's level now (RMS, 0–1); null for a source it does not have, or once closed. */
   levels(): Levels;
@@ -56,6 +62,15 @@ export const CAPTURE_FAILURE_TEXT: Record<CaptureFailure, string> = {
   mic_denied: "마이크를 쓸 수 없어요. 브라우저의 마이크 권한과 연결된 마이크를 확인해 주세요.",
   capture_failed: "회의 탭 소리를 받을 수 없어요.",
 };
+/** #301: where the words differ for the system's sound. */
+const SYSTEM_FAILURE_TEXT: Partial<Record<CaptureFailure, string>> = {
+  cancelled:
+    "화면 공유를 받지 못했어요. 다시 시도해 주세요. 계속 안 되면 macOS 시스템 설정의 '개인정보 보호 및 보안 > 화면 및 시스템 오디오 녹음'에서 Chrome을 허용해 주세요.",
+  no_tab_audio: "전체 화면을 고르고 '시스템 오디오 공유'를 켜 주세요.",
+  capture_failed: "시스템 소리를 받을 수 없어요.",
+};
+export const captureFailureText = (kind: CaptureFailure, mode: SourceMode): string =>
+  (isSystem(mode) && SYSTEM_FAILURE_TEXT[kind]) || CAPTURE_FAILURE_TEXT[kind];
 
 /** The microphone, echo cancellation on (Chrome's default, said explicitly — lock L2, review R10). */
 export const MIC_CONSTRAINTS: MediaStreamConstraints = { audio: { echoCancellation: true } };
@@ -82,7 +97,20 @@ export const DISPLAY_CONSTRAINTS = {
   monitorTypeSurfaces: "exclude",
 } as const;
 
+/**
+ * #301: the whole screen's share, for the system's sound — as the tab's but for that. `restrictOwnAudio`: this page's
+ * own sound left out where the browser knows it (ignored otherwise: the start screen says it may be recorded).
+ */
+export const SYSTEM_CONSTRAINTS = {
+  ...DISPLAY_CONSTRAINTS,
+  video: { displaySurface: "monitor" },
+  audio: { ...DISPLAY_CONSTRAINTS.audio, restrictOwnAudio: true },
+  systemAudio: "include",
+  monitorTypeSurfaces: "include",
+} as const;
+
 export const NO_TAB_AUDIO = "데스크톱 Chrome에서만 회의 탭 소리를 받을 수 있어요";
+export const NO_SYSTEM_AUDIO = "데스크톱 Chrome에서만 시스템 소리를 받을 수 있어요";
 
 /** How long the mixing context may take to start (it is created after the share and the microphone were asked for). */
 export const RESUME_MS = 3000;
@@ -93,25 +121,24 @@ type Env = { media: Media; AudioContext: typeof AudioContext; resumeMs?: number 
 const browserEnv = (): Env => ({ media: navigator.mediaDevices, AudioContext: window.AudioContext });
 
 /**
- * Why this browser cannot take a tab's sound (a Korean sentence), or null when it can (lock L3: standard features
- * only, no browser names — a share of a tab's audio, `suppressLocalAudioPlayback` known, Web Audio).
+ * Whether this browser can take a share's sound (lock L3: standard features only, no browser names): a share and Web
+ * Audio; `tab`: also `suppressLocalAudioPlayback` known (it means something for a tab's share only).
  */
-export function tabAudioSupport(): string | null {
+function canShare(tab: boolean): boolean {
   try {
-    if (typeof window === "undefined" || typeof navigator === "undefined") return NO_TAB_AUDIO;
+    if (typeof window === "undefined" || typeof navigator === "undefined") return false;
     const md = navigator.mediaDevices as Partial<MediaDevices> | undefined;
-    if (!md || typeof md.getDisplayMedia !== "function" || typeof md.getSupportedConstraints !== "function")
-      return NO_TAB_AUDIO;
-    const known = md.getSupportedConstraints() as MediaTrackSupportedConstraints & {
-      suppressLocalAudioPlayback?: boolean;
-    };
-    if (!known.suppressLocalAudioPlayback) return NO_TAB_AUDIO;
-    if (typeof window.AudioContext !== "function") return NO_TAB_AUDIO;
-    return null;
+    if (typeof md?.getDisplayMedia !== "function" || typeof window.AudioContext !== "function") return false;
+    if (!tab) return true;
+    const known = md.getSupportedConstraints?.() as { suppressLocalAudioPlayback?: boolean } | undefined;
+    return !!known?.suppressLocalAudioPlayback;
   } catch {
-    return NO_TAB_AUDIO;
+    return false;
   }
 }
+/** Why this browser cannot take a tab's sound, or the system's (a Korean sentence), or null when it can. */
+export const tabAudioSupport = (): string | null => (canShare(true) ? null : NO_TAB_AUDIO);
+export const systemAudioSupport = (): string | null => (canShare(false) ? null : NO_SYSTEM_AUDIO);
 
 const rms = (a: AnalyserNode, buf: Float32Array<ArrayBuffer>): number | null => {
   try {
@@ -125,9 +152,9 @@ const rms = (a: AnalyserNode, buf: Float32Array<ArrayBuffer>): number | null => 
 };
 
 /**
- * The chosen sources, opened: the microphone mode's raw stream (as today), or a tab capture. The first thing awaited
- * in the tab modes is the share itself (review R8: the click's user activation). Fails with a `CaptureError`, having
- * closed whatever it opened.
+ * The chosen sources, opened: the microphone mode's raw stream (as today), or a share's capture. The first thing
+ * awaited in the modes with a share is the share itself (review R8: the click's user activation). Fails with a
+ * `CaptureError`, having closed whatever it opened.
  */
 export async function openSource(mode: SourceMode, env: Env = browserEnv()): Promise<Source> {
   if (mode === "mic") {
@@ -140,10 +167,11 @@ export async function openSource(mode: SourceMode, env: Env = browserEnv()): Pro
   return openCapture(mode, env);
 }
 
-export async function openCapture(mode: TabMode, env: Env = browserEnv()): Promise<Capture> {
+export async function openCapture(mode: ShareMode, env: Env = browserEnv()): Promise<Capture> {
   let display: MediaStream;
   try {
-    display = await env.media.getDisplayMedia(DISPLAY_CONSTRAINTS as unknown as DisplayMediaStreamOptions);
+    const asked = isSystem(mode) ? SYSTEM_CONSTRAINTS : DISPLAY_CONSTRAINTS;
+    display = await env.media.getDisplayMedia(asked as unknown as DisplayMediaStreamOptions);
   } catch (e) {
     // Cancelled in the picker, or refused (lock L3/R8: the same words for both).
     throw new CaptureError(
@@ -181,22 +209,23 @@ export async function openCapture(mode: TabMode, env: Env = browserEnv()): Promi
     close();
     throw new CaptureError(kind);
   };
-  // Lock L4: a browser tab with its sound only. A window, a screen, a share without sound — or without video, so no
-  // surface to tell — is refused; this attempt's tracks are stopped and another choice may follow (review R8).
+  // Lock L4: a browser tab with its sound only — #301: for the system's sound, a whole screen with it. Any other
+  // surface, a share without sound — or without video, so no surface to tell — is refused; this attempt's tracks are
+  // stopped and another choice may follow (review R8).
   let tab: MediaStreamTrack | undefined;
   try {
     const video = display.getVideoTracks()[0];
     const surface = (video?.getSettings() as (MediaTrackSettings & { displaySurface?: string }) | undefined)
       ?.displaySurface;
     tab = display.getAudioTracks()[0];
-    if (surface !== "browser" || !tab) return fail("no_tab_audio");
+    if (surface !== (isSystem(mode) ? "monitor" : "browser") || !tab) return fail("no_tab_audio");
     // The video is never needed: stopped at once (stage ①: the sound goes on).
     for (const v of display.getVideoTracks()) stop(v);
   } catch (e) {
     if (e instanceof CaptureError) throw e;
     return fail("capture_failed");
   }
-  if (mode === "tab_mic") {
+  if (hasMic(mode)) {
     try {
       mic = await env.media.getUserMedia(MIC_CONSTRAINTS);
     } catch {
