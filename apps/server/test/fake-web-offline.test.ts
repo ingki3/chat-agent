@@ -62,8 +62,13 @@ describe("the scripted runtime's server asks no real web page or search (#315)",
     const c = app.conversations!.create(f.users.owner.id);
     const scope = { userId: f.users.owner.id, conversationId: c.id, runId: "r" };
     const web = app.mcp!.web!;
-    expect(await web.fetch({ url: FIXTURE_PAGES[0]!.url }, scope)).toMatchObject({ ok: true });
-    expect(await web.search({ query: Object.keys(FIXTURE_SEARCH)[0]! }, scope)).toMatchObject({ ok: true });
+    const page = FIXTURE_PAGES[0]!.url;
+    expect(await web.fetch({ url: page }, scope)).toMatchObject({ ok: true, output: { url: page } });
+    const [query, hits] = Object.entries(FIXTURE_SEARCH)[0]!;
+    expect(await web.search({ query }, scope)).toMatchObject({
+      ok: true,
+      output: { results: hits.map(({ url }) => ({ url })) },
+    });
     expect(await web.fetch({ url: "https://unregistered.invalid/a" }, scope)).toMatchObject({ ok: false });
     for (const query of ["등록하지 않은 검색어", "constructor", "toString"])
       expect(await web.search({ query }, scope), query).toMatchObject({ ok: false });
