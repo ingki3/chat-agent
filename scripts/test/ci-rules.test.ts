@@ -455,8 +455,10 @@ describe("the test configs (#377)", () => {
       for (let n = 0; n < all; n++) tagged.push(f);
     }
     // meeting's live panel; thread-follow's C1, C2a and C3 (and its scrollbar case); optimistic-send's three that once
-    // stopped at 30 s (#325: the lost answer, the 409, r11); the map's minute of loading nothing more (#362 C2).
+    // stopped at 30 s (#325: the lost answer, the 409, r11); the map's minute of loading nothing more (#362 C2); the
+    // chart's indicator buttons (#402).
     expect(tagged.sort()).toEqual([
+      "e2e/finance-chart.spec.ts",
       "e2e/meeting.spec.ts",
       "e2e/optimistic-send.spec.ts",
       "e2e/optimistic-send.spec.ts",
