@@ -247,6 +247,40 @@ describe("#465 aloneIn: the short sounds standing alone in a unit", () => {
   });
 });
 
+describe("#465 saidAlone: 0.1 s of the clear sound, in whole samples", () => {
+  it("C3-1: a voice that ends, or begins, 0.1 s into it is in it wherever it stands; 0.09 s is not", () => {
+    const pcm = Buffer.alloc(35 * RATE * 2);
+    const wrong: string[] = [];
+    let inexact = 0;
+    // Every 0.01 s, as the number written so and as the model counts it up (k × 0.01).
+    for (const time of [(k: number) => k / 100, (k: number) => k * 0.01])
+      for (let k = 100; k <= 3300; k++) {
+        const a = {
+          start: k * 160,
+          end: k * 160 + RATE,
+          from: 0,
+          to: 35 * RATE,
+          after: 0,
+          before: 35 * RATE,
+        };
+        const heard = (start: number, end: number) =>
+          saidAlone(pcm, [a], [{ start: time(start), end: time(end) }]).length;
+        for (const [cs, n] of [
+          [9, 0],
+          [10, 1],
+          [11, 1],
+        ] as const) {
+          if (heard(k - 50, k + cs) !== n) wrong.push(`ends ${cs} at ${k}`);
+          if (heard(k + 100 - cs, k + 150) !== n) wrong.push(`begins ${cs} at ${k}`);
+        }
+        if (!Number.isInteger(time(k) * RATE)) inexact++;
+      }
+    expect(wrong).toEqual([]);
+    // Times whose product with the rate is not a whole number are among them.
+    expect(inexact).toBeGreaterThan(400);
+  });
+});
+
 describe("#465 what a unit's words lack", () => {
   /** A word at 10–10.5 s; the sound before it ends at 8 s, the next begins at 12.5 s. */
   const at = {
@@ -792,6 +826,36 @@ describe("#465 a short word, through the service", () => {
       expect(r.asked).toHaveLength(2);
       expect("again" in r.jobs[0]!, `${x}–${y}`).toBe(heard);
       expect(r.said, `${x}–${y}`).toEqual(heard ? [TODAY[0], ["네.", 10_900, 12_000], TODAY[1]] : TODAY);
+    }
+  });
+
+  it("C3-1: exactly 0.1 s of the clear sound is enough where the time in samples is no whole number: at its start and at its end", async () => {
+    const own = [seg(0, 12, "먼저 말합니다."), seg(19, 24, "멀리서 말합니다.")];
+    /** A word at `at` ms, between talk to 12 s and far talk at 19–24 s. */
+    const wordAt = (at: number) =>
+      mix(
+        noise(26_000, -75, 4),
+        cat(talk(12_000, -20), silence(at - 12_000), talk(600, -25), silence(18_400 - at), talk(5000, -60)),
+      );
+    // Voices that end 0.09, 0.1 and 0.11 s after the clear sound begins; that begin so long before it ends.
+    for (const [at, side, times] of [
+      [15_960, "start", [16.05, 16.06, 16.07]],
+      [15_760, "end", [16.27, 16.26, 16.25]],
+    ] as const) {
+      const [a] = aloneIn(s16(wordAt(at)));
+      const edge = side === "start" ? a!.start : a!.end;
+      expect(times.map((t) => Math.round(Math.abs(t * RATE - edge)))).toEqual([1440, 1600, 1760]);
+      // The case itself: as a real number the overlap falls short of 0.1 s.
+      expect(side === "start" ? times[1] * RATE - edge : edge - times[1] * RATE).toBeLessThan(1600);
+      const answer = [[seg(a!.start / RATE, a!.end / RATE, "네.")]];
+      for (const [i, t] of times.entries()) {
+        const voice = side === "start" ? turns([a!.from / RATE, t]) : turns([t, a!.to / RATE]);
+        const look: Look = (n) => ({ ok: true, turns: n === 1 ? turns([19, 23.9]) : voice });
+        const r = await run({ pcm: wordAt(at), own, again: answer, look });
+        expect(r.asked).toHaveLength(2);
+        expect("again" in r.jobs[0]!, `${side} ${t}`).toBe(i > 0);
+        expect(r.texts, `${side} ${t}`).toEqual([own[0]!.text, ...(i > 0 ? ["네."] : []), own[1]!.text]);
+      }
     }
   });
 

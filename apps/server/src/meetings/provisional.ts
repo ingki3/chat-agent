@@ -193,6 +193,9 @@ export function restOf(pcm: Buffer, sure: number, alone: readonly Alone[] = []):
   return heard >= HEARD_MIN_MS * SAMPLES_PER_MS ? rest : undefined;
 }
 
+/** The sample a model's time (seconds) stands for: a span compared in whole samples loses nothing to a float's error. */
+const sample = (seconds: number) => Math.round(seconds * RATE);
+
 /**
  * How many samples of a confirmed unit to send, given the voices (seconds) the speaker model heard in `restOf`: up to
  * the last one that stands out of its surroundings and `GUARD_KEEP_SILENCE_MS` more — never less than `sure`. A voice
@@ -214,7 +217,6 @@ export function withVoices(
   const db = frameFeatures(pcm).map((f) => f.db);
   const clear = [...db].sort((a, b) => a - b)[Math.floor(db.length * BED_PART)]! + CLEAR_DB;
   const frame = (samples: number) => Math.floor(samples / GUARD_FRAME);
-  const sample = (seconds: number) => Math.round(seconds * RATE);
   const inside = voices.every((v) => sample(v.end) <= n);
   let keep = sure;
   for (const v of voices) {
@@ -298,7 +300,7 @@ export function saidAlone(
   const least = HEARD_MIN_MS * SAMPLES_PER_MS;
   return alone
     .filter((a) =>
-      voices.some((v) => Math.min(v.end * RATE, a.end) - Math.max(v.start * RATE, a.start) >= least),
+      voices.some((v) => Math.min(sample(v.end), a.end) - Math.max(sample(v.start), a.start) >= least),
     )
     .slice(0, ALONE_MAX);
 }
