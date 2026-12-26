@@ -668,8 +668,8 @@ describe.skipIf(!isMac || !realBin)("Claude adapter (#527): a slow tool on the r
     while (closers.length) await closers.pop()!();
   });
 
-  /** A turn whose model asks for one `web_search`; the search answers once `searched` resolves. */
-  async function turnWithSearch(searched: Promise<unknown>) {
+  /** A turn whose model asks for one `web_search`; the search answers once `searched`, called as it starts, resolves. */
+  async function turnWithSearch(searched: () => Promise<unknown>) {
     const seen = { searches: 0, toModel: [] as string[], started: Promise.withResolvers<void>() };
     const model = await serveLocal((body, req, res) => {
       if (req.method !== "POST" || !req.url?.startsWith("/v1/messages") || req.url.includes("count_tokens"))
@@ -701,7 +701,7 @@ describe.skipIf(!isMac || !realBin)("Claude adapter (#527): a slow tool on the r
               search: async () => {
                 seen.searches++;
                 seen.started.resolve();
-                await searched;
+                await searched();
                 return { ok: true, hits: [{ title: HIT, url: "https://example.com/a", snippet: "" }] };
               },
             },
@@ -739,7 +739,7 @@ describe.skipIf(!isMac || !realBin)("Claude adapter (#527): a slow tool on the r
     "a result that took 62 s reaches the model",
     { tags: ["slow"], timeout: 100_000 },
     async () => {
-      const { seen, turn } = await turnWithSearch(new Promise((r) => setTimeout(r, 62_000)));
+      const { seen, turn } = await turnWithSearch(() => new Promise((r) => setTimeout(r, 62_000)));
       const events = await collect(turn.events);
       const end = events.find((e) => e.type === "tool_end");
       expect(JSON.stringify(end)).toContain(HIT);
@@ -752,7 +752,7 @@ describe.skipIf(!isMac || !realBin)("Claude adapter (#527): a slow tool on the r
   it("a stop while the tool runs ends the turn within 3 s", { timeout: 60_000 }, async () => {
     const search = Promise.withResolvers<void>();
     closers.push(() => search.resolve());
-    const { seen, turn } = await turnWithSearch(search.promise);
+    const { seen, turn } = await turnWithSearch(() => search.promise);
     const ended = collect(turn.events).catch(() => []);
     await seen.started.promise;
     const t0 = performance.now();

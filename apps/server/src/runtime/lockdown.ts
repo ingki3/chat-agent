@@ -40,8 +40,9 @@ export const SLOW_TOOLS: readonly { name: string; callTimeoutMs: number }[] = [
 
 /**
  * How long a runtime waits for a tool of our server in a run with slow ones, in seconds: the longest budget of those
- * present, plus a minute. Undefined without one. It applies to every tool of the run — the others keep their own
- * limits (each one stops its own work long before this).
+ * present, plus a minute. Undefined without one. It applies to every tool of the run; the others keep their own limits,
+ * and end well before this but for two without one for the whole call: `finance_chart` (its lookups, one after
+ * another) and a file saved while a backup holds the write lock. Past it they fail for the model, as ever.
  */
 function slowToolTimeoutSec(tools: readonly string[]): number | undefined {
   const budget = Math.max(0, ...SLOW_TOOLS.filter((t) => tools.includes(t.name)).map((t) => t.callTimeoutMs));
