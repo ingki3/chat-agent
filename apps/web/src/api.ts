@@ -1323,7 +1323,9 @@ export const SCHEDULES_KEY = ["schedules"] as const;
 export const schedules = {
   list: async () => read(SchedulesResponse, await ask("GET", "/api/schedules")).schedules,
   get: async (id: string) => read(Schedule, await ask("GET", `/api/schedules/${enc(id)}`)),
-  create: async (body: CreateScheduleRequest) => read(Schedule, await ask("POST", "/api/schedules", body)),
+  /** `account`: the account it is decided for (another one's session is refused, nothing made — as a conversation's). */
+  create: async (body: CreateScheduleRequest, account?: string) =>
+    read(Schedule, await ask("POST", "/api/schedules", body, accountHeader(account))),
   update: async (id: string, body: UpdateScheduleRequest) =>
     read(Schedule, await ask("PATCH", `/api/schedules/${enc(id)}`, body)),
   remove: async (id: string) => call("DELETE", `/api/schedules/${enc(id)}`),

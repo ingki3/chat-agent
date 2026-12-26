@@ -1,5 +1,5 @@
-import { expect, test } from "@playwright/test";
-import { ADMIN, csrf, newMember, signIn, useAccount } from "./helpers.js";
+import { expect, test, type Page } from "@playwright/test";
+import { ADMIN, csrf, newMember, SON, signIn, useAccount } from "./helpers.js";
 
 /**
  * Schedules (#55, PRD FR-8.1·8.2·8.5): "매일 아침 8시 시장 브리핑" in a conversation → the confirmation card →
@@ -108,7 +108,7 @@ test("남의 예약은 관리자도 403, 허용 안 된 모델은 403", async ({
   expect([bad.status(), ((await bad.json()) as { error: string }).error]).toEqual([403, "model_not_allowed"]);
 });
 
-test("폼: 칩 미리보기가 늦어도 저장은 그 결과를 기다려 보낸다 (review #108)", async ({
+test("폼: 칩 미리보기가 늦으면 저장 버튼이 그 결과까지 기다렸다 보낸다 (review #108, #326)", async ({
   page,
   browser,
   baseURL,
@@ -136,6 +136,666 @@ test("폼: 칩 미리보기가 늦어도 저장은 그 결과를 기다려 보�
   const body = (await sent).postDataJSON() as { model?: string };
   expect(body.model).toBe("fake-small");
   await expect(page.getByTestId("schedule-settings")).toContainText("Fake Small");
+});
+
+/**
+ * #326: the form keeps the runtime picked, whatever the defaults do; a save waits for nothing — its button is locked
+ * while the chip's preview is on its way — and says what is not known.
+ */
+function gate() {
+  let open!: () => void;
+  const p = new Promise<void>((r) => (open = r));
+  return { p, open };
+}
+const chip = (page: Page) => page.locator("#runtime-chip");
+const popover = (page: Page) => page.getByRole("dialog", { name: "런타임·모델 선택" });
+const saveButton = (page: Page) => page.getByRole("button", { name: "예약 만들기" });
+const listOf = async (page: Page) =>
+  ((await (await page.request.get("/api/schedules")).json()) as { schedules: { settings: object }[] })
+    .schedules;
+/** Every create or edit of a schedule this page asks for. */
+function writesOf(page: Page) {
+  const writes: { method: string; body: Record<string, unknown> }[] = [];
+  page.on("request", (r) => {
+    const path = new URL(r.url()).pathname;
+    if (/^\/api\/schedules(\/[^/]+)?$/.test(path) && ["POST", "PATCH"].includes(r.method()))
+      if (path !== "/api/schedules/preview")
+        writes.push({ method: r.method(), body: r.postDataJSON() as Record<string, unknown> });
+  });
+  return writes;
+}
+async function fillNew(page: Page, name: string) {
+  await page.goto("/schedules/new");
+  await page.getByLabel("이름").fill(name);
+  await page.getByLabel("실행할 프롬프트").fill("요약해줘");
+}
+async function pickCodex(page: Page) {
+  await chip(page).click();
+  // By its name: the popover opens to the chip's left, its radios may lie out of the form's view.
+  await popover(page).getByText("Codex", { exact: true }).click();
+}
+/** The defaults answered as an account with nothing to start on now (the server's own answer, `start` null). */
+const noStart = (page: Page) =>
+  page.route("**/api/settings/defaults", async (route) => {
+    const res = await route.fetch();
+    const headers: Record<string, string> = { ...res.headers() };
+    delete headers["content-length"];
+    const body = (await res.json()) as Record<string, unknown>;
+    await route.fulfill({ status: res.status(), headers, json: { ...body, start: null } });
+  });
+
+/** The runtimes' list as the server's own, changed by `edit`. */
+const listed = (page: Page, edit: (o: Record<string, unknown>) => Record<string, unknown>) =>
+  page.route("**/api/runtimes/usable", async (route) => {
+    const res = await route.fetch();
+    const headers: Record<string, string> = { ...res.headers() };
+    delete headers["content-length"];
+    const body = (await res.json()) as { items: Record<string, unknown>[] };
+    await route.fulfill({ status: res.status(), headers, json: { ...body, items: body.items.map(edit) } });
+  });
+/** A save without a pick, refused by the server the way it refuses with nothing to start on. */
+const refuseCreates = (page: Page) =>
+  page.route("**/api/schedules", (route) =>
+    route.request().method() === "POST"
+      ? route.fulfill({ status: 409, json: { error: "no_usable_runtime" } })
+      : route.fallback(),
+  );
+/** The page looked at again after a while: what it has read is old by now, and read again. */
+async function lookAgain(page: Page) {
+  await page.clock.fastForward(6_000);
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange", { bubbles: true })));
+}
+/** What came before is on the screen: asked by the page itself after it, answered, and drawn. */
+const settledIn = (page: Page) =>
+  page.evaluate(async () => {
+    await (await fetch("/api/health")).text();
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+  });
+const PICK_ONE = "기본값을 지금 쓸 수 없어요 — 런타임을 골라 주세요.";
+const ASK_ADMIN = "쓸 수 있는 런타임이 없어요 — 관리자에게 문의하세요.";
+
+test("폼: 기본값보다 먼저 고른 런타임이 남고, 확인하는 동안 저장이 잠기고, 그 값으로 예약된다 (#326)", async ({
+  page,
+  browser,
+  baseURL,
+}) => {
+  const me = await newMember(browser, baseURL!, "schedearly");
+  await signIn(page, baseURL!, me);
+  const defaultsGo = gate();
+  await page.route("**/api/settings/defaults", async (route) => {
+    await defaultsGo.p;
+    await route.continue();
+  });
+  const previews: unknown[] = [];
+  const previewGo = gate();
+  await page.route("**/api/settings/preview", async (route) => {
+    previews.push(route.request().postDataJSON());
+    await previewGo.p;
+    await route.continue();
+  });
+  const writes = writesOf(page);
+  await fillNew(page, "먼저 고른 런타임");
+  await pickCodex(page);
+  await expect(chip(page)).toContainText("Codex");
+  await expect.poll(() => previews).toEqual([{ base: null, change: { runtime: "codex" } }]);
+  // The defaults come after the pick: they never cover it, nor pass for it.
+  const defaultsAnswered = page.waitForResponse((r) => r.url().endsWith("/api/settings/defaults"));
+  defaultsGo.open();
+  expect((await defaultsAnswered).status()).toBe(200);
+  await page.waitForTimeout(300);
+  await expect(chip(page)).toContainText("Codex");
+  await expect(page.getByText("내 기본값", { exact: true })).toHaveCount(0);
+  // Locked meanwhile: neither the button, nor Enter in a field, nor the form asked to submit sends anything.
+  await page.keyboard.press("Escape");
+  await expect(saveButton(page)).toBeDisabled();
+  await page.getByLabel("이름").press("Enter");
+  await page.getByRole("form", { name: "새 예약" }).evaluate((f: HTMLFormElement) => f.requestSubmit());
+  await page.waitForTimeout(300);
+  previewGo.open();
+  await expect(saveButton(page)).toBeEnabled();
+  expect(writes).toEqual([]);
+  await expect(page).toHaveURL(/\/schedules\/new$/);
+  await saveButton(page).click();
+  await expect(page.getByTestId("schedule-settings")).toContainText("Codex");
+  expect(writes).toHaveLength(1);
+  expect(writes[0]!.body).toMatchObject({ runtime: "codex", useShared: false });
+  expect(writes[0]!.body.model).toBeTruthy();
+  expect(await listOf(page)).toMatchObject([{ settings: { runtime: "codex" } }]);
+});
+
+test("폼: 확인을 기다리다 취소하면 만들기·고치기 모두 아무것도 보내지 않는다 (#326)", async ({
+  page,
+  browser,
+  baseURL,
+}) => {
+  const me = await newMember(browser, baseURL!, "schedcancel");
+  await signIn(page, baseURL!, me);
+  const made = await page.request.post("/api/schedules", {
+    data: { name: "그대로", prompt: "y", timing: { type: "daily", time: "08:00" } },
+    headers: csrf(baseURL!),
+  });
+  const { id } = (await made.json()) as { id: string };
+  let previewGo = gate();
+  await page.route("**/api/settings/preview", async (route) => {
+    await previewGo.p;
+    await route.continue();
+  });
+  const writes = writesOf(page);
+  for (const [url, button] of [
+    ["/schedules/new", "예약 만들기"],
+    [`/schedules/${id}?edit=1`, "저장"],
+  ] as const) {
+    previewGo = gate();
+    await page.goto(url);
+    await page.getByLabel("이름").fill("취소한 예약");
+    await page.getByLabel("실행할 프롬프트").fill("요약해줘");
+    await expect(chip(page)).toContainText("Claude Code");
+    await pickCodex(page);
+    await page.keyboard.press("Escape");
+    await expect(page.getByRole("button", { name: button, exact: true })).toBeDisabled();
+    await page.getByLabel("이름").press("Enter");
+    const answered = page.waitForResponse((r) => r.url().endsWith("/api/settings/preview"));
+    await page.getByRole("button", { name: "취소", exact: true }).click();
+    previewGo.open();
+    expect((await answered).status()).toBe(200);
+    await expect(page.getByRole("form")).toHaveCount(0);
+    await page.waitForTimeout(300);
+  }
+  expect(writes).toEqual([]);
+  expect(await listOf(page)).toMatchObject([{ name: "그대로", settings: { runtime: "claude-code" } }]);
+});
+
+test("폼: 기본값이 없거나 못 불러오면 고르라고 하고, 고르지 않은 저장도 같은 말로 거절한다 (#326)", async ({
+  page,
+  browser,
+  baseURL,
+}) => {
+  const me = await newMember(browser, baseURL!, "schednone");
+  await signIn(page, baseURL!, me);
+  await noStart(page);
+  await fillNew(page, "기본값 없음");
+  await expect(page.getByText(PICK_ONE)).toBeVisible();
+  await refuseCreates(page);
+  await saveButton(page).click();
+  await expect(page.getByRole("alert")).toHaveText(PICK_ONE);
+  await expect(page.getByText("관리자에게 문의하세요")).toHaveCount(0);
+  await page.unroute("**/api/schedules");
+  await pickCodex(page);
+  await expect(chip(page)).toContainText("Codex");
+  await expect(page.getByText(PICK_ONE)).toHaveCount(0);
+
+  await page.unroute("**/api/settings/defaults");
+  await page.route("**/api/settings/defaults", (route) => route.abort("connectionrefused"));
+  await fillNew(page, "기본값 조회 실패");
+  const failed = page.getByText("기본값을 불러오지 못했어요 — 런타임을 골라 주세요.");
+  await expect(failed).toBeVisible({ timeout: 10_000 });
+  await pickCodex(page);
+  await expect(failed).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await saveButton(page).click();
+  await expect(page.getByTestId("schedule-settings")).toContainText("Codex");
+});
+
+test("폼: 목록보다 먼저 저장해 거절돼도 두 안내가 같고, 기본값이 돌아온 뒤 다시 저장하면 만들어진다 (#326)", async ({
+  page,
+  browser,
+  baseURL,
+}) => {
+  const me = await newMember(browser, baseURL!, "schedlatelist");
+  await signIn(page, baseURL!, me);
+  await page.clock.install();
+  await noStart(page);
+  const listGo = gate();
+  await page.route("**/api/runtimes/usable", async (route) => {
+    await listGo.p;
+    await route.continue();
+  });
+  await refuseCreates(page);
+  await fillNew(page, "목록보다 먼저");
+  await saveButton(page).click();
+  // Not known yet whether there is something to pick: nobody is sent to the administrator.
+  await expect(page.getByRole("alert")).toHaveText(PICK_ONE);
+  const listCame = page.waitForResponse((r) => r.url().endsWith("/api/runtimes/usable"));
+  listGo.open();
+  expect((await listCame).status()).toBe(200);
+  await chip(page).click();
+  await expect(popover(page).getByText("Codex", { exact: true })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("alert")).toHaveText(PICK_ONE);
+  await expect(page.getByText(PICK_ONE)).toHaveCount(2);
+  await expect(page.getByText(ASK_ADMIN)).toHaveCount(0);
+  // The defaults can be started on again: the refusal is said until the next save, which goes with them.
+  await page.unroute("**/api/settings/defaults");
+  await page.unroute("**/api/schedules");
+  await lookAgain(page);
+  await expect(chip(page)).toContainText("Claude Code");
+  await expect(page.getByText("내 기본값", { exact: true })).toBeVisible();
+  await settledIn(page);
+  await expect(page.getByRole("alert")).toHaveText(PICK_ONE);
+  await expect(page.getByText(PICK_ONE)).toHaveCount(2);
+  const answer = gate();
+  await page.route("**/api/schedules", async (route) => {
+    if (route.request().method() === "POST") await answer.p;
+    return route.fallback();
+  });
+  await saveButton(page).click();
+  await expect(page.getByRole("button", { name: "저장 중…" })).toBeDisabled();
+  await expect(page.getByText(PICK_ONE)).toHaveCount(0);
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  answer.open();
+  await expect(page.getByTestId("schedule-settings")).toContainText("Claude Code");
+  expect(await listOf(page)).toMatchObject([{ settings: { runtime: "claude-code" } }]);
+});
+
+test("폼: 열어 둔 사이 한도가 풀리면 두 안내가 함께 바뀌고 고를 수 있다 (#326)", async ({
+  page,
+  browser,
+  baseURL,
+}) => {
+  const me = await newMember(browser, baseURL!, "schedlimit");
+  await signIn(page, baseURL!, me);
+  await page.clock.install();
+  const now = Date.now();
+  const connection = (runtime: unknown, scope: "personal" | "shared", until: number) => ({
+    id: `e2e-${scope}`,
+    runtime,
+    authType: "subscription",
+    scope,
+    ownerId: scope === "personal" ? "me" : null,
+    label: scope,
+    hint: null,
+    accountEmail: null,
+    status: "passed",
+    lastTestAt: now,
+    lastTestCode: "ok",
+    limits: [{ scope: "all", until }],
+    registeredByAdmin: false,
+    createdAt: now,
+  });
+  await noStart(page);
+  await listed(page, (o) => ({
+    ...o,
+    needsConnection: true,
+    connections: [
+      connection(o.runtime, "personal", now + 86_400_000),
+      connection(o.runtime, "shared", now + 600_000),
+    ],
+  }));
+  await refuseCreates(page);
+  await fillNew(page, "한도가 풀림");
+  await expect(page.getByText(ASK_ADMIN)).toHaveCount(1);
+  await saveButton(page).click();
+  await expect(page.getByRole("alert")).toHaveText(ASK_ADMIN);
+  await expect(page.getByText(ASK_ADMIN)).toHaveCount(2);
+  // The shared connection's limit ends: nothing is read, typed or pressed meanwhile.
+  await page.clock.fastForward(601_000);
+  await expect(page.getByText(PICK_ONE)).toHaveCount(2);
+  await expect(page.getByText(ASK_ADMIN)).toHaveCount(0);
+  // Refused again: the same words.
+  await saveButton(page).click();
+  await expect(page.getByRole("alert")).toHaveText(PICK_ONE);
+  await expect(page.getByText(ASK_ADMIN)).toHaveCount(0);
+  await chip(page).click();
+  await expect(popover(page).getByRole("radio", { name: /Codex/ })).toBeEnabled();
+});
+
+test("폼: 목록을 다시 읽다 실패하면 고른 값과 예전 목록이 있어도 알린다 (#326)", async ({
+  page,
+  browser,
+  baseURL,
+}) => {
+  const me = await newMember(browser, baseURL!, "schedrelist");
+  await signIn(page, baseURL!, me);
+  await page.clock.install();
+  const failed = page.getByText("런타임 목록을 불러오지 못했어요 — 화면을 새로 고쳐 주세요.");
+  await fillNew(page, "목록 다시 읽기 실패");
+  await expect(chip(page)).toContainText("Claude Code");
+  await pickCodex(page);
+  await expect(chip(page)).toContainText("Codex");
+  await page.keyboard.press("Escape");
+  await expect(failed).toHaveCount(0);
+  await page.route("**/api/runtimes/usable", (route) =>
+    route.fulfill({ status: 503, json: { error: "unavailable" } }),
+  );
+  await lookAgain(page);
+  await expect(failed).toBeVisible({ timeout: 10_000 });
+  // The choice and the list read before stay.
+  await expect(chip(page)).toContainText("Codex");
+  await saveButton(page).click();
+  await expect(page.getByTestId("schedule-settings")).toContainText("Codex");
+});
+
+/** The defaults' answers in the order asked: each is the server's own, on the way until its gate opens. */
+async function heldDefaults(page: Page, gates: { p: Promise<void> }[]) {
+  const asked: number[] = [];
+  await page.route("**/api/settings/defaults", async (route) => {
+    const gate = gates[asked.length];
+    asked.push(asked.length);
+    const response = await route.fetch();
+    await gate?.p;
+    await route.fulfill({ response });
+  });
+  return asked;
+}
+
+test("폼: 저장의 답을 기다리는 동안 런타임을 바꿀 수 없고, 거절·오류 뒤에 풀려 다시 고른다 (#326)", async ({
+  page,
+  browser,
+  baseURL,
+}) => {
+  const me = await newMember(browser, baseURL!, "schedlock");
+  await signIn(page, baseURL!, me);
+  await noStart(page);
+  let answer = gate();
+  let lost = false;
+  await page.route("**/api/schedules", async (route) => {
+    if (route.request().method() !== "POST") return route.fallback();
+    await answer.p;
+    return lost
+      ? route.abort("connectionreset")
+      : route.fulfill({ status: 409, json: { error: "no_usable_runtime" } });
+  });
+  const previews: string[] = [];
+  const defaultsAsked: string[] = [];
+  page.on("request", (r) => {
+    if (r.url().endsWith("/api/settings/preview")) previews.push(r.url());
+    if (r.url().endsWith("/api/settings/defaults")) defaultsAsked.push(r.url());
+  });
+  await fillNew(page, "저장 중 고르기");
+  await expect(page.getByText(PICK_ONE)).toHaveCount(1);
+  expect(defaultsAsked).toHaveLength(1);
+  // The chip's popover is open when the form is sent (Enter in a field): nothing in it can be picked meanwhile.
+  await chip(page).click();
+  const codex = popover(page).getByRole("radio", { name: /Codex/ });
+  await expect(codex).toBeEnabled();
+  await page.getByLabel("이름").press("Enter");
+  await expect(page.getByRole("button", { name: "저장 중…" })).toBeDisabled();
+  await expect(codex).toBeDisabled();
+  await expect(chip(page)).toBeDisabled();
+  await popover(page).getByText("Codex", { exact: true }).click({ force: true });
+  await page.keyboard.press("Escape");
+  await expect(popover(page)).toHaveCount(0);
+  await chip(page).click({ force: true });
+  await settledIn(page);
+  await expect(popover(page)).toHaveCount(0);
+  expect(previews).toEqual([]);
+  // Refused: unlocked, both places say to pick, and nothing is read again.
+  answer.open();
+  await expect(page.getByRole("alert")).toHaveText(PICK_ONE);
+  await expect(chip(page)).toBeEnabled();
+  await settledIn(page);
+  expect(defaultsAsked).toHaveLength(1);
+  await expect(page.getByText(PICK_ONE)).toHaveCount(2);
+  await pickCodex(page);
+  await expect(chip(page)).toContainText("Codex · ");
+  await expect(page.getByText(PICK_ONE)).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  // No answer at all: locked until then, and the choice stays.
+  answer = gate();
+  lost = true;
+  await saveButton(page).click();
+  await expect(chip(page)).toBeDisabled();
+  answer.open();
+  await expect(page.getByRole("alert")).toContainText("예약이 만들어졌는지 확인하지 못했어요.");
+  await expect(chip(page)).toBeEnabled();
+  await expect(chip(page)).toContainText("Codex · ");
+  await page.unroute("**/api/schedules");
+  await saveButton(page).click();
+  await expect(page.getByTestId("schedule-settings")).toContainText("Codex");
+  expect(defaultsAsked).toHaveLength(1);
+});
+
+test("폼: 거절 뒤에 어떤 기본값이 와도 거절 안내는 남고, 런타임을 고르면 사라진다 (#326)", async ({
+  page,
+  browser,
+  baseURL,
+}) => {
+  const me = await newMember(browser, baseURL!, "schedolddefaults");
+  await signIn(page, baseURL!, me);
+  await page.clock.install();
+  const [before, after] = [gate(), gate()];
+  const asked = await heldDefaults(page, [before, after]);
+  await refuseCreates(page);
+  await fillNew(page, "늦게 온 기본값");
+  await expect.poll(() => asked.length).toBe(1);
+  await saveButton(page).click();
+  await expect(page.getByRole("alert")).toHaveText(PICK_ONE);
+  await expect(page.getByText(PICK_ONE)).toHaveCount(2);
+  const arrives = async (held: { open: () => void }) => {
+    const answered = page.waitForResponse((r) => r.url().endsWith("/api/settings/defaults"));
+    held.open();
+    await (await answered).finished();
+    await settledIn(page);
+  };
+  // Asked for before the refusal, here after it: shown, and not the refusal's end. The form asks for no others.
+  await arrives(before);
+  await expect(chip(page)).toContainText("Claude Code");
+  await expect(page.getByRole("alert")).toHaveText(PICK_ONE);
+  await expect(page.getByText(PICK_ONE)).toHaveCount(2);
+  expect(asked).toHaveLength(1);
+  // Nor are the ones being read again, as the page is looked at again, while the next save is refused.
+  await lookAgain(page);
+  await expect.poll(() => asked.length).toBe(2);
+  const refused = page.waitForResponse(
+    (r) => r.url().endsWith("/api/schedules") && r.request().method() === "POST",
+  );
+  await saveButton(page).click();
+  expect((await refused).status()).toBe(409);
+  await settledIn(page);
+  await expect(page.getByRole("alert")).toHaveText(PICK_ONE);
+  await expect(page.getByText(PICK_ONE)).toHaveCount(2);
+  await arrives(after);
+  await expect(page.getByRole("alert")).toHaveText(PICK_ONE);
+  await expect(page.getByText(PICK_ONE)).toHaveCount(2);
+  // A runtime picked is.
+  await pickCodex(page);
+  await expect(chip(page)).toContainText("Codex · ");
+  await expect(page.getByText(PICK_ONE)).toHaveCount(0);
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await page.unroute("**/api/schedules");
+  await saveButton(page).click();
+  await expect(page.getByTestId("schedule-settings")).toContainText("Codex");
+});
+
+test("폼: 시작할 기본값이 없다고 읽은 뒤 다시 읽기에 실패하면 못 불러왔다고 한다 (#326)", async ({
+  page,
+  browser,
+  baseURL,
+}) => {
+  const me = await newMember(browser, baseURL!, "schedredefaults");
+  await signIn(page, baseURL!, me);
+  await page.clock.install();
+  await noStart(page);
+  await fillNew(page, "기본값 다시 읽기 실패");
+  await expect(page.getByText(PICK_ONE)).toHaveCount(1);
+  await page.unroute("**/api/settings/defaults");
+  await page.route("**/api/settings/defaults", (route) =>
+    route.fulfill({ status: 503, json: { error: "unavailable" } }),
+  );
+  await lookAgain(page);
+  const failed = page.getByText("기본값을 불러오지 못했어요 — 런타임을 골라 주세요.");
+  await expect(failed).toBeVisible({ timeout: 10_000 });
+  await expect(page.getByText(PICK_ONE)).toHaveCount(0);
+  await pickCodex(page);
+  await expect(failed).toHaveCount(0);
+});
+
+test("폼: 저장 중에 취소하고 연 화면은 칩이 잠기지 않고, 늦은 거절은 그 화면의 기본값을 건드리지 않는다 (#326)", async ({
+  page,
+  browser,
+  baseURL,
+}) => {
+  const me = await newMember(browser, baseURL!, "schedleave");
+  await signIn(page, baseURL!, me);
+  // A new form, and the new-conversation screen: both read the same defaults.
+  for (const next of ["/schedules/new", "/"]) {
+    const [before, answer] = [gate(), gate()];
+    const asked = await heldDefaults(page, [before]);
+    await page.route("**/api/schedules", async (route) => {
+      if (route.request().method() !== "POST") return route.fallback();
+      await answer.p;
+      return route.fulfill({ status: 409, json: { error: "no_usable_runtime" } });
+    });
+    await fillNew(page, "저장 중 취소");
+    await expect.poll(() => asked.length).toBe(1);
+    await saveButton(page).click();
+    await expect(chip(page)).toBeDisabled();
+    await page.getByRole("button", { name: "취소", exact: true }).click();
+    await expect(page.getByRole("form")).toHaveCount(0);
+    // Within the app: what is being read goes on.
+    await page.evaluate((to) => {
+      history.pushState({}, "", to);
+      dispatchEvent(new PopStateEvent("popstate"));
+    }, next);
+    await expect(chip(page)).toBeEnabled();
+    await chip(page).click();
+    await expect(popover(page).getByRole("radio", { name: /Codex/ })).toBeEnabled();
+    await page.keyboard.press("Escape");
+    expect(asked).toHaveLength(1);
+    // The save left behind is refused: nothing is said here, and the defaults on their way are still this screen's.
+    const refused = page.waitForResponse((r) => r.status() === 409);
+    answer.open();
+    await (await refused).finished();
+    await settledIn(page);
+    expect(asked).toHaveLength(1);
+    before.open();
+    await expect(chip(page)).toContainText("Claude Code");
+    await expect(chip(page)).toBeEnabled();
+    await expect(page.getByRole("alert")).toHaveCount(0);
+    await expect(page.getByText(PICK_ONE)).toHaveCount(0);
+    await page.unroute("**/api/schedules");
+    await page.unroute("**/api/settings/defaults");
+  }
+  expect(await listOf(page)).toEqual([]);
+});
+
+test("폼: 저장 중에 취소하고 새 대화에서 쓰던 글은 늦은 거절 뒤에도 그대로다 (#326)", async ({
+  page,
+  browser,
+  baseURL,
+}) => {
+  const me = await newMember(browser, baseURL!, "schedkeeptext");
+  await signIn(page, baseURL!, me);
+  const answer = gate();
+  await page.route("**/api/schedules", async (route) => {
+    if (route.request().method() !== "POST") return route.fallback();
+    await answer.p;
+    return route.fulfill({ status: 409, json: { error: "no_usable_runtime" } });
+  });
+  let asked = 0;
+  page.on("request", (r) => {
+    if (r.url().endsWith("/api/settings/defaults")) asked++;
+  });
+  await fillNew(page, "저장 중 새 대화");
+  await expect(chip(page)).toContainText("Claude Code");
+  await saveButton(page).click();
+  await expect(chip(page)).toBeDisabled();
+  await page.getByRole("button", { name: "취소", exact: true }).click();
+  await expect(page.getByRole("form")).toHaveCount(0);
+  await page.evaluate(() => {
+    history.pushState({}, "", "/");
+    dispatchEvent(new PopStateEvent("popstate"));
+  });
+  const message = page.getByLabel("메시지 입력");
+  await message.fill("작성하던 질문");
+  await settledIn(page);
+  // Defaults asked for from here on have nothing to start on: the new-conversation screen would drop its composer.
+  const before = asked;
+  await noStart(page);
+  const refused = page.waitForResponse((r) => r.status() === 409);
+  answer.open();
+  await (await refused).finished();
+  await settledIn(page);
+  await expect(message).toHaveValue("작성하던 질문");
+  expect(asked).toBe(before);
+  await settledIn(page);
+  await expect(message).toHaveValue("작성하던 질문");
+  await expect(page.getByRole("alert")).toHaveCount(0);
+});
+
+test("폼: 거절된 선택은 이유를 보이고, 다음 저장은 칩에 보이는 값으로 한 번에 간다 (#326)", async ({
+  page,
+  browser,
+  baseURL,
+}) => {
+  const me = await newMember(browser, baseURL!, "schedrefused");
+  await signIn(page, baseURL!, me);
+  const go = gate();
+  await page.route("**/api/settings/preview", async (route) => {
+    await go.p;
+    await route.fulfill({ status: 403, json: { error: "runtime_not_allowed" } });
+  });
+  const writes = writesOf(page);
+  await fillNew(page, "거절된 선택");
+  await expect(chip(page)).toContainText("Claude Code");
+  await pickCodex(page);
+  // The popover closed before the answer: the reason is still said, on the form.
+  await page.keyboard.press("Escape");
+  await expect(saveButton(page)).toBeDisabled();
+  go.open();
+  await expect(page.getByRole("alert")).toHaveText("허용되지 않은 런타임이에요.");
+  await expect(chip(page)).toContainText("Claude Code");
+  expect(writes).toEqual([]);
+  // …and in the chip's popover, opened again.
+  await chip(page).click();
+  await expect(popover(page).getByRole("alert")).toHaveText("허용되지 않은 런타임이에요.");
+  await page.keyboard.press("Escape");
+  await saveButton(page).click();
+  await expect(page.getByTestId("schedule-settings")).toContainText("Claude Code");
+  expect(writes).toHaveLength(1);
+  expect(writes[0]!.body).not.toHaveProperty("runtime");
+});
+
+test("폼: 만들기 답을 받지 못하면 확인하지 못했다고 하고 다시 보내지 않는다 (#326)", async ({
+  page,
+  browser,
+  baseURL,
+}) => {
+  const me = await newMember(browser, baseURL!, "schedlost");
+  await signIn(page, baseURL!, me);
+  const writes = writesOf(page);
+  // Made by the server, its answer lost on the way.
+  await page.route("**/api/schedules", async (route) => {
+    if (route.request().method() !== "POST") return route.fallback();
+    await route.fetch();
+    await route.abort("connectionreset");
+  });
+  await fillNew(page, "답을 잃은 예약");
+  await expect(chip(page)).toContainText("Claude Code");
+  await saveButton(page).click();
+  await expect(page.getByRole("alert")).toHaveText(
+    "예약이 만들어졌는지 확인하지 못했어요. 연결이 돌아오면 화면을 새로 고쳐 예약 목록을 확인해 주세요.",
+  );
+  await page.waitForTimeout(1_000);
+  expect(writes).toHaveLength(1);
+  expect(await listOf(page)).toHaveLength(1);
+});
+
+test("폼: 그사이 다른 계정으로 로그인됐으면 어느 계정에도 만들지 않는다 (#326)", async ({
+  page,
+  browser,
+  baseURL,
+}) => {
+  const me = await newMember(browser, baseURL!, "schedswap");
+  await signIn(page, baseURL!, me);
+  await fillNew(page, "남의 예약이 될 뻔한 글");
+  await expect(chip(page)).toContainText("Claude Code");
+  // Another tab signs in as someone else: this browser's session is the son's now.
+  await useAccount(page, SON);
+  const before = (await listOf(page)).length;
+  const answer = page.waitForResponse(
+    (r) => r.request().method() === "POST" && new URL(r.url()).pathname === "/api/schedules",
+  );
+  await saveButton(page).click();
+  const refused = await answer;
+  expect([refused.status(), ((await refused.json()) as { error: string }).error]).toEqual([
+    409,
+    "account_mismatch",
+  ]);
+  // Who is signed in is read again: the son's account, without what was typed.
+  await expect(page.getByLabel("이름")).not.toHaveValue("남의 예약이 될 뻔한 글");
+  expect(await listOf(page)).toHaveLength(before);
 });
 
 test("확인 카드: 그사이 기본값이 바뀌면 새로 고친 카드를 보이고 다시 눌러야 만든다 (review #108)", async ({
