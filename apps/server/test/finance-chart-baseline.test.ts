@@ -194,6 +194,12 @@ describe("the finance charts of before #402 are unchanged (C5, C7)", () => {
   it("the charts of #402 with moving averages and RSI as they were before MACD: result, table, chart and every drawing by hash", async () => {
     const make = await charts();
     const FOUR = ["sma20", "sma50", "sma200", "rsi14"];
+    // A call with averages alone or RSI alone was told to the model with both (until #402's comparison PR): the names
+    // are all that is new in that result. Put back here — the file of hashes is never regenerated.
+    const [told, before] = [
+      "in the chart (moving averages over the price)",
+      "in the chart (moving averages over the price, RSI(14) under it)",
+    ];
     const hashes: Record<string, Record<string, string>> = {};
     for (const [name, input] of Object.entries({
       "kr candle 1y": { symbols: ["005930"], chart: "candle", range: "1y", indicators: FOUR },
@@ -202,10 +208,11 @@ describe("the finance charts of before #402 are unchanged (C5, C7)", () => {
       "kr line 3mo usd": { symbols: ["005930"], range: "3mo", currency: "USD", indicators: ["sma200"] },
     }))
       hashes[name] = Object.fromEntries(
-        Object.entries(await make(input)).map(([file, text]) => [
-          file,
-          crypto.createHash("sha256").update(text).digest("hex"),
-        ]),
+        Object.entries(await make(input)).map(([file, text]) => {
+          const alone = name === "kr line 3mo usd" && file === "result.json";
+          expect(text.includes(told), `${name} ${file}`).toBe(alone);
+          return [file, crypto.createHash("sha256").update(text.replace(told, before)).digest("hex")];
+        }),
       );
     await expect(JSON.stringify(hashes, null, 1) + "\n").toMatchFileSnapshot(
       `${DIR}/before-macd-hashes.json`,

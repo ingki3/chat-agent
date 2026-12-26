@@ -424,6 +424,8 @@ const CHART_KINDS: Record<string, ChartKind> = {
   재무: "financials",
 };
 const AVERAGES = ["sma20", "sma50", "sma200"];
+/** "보조 지표", "지표 모두": every one the chart it is said of can have (`drawable`), known once its kind is. */
+const EVERY = ["every"];
 const CHART_INDICATORS: Record<string, string[]> = {
   RSI: ["rsi14"],
   "RSI(14)": ["rsi14"],
@@ -431,8 +433,8 @@ const CHART_INDICATORS: Record<string, string[]> = {
   이동평균: AVERAGES,
   볼린저: ["bollinger"],
   "볼린저 밴드": ["bollinger"],
-  "보조 지표": [...AVERAGES, "bollinger", "rsi14", "macd"],
-  "지표 모두": [...AVERAGES, "bollinger", "rsi14", "macd"],
+  "보조 지표": EVERY,
+  "지표 모두": EVERY,
   ...Object.fromEntries(
     [20, 50, 200].flatMap((n) => [`${n}일선`, `${n}일 이동평균`].map((word) => [word, [`sma${n}`]])),
   ),
@@ -454,36 +456,46 @@ const ADD_TO_CHART = new RegExp(
 );
 const indicatorsIn = (...lists: (string | undefined)[]) =>
   lists.flatMap((x) => x?.split(new RegExp(JOIN)) ?? []).flatMap((word) => CHART_INDICATORS[word]!);
+/** The indicators a chart can have (#402), as the tool's description says. */
+const drawable = ({ symbols, chart }: Pick<ChartInput, "symbols" | "chart">) =>
+  chart === "compare"
+    ? ["rsi14"]
+    : symbols.length === 1 && chart !== "financials"
+      ? [...AVERAGES, "bollinger", "rsi14", "macd"]
+      : [];
 
 /**
  * A finance chart request in one of the two shapes above: one real `finance_chart` call. An indicator is added only to
- * the chart of the answer just before (`last`, there when that answer made exactly one), of one symbol, line or candles
- * — the text may name that symbol again, no other. Any other text about a chart is not guessed at: no call, a question.
- * Undefined for a text that is not about one.
+ * the chart of the answer just before (`last`, there when that answer made exactly one) — of one symbol, line or
+ * candles, the text may name that symbol again, no other; of a comparison it names none: one of its symbols alone is
+ * not that chart. Any other text about a chart, or an indicator that chart cannot have, is not guessed at: no call, a
+ * question. Undefined for a text that is not about one.
  */
 function financeChartSteps(t: string, last: LastChart | undefined): FakeStep[] | undefined {
   const add = ADD_TO_CHART.exec(t)?.groups;
   const made = NEW_CHART.exec(t)?.groups;
   let input: ChartInput | undefined;
-  if (add && last && [last.symbols[0], undefined].includes(add.symbol))
-    input = { ...last, indicators: [...new Set([...(last.indicators ?? []), ...indicatorsIn(add.added)])] };
-  else if (made && !(made.range && made.later)) {
+  let asked: string[] = [];
+  if (add && last && (!add.symbol || (last.chart !== "compare" && add.symbol === last.symbols[0]))) {
+    input = last;
+    asked = [...(last.indicators ?? []), ...indicatorsIn(add.added)];
+  } else if (made && !(made.range && made.later)) {
     const range = CHART_RANGES[made.range ?? made.later ?? ""];
     const named = { symbols: made.symbols!.split(/, ?/), chart: CHART_KINDS[made.kind ?? ""], range };
-    const indicators = [...new Set(indicatorsIn(made.on, made.more))];
+    asked = indicatorsIn(made.on, made.more);
     const { range: shown, ...rest } = chartDefaults(named);
     input = {
       ...rest,
       ...(rest.chart === "financials" ? {} : { range: shown }),
       ...(made.basis ? { currency: made.basis === "원화" ? "KRW" : "USD" } : {}),
-      ...(indicators.length ? { indicators } : {}),
     };
   }
-  const one = input?.symbols.length === 1 && (input.chart === "line" || input.chart === "candle");
-  if (input && (one || !input.indicators))
+  const can = input ? drawable(input) : [];
+  const indicators = [...new Set(asked.flatMap((x) => (x === EVERY[0] ? can : [x])))];
+  if (input && (!asked.length || (can.length && indicators.every((x) => can.includes(x)))))
     return [
       { text: add ? "앞 차트에 더해 새로 그릴게요. " : "표와 차트를 만들게요. " },
-      { call: "finance_chart", input },
+      { call: "finance_chart", input: { ...input, ...(indicators.length ? { indicators } : {}) } },
       {
         text: "같은 데이터로 표와 차트를 만들었어요. 모든 값의 출처와 기준 시각은 표의 열과 차트 아래에 적었어요.",
       },
@@ -493,7 +505,7 @@ function financeChartSteps(t: string, last: LastChart | undefined): FakeStep[] |
   if (!asksNew && !(/차트|추가해/.test(t) && names)) return undefined;
   return [
     {
-      text: "어떤 차트인지 알 수 없어 그리지 않았어요. 종목과 기간을 알려 주세요. 지표는 20일·50일·200일 이동평균, 볼린저(20, 2σ), RSI(14), MACD(12, 26, 9)만, 한 종목의 가격 선이나 봉 차트에 그릴 수 있어요.",
+      text: "어떤 차트인지 알 수 없어 그리지 않았어요. 종목과 기간을 알려 주세요. 지표는 20일·50일·200일 이동평균, 볼린저(20, 2σ), RSI(14), MACD(12, 26, 9)만, 한 종목의 가격 선이나 봉 차트에 그릴 수 있어요. 여러 종목 비교에는 RSI만 그릴 수 있어요.",
     },
   ];
 }

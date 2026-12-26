@@ -28,7 +28,7 @@ import { createTestDb } from "../src/db/client.js";
 import { buildFinanceArtifacts } from "../src/finance/chart.js";
 import type { FinanceWorker } from "../src/finance/service.js";
 import { RuntimeRegistry } from "../src/runtime/adapter.js";
-import { defaultScript, FakeRuntime, type FakeScript } from "../src/runtime/fake.js";
+import { defaultScript, FakeRuntime, releaseGate, type FakeScript } from "../src/runtime/fake.js";
 import { fixtureFinanceWorker } from "../src/runtime/fake-finance.js";
 import { knownSecrets } from "../src/secrets/known.js";
 import { createFamily } from "./helpers/permission-matrix.js";
@@ -47,7 +47,10 @@ afterEach(async () => {
 
 const SATURDAY = Date.parse("2026-11-14T10:00:00+09:00");
 
-async function start(runtimes: RuntimeRegistry, o: { worker?: FinanceWorker; graceMs?: number } = {}) {
+async function start(
+  runtimes: RuntimeRegistry,
+  o: { worker?: FinanceWorker; graceMs?: number; now?: () => number } = {},
+) {
   const app = await buildApp(loadConfig({ NODE_ENV: "test", PUBLIC_LINKS_ENABLED: "1" }), {
     db: createTestDb(),
     logger: false,
@@ -59,7 +62,10 @@ async function start(runtimes: RuntimeRegistry, o: { worker?: FinanceWorker; gra
         endpoint: async () => ({ port: 9, url: "http://127.0.0.1:9", close: async () => {} }),
         close: async () => {},
       }),
-      finance: { worker: o.worker ?? fixtureFinanceWorker(() => SATURDAY), now: () => SATURDAY },
+      finance: {
+        worker: o.worker ?? fixtureFinanceWorker(() => SATURDAY),
+        now: o.now ?? (() => SATURDAY),
+      },
     },
   });
   closers.push(() => app.close());
@@ -188,24 +194,68 @@ describe("a stopped run asks no provider and stores nothing more (#402 C16)", ()
     [{ symbols: ["AAPL"], currency: "KRW", ...RSI }, "range=2y", 2],
     [{ symbols: ["005930"], ...RSI }, "/basic", 7],
     [{ symbols: ["AAPL"], currency: "KRW", ...RSI }, "KRW%3DX", 3],
+    // A comparison (C17): in the second symbol, and the very last request again.
+    [{ symbols: ["005930", "AAPL"], ...RSI }, "range=2y", 9],
+    [{ symbols: ["005930", "AAPL"], ...RSI }, "KRW%3DX", 10],
   ])("%j stopped while %s is on its way (request %i): nothing after it", async (input, held, before) => {
     const r = await stopWhile(input, (u) => u.includes(held));
     expect(r.before).toHaveLength(before);
     expect(r).toMatchObject(NOTHING);
   });
 
-  it("stopped after the pair was stored: the answer has the table and its chart once", async () => {
+  it.each([[["AAPL"]], [["AAPL", "005930"]]])(
+    "%j stopped after the pair was stored: the answer has the table and its chart once",
+    async (symbols) => {
+      const runtimes = new RuntimeRegistry();
+      runtimes.register(
+        new FakeRuntime({
+          runTools: true,
+          script: () => [
+            { call: "finance_chart", input: { symbols, range: "1mo", ...RSI } },
+            { delayMs: 60_000 },
+          ],
+        }),
+      );
+      const { app, f, headers } = await start(runtimes, { graceMs: 50 });
+      const c = app.conversations!.create(f.users.owner.id);
+      const res = await app.inject({
+        method: "POST",
+        url: `/api/conversations/${c.id}/messages`,
+        headers: headers(f.cookies.owner),
+        payload: { text: "차트" },
+      });
+      const { run } = res.json() as { run: Run };
+      await vi.waitFor(() => expect(app.artifacts!.financePairs(run.id)).toHaveLength(1), 5000);
+      await app.runs!.interrupt(run.id);
+      const r = await waitRun(app, run.id);
+      expect(r.run.status).toBe("interrupted");
+      const tables = r.parts.flatMap((p) => (p.type === "table" ? [p] : []));
+      expect(tables).toHaveLength(1);
+      expect(tables[0]!.chart).toBeDefined();
+      expect(app.artifacts!.list(c.id)).toHaveLength(2);
+    },
+  );
+
+  it("C6: a comparison that takes longer than the model waits, no symbol over its own time: stored, and in the answer of a run still going", async () => {
+    // A clock of its own: every request takes 5 seconds, so five stocks take more than a minute (Codex waits
+    // 60 seconds for a tool) and none of them the 60 seconds a tool call has.
+    let clock = SATURDAY;
+    const fixture = fixtureFinanceWorker(() => SATURDAY);
+    const gate = `late-${crypto.randomUUID()}`;
     const runtimes = new RuntimeRegistry();
     runtimes.register(
       new FakeRuntime({
         runTools: true,
-        script: () => [
-          { call: "finance_chart", input: { symbols: ["AAPL"], range: "1mo", ...RSI } },
-          { delayMs: 60_000 },
-        ],
+        script: () => [{ text: "차트가 늦어요. " }, { gate }, { text: "끝." }],
       }),
     );
-    const { app, f, headers } = await start(runtimes, { graceMs: 50 });
+    const { app, f, headers } = await start(runtimes, {
+      now: () => clock,
+      worker: async (job, proxy) => {
+        clock += 5_000 * job.steps.length;
+        return fixture(job, proxy);
+      },
+    });
     const c = app.conversations!.create(f.users.owner.id);
     const res = await app.inject({
       method: "POST",
@@ -214,14 +264,24 @@ describe("a stopped run asks no provider and stores nothing more (#402 C16)", ()
       payload: { text: "차트" },
     });
     const { run } = res.json() as { run: Run };
-    await vi.waitFor(() => expect(app.artifacts!.financePairs(run.id)).toHaveLength(1), 5000);
-    await app.runs!.interrupt(run.id);
-    const r = await waitRun(app, run.id);
-    expect(r.run.status).toBe("interrupted");
-    const tables = r.parts.flatMap((p) => (p.type === "table" ? [p] : []));
+    const host = (
+      app.mcp! as unknown as { host(): { runTool(n: string, i: unknown, s: unknown): Promise<unknown> } }
+    ).host();
+    // The tool's call as the runtime's client leaves it behind: the model has gone on without its result.
+    const r = (await host.runTool(
+      "finance_chart",
+      { symbols: ["005930", "000660", "005380", "AAPL", "NVDA"], range: "1mo", ...RSI },
+      { userId: f.users.owner.id, conversationId: c.id, runId: run.id },
+    )) as { ok: boolean };
+    expect(r.ok).toBe(true);
+    expect(clock - SATURDAY).toBe(20 * 5_000);
+    releaseGate(gate);
+    const done = await waitRun(app, run.id);
+    expect(done.run.status).toBe("done");
+    expect(app.artifacts!.financePairs(run.id)).toHaveLength(1);
+    const tables = done.parts.flatMap((p) => (p.type === "table" ? [p] : []));
     expect(tables).toHaveLength(1);
     expect(tables[0]!.chart).toBeDefined();
-    expect(app.artifacts!.list(c.id)).toHaveLength(2);
   });
 });
 
@@ -363,12 +423,12 @@ const BeforeMessage = Message.extend({
 const BeforeSharedView = SharedView.extend({ messages: z.array(BeforeMessage) });
 
 describe("every indicator on every surface (#402 C6, C7, C14)", { timeout: 20_000 }, () => {
-  async function asked() {
+  async function asked(text = "AAPL 6개월 봉 차트에 지표 모두 원화 기준") {
     const runtimes = new RuntimeRegistry();
     runtimes.register(new FakeRuntime({ runTools: true }));
     const s = await start(runtimes);
     const c = s.app.conversations!.create(s.f.users.owner.id);
-    const r = await s.send(s.f.cookies.owner, c.id, "AAPL 6개월 봉 차트에 지표 모두 원화 기준");
+    const r = await s.send(s.f.cookies.owner, c.id, text);
     expect(r.run.status).toBe("done");
     const tables = r.parts.flatMap((p) => (p.type === "table" ? [p] : []));
     expect(tables).toHaveLength(1);
@@ -650,11 +710,16 @@ describe("every indicator on every surface (#402 C6, C7, C14)", { timeout: 20_00
     expect(await call(kid.id, { symbols: ["005930"] })).toBe("finance_not_allowed");
     expect(await call(kid.id, { symbols: ["AAPL"] })).toBe("ok");
     expect(await call(owner, { symbols: ["AAPL", "NVDA"], chart: "compare" })).toBe("finance_bad_input");
+    const compared = { symbols: ["AAPL", "005930"], chart: "compare", indicators: ["rsi14"] };
+    expect(await call(owner, { ...compared, indicators: ["rsi14", "sma20"] })).toBe("finance_bad_input");
+    expect(await call(kid.id, compared)).toBe("finance_not_allowed"); // the Korean symbol is not theirs
+    expect(await call(owner, compared)).toBe("ok");
     expect(await call(owner, { symbols: ["AAPL"], indicators: ["sma60"] })).toBe("finance_bad_input");
     // Not a public input: a model cannot ask for the longer history.
     expect(await call(owner, { symbols: ["AAPL"], historyRows: 520 })).toBe("finance_bad_input");
     status = 500;
     expect(await call(owner, { symbols: ["005930"] })).toBe("finance_http_error");
+    expect(await call(owner, compared)).toBe("finance_http_error");
     const c = app.conversations!.create(owner);
     const scope = { userId: owner, conversationId: c.id, runId: crypto.randomUUID() };
     expect(await host.runTool("us_history", { symbol: "AAPL", historyRows: 520 }, scope)).toEqual({
@@ -684,7 +749,7 @@ describe("every indicator on every surface (#402 C6, C7, C14)", { timeout: 20_00
     const host = (
       app.mcp! as unknown as { host(): { runTool(n: string, i: unknown, s: unknown): Promise<unknown> } }
     ).host();
-    const stored = async (symbol = "005930") => {
+    const stored = async (symbol = "005930", more: object = {}) => {
       const c = app.conversations!.create(f.users.owner.id);
       const scope = { userId: f.users.owner.id, conversationId: c.id, runId: crypto.randomUUID() };
       const input = {
@@ -692,6 +757,7 @@ describe("every indicator on every surface (#402 C6, C7, C14)", { timeout: 20_00
         range: "1mo",
         chart: "candle",
         indicators: ["bollinger", "sma20", "sma50", "sma200", "rsi14", "macd"],
+        ...more,
       };
       const r = (await host.runTool("finance_chart", input, scope)) as { ok: boolean; code?: string };
       return [
@@ -731,6 +797,14 @@ describe("every indicator on every surface (#402 C6, C7, C14)", { timeout: 20_00
       slow = address;
       expect(await stored(symbol), address).toEqual(["finance_timeout", 0, 0]);
     }
+    // A comparison (C17): the second symbol's required requests alike; the Korean trade check is not one.
+    const compared = { symbols: ["005930", "AAPL"], chart: "compare", indicators: ["rsi14"] };
+    for (const address of ["range=1mo", "range=1y"]) {
+      slow = address;
+      expect(await stored("", compared), address).toEqual(["finance_timeout", 0, 0]);
+    }
+    slow = "/basic";
+    expect(await stored("", compared)).toEqual(["ok", 2, 1]);
     slow = "-";
     expect(await stored("AAPL")).toEqual(["ok", 2, 1]);
     // #369 (C2): only a weekend's row — a history, but nothing to draw.
@@ -747,7 +821,7 @@ describe("every indicator on every surface (#402 C6, C7, C14)", { timeout: 20_00
     const { r, send, f, c } = await asked();
     const shown = (parts: MessagePart[]) =>
       parts.flatMap((p) => (p.type === "tool_result" ? [(p.output as { shown: string }).shown] : []))[0]!;
-    const plain = shown((await send(f.cookies.owner, c.id, "AAPL 6개월 차트")).parts);
+    const plain = shown((await send(f.cookies.owner, c.id, "AAPL 1개월 차트")).parts);
     expect(plain).not.toMatch(/RSI|MACD|moving average|Bollinger/);
     expect(shown(r.parts).startsWith(plain)).toBe(true);
     expect(shown(r.parts)).toContain("do not compute or draw them again");
@@ -755,11 +829,11 @@ describe("every indicator on every surface (#402 C6, C7, C14)", { timeout: 20_00
       "(moving averages and Bollinger bands (20, 2σ) over the price, RSI(14) and MACD(12, 26, 9) under it)",
     );
     const rsi = shown((await send(f.cookies.owner, c.id, "AAPL 1개월 RSI 차트")).parts);
-    expect(rsi).toContain("(moving averages over the price, RSI(14) under it)");
+    expect(rsi).toContain("The indicators in the chart (RSI(14) under the price) are");
   });
 
-  it("C10, C15: with the bands or MACD asked, `shown` names what is drawn, no more; without them it is the sentence it was", async () => {
-    let days = 60; // the closes there are
+  /** What `shown` says of the indicators asked for, of stocks with `days` closes; "" for none in the chart. */
+  async function teller(days = 60, symbols = ["005930"]) {
     const fixture = fixtureFinanceWorker(() => SATURDAY);
     const { app, f } = await start(new RuntimeRegistry(), {
       worker: async (job, proxy) => {
@@ -778,55 +852,150 @@ describe("every indicator on every surface (#402 C6, C7, C14)", { timeout: 20_00
     const shown = async (...indicators: string[]) => {
       const c = app.conversations!.create(f.users.owner.id);
       const scope = { userId: f.users.owner.id, conversationId: c.id, runId: crypto.randomUUID() };
-      const input = { symbols: ["005930"], range: "1mo", ...(indicators.length ? { indicators } : {}) };
+      const input = { symbols, range: "1mo", ...(indicators.length ? { indicators } : {}) };
       const r = (await host.runTool("finance_chart", input, scope)) as { output: { shown: string } };
       return r.output.shown;
     };
     const plain = await shown();
-    const said = async (...indicators: string[]) => {
+    return async (...indicators: string[]) => {
       const all = await shown(...indicators);
+      expect(plain).not.toMatch(/indicator|RSI|MACD|moving average|Bollinger/);
       expect(all.startsWith(`${plain} The indicators`)).toBe(true);
       const how =
         " are the server's own computation: do not compute or draw them again, and quote their values with their 계산값 label (null: the history is too short — say so).";
       expect(all.endsWith(how)).toBe(true);
       return all.slice(plain.length + " The indicators".length, -how.length);
     };
-    const [BANDS, UNDER] = ["Bollinger bands (20, 2σ)", "MACD(12, 26, 9)"];
-    const ALL = ["sma20", "sma50", "sma200", "bollinger", "rsi14", "macd"];
-    const SIX = ` in the chart (moving averages and ${BANDS} over the price, RSI(14) and ${UNDER} under it)`;
-    const BEFORE = " in the chart (moving averages over the price, RSI(14) under it)";
-    for (const [asked, names] of [
-      [["bollinger"], ` in the chart (${BANDS} over the price)`],
-      [["bollinger", "sma20"], ` in the chart (moving averages and ${BANDS} over the price)`],
-      [["bollinger", "rsi14"], ` in the chart (${BANDS} over the price, RSI(14) under it)`],
-      [["macd"], ` in the chart (${UNDER} under the price)`],
-      [["rsi14", "macd"], ` in the chart (RSI(14) and ${UNDER} under the price)`],
-      [["macd", "sma200"], ` in the chart (moving averages over the price, ${UNDER} under it)`],
-      [["bollinger", "macd"], ` in the chart (${BANDS} over the price, ${UNDER} under it)`],
-      [ALL, SIX],
-      [[...ALL].reverse(), SIX],
-      [["sma20"], BEFORE],
-      [["rsi14"], BEFORE],
-      [["sma20", "sma50", "sma200", "rsi14"], BEFORE],
-    ] as const)
-      expect(await said(...asked), asked.join()).toBe(names);
-    // Too few closes for one: it is not in the chart, and its values are null.
-    days = 25;
-    expect(await said(...ALL)).toBe(
-      ` in the chart (moving averages and ${BANDS} over the price, RSI(14) under it)`,
+  }
+  const [BANDS_TOLD, MACD_TOLD] = ["Bollinger bands (20, 2σ)", "MACD(12, 26, 9)"];
+  const EVERY = ["sma20", "sma50", "sma200", "bollinger", "rsi14", "macd"];
+  const SIX = ` in the chart (moving averages and ${BANDS_TOLD} over the price, RSI(14) and ${MACD_TOLD} under it)`;
+
+  // A few at a time: all of them in one test came near its time limit on a loaded machine.
+  it.each<[string, [string[], string][]]>([
+    [
+      "the bands",
+      [
+        [["bollinger"], ` in the chart (${BANDS_TOLD} over the price)`],
+        [["bollinger", "sma20"], ` in the chart (moving averages and ${BANDS_TOLD} over the price)`],
+        [["bollinger", "rsi14"], ` in the chart (${BANDS_TOLD} over the price, RSI(14) under it)`],
+      ],
+    ],
+    [
+      "MACD",
+      [
+        [["macd"], ` in the chart (${MACD_TOLD} under the price)`],
+        [["rsi14", "macd"], ` in the chart (RSI(14) and ${MACD_TOLD} under the price)`],
+        [["macd", "sma200"], ` in the chart (moving averages over the price, ${MACD_TOLD} under it)`],
+        [["bollinger", "macd"], ` in the chart (${BANDS_TOLD} over the price, ${MACD_TOLD} under it)`],
+      ],
+    ],
+    [
+      "averages or RSI alone: not the other",
+      [
+        [["sma20"], " in the chart (moving averages over the price)"],
+        [["rsi14"], " in the chart (RSI(14) under the price)"],
+        [
+          ["sma20", "sma50", "sma200", "rsi14"],
+          " in the chart (moving averages over the price, RSI(14) under it)",
+        ],
+      ],
+    ],
+    [
+      "all six, in any order",
+      [
+        [EVERY, SIX],
+        [[...EVERY].reverse(), SIX],
+      ],
+    ],
+  ])("C10, C15: `shown` names what is drawn, no more — %s", async (_, rows) => {
+    const said = await teller();
+    for (const [asked, names] of rows) expect(await said(...asked), asked.join()).toBe(names);
+  });
+
+  it("C10, C15: `shown` with too few closes for one: it is not in the chart, and its values are null", async () => {
+    const some = await teller(25);
+    expect(await some(...EVERY)).toBe(
+      ` in the chart (moving averages and ${BANDS_TOLD} over the price, RSI(14) under it)`,
     );
-    expect(await said("bollinger", "macd")).toBe(` in the chart (${BANDS} over the price)`);
-    days = 16;
-    expect(await said(...ALL)).toBe(" in the chart (RSI(14) under the price)");
-    expect(await said("bollinger")).toBe("");
-    expect(await said("macd", "sma20")).toBe("");
-    expect(await said("sma20")).toBe(BEFORE);
+    expect(await some("bollinger", "macd")).toBe(` in the chart (${BANDS_TOLD} over the price)`);
+    const few = await teller(16);
+    expect(await few(...EVERY)).toBe(" in the chart (RSI(14) under the price)");
+    for (const asked of [["bollinger"], ["macd", "sma20"], ["sma20"]]) expect(await few(...asked)).toBe("");
+  });
+
+  it("C7 (C10, C17): `shown` on a comparison: a line a symbol under the returns; nothing drawn, nothing named", async () => {
+    const both = ["005930", "000660"];
+    const drawn = await teller(60, both);
+    expect(await drawn("rsi14")).toBe(" in the chart (RSI(14) under the returns, a line a symbol)");
+    const none = await teller(14, both);
+    expect(await none("rsi14")).toBe("");
+  });
+
+  it("C9 (C6, C7, C17): a comparison with RSI: the original, a share, a fork, a public link, the SVG and the CSV; the builds since the first RSI panel read it", async () => {
+    const { app, c, r, get, post } = await asked("005930, AAPL 1개월 비교 차트에 RSI");
+    const part = r.parts.find((p) => p.type === "table")!;
+    const chart = part.chart!;
+    const content = JSON.parse(app.artifacts!.version(chart.artifactId, 1)!.content) as FinanceChartSpec;
+    for (const schema of [FirstRsiChartSpec, SecondChartSpec, ThirdChartSpec])
+      expect(schema.parse(content)).toEqual(content);
+    expect(BeforeChartSpec.safeParse(content).success).toBe(false);
+    expect(content.panes!.map((p) => p.series.map((s) => s.name))).toEqual([["005930", "AAPL"]]);
+    const drawnHere = (html: string) => {
+      const lines = (cls: string) =>
+        [...html.matchAll(new RegExp(`<polyline class="${cls}" points="\\d[^>]* stroke="([^"]*)"`, "g"))].map(
+          (m) => m[1],
+        );
+      expect(lines("line rsi").length).toBeGreaterThanOrEqual(2);
+      expect(lines("line rsi")).toEqual(lines("line"));
+      expect(html).toContain(">RSI(14)</text>");
+    };
+    const page = (html: string) => {
+      expect(html.match(/<input type="checkbox"[^>]*>/g)).toEqual([
+        expect.stringMatching(/aria-label="RSI\(14\)".* checked>$/),
+      ]);
+      drawnHere(html);
+    };
+    const raw = `/a/${chart.artifactId}/v/1/raw`;
+    page((await get("owner", raw)).body);
+    const svg = (await get("owner", raw.replace("/raw", "/download"))).body;
+    drawnHere(svg);
+    expect(svg).not.toMatch(/<input|<label/);
+    const csv = (await get("owner", `/a/${part.artifactId}/v/1/download`)).body.split("\r\n");
+    expect(csv[0]!.split(",").slice(-3)).toEqual(["RSI(14)", "출처", "기준 시각"]);
+    expect(csv.slice(-3, -1).map((l) => /,(\d+\.?\d*),(네이버 증권|Yahoo Finance),/.exec(l)?.[2])).toEqual([
+      "네이버 증권",
+      "Yahoo Finance",
+    ]);
+    const shared = await post("owner", `/api/conversations/${c.id}/shares`, {
+      target: { audience: "family" },
+      mode: "live",
+    });
+    const { id } = shared.json() as { id: string };
+    page((await get("shared", raw)).body);
+    const fork = await post("shared", `/api/shares/${id}/fork`);
+    const copyId = (fork.json() as { conversation: { id: string } }).conversation.id;
+    const copy = app
+      .conversations!.messages(copyId, { limit: 50 })
+      .flatMap((m) => m.parts as MessagePart[])
+      .filter((p) => p.type === "table")
+      .at(-1)!;
+    expect(copy.chart!.artifactId).not.toBe(chart.artifactId);
+    page((await get("shared", `/a/${copy.chart!.artifactId}/v/${copy.chart!.version}/raw`)).body);
+    expect((await post("owner", `/api/shares/${id}`, {}, "DELETE")).statusCode).toBeLessThan(300);
+    expect((await get("shared", raw)).statusCode).toBe(403);
+    const link = await post("owner", `/api/artifacts/${chart.artifactId}/public-links`, {
+      version: 1,
+      expiresInDays: 7,
+    });
+    const { path: open } = link.json() as { path: string };
+    page((await app.inject({ url: `${open}/raw`, headers: { host: "localhost:3000" } })).body);
   });
 });
 
 describe("adding an indicator to the chart of the answer before (#402 C20)", { timeout: 20_000 }, () => {
   const ASK =
-    "어떤 차트인지 알 수 없어 그리지 않았어요. 종목과 기간을 알려 주세요. 지표는 20일·50일·200일 이동평균, 볼린저(20, 2σ), RSI(14), MACD(12, 26, 9)만, 한 종목의 가격 선이나 봉 차트에 그릴 수 있어요.";
+    "어떤 차트인지 알 수 없어 그리지 않았어요. 종목과 기간을 알려 주세요. 지표는 20일·50일·200일 이동평균, 볼린저(20, 2σ), RSI(14), MACD(12, 26, 9)만, 한 종목의 가격 선이나 봉 차트에 그릴 수 있어요. 여러 종목 비교에는 RSI만 그릴 수 있어요.";
   async function talk(o: { worker?: FinanceWorker; script?: FakeScript } = {}) {
     const runtimes = new RuntimeRegistry();
     runtimes.register(new FakeRuntime({ runTools: true, ...(o.script ? { script: o.script } : {}) }));
@@ -945,16 +1114,27 @@ describe("adding an indicator to the chart of the answer before (#402 C20)", { t
     expect([spec!.labels, spec!.series]).toEqual([old!.labels, old!.series]);
   });
 
-  it("several symbols without a kind are kept as the server's comparison: no indicator is added", async () => {
-    const { say } = await talk({
+  it("C8: several symbols without a kind are kept as the server's comparison: RSI is added to the whole of it, an average is not", async () => {
+    const { say, stored } = await talk({
       script: (input, memory, last) =>
         input.text === "여러"
           ? [{ call: "finance_chart", input: { symbols: ["AAPL", "NVDA"], range: "1mo" } }]
           : defaultScript(input, memory, last),
     });
-    expect((await say("여러")).charts).toHaveLength(1);
-    const r = await say("20일선만 추가해줘");
-    expect([r.calls, r.text]).toEqual([[], ASK]);
+    const before = await say("여러");
+    expect(before.charts).toHaveLength(1);
+    const content = stored(before.charts[0]!);
+    const r = await say("RSI도 추가해줘");
+    expect(r.calls).toEqual([
+      { symbols: ["AAPL", "NVDA"], chart: "compare", range: "1mo", indicators: ["rsi14"] },
+    ]);
+    expect([r.pairs, r.charts.length]).toEqual([1, 1]);
+    const [old, spec] = [content, stored(r.charts[0]!)].map((x) => FinanceChartSpec.parse(JSON.parse(x)));
+    expect([spec!.labels, spec!.series]).toEqual([old!.labels, old!.series]);
+    expect(spec!.panes![0]!.series.map((s) => s.name)).toEqual(["AAPL", "NVDA"]);
+    expect(stored(before.charts[0]!)).toBe(content);
+    const no = await say("20일선만 추가해줘");
+    expect([no.calls, no.text]).toEqual([[], ASK]);
   });
 
   const LAST = { symbols: ["AAPL"], chart: "candle", range: "3mo", indicators: ["rsi14"] } as const;
@@ -993,7 +1173,33 @@ describe("adding an indicator to the chart of the answer before (#402 C20)", { t
     ]);
     expect(said(text, undefined)).toBe(ASK);
     expect(said(text, { ...LAST, symbols: ["AAPL", "NVDA"], chart: "line" })).toBe(ASK);
-    expect(said(text, { ...LAST, symbols: ["AAPL", "NVDA"], chart: "compare" })).toBe(ASK);
+    // To a comparison only what it can have: every one of them is RSI there, and an average named is not left out.
+    const compared = { ...LAST, symbols: ["AAPL", "NVDA"], chart: "compare" };
+    expect(said(text, compared)).toEqual(/지표 모두|보조 지표/.test(text) ? [compared] : ASK);
+  });
+
+  const COMPARED = { symbols: ["AAPL", "005930"], chart: "compare", range: "1y", currency: "USD" };
+  it.each([
+    "RSI도 추가해줘",
+    "RSI(14) 추가해줘",
+    "앞 차트에 RSI도 추가해줘",
+    "지표 모두 추가해줘",
+    "보조 지표도 추가해줘",
+    "지표 모두랑 RSI 추가해줘",
+  ])("C8, C10: added to a comparison, the whole of it, with RSI only: %s", (text) => {
+    expect(said(text, COMPARED)).toEqual([{ ...COMPARED, indicators: ["rsi14"] }]);
+  });
+  it.each([
+    "MACD도 추가해줘",
+    "RSI랑 MACD도 추가해줘",
+    "지표 모두랑 20일선도 추가해줘",
+    "이동평균도 추가해줘",
+    // One of its symbols alone, the first or another: a chart of that one, or the comparison? It asks.
+    "앞 AAPL 차트에 RSI도 추가해줘",
+    "AAPL 차트에 지표 모두 추가해줘",
+    "앞 005930 차트에 RSI도 추가해줘",
+  ])("C8, C10: asked about after a comparison, not drawn without a word: %s", (text) => {
+    expect(said(text, COMPARED)).toBe(ASK);
   });
 
   it.each<[string, object]>([
@@ -1011,6 +1217,18 @@ describe("adding an indicator to the chart of the answer before (#402 C20)", { t
     ["AAPL 1년 보조 지표 봉 차트", chart("candle", "1y", ...ALL)],
     ["AAPL 1년 봉 차트에 지표 모두", chart("candle", "1y", ...ALL)],
     ["AAPL,NVDA 차트", { symbols: ["AAPL", "NVDA"], chart: "compare", range: "6mo" }],
+    // A comparison (C17): RSI, and every one it can have is RSI.
+    ...(
+      [
+        ["AAPL, NVDA 3개월 RSI 비교 차트", "3mo"],
+        ["AAPL, NVDA 차트에 RSI(14)", "6mo"],
+        ["AAPL, NVDA 1년 지표 모두 비교 차트", "1y"],
+        ["AAPL, NVDA 1년 비교 차트에 보조 지표", "1y"],
+      ] as const
+    ).map(([text, range]): [string, object] => [
+      text,
+      { symbols: ["AAPL", "NVDA"], chart: "compare", range, indicators: ["rsi14"] },
+    ]),
     ["AAPL 재무 차트", { symbols: ["AAPL"], chart: "financials" }],
     // A ticker that only begins like an indicator's name is a stock.
     ["RSIX 차트", { ...chart("line", "6mo"), symbols: ["RSIX"] }],
@@ -1060,8 +1278,12 @@ describe("adding an indicator to the chart of the answer before (#402 C20)", { t
     // A new chart that no shape has, or that takes no indicator.
     "AAPL 5년 RSI 차트",
     "AAPL 1년 차트 3개월",
-    "AAPL, NVDA 3개월 RSI 비교 차트",
+    "AAPL, NVDA 3개월 RSI와 MACD 비교 차트",
+    "AAPL, NVDA 3개월 비교 차트에 지표 모두와 20일선",
+    "AAPL, NVDA 가격 차트에 RSI",
+    "AAPL, NVDA 가격 차트에 지표 모두",
     "AAPL 재무 차트에 RSI",
+    "AAPL 재무 차트에 지표 모두",
   ])("any other text is asked about, not guessed at: %s", (text) => {
     for (const last of [LAST, undefined]) expect(said(text, last)).toBe(ASK);
   });

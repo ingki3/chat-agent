@@ -746,6 +746,59 @@ for (const [who, what, symbol, unit] of [
     }
   });
 
+test("#402: five symbols over a year, compared, with RSI — one panel, a line a symbol in its colour; button, zoom, basis, table", async ({
+  page,
+  baseURL,
+}) => {
+  const symbols = ["005930", "000660", "005380", "AAPL", "NVDA"];
+  await ask(page, baseURL!, `${symbols.join(", ")} 1년 비교 차트`);
+  const reply = await askNext(page, "지표 모두 추가해줘"); // of a comparison: RSI
+  const made = { symbols, chart: "compare", range: "1y" };
+  expect(await chartCalls(page)).toEqual([[made], [{ ...made, indicators: ["rsi14"] }]]);
+  await expect(reply.getByTestId("finance-chart-part")).toHaveCount(1);
+  const frame = await answerChart(reply); // as tall as its page, nothing cut off
+  const all = frame.locator(".v0.z0");
+  const colours = (at: string) =>
+    frame.locator(at).evaluateAll((lines) => lines.map((l) => l.getAttribute("stroke")));
+  const over = await colours(".v0.z0 svg > polyline.line");
+  expect(new Set(over).size).toBe(5);
+  expect(await colours(".v0.z0 g.pane polyline.rsi")).toEqual(over);
+  await expect(all.locator("g.pane")).toHaveCount(1);
+  await expect(all.locator("circle.dot")).toHaveCount(0); // a day between two holidays is no dot
+  // Tall enough to read on a phone, every text inside the drawing.
+  const pane = await all.locator("svg").evaluate((svg) => {
+    const box = svg.getBoundingClientRect();
+    const texts = [...svg.querySelectorAll("text")].map((t) => t.getBoundingClientRect());
+    return {
+      height: svg.querySelector("g.pane rect.hit")!.getBoundingClientRect().height,
+      outside: texts.filter(
+        (r) => r.left < box.left - 1 || r.right > box.right + 1 || r.bottom > box.bottom + 1,
+      ).length,
+    };
+  });
+  expect(pane.height).toBeGreaterThanOrEqual(40);
+  expect(pane.outside).toBe(0);
+  // One button for the panel, kept over basis and zoom; the returns stay.
+  await expect(frame.getByRole("checkbox")).toHaveCount(1);
+  await frame.locator("label[for=ci0]").click();
+  await expect(all.locator("g.pane")).toBeHidden();
+  await expect(all.locator("svg > polyline.line")).toHaveCount(5);
+  await frame.locator("label[for=cv1]").click();
+  await frame.locator("label[for=cz2]").click();
+  await expect(frame.locator(".v1.z2 svg")).toBeVisible();
+  await expect(frame.locator(".v1.z2 g.pane")).toBeHidden();
+  await frame.locator("label[for=ci0]").click();
+  await expect(frame.locator(".v1.z2 g.pane")).toBeVisible();
+  const day = await frame.locator(".v1.z2 g.pane rect.hit title").last().textContent();
+  expect(day!.split("\n").map((l) => l.split(":")[0])).toEqual(
+    expect.arrayContaining(["AAPL", "NVDA", "AAPL RSI(14)", "NVDA RSI(14)"]),
+  );
+  await reply.getByTestId("finance-chart-table-toggle").click();
+  await expect(
+    reply.getByTestId("table-part").getByRole("columnheader", { name: "RSI(14)", exact: true }),
+  ).toBeVisible();
+});
+
 /** The chart page as an earlier build's screen shows it: a frame `px` lower, scrolled inside to its end. */
 async function inLowerFrame(reply: Locator, frame: Frame, px: number) {
   const el = reply.getByTestId("finance-chart");
