@@ -651,7 +651,8 @@ export class WebService {
     const s = (v: unknown) => (typeof v === "string" && v.trim() ? v.trim() : undefined);
     // A title or site name that spells one of the page's picture candidates (#307 review r4): the page's own host
     // instead — it is stored and shown to the model (`web_fetch`, `sources_list`), the picture's address never is.
-    const declared = pictureAddresses(r.images);
+    // Also those read after the page's first drawing, which are no candidates (#315).
+    const declared = [...pictureAddresses(r.images), ...pictureAddresses(r.namedImages)];
     const plain = (v: string | undefined) => (v && namesAny(v, declared) ? undefined : v);
     const site = plain(s(r.site)) ?? siteOf(finalUrl);
     // A title that spells a picture's address: the page's host (never a site name the page wrote, review r5).

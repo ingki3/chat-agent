@@ -634,15 +634,38 @@ function scriptEnd(html, i) {
   return n;
 }
 
+/** `_s:svg`, `그림:math` — a drawing's name with a prefix that does not start with an ASCII letter. */
+const ODD_PREFIX_DRAWING = /[_\u0080-\uffff][^\t\n\f\r <>/:]*:(?:svg|math)(?=[\t\n\f\r />])/iy;
+/**
+ * Whether a drawing that is not empty starts at `j` by such a name. XML lets no `<` into a tag, quoted or not: what
+ * does not end before the next one is no tag — and no part of the page is looked at twice.
+ */
+function oddDrawingStarts(html, j) {
+  ODD_PREFIX_DRAWING.lastIndex = j;
+  if (!ODD_PREFIX_DRAWING.test(html)) return false;
+  let quote = "";
+  for (let k = j; k < html.length && html[k] !== "<"; k++) {
+    const c = html[k];
+    if (quote) {
+      if (c === quote) quote = "";
+    } else if (c === '"' || c === "'") quote = c;
+    else if (c === ">") return html[k - 1] !== "/";
+  }
+  return false;
+}
+
 /**
  * The live `<meta>` elements of an HTML page (#307 review r8), each as its attributes (names lower case, exact —
  * `data-property` is not `property`; values with entities decoded), in document order. A small tokenizer, no
  * dependency: comments, doctype and processing instructions are skipped; raw-text elements (`script`, `style`,
  * `textarea`, `title` …) end only at their own end tag, so a `<!--` or a `<meta` inside them is text; `template` and
- * `noscript` count their nesting and nothing inside them is live.
+ * `noscript` count their nesting and nothing inside them is live. Reading ends at the first `svg` or `math` that is
+ * not empty (#315): from there on other rules decide what is text, and they turn back to HTML's in places. In XHTML
+ * also with a prefix (`s:svg`), whatever it stands for: ending early only leaves candidates out. `whole` reads on as
+ * well as it can, and as it did before #315 — for names to hide only, never for a candidate.
  * @param {string} html @returns {Record<string,string>[]}
  */
-export function liveMetaTags(html, xhtml = false) {
+export function liveMetaTags(html, xhtml = false, whole = false) {
   const out = [];
   const n = html.length;
   let i = 0;
@@ -651,6 +674,7 @@ export function liveMetaTags(html, xhtml = false) {
   let foreign = 0;
   let tags = 0;
   const isSpace = isHtmlSpace;
+  const prefixes = xhtml && !whole;
   while (i < n && tags < MAX_TAGS) {
     const lt = html.indexOf("<", i);
     if (lt < 0) break;
@@ -672,6 +696,8 @@ export function liveMetaTags(html, xhtml = false) {
     const end = html[i + 1] === "/";
     let j = i + (end ? 2 : 1);
     if (!/[A-Za-z]/.test(html[j] ?? "")) {
+      // An XML prefix may also start with "_" or a letter that is not ASCII: only a drawing by such a name matters.
+      if (prefixes && !end && oddDrawingStarts(html, j)) break;
       i += 1;
       continue;
     }
@@ -717,7 +743,11 @@ export function liveMetaTags(html, xhtml = false) {
     // Inside SVG/MathML an element is foreign: `title`, `style`, `script` there are no raw-text elements, and a
     // self-closing one (`<title/>`) is empty (review r10).
     const inForeign = foreign > 0;
-    if ((name === "svg" || name === "math") && !selfClosing) foreign++;
+    const local = prefixes ? name.slice(name.lastIndexOf(":") + 1) : name;
+    if ((local === "svg" || local === "math") && !selfClosing) {
+      if (!whole) break;
+      foreign++;
+    }
     // XHTML: `<script …/>` is an empty element — nothing after it is its text.
     if (name === "script" && !inForeign && !xhtml) {
       i = scriptEnd(html, i);
@@ -758,10 +788,10 @@ function metaContents(metas, attr, value) {
  * the page wrote it (`raw`: the server checks it too; one longer than 2048 characters is no candidate). No
  * description: the model writes the caption (#307 replan RZ1). At most `MAX_PAGE_IMAGES` distinct requests (the page itself is none), each in at most
  * `MAX_PICTURE_SPELLINGS` spellings (the same spelling once). The
- * server takes the first that passes its own checks; nothing is fetched here.
+ * server takes the first that passes its own checks; nothing is fetched here. `whole`: see `liveMetaTags`.
  * @param {string} html @param {URL} url
  */
-export function pageImages(html, url, xhtml = false) {
+export function pageImages(html, url, xhtml = false, whole = false) {
   const keys = [
     ["property", "og:image:secure_url"],
     ["property", "og:image"],
@@ -771,7 +801,7 @@ export function pageImages(html, url, xhtml = false) {
     ["name", "twitter:image:src"],
   ];
   // Only live <meta> elements, by their exact attribute names (review r7·r8: `liveMetaTags`).
-  const metas = liveMetaTags(html, xhtml);
+  const metas = liveMetaTags(html, xhtml, whole);
   const out = [];
   /** Request → its spellings handed over. */
   const spellings = new Map();
@@ -846,7 +876,17 @@ export function extractHtml(html, url, xhtml = false) {
   // A page whose chrome-free text is nearly empty (an app shell): fall back to everything visible.
   if (text.length < 200 && main === undefined) text = htmlToText(body);
   const images = pageImages(html, url, xhtml);
-  return { title: title || undefined, site, publishedAt, text, ...(images.length ? { images } : {}) };
+  // The addresses read as declarations to the end of the page, candidates or not, within the same limits as the
+  // candidates (`MAX_PAGE_IMAGES`, `MAX_PICTURE_SPELLINGS`; #315): the server keeps them out of the title and site.
+  const namedImages = pageImages(html, url, xhtml, true);
+  return {
+    title: title || undefined,
+    site,
+    publishedAt,
+    text,
+    ...(images.length ? { images } : {}),
+    ...(namedImages.length ? { namedImages } : {}),
+  };
 }
 
 /** Character set from the Content-Type header or a `<meta charset>`; utf-8 when unknown or unsupported. */
