@@ -822,13 +822,20 @@ test(
     expect(await said()).toEqual(Array(7).fill(day));
     // A button for the RSI and one for the five MACDs, each its own and kept over basis and zoom.
     await expect(frame.getByRole("checkbox")).toHaveCount(2);
-    const shown = async (view: string, { rsi = true, macd = true } = {}) => {
-      const panes = (of: string) => frame.locator(`${view} g.pane.${of}`);
-      await expect(panes("i0")).toHaveCount(1);
-      await expect(panes("i0")).toBeVisible({ visible: rsi });
-      await expect(panes("i1")).toHaveCount(5);
-      for (let i = 0; i < 5; i++) await expect(panes("i1").nth(i)).toBeVisible({ visible: macd });
-    };
+    // The panels of a view on the screen, read in one go: every step over a page this big is slow on a busy machine.
+    const shown = (view: string, { rsi = true, macd = true } = {}) =>
+      expect
+        .poll(() =>
+          frame.locator(`${view} svg`).evaluate((svg) => {
+            const on = (of: string) =>
+              [...svg.querySelectorAll(`g.pane.${of}`)].map((g) => {
+                const { width, height } = g.getBoundingClientRect();
+                return width > 0 && height > 0;
+              });
+            return { returns: svg.getBoundingClientRect().height > 0, rsi: on("i0"), macd: on("i1") };
+          }),
+        )
+        .toEqual({ returns: true, rsi: [rsi], macd: Array(5).fill(macd) });
     await shown(".v0.z0");
     // The RSI's: the returns and the five MACDs stay, and still say the RSI of the day.
     await frame.locator("label[for=ci0]").click();
