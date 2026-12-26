@@ -59,7 +59,7 @@ export const stubProxy = {
   close: async () => {},
 };
 export const MIN = 60_000;
-export const [A] = FIXTURE_PAGES as [{ url: string }];
+export const [A] = FIXTURE_PAGES as readonly [FixturePage, ...FixturePage[]];
 
 /** Counts the sub-researchers running at once (around the fake's turns). */
 export class Counting implements RuntimeAdapter {
