@@ -1,4 +1,11 @@
-import { useEffect, useState, useSyncExternalStore } from "react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type ComponentProps,
+} from "react";
 import { useQuery } from "@tanstack/react-query";
 import { dictationApi } from "../api.js";
 import { recorder, unsupportedReason } from "../meeting/recorder.js";
@@ -20,6 +27,29 @@ function Elapsed({ since }: { since: number }) {
 }
 
 /**
+ * A button of the composer in whose place one that sends may stand next (#477): ■ 중지, 취소, and the ones that only say
+ * why nothing is sent while it is dictated into. It goes with the press begun on it — a
+ * key, the mouse, a finger, let go only after that — and nothing is sent. The one that comes is another element (another
+ * type or `key`): that is all a key's or the mouse's press takes. If this has the focus as it goes, the composer's box
+ * takes it: a key still held would press the new button or 🎤, or type a space into the text — there it does nothing,
+ * and Tab goes on to the text. A finger's tap the browser gives to whatever is there as it is lifted: refused here.
+ */
+export function GoingButton(look: ComponentProps<"button">) {
+  const self = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(() => {
+    const me = self.current!;
+    // (Heard after it went too: a touch ends where it began.)
+    me.addEventListener("touchend", (e) => {
+      if (!me.isConnected) e.preventDefault();
+    });
+    return () => {
+      if (document.activeElement === me) me.closest<HTMLElement>(".box")?.focus();
+    };
+  }, []);
+  return <button {...look} ref={self} type="button" />;
+}
+
+/**
  * 🎤 음성으로 입력 (#477), beside 📎: the button, what it is doing in its place, and what became of it. Not there at all
  * where it cannot be used: the account or the server has no transcription, no https, a browser that cannot record WebM.
  */
@@ -35,9 +65,9 @@ export function VoiceInput(props: { voice: Dictation; start: () => void; disable
     staleTime: 60_000,
   });
   const cancel = (
-    <button type="button" className="small" onClick={() => voice.cancel()}>
+    <GoingButton className="small" onClick={() => voice.cancel()}>
       취소
-    </button>
+    </GoingButton>
   );
   if (s.phase === "idle")
     return (

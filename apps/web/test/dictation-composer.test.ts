@@ -338,20 +338,39 @@ describe("T2: nothing is sent while it is busy (#477, C2)", () => {
     expect(t.sent).not.toHaveBeenCalled();
   });
 
-  it("보내기: a held Enter's repeats press nothing (■ 중지 was the same element); a new Enter or a space does", async () => {
+  it("■ 중지, the one that only says why and 보내기 are three elements: no press goes from one to the next", async () => {
+    const reply = (runId: string): LiveReply => ({
+      runId,
+      messageId: `M${runId}`,
+      parts: [],
+      notices: [],
+      reconnecting: false,
+      status: "streaming",
+    });
+    run.live = reply("R");
     const t = await scene();
     await t.type("쓰던 글");
-    const stopped = (key: string, repeat: boolean) => {
-      const preventDefault = vi.fn();
-      const down = t.propsOf(t.button("보내기")!).onKeyDown as ((e: unknown) => void) | undefined;
-      down?.({ key, repeat, nativeEvent: {}, preventDefault });
-      return preventDefault.mock.calls.length > 0;
-    };
-    expect([stopped("Enter", true), stopped("Enter", false), stopped(" ", false)]).toEqual([
-      true,
-      false,
-      false,
-    ]);
+    await t.speak();
+    const stop = t.button("■ 중지")!;
+    expect(t.button("보내기")).toBeUndefined();
+    // The reply is over first, then the words are in.
+    run.live = null;
+    await t.tick();
+    const held = t.button("보내기")!;
+    expect(t.propsOf(held)["aria-disabled"]).toBe(true);
+    t.written[0]!.ok("내일 날씨");
+    await t.tick();
+    const send = t.button("보내기")!;
+    expect(new Set([stop, held, send]).size).toBe(3);
+    // Another reply, over with nothing said.
+    run.live = reply("R2");
+    await t.tick();
+    const again = t.button("■ 중지")!;
+    run.live = null;
+    await t.tick();
+    expect(t.button("보내기")).toBeDefined();
+    expect(t.button("보내기")).not.toBe(again);
+    expect([t.sent.mock.calls, t.asked.mock.calls]).toEqual([[], []]);
   });
 
   describe.each(["보내기", "깊이 조사"])(
