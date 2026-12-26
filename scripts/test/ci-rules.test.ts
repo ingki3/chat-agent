@@ -371,15 +371,17 @@ describe("the test configs (#377)", () => {
 
   // TypeScript takes `x.d.ts` (`.d.mts`, `.d.cts`) and `x.d.<anything>.ts` for declarations, which `skipLibCheck`
   // leaves unchecked.
-  it("#349: no server test file is named like a declaration, which `pnpm typecheck` would pass over", () => {
-    const entries = fs.readdirSync(path.join(root, "apps/server/test"), {
-      recursive: true,
-      withFileTypes: true,
-    });
-    const files = entries
-      .filter((e) => e.isFile())
-      .map((e) => path.relative(root, path.join(e.parentPath, e.name)));
-    expect(files.length).toBeGreaterThan(100);
+  it("#349: no server or shared-package test file is named like a declaration, which `pnpm typecheck` would pass over", () => {
+    const filesIn = (dir: string) =>
+      fs
+        .readdirSync(path.join(root, dir), { recursive: true, withFileTypes: true })
+        .filter((e) => e.isFile())
+        .map((e) => path.relative(root, path.join(e.parentPath, e.name)));
+    const server = filesIn("apps/server/test");
+    const shared = filesIn("packages/shared/test");
+    expect(server.length).toBeGreaterThan(100);
+    expect(shared.length).toBeGreaterThan(0);
+    const files = [...server, ...shared];
     const unchecked = files.filter((f) => /\.d\.([cm]?ts|[^/]*\.ts)$/.test(f));
     expect(unchecked, 'rename these files without ".d." — their types are not checked').toEqual([]);
   });
