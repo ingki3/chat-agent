@@ -38,6 +38,8 @@ export type ModelsJob = {
   /** Whisper's language; null: Whisper detects it (회의록 모드's `auto`, #287 — reported back as `language`). */
   language: string | null;
   threshold: number;
+  /** The shortest voice the diarizer reports, in seconds (none: `AUDIO_LIMITS.minDurationSeconds`). */
+  minDuration?: number;
 };
 export type Fail = { ok: false; code: AudioCode };
 
@@ -152,7 +154,7 @@ export function modelsOptions(job: ModelsJob, step: "diarize" | "transcribe"): R
       diarize: step === "diarize",
       stt: step === "transcribe",
       threshold: job.threshold,
-      minDuration: AUDIO_LIMITS.minDurationSeconds,
+      minDuration: job.minDuration ?? AUDIO_LIMITS.minDurationSeconds,
       mergeGap: AUDIO_LIMITS.mergeGapSeconds,
       fileBytes: 64 * 1024 * 1024,
     }),

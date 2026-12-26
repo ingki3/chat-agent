@@ -1478,6 +1478,10 @@ describe("audio_transcribe: sandbox profiles and the install (#173)", () => {
       language: "ko",
     });
     expect(JSON.parse(modelsOptions(job, "transcribe").stdin!)).toMatchObject({ diarize: false, stt: true });
+    // #465: a job that names no shortest voice (speaker labels, file transcription) keeps the default; one may ask.
+    const shortest = (o2: object) =>
+      JSON.parse(modelsOptions({ ...job, ...o2 }, "diarize").stdin!).minDuration as number;
+    expect([shortest({}), shortest({ minDuration: 0.1 })]).toEqual([AUDIO_LIMITS.minDurationSeconds, 0.1]);
     expect(o.timeoutMs).toBe(AUDIO_LIMITS.transcribeTimeoutMs);
     expect(o.maxRssBytes).toBe(AUDIO_LIMITS.transcribeMemoryBytes);
   });
