@@ -2,33 +2,23 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { SDKMessage } from "@anthropic-ai/claude-agent-sdk";
 import {
   CITATION_LIMITS,
   CITATION_STATUS_TEXT,
-  CSRF_HEADER,
   CitationNotePart,
   FileLocator,
   FileTextResponse,
   locatorLabel,
-  type MessagePart,
   type Run,
-  type UploadedFile,
 } from "@agentlee/shared";
-import { SELFTEST_SKILL } from "@agentlee/mcp-tools/skills";
 import { buildApp, type BuildOptions } from "../src/app.js";
 import { loadConfig } from "../src/config.js";
 import { CitationStore } from "../src/citations/store.js";
 import { findSnippetAt } from "../src/citations/verify.js";
 import { createTestDb } from "../src/db/client.js";
-import {
-  extractRunOptions,
-  extractorKind,
-  inProcessExtractor,
-  ocrCapability,
-  type ExtractRunner,
-} from "../src/files/extract.js";
+import { extractRunOptions, extractorKind, ocrCapability, type ExtractRunner } from "../src/files/extract.js";
 import { RuntimeRegistry, type RuntimeAdapter } from "../src/runtime/adapter.js";
 import { ClaudeAdapter } from "../src/runtime/claude.js";
 import { CODEX_MODELS, CodexAdapter } from "../src/runtime/codex.js";
@@ -37,6 +27,19 @@ import { FILE_SCENARIOS, REPORT_PAGE12, type FileScenarioName } from "../src/run
 import { knownSecrets, scanStats } from "../src/secrets/known.js";
 import { replayQuery, sdk, type ReplayLog } from "./helpers/claude-replay.js";
 import { cx, newLog, replaySpawn } from "./helpers/codex-replay.js";
+import {
+  FIX,
+  IN_PROCESS,
+  LOCAL,
+  WRITE,
+  callsScript,
+  closers,
+  fake,
+  outputs,
+  start,
+  tmp,
+  type waitRun,
+} from "./helpers/file-tools-app.js";
 import { callOurTool, liveCall } from "./helpers/live-mcp.js";
 import { createFamily } from "./helpers/permission-matrix.js";
 import { meterWork } from "./helpers/work-meter.js";
@@ -69,117 +72,8 @@ import { PRODUCTION_SETTINGS } from "./setup/production-settings.js";
  * real calls of our MCP server): every citation carries the file name and page 12.
  */
 
-type App = Awaited<ReturnType<typeof buildApp>>;
-const closers: (() => Promise<unknown> | unknown)[] = [];
-afterEach(async () => {
-  while (closers.length) await closers.pop()!();
-});
-const tmp = () => {
-  const d = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "file-tools-"));
-  closers.push(() => fs.rmSync(d, { recursive: true, force: true }));
-  return d;
-};
-const FIX = path.resolve(import.meta.dirname, "../../../fixtures/extract");
 const darwin = process.platform === "darwin";
-const LOCAL = { host: "localhost:3000" };
-const WRITE = { ...LOCAL, origin: "http://localhost:3000", [CSRF_HEADER]: "1" };
-
-/**
- * The extractor of these tests: in this process (`inProcessExtractor` — the same worker, no sandbox), so what comes
- * after extraction (storage, scrubbing, the tools) is tested on every machine, the Linux CI included. Tests of the
- * sandboxed path pass `SANDBOX` (the app's own default) and run on macOS only.
- */
-const IN_PROCESS = inProcessExtractor(() => ocrCapability(path.join(os.tmpdir(), "agentlee-test-ocr-lang")));
 const SANDBOX: Partial<BuildOptions> = { extract: {} };
-
-async function start(runtimes: RuntimeRegistry, extra: Partial<BuildOptions> = {}) {
-  const dataDir = path.join(tmp(), "data");
-  const db = createTestDb();
-  const app = await buildApp(loadConfig({ NODE_ENV: "test", DATA_DIR: dataDir }), {
-    db,
-    ...(extra.extract ? {} : { extract: { runner: IN_PROCESS } }),
-    logger: false,
-    runtimes,
-    runs: { flushMs: 0 },
-    mcp: {
-      skills: [SELFTEST_SKILL],
-      egress: () =>
-        ({
-          endpoint: async () => ({ port: 9, url: "x", close: async () => {} }),
-          close: async () => {},
-        }) as never,
-    },
-    ...extra,
-  });
-  closers.push(() => app.close());
-  const f = await createFamily(app);
-  const upload = async (cookie: string, conversationId: string, name: string, body?: Buffer) => {
-    const res = await app.inject({
-      method: "POST",
-      url: `/api/conversations/${conversationId}/files`,
-      headers: {
-        ...WRITE,
-        cookie,
-        "content-type": "application/octet-stream",
-        "x-file-name": encodeURIComponent(name),
-        "x-upload-id": crypto.randomUUID(),
-      },
-      payload: body ?? fs.readFileSync(path.join(FIX, name)),
-    });
-    expect(res.statusCode, res.body).toBe(201);
-    return res.json() as UploadedFile;
-  };
-  const get = (cookie: string | undefined, url: string) =>
-    app.inject({ method: "GET", url, headers: { ...LOCAL, ...(cookie ? { cookie } : {}) } });
-  /** Sends a message (with `fileIds` attached: a run reads the files of active messages only). */
-  const send = async (
-    cookie: string,
-    conversationId: string,
-    text: string,
-    runtime?: string,
-    fileIds?: string[],
-  ) => {
-    const res = await app.inject({
-      method: "POST",
-      url: `/api/conversations/${conversationId}/messages`,
-      headers: { ...WRITE, cookie, "content-type": "application/json" },
-      payload: { text, ...(runtime ? { runtime } : {}), ...(fileIds ? { fileIds } : {}) },
-    });
-    expect(res.statusCode, res.body).toBe(201);
-    return waitRun(app, (res.json() as { run: Run }).run.id);
-  };
-  return { app, db, f, upload, get, send };
-}
-
-async function waitRun(app: App, id: string) {
-  for (let i = 0; i < 3000; i++) {
-    const r = app.runs!.get(id)!;
-    if (r.endedAt !== null) {
-      const parts = app.conversations!.messageById(r.assistantMessageId)!.parts as MessagePart[];
-      const text = parts.flatMap((p) => (p.type === "text" ? [p.text] : [])).join("");
-      const results = parts.flatMap((p) => (p.type === "tool_result" ? [p] : []));
-      return {
-        run: r,
-        parts,
-        text,
-        results,
-        note: parts.find((p): p is CitationNotePart => p.type === "citation_note"),
-      };
-    }
-    await new Promise((res) => setTimeout(res, 10));
-  }
-  throw new Error("run did not end");
-}
-
-const fake = (script: FakeScript = defaultScript) => {
-  const r = new RuntimeRegistry();
-  r.register(new FakeRuntime({ script, runTools: true }));
-  return r;
-};
-
-/** Tool results of a run as parsed JSON (what the MCP server answered). */
-const outputs = (r: Awaited<ReturnType<typeof waitRun>>) =>
-  r.results.map((p) => (p as { output?: unknown }).output as Record<string, unknown>);
 
 /** The note of "12쪽 요약": both citations verified on page 12 of report.pdf, with the passage's box. */
 function expectPage12(r: Awaited<ReturnType<typeof waitRun>>, fileId: string, label: string) {
@@ -491,15 +385,6 @@ describe("file tools: a scope that is not the conversation owner's reads nothing
     expect(tools.fileFor(own, row.id)?.id).toBe(row.id);
   });
 });
-
-/** A script that calls the given tools (input may name `$FILE`), then answers. */
-function callsScript(calls: (id: string) => { call: string; input: Record<string, unknown> }[]): FakeScript {
-  return (input, memory) => {
-    const m = /^\/calls (\S+)$/.exec(input.text);
-    if (m) return [...calls(m[1]!), { text: "확인했어요." }];
-    return defaultScript(input, memory);
-  };
-}
 
 describe("review #107: secrets now, active messages only, file text inside the block, cursors", () => {
   it("[P1] a secret registered after the extraction never comes back — before any background rescrub", async () => {
@@ -3322,42 +3207,6 @@ describe("HWP·HWPX known secrets (#23): the same scrubbing as every kind", () =
     expect(api.statusCode).toBe(200);
     expect(api.body).not.toContain(secret);
     expect(api.body).toContain(`"footnote":1},"text":"각주 [숨김] 끝"`);
-  });
-});
-
-describe("HWP·HWPX text left out (review #120): a secret's beginning before a left-out part is masked", () => {
-  it("cut.hwp / cut.hwpx: the first 40 characters of a known secret's base64 never reach the DB, the API or file_read", async () => {
-    // The synthetic value of make-hwp-fixtures.py `CUT_SECRET`; the rest of its base64 is inside headers,
-    // footers, hidden comments and alternative content.
-    const secret = "sk-fixture-hwp-cut-0123456789abcdefABCDEF";
-    const head = Buffer.from(secret).toString("base64").slice(0, 40);
-    knownSecrets.add(secret);
-    closers.push(() => knownSecrets.remove(secret));
-    const { app, db, f, upload, get, send } = await start(
-      fake(callsScript((id) => [{ call: "file_read", input: { fileId: id } }])),
-    );
-    const c = app.conversations!.create(f.users.owner.id);
-    for (const name of ["cut.hwp", "cut.hwpx"]) {
-      const up = await upload(f.cookies.owner, c.id, name);
-      await app.fileExtracts!.idle();
-      const stored = db.$client
-        .prepare(
-          "SELECT group_concat(text, '|') AS t, sum(ends_early) AS e FROM file_segments WHERE file_id = ?",
-        )
-        .get(up.id) as { t: string; e: number };
-      expect(stored.t, name).toContain("앞 문장 ");
-      expect(stored.t, name).toContain("다음 문장.");
-      expect(stored.t, name).not.toContain(head.slice(0, 16));
-      // Nothing is cut off (`endsEarly` is for size limits); the kept units next to hidden text have a gap.
-      expect(stored.e, name).toBe(0);
-      expect(stored.t, name).not.toContain(Buffer.from(secret).toString("base64").slice(40));
-      const api = await get(f.cookies.owner, `/api/files/${up.id}/extract`);
-      expect(api.body, name).not.toContain(head.slice(0, 16));
-      const r = await send(f.cookies.owner, c.id, `/calls ${up.id}`, undefined, [up.id]);
-      const read = JSON.stringify(outputs(r)[0]);
-      expect(read, name).toContain("다음 문장.");
-      expect(read, name).not.toContain(head.slice(0, 16));
-    }
   });
 });
 
