@@ -281,6 +281,8 @@ def main():
             and got.get("refused") == "NotCapable"
             and len(run_args) == 1
             and not any(a.startswith("--allow") or a == "-A" for a in run_args[0])
+            # `NotCapable` alone would also be the answer of a deno started with none of them (no prompt, no --allow).
+            and all(o in run_args[0] for o in DENO_LOCKDOWN)
         )
         return {
             "ok": ok,
