@@ -279,7 +279,11 @@ export const ArtifactVersionInfo = z.object({
 export const ARTIFACT_REDACTED_NOTICE = "이 버전은 알려진 비밀이 들어 있어 가렸어요. 내용을 볼 수 없어요.";
 export type ArtifactVersionInfo = z.infer<typeof ArtifactVersionInfo>;
 
-export const ArtifactDetail = Artifact.extend({ versions: z.array(ArtifactVersionInfo) });
+export const ArtifactDetail = Artifact.extend({
+  versions: z.array(ArtifactVersionInfo),
+  /** The owner's own detail (`GET /api/artifacts/:id`) while speech can be made (#478): "음성으로 만들기" shows then. */
+  speech: z.literal(true).optional(),
+});
 export type ArtifactDetail = z.infer<typeof ArtifactDetail>;
 
 export const ArtifactListResponse = z.object({ items: z.array(Artifact) });

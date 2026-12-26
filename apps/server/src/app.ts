@@ -1857,7 +1857,14 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
       }
       renderer = own;
     }
-    registerArtifactRoutes(app, app.conversations!, artifacts, (url) => appPage(url), renderer);
+    registerArtifactRoutes(
+      app,
+      app.conversations!,
+      artifacts,
+      (url) => appPage(url),
+      renderer,
+      (userId) => mcp.offersSpeech(userId),
+    );
     // Public artifact links (#204): `/artifact/<token>` outside Access and the app login (PUBLIC_LINKS_ENABLED).
     const publicLinks = new PublicLinkStore(opts.db!, opts.publicLinks?.now);
     app.decorate("publicLinks", publicLinks);
