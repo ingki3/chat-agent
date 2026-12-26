@@ -5,6 +5,7 @@ import {
   useState,
   useSyncExternalStore,
   type ComponentProps,
+  type TouchEvent,
 } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { dictationApi } from "../api.js";
@@ -28,26 +29,50 @@ function Elapsed({ since }: { since: number }) {
 
 /**
  * A button of the composer in whose place one that sends may stand next (#477): ■ 중지, 취소, and the ones that only say
- * why nothing is sent while it is dictated into. It goes with the press begun on it — a
- * key, the mouse, a finger, let go only after that — and nothing is sent. The one that comes is another element (another
- * type or `key`): that is all a key's or the mouse's press takes. If this has the focus as it goes, the composer's box
- * takes it: a key still held would press the new button or 🎤, or type a space into the text — there it does nothing,
- * and Tab goes on to the text. A finger's tap the browser gives to whatever is there as it is lifted: refused here.
+ * why nothing is sent while it is dictated into. It goes with the press begun on it — a key or the mouse, let go only
+ * after that — and nothing is sent: the one that comes is another element (another type or `key`). (A finger:
+ * `fingerOnBox`.) If this has the focus as it goes, the composer's box takes it: a key still held would press the new
+ * button or 🎤, or type a space into the text — there it does nothing, and Tab goes on to the text.
  */
 export function GoingButton(look: ComponentProps<"button">) {
   const self = useRef<HTMLButtonElement>(null);
   useLayoutEffect(() => {
     const me = self.current!;
-    // (Heard after it went too: a touch ends where it began.)
-    me.addEventListener("touchend", (e) => {
-      if (!me.isConnected) e.preventDefault();
-    });
     return () => {
       if (document.activeElement === me) me.closest<HTMLElement>(".box")?.focus();
     };
   }, []);
   return <button {...look} ref={self} type="button" />;
 }
+
+const PRESSED = "button, label, a";
+/** What a finger on `el` presses: the button or the label it is a part of, else `el` itself. */
+const pressedBy = (el: Element | null) => el?.closest(PRESSED) ?? el;
+/** How far from a button the browser still takes a finger as on it (px): Chrome at most half of 32. */
+const FINGER = 16;
+const lifted = (e: globalThis.TouchEvent) => {
+  // Kept on an element touched before, around the one touched now: not its touch.
+  if (e.target !== e.currentTarget) return;
+  const { clientX: x, clientY: y } = e.changedTouches[0]!;
+  const began = pressedBy(e.currentTarget as Element)!;
+  const there = pressedBy(document.elementFromPoint(x, y));
+  // Beside what it began on, which is still there, and on no other button: a finger is wide, that is a press on it.
+  const r = began.getBoundingClientRect();
+  const beside =
+    !there?.matches(PRESSED) &&
+    x > r.left - FINGER &&
+    x < r.right + FINGER &&
+    y > r.top - FINGER &&
+    y < r.bottom + FINGER;
+  if (e.cancelable && there !== began && !beside) e.preventDefault();
+};
+/**
+ * `onTouchStart` of the composer's box (#477): the browser gives a finger's tap to whatever is there as it is lifted —
+ * a button that sends, when the words came in meanwhile and the row under the finger changed. Lifted on anything but
+ * what it began on, it presses nothing. Heard on the touched element itself: a touch ends there even when that has
+ * moved or is gone from the page. (It stays there; the same listener again is no second one.)
+ */
+export const fingerOnBox = (e: TouchEvent) => e.target.addEventListener("touchend", lifted as EventListener);
 
 /**
  * 🎤 음성으로 입력 (#477), beside 📎: the button, what it is doing in its place, and what became of it. Not there at all

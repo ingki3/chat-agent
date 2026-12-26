@@ -1,5 +1,5 @@
 import http from "node:http";
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Locator, type Page } from "@playwright/test";
 import { ADMIN, SON, csrf, newConversation, newMember, signIn, useAccount } from "./helpers.js";
 
 // One after another: the server works on one recording at a time.
@@ -343,10 +343,27 @@ async function press(page: Page, name: string, way: string) {
       again,
       up: () => page.mouse.up(),
     };
+  const f = await finger(page);
+  return { down: () => f.down(at), again, up: f.up };
+}
+type At = { x: number; y: number; radiusX?: number; radiusY?: number };
+/** Fingers on the screen, as the browser itself takes them (a tap, a long press and a scroll are its own doing). */
+async function finger(page: Page) {
   const cdp = await page.context().newCDPSession(page);
-  const touch = (type: "touchStart" | "touchEnd", touchPoints: { x: number; y: number }[]) =>
+  const touch = (type: "touchStart" | "touchMove" | "touchEnd", touchPoints: At[]) =>
     cdp.send("Input.dispatchTouchEvent", { type, touchPoints });
-  return { down: () => touch("touchStart", [at]), again, up: () => touch("touchEnd", []) };
+  const down = (...at: At[]) => touch("touchStart", at);
+  const move = (...at: At[]) => touch("touchMove", at);
+  const up = () => touch("touchEnd", []);
+  const tap = async (on: Locator) => {
+    await down(await middle(on));
+    await up();
+  };
+  return { down, move, up, tap };
+}
+async function middle(on: Locator): Promise<At> {
+  const b = (await on.boundingBox())!;
+  return { x: b.x + b.width / 2, y: b.y + b.height / 2 };
 }
 /** The server's own answer, here already and given at `go`: a finger held for much longer would be no tap. */
 async function heldAnswer(page: Page) {
@@ -361,6 +378,17 @@ async function heldAnswer(page: Page) {
     await route.fulfill({ response });
   });
   return { here: () => here, go };
+}
+/** An answer made up here, given at `go`: the server's one place is not needed. */
+async function madeUpAnswer(page: Page) {
+  let go!: () => void;
+  const gate = new Promise<void>((r) => (go = r));
+  await page.route("**/api/dictation", async (route) => {
+    if (route.request().method() !== "POST") return route.continue();
+    await gate;
+    await route.fulfill({ json: { text: "말한 글" } }).catch(() => undefined); // given up on meanwhile
+  });
+  return { go };
 }
 /** The two buttons stay where they are, whatever is said beside them: the same place is the same button all along. */
 const pinned = (page: Page) =>
@@ -484,6 +512,98 @@ test.describe("a press begun while it is held", () => {
       expect(seen).toHaveLength(1);
     });
 
+  // Nothing the finger is on goes away here: the row is laid out anew, and a button that sends comes under it.
+  for (const [from, name] of [
+    ["파일 첨부", "깊이 조사"],
+    ["the runtime chip", "보내기"],
+    ["the text", "보내기"],
+    ["an empty place", "보내기"],
+  ] as const)
+    test(`C2: a finger held on ${from}, let go once the words are in and ${name} is there, sends nothing`, async ({
+      page,
+      baseURL,
+    }) => {
+      await open(page, baseURL!);
+      const seen = await countedSends(page);
+      const answer = await madeUpAnswer(page);
+      let picking = 0;
+      page.on("filechooser", () => picking++);
+      await box(page).fill("쓰던 글");
+      await listen(page);
+      await button(page, "끝내기").click();
+      await expect(page.getByTestId("voice")).toContainText("글로 바꾸는 중");
+      // (Far enough from the text for the browser to take the box itself as touched.)
+      if (from === "an empty place")
+        await page.addStyleTag({ content: ".composer .box { padding-top: 60px }" });
+      const edge = (await page.getByTestId("composer").boundingBox())!;
+      const at =
+        from === "an empty place"
+          ? { x: edge.x + edge.width / 2, y: edge.y + 20 }
+          : await middle(
+              from === "the text"
+                ? box(page)
+                : from === "the runtime chip"
+                  ? page.locator("#runtime-chip")
+                  : button(page, from),
+            );
+      await page.addStyleTag({
+        content: `.composer .bar:not(:has(.voice)) ${name === "보내기" ? ".primary" : ".research-start"} {
+          position: fixed; left: ${at.x - 30}px; top: ${at.y - 15}px; width: 60px; height: 30px; z-index: 40 }`,
+      });
+      const f = await finger(page);
+      await f.down(at);
+      answer.go();
+      await expect(box(page)).toHaveValue("쓰던 글 말한 글");
+      await f.up();
+      await page.waitForTimeout(300);
+      expect(seen).toEqual([]);
+      expect(picking).toBe(0);
+      await expect(page.getByRole("dialog", { name: "런타임·모델 선택" })).toHaveCount(0);
+      // Tapped anew, at the same place: that one sends, once.
+      await f.down(at);
+      await f.up();
+      await expect.poll(() => seen.length).toBe(1);
+      await page.waitForTimeout(300);
+      expect(seen).toHaveLength(1);
+    });
+
+  for (const name of ["보내기", "깊이 조사"] as const)
+    test(`C2: a wide finger just beside ${name} until the words are in, then lifted, sends nothing; a new one does`, async ({
+      page,
+      baseURL,
+    }) => {
+      await open(page, baseURL!);
+      const seen = await countedSends(page);
+      const answer = await madeUpAnswer(page);
+      await box(page).fill("쓰던 글");
+      await listen(page);
+      await button(page, "끝내기").click();
+      await expect(page.getByTestId("voice")).toContainText("글로 바꾸는 중");
+      // Its middle on the box's edge, 4 px from the button: the browser takes the button as touched, and presses it.
+      // (Measured each time: on a phone the box is of another height once the words are in.)
+      const beside = async () => {
+        const edge = (await page.getByTestId("composer").boundingBox())!;
+        const at = { x: edge.x + edge.width / 2, y: edge.y + 5, radiusX: 15, radiusY: 15 };
+        await page.addStyleTag({
+          content: `.composer .bar ${name === "보내기" ? ".primary" : ".research-start"} {
+            position: fixed; left: ${at.x + 4}px; top: ${at.y - 15}px; width: 60px; height: 30px; z-index: 40 }`,
+        });
+        return at;
+      };
+      const f = await finger(page);
+      await f.down(await beside());
+      answer.go();
+      await expect(box(page)).toHaveValue("쓰던 글 말한 글");
+      await f.up();
+      await page.waitForTimeout(300);
+      expect(seen).toEqual([]);
+      await f.down(await beside());
+      await f.up();
+      await expect.poll(() => seen.length).toBe(1);
+      await page.waitForTimeout(300);
+      expect(seen).toHaveLength(1);
+    });
+
   // ■ 중지 stands where 보내기 comes once the reply is over: with the words in first, or the reply over first (then the
   // one that only says why is between them), or nothing said at all.
   for (const order of ["the words, then the reply's end", "the reply's end, then the words", "nothing said"])
@@ -555,6 +675,154 @@ test.describe("a press begun while it is held", () => {
         await page.waitForTimeout(300);
         expect(seen).toHaveLength(1);
       });
+});
+
+test.describe("what a finger does in the composer otherwise", () => {
+  test.use({ hasTouch: true });
+  const popover = (page: Page) => page.getByRole("dialog", { name: "런타임·모델 선택" });
+
+  test("taps: 📎, a file's ✕, the chip and a choice in its window, 🎤, 취소, 끝내기, 보내기", async ({
+    page,
+    baseURL,
+  }) => {
+    await open(page, baseURL!);
+    const seen = await countedSends(page);
+    const answer = await madeUpAnswer(page);
+    answer.go();
+    const f = await finger(page);
+    const picking = page.waitForEvent("filechooser");
+    await f.tap(button(page, "파일 첨부"));
+    await (await picking).setFiles({ name: "메모.txt", mimeType: "text/plain", buffer: Buffer.from("메모") });
+    await expect(page.getByTestId("attachment")).toHaveAttribute("data-status", "done");
+    await f.tap(button(page, "메모.txt 빼기"));
+    await expect(page.getByTestId("attachment")).toHaveCount(0);
+
+    const chip = page.locator("#runtime-chip");
+    await f.tap(chip);
+    const other = popover(page).getByRole("radio", { name: "Codex" }).first();
+    await expect(other).toBeVisible();
+    // On the words beside the radio, then on another radio itself.
+    await f.tap(popover(page).getByText("Codex", { exact: true }));
+    await expect(other).toBeChecked();
+    const claude = popover(page).getByRole("radio", { name: "Claude Code" }).first();
+    await expect(claude).toBeEnabled();
+    await f.tap(claude);
+    await expect(claude).toBeChecked();
+    await expect(claude).toBeEnabled();
+    // Closed by a tap elsewhere in the box (its corner: the window is over the text), and by the chip itself.
+    const all = (await page.getByTestId("composer").boundingBox())!;
+    await f.down({ x: all.x + 8, y: all.y + all.height - 5 });
+    await f.up();
+    await expect(popover(page)).toHaveCount(0);
+    await f.tap(chip);
+    await expect(popover(page)).toBeVisible();
+    await f.tap(chip);
+    await expect(popover(page)).toHaveCount(0);
+
+    await box(page).fill("쓰던 글");
+    for (const end of ["취소", "끝내기"]) {
+      await f.tap(button(page, "음성으로 입력"));
+      await expect(page.getByTestId("voice")).toContainText("듣는 중 0:01");
+      await f.tap(button(page, end));
+      await expect(button(page, "음성으로 입력")).toBeVisible();
+      await expect(box(page)).toHaveValue(end === "취소" ? "쓰던 글" : "쓰던 글 말한 글");
+    }
+    expect(seen).toEqual([]);
+    await f.tap(button(page, "보내기"));
+    await expect.poll(() => seen.length).toBe(1);
+  });
+
+  test("■ 중지 tapped stops the reply", async ({ page, baseURL }) => {
+    const c = await open(page, baseURL!);
+    const post = (text: string, to: string) =>
+      page.request.post(`/api/conversations/${to}/messages`, { data: { text }, headers: csrf(baseURL!) });
+    const gated = `finger-${Date.now()}`;
+    expect((await post(`/gate ${gated}`, c.id)).status()).toBe(201);
+    await page.reload();
+    await expect(button(page, "■ 중지")).toBeVisible();
+    const f = await finger(page);
+    await f.tap(button(page, "■ 중지"));
+    await expect(button(page, "보내기")).toBeVisible();
+  });
+
+  test("a finger that slips within one button presses it: 🔬 to its words, the chip's dot to its name", async ({
+    page,
+    baseURL,
+  }) => {
+    await open(page, baseURL!);
+    const seen = await countedSends(page);
+    const f = await finger(page);
+    // From one to the other, both of them parts of the button (on a phone 깊이 조사 is its 🔬 alone).
+    const slip = async (a: Locator, b: Locator) => {
+      const from = (await a.boundingBox())!;
+      const to = (await b.boundingBox()) ?? { x: from.x + from.width };
+      const y = from.y + from.height / 2;
+      await f.down({ x: from.x + from.width - 2, y });
+      await f.move({ x: to.x + 4, y });
+      await f.up();
+    };
+    const chip = page.locator("#runtime-chip");
+    await slip(chip.locator(".dot"), chip.locator(".rt-name"));
+    await expect(popover(page)).toBeVisible();
+    await f.tap(chip);
+    await expect(popover(page)).toHaveCount(0);
+    await box(page).fill("물어볼 것");
+    const research = button(page, "깊이 조사");
+    await slip(research.locator("span").first(), research.locator(".research-label"));
+    await expect.poll(() => seen.length).toBe(1);
+  });
+
+  test("the text: a tap puts the cursor there, a long press is the browser's own, a swipe scrolls it", async ({
+    page,
+    baseURL,
+  }) => {
+    await open(page, baseURL!);
+    const f = await finger(page);
+    const text = box(page);
+    const cursor = () => text.evaluate((t: HTMLTextAreaElement) => t.selectionStart);
+    await text.fill("wonderful wonderful wonderful");
+    const b = (await text.boundingBox())!;
+    const word = { x: b.x + 30, y: b.y + 14 };
+    expect(await cursor()).toBe(29);
+    await f.down(word);
+    await f.up();
+    await expect.poll(cursor).toBeLessThan(10);
+    await expect(text).toBeFocused();
+    // (No word is selected by a long press here, whatever the page does: what is seen is that nothing keeps it from it.)
+    await page.evaluate(() => {
+      const ends: boolean[] = [];
+      Object.assign(window, { ends });
+      window.addEventListener("touchend", (e) => ends.push(e.defaultPrevented));
+    });
+    await f.down(word);
+    await page.waitForTimeout(900);
+    await f.move({ x: word.x + 60, y: word.y + 5 });
+    await f.up();
+    await expect
+      .poll(() => page.evaluate(() => (window as unknown as { ends: boolean[] }).ends))
+      .toEqual([false]);
+
+    await text.fill(Array.from({ length: 30 }, (_, i) => `${i}째 줄`).join("\n"));
+    await text.evaluate((t) => (t.scrollTop = 0));
+    await f.down({ x: b.x + 60, y: b.y + b.height - 4 });
+    for (let i = 1; i <= 8; i++) await f.move({ x: b.x + 60, y: b.y + b.height - 4 - i * 12 });
+    await f.up();
+    await expect.poll(() => text.evaluate((t) => t.scrollTop)).toBeGreaterThan(20);
+  });
+
+  test("two fingers send nothing, and the tap after them does", async ({ page, baseURL }) => {
+    await open(page, baseURL!);
+    const seen = await countedSends(page);
+    const f = await finger(page);
+    await box(page).fill("쓰던 글");
+    const send = await middle(button(page, "보내기"));
+    await f.down(await middle(box(page)), send);
+    await f.up();
+    await page.waitForTimeout(300);
+    expect(seen).toEqual([]);
+    await f.tap(button(page, "보내기"));
+    await expect.poll(() => seen.length).toBe(1);
+  });
 });
 
 test("C6: the permission taken away while it listens — said once, 🎤 gone, the text kept", async ({
