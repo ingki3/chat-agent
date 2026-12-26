@@ -18,6 +18,7 @@ import { loadConfig } from "../src/config.js";
 import { createTestDb } from "../src/db/client.js";
 import {
   browserArgs,
+  CdpPipe,
   findBrowser,
   killLiveRenders,
   liveRenderCount,
@@ -885,6 +886,8 @@ describe("the DevTools pipe is untrusted: a broken or hostile browser fails its 
       "bad-params",
       "huge",
       "hang",
+      // #216: refused on the navigation's reply, while the load event is still waited for.
+      "navigate-none-noload",
     ];
     const r = spawnSync(
       path.join(REPO_ROOT, "node_modules/.bin/tsx"),
@@ -2491,11 +2494,42 @@ describe.skipIf(!BROWSER)("a document that leaves for another page (real headles
     expect(t.blocked).toEqual([ELSEWHERE]);
   });
 
+  it.each(["png", "pdf"] as const)("a document that could not be opened at all (%s)", async (format) => {
+    // The browser's error page has the id of the navigation that failed: the ids agree, and it is not the document.
+    const realSend = CdpPipe.prototype.send;
+    let reason: unknown;
+    const spy = vi.spyOn(CdpPipe.prototype, "send").mockImplementation(function (
+      this: CdpPipe,
+      method,
+      params,
+      sessionId,
+    ) {
+      if (method === "Fetch.fulfillRequest")
+        return realSend.call(
+          this,
+          "Fetch.failRequest",
+          { requestId: params!.requestId, errorReason: "Failed" },
+          sessionId,
+        );
+      const sent = realSend.call(this, method, params, sessionId);
+      if (method === "Page.navigate") void sent.then((r) => (reason = r.errorText)).catch(() => {});
+      return sent;
+    });
+    try {
+      expect(await renderer().r.render(job("html", html(""), format))).toEqual(NOT_THE_DOCUMENT);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(reason).toBe("net::ERR_FAILED");
+  });
+
   it("a document that only moves within itself, or rewrites itself, is still the document", async () => {
     const { r } = renderer();
+    // Each leaves its own trace in the page: the address it moved to, read back after the move, or the new text.
+    const trace = `document.body.append(location.hash)`;
     for (const [change, text] of [
-      [`location.hash = "s2"`, "ORIGINAL"],
-      [`history.pushState({}, "", "#p")`, "ORIGINAL"],
+      [`location.hash = "s2"; ${trace}`, "ORIGINAL#s2"],
+      [`history.pushState({}, "", "#p"); ${trace}`, "ORIGINAL#p"],
       [`document.open(); document.write("<h1>REWRITTEN</h1>"); document.close()`, "REWRITTEN"],
     ] as const) {
       const doc = html(`<script>onload = () => setTimeout(() => { ${change}; }, 0);</script>`);
@@ -2505,13 +2539,18 @@ describe.skipIf(!BROWSER)("a document that leaves for another page (real headles
 });
 
 describe("the document's id decides, asked for after the capture (stand-in browser, #216)", () => {
-  const render = async (mode: string, format: "png" | "pdf", limits: RendererOptions["limits"] = {}) => {
+  const render = async (
+    mode: string,
+    format: "png" | "pdf",
+    limits: RendererOptions["limits"] = {},
+    asked = "",
+  ) => {
     const r = new Renderer({
       browser: process.execPath,
       launcher: (s) => track(unsandboxedLauncher(s)),
       egress: spyEgress().egress,
       limits: { timeoutMs: TEST_RENDER_MS, settleMs: 0, ...limits },
-      test: { args: () => [FAKE_JS, mode], probe: async () => [{ pid: 1, rss: 1 }] },
+      test: { args: () => [FAKE_JS, mode, asked], probe: async () => [{ pid: 1, rss: 1 }] },
     });
     closers.push(() => r.close());
     return r.render(job("html", "<p>x</p>", format));
@@ -2530,6 +2569,10 @@ describe("the document's id decides, asked for after the capture (stand-in brows
     ["none on either side", "both-none", false],
     ["an empty one on both sides", "both-empty", false],
     ["not a string on both sides", "both-number", false],
+    ["the same, but the navigation failed", "navigate-error", false],
+    ["the same, but the page is one that could not be opened", "page-unreachable", false],
+    // At once: not after a wait for a load event that never comes (that would be `export_timeout`).
+    ["none with the navigation, and no load event", "navigate-none-noload", false],
   ])(
     "%s",
     async (_name, mode, same) => {
@@ -2543,10 +2586,17 @@ describe("the document's id decides, asked for after the capture (stand-in brows
   );
 
   it("no answer: the render's own time limit ends it", async () => {
-    expect(await render("page-silent", "pdf", { timeoutMs: 1500 })).toEqual({
-      ok: false,
-      code: "export_timeout",
-    });
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agentlee-asked-"));
+    closers.push(async () => fs.rmSync(dir, { recursive: true, force: true }));
+    const asked = path.join(dir, "asked");
+    // The limit counts from the start of the browser, which alone can use it up on a loaded machine (#207): such a
+    // render says nothing about the answer, so it is made again (at most twice). One must have got to the question.
+    for (let i = 0; i < 3 && !fs.existsSync(asked); i++)
+      expect(await render("page-silent", "pdf", { timeoutMs: 1500 }, asked)).toEqual({
+        ok: false,
+        code: "export_timeout",
+      });
+    expect(fs.existsSync(asked), "asked for the page's id").toBe(true);
   }, 30_000);
 });
 

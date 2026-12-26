@@ -201,8 +201,12 @@ const Size = z.number().finite().nonnegative();
 const Metrics = z.object({ cssContentSize: z.object({ width: Size, height: Size }) });
 /** A document's id: `Page.navigate` gives the one it opened, `Page.getFrameTree` the one the page shows (#216). */
 const LoaderId = z.string().min(1).max(200);
-const Navigated = z.object({ loaderId: LoaderId });
-const FrameTree = z.object({ frameTree: z.object({ frame: z.object({ loaderId: LoaderId }) }) });
+// A document that could not be opened leaves an error page with the id of that navigation: the ids agree, so what
+// says so is refused by itself — `errorText` with the navigation, `unreachableUrl` on the page.
+const Navigated = z.object({ loaderId: LoaderId, errorText: z.undefined().optional() });
+const FrameTree = z.object({
+  frameTree: z.object({ frame: z.object({ loaderId: LoaderId, unreachableUrl: z.undefined().optional() }) }),
+});
 const RequestPaused = z.object({
   requestId: z.string().min(1).max(200),
   request: z.object({ url: z.string().max(1_000_000) }),
@@ -599,11 +603,11 @@ export class Renderer {
       });
       if (!job.scripts) await s.send("Emulation.setScriptExecutionDisabled", { value: true });
       // Both at once: if the browser goes away during the navigation, both reject and both are handled here.
-      const [, navigated] = await Promise.all([
+      // The reply is checked as it comes: a bad one fails the render without waiting for a load that may never be.
+      const [, { loaderId }] = await Promise.all([
         cdp.wait("Page.loadEventFired", sessionId),
-        s.send("Page.navigate", { url: DOCUMENT_URL }),
+        s.send("Page.navigate", { url: DOCUMENT_URL }).then((r) => reply(Navigated, r)),
       ]);
-      const { loaderId } = reply(Navigated, navigated);
       // #216: what was captured is the document only if the page still is it — asked after the capture, so a page that
       // changed at any time before it is caught without counting on the order of the browser's events.
       const captured = async (data: string) => {
