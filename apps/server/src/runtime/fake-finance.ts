@@ -30,12 +30,14 @@ const SERIES: Record<string, Series> = {
   "KRW=X": { kind: "FX", start: 1380, vol: 0.004, drift: 0.00008, digits: 2 },
   "005930": { kind: "KRX", start: 56000, vol: 0.018, drift: 0.0022, digits: -2 },
   "000660": { kind: "KRX", start: 170000, vol: 0.024, drift: 0.0018, digits: -2 },
+  "005380": { kind: "KRX", start: 210000, vol: 0.017, drift: 0.0009, digits: -2 },
 };
 /** Names the fake Naver search knows (code, name, market). */
 const KR_NAMES: readonly [string, string, string][] = [
   ["005930", "삼성전자", "KOSPI"],
   ["005935", "삼성전자우", "KOSPI"],
   ["000660", "SK하이닉스", "KOSPI"],
+  ["005380", "현대차", "KOSPI"],
 ];
 
 const EPOCH = "2025-01-02";

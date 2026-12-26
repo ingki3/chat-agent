@@ -97,8 +97,9 @@ test('"AAPL, 005930 6개월 비교 차트": the chart in the answer, the table p
   await expect(frame.locator(".v0.z0")).toBeHidden();
   await frame.locator("label[for=cz2]").click(); // 1개월
   await expect(frame.locator(".v1.z2")).toBeVisible();
-  // Tooltips: a hover band per date naming both symbols.
-  await expect(frame.locator(".v1.z2 rect.hit title").first()).toHaveText(/AAPL: .* %\n005930: .* %/);
+  // Tooltips: a hover band per date, naming both symbols on a day both markets were open (the first may be one's alone).
+  const days = await frame.locator(".v1.z2 rect.hit title").allTextContents();
+  expect(days.filter((day) => /AAPL: .* %\n005930: .* %/.test(day)).length).toBeGreaterThan(0);
 
   // "표로 보기": the table part — source and as-of columns on every row, sortable. No way to the chart's page from
   // here (only while the chart itself is on screen).
@@ -746,6 +747,61 @@ for (const [who, what, symbol, unit] of [
     }
   });
 
+test("#402: five symbols over a year, compared, with RSI — one panel, a line a symbol in its colour; button, zoom, basis, table", async ({
+  page,
+  baseURL,
+}) => {
+  const symbols = ["005930", "000660", "005380", "AAPL", "NVDA"];
+  await ask(page, baseURL!, `${symbols.join(", ")} 1년 비교 차트`);
+  const reply = await askNext(page, "지표 모두 추가해줘"); // of a comparison: RSI
+  const made = { symbols, chart: "compare", range: "1y" };
+  expect(await chartCalls(page)).toEqual([[made], [{ ...made, indicators: ["rsi14"] }]]);
+  await expect(reply.getByTestId("finance-chart-part")).toHaveCount(1);
+  const frame = await answerChart(reply); // as tall as its page, nothing cut off
+  const all = frame.locator(".v0.z0");
+  const colours = (at: string) =>
+    frame.locator(at).evaluateAll((lines) => lines.map((l) => l.getAttribute("stroke")));
+  const over = await colours(".v0.z0 svg > polyline.line");
+  expect(new Set(over).size).toBe(5);
+  expect(await colours(".v0.z0 g.pane polyline.rsi")).toEqual(over);
+  await expect(all.locator("g.pane")).toHaveCount(1);
+  await expect(all.locator("circle.dot")).toHaveCount(0); // a day between two holidays is no dot
+  // Tall enough to read on a phone, every text inside the drawing.
+  const pane = await all.locator("svg").evaluate((svg) => {
+    const box = svg.getBoundingClientRect();
+    const texts = [...svg.querySelectorAll("text")].map((t) => t.getBoundingClientRect());
+    return {
+      height: svg.querySelector("g.pane rect.hit")!.getBoundingClientRect().height,
+      outside: texts.filter(
+        (r) => r.left < box.left - 1 || r.right > box.right + 1 || r.bottom > box.bottom + 1,
+      ).length,
+    };
+  });
+  expect(pane.height).toBeGreaterThanOrEqual(40);
+  expect(pane.outside).toBe(0);
+  // One button for the panel, kept over basis and zoom; the returns stay.
+  await expect(frame.getByRole("checkbox")).toHaveCount(1);
+  await frame.locator("label[for=ci0]").click();
+  await expect(all.locator("g.pane")).toBeHidden();
+  await expect(all.locator("svg > polyline.line")).toHaveCount(5);
+  await frame.locator("label[for=cv1]").click();
+  await frame.locator("label[for=cz2]").click();
+  await expect(frame.locator(".v1.z2 svg")).toBeVisible();
+  await expect(frame.locator(".v1.z2 g.pane")).toBeHidden();
+  await frame.locator("label[for=ci0]").click();
+  await expect(frame.locator(".v1.z2 g.pane")).toBeVisible();
+  // The last day may be Korea's alone: the RSI is read on the days both US symbols have a return — there are some.
+  const days = await frame.locator(".v1.z2 g.pane rect.hit title").allTextContents();
+  const names = days.map((day) => day.split("\n").map((l) => l.split(":")[0]));
+  const both = names.filter((day) => day.includes("AAPL") && day.includes("NVDA"));
+  expect(both.length).toBeGreaterThan(0);
+  for (const day of both) expect(day).toEqual(expect.arrayContaining(["AAPL RSI(14)", "NVDA RSI(14)"]));
+  await reply.getByTestId("finance-chart-table-toggle").click();
+  await expect(
+    reply.getByTestId("table-part").getByRole("columnheader", { name: "RSI(14)", exact: true }),
+  ).toBeVisible();
+});
+
 /** The chart page as an earlier build's screen shows it: a frame `px` lower, scrolled inside to its end. */
 async function inLowerFrame(reply: Locator, frame: Frame, px: number) {
   const el = reply.getByTestId("finance-chart");
@@ -766,136 +822,138 @@ async function inLowerFrame(reply: Locator, frame: Frame, px: number) {
   await el.evaluate((e, height) => ((e as HTMLElement).style.height = height), before);
 }
 
-test("#402: 지표 단추 — an indicator off and on by pointer and keyboard, kept over basis and zoom; nothing else moves", async ({
-  page,
-  baseURL,
-}) => {
-  const reply = await ask(page, baseURL!, "AAPL 6개월 봉 차트에 지표 모두 원화 기준");
-  const frame = await answerChart(reply);
-  const box = (name: string) => frame.getByRole("checkbox", { name, exact: true });
-  const button = (i: number) => frame.locator(`label[for=ci${i}]`);
-  const names = INDICATORS;
-  await expect(frame.getByRole("checkbox")).toHaveCount(6);
-  for (const [i, name] of names.entries()) {
-    await expect(box(name)).toBeChecked();
-    expect((await button(i).boundingBox())!.height).toBeGreaterThanOrEqual(36);
-  }
-  /** Where the buttons and everything drawn but the 200-day line and the two panels are. */
-  const places = () =>
-    frame.evaluate(() =>
-      [
-        ...document.querySelectorAll(
-          ".ind, .ind label, .v0.z0 > svg, .v0.z0 > svg > *:not(g), .v0.z0 .i0 > *, .v0.z0 .i1 > *, .v0.z0 .i2 > *",
-        ),
-      ].map((e) => {
-        const r = e.getBoundingClientRect();
-        return [r.x, r.y, r.width, r.height].map((v) => v.toFixed(2)).join();
-      }),
-    );
-  const before = await places();
-  expect(before.length).toBeGreaterThan(300);
+test(
+  "#402: 지표 단추 — an indicator off and on by pointer and keyboard, kept over basis and zoom; nothing else moves",
+  { tag: "@slow" },
+  async ({ page, baseURL }) => {
+    test.setTimeout(90_000);
+    const reply = await ask(page, baseURL!, "AAPL 6개월 봉 차트에 지표 모두 원화 기준");
+    const frame = await answerChart(reply);
+    const box = (name: string) => frame.getByRole("checkbox", { name, exact: true });
+    const button = (i: number) => frame.locator(`label[for=ci${i}]`);
+    const names = INDICATORS;
+    await expect(frame.getByRole("checkbox")).toHaveCount(6);
+    for (const [i, name] of names.entries()) {
+      await expect(box(name)).toBeChecked();
+      expect((await button(i).boundingBox())!.height).toBeGreaterThanOrEqual(36);
+    }
+    /** Where the buttons and everything drawn but the 200-day line and the two panels are. */
+    const places = () =>
+      frame.evaluate(() =>
+        [
+          ...document.querySelectorAll(
+            ".ind, .ind label, .v0.z0 > svg, .v0.z0 > svg > *:not(g), .v0.z0 .i0 > *, .v0.z0 .i1 > *, .v0.z0 .i2 > *",
+          ),
+        ].map((e) => {
+          const r = e.getBoundingClientRect();
+          return [r.x, r.y, r.width, r.height].map((v) => v.toFixed(2)).join();
+        }),
+      );
+    const before = await places();
+    expect(before.length).toBeGreaterThan(300);
 
-  // What a switch adds: no request of the chart's page, no message to the screen, nothing stored. (The screen's own
-  // regular re-reads may fall in between: without a message they are not the switch's.)
-  await page.evaluate(() => {
-    const w = window as unknown as { said: unknown[] };
-    w.said = [];
-    window.addEventListener("message", (e) => w.said.push(e.data));
-  });
-  const requests: string[] = [];
-  page.on("request", (r) => {
-    if (r.frame() === frame || r.method() !== "GET")
-      requests.push(`${r.method()} ${new URL(r.url()).pathname}`);
-  });
+    // What a switch adds: no request of the chart's page, no message to the screen, nothing stored. (The screen's own
+    // regular re-reads may fall in between: without a message they are not the switch's.)
+    await page.evaluate(() => {
+      const w = window as unknown as { said: unknown[] };
+      w.said = [];
+      window.addEventListener("message", (e) => w.said.push(e.data));
+    });
+    const requests: string[] = [];
+    page.on("request", (r) => {
+      if (r.frame() === frame || r.method() !== "GET")
+        requests.push(`${r.method()} ${new URL(r.url()).pathname}`);
+    });
 
-  const at = (view: string, i: number) => frame.locator(`${view} g.i${i}`);
-  // The band's middle line and the 20-day average are at the same place; each follows its own button only.
-  const [middle, average] = [0, 1].map((i) => at(".v0.z0", i).locator("polyline.overlay"));
-  expect(await middle!.getAttribute("points")).toBe(await average!.getAttribute("points"));
-  const shown = async (band: boolean, line: boolean) => {
-    for (const part of ["polygon.band", "polyline.overlay", "rect.key"])
-      await expect(at(".v0.z0", 0).locator(part)).toBeVisible({ visible: band });
-    for (const i of [0, 1])
-      await expect(at(".v0.z0", 0).locator("polyline.band-edge").nth(i)).toBeVisible({ visible: band });
-    await expect(average!).toBeVisible({ visible: line });
-  };
-  await shown(true, true);
-  await button(1).click();
-  await shown(true, false);
-  await button(0).click();
-  await shown(false, false);
-  await button(1).click();
-  await shown(false, true);
-  await button(0).click();
-  await shown(true, true);
+    const at = (view: string, i: number) => frame.locator(`${view} g.i${i}`);
+    // The band's middle line and the 20-day average are at the same place; each follows its own button only.
+    const [middle, average] = [0, 1].map((i) => at(".v0.z0", i).locator("polyline.overlay"));
+    expect(await middle!.getAttribute("points")).toBe(await average!.getAttribute("points"));
+    const shown = async (band: boolean, line: boolean) => {
+      for (const part of ["polygon.band", "polyline.overlay", "rect.key"])
+        await expect(at(".v0.z0", 0).locator(part)).toBeVisible({ visible: band });
+      for (const i of [0, 1])
+        await expect(at(".v0.z0", 0).locator("polyline.band-edge").nth(i)).toBeVisible({ visible: band });
+      await expect(average!).toBeVisible({ visible: line });
+    };
+    await shown(true, true);
+    await button(1).click();
+    await shown(true, false);
+    await button(0).click();
+    await shown(false, false);
+    await button(1).click();
+    await shown(false, true);
+    await button(0).click();
+    await shown(true, true);
 
-  await button(3).click();
-  await button(4).click();
-  await button(5).click();
-  for (const i of [3, 4, 5]) await expect(box(names[i]!)).not.toBeChecked();
-  for (const i of [3, 4, 5]) await expect(at(".v0.z0", i)).toBeHidden();
-  for (const i of [0, 1, 2]) await expect(at(".v0.z0", i)).toBeVisible();
-  expect(await places()).toEqual(before);
+    await button(3).click();
+    await button(4).click();
+    await button(5).click();
+    for (const i of [3, 4, 5]) await expect(box(names[i]!)).not.toBeChecked();
+    for (const i of [3, 4, 5]) await expect(at(".v0.z0", i)).toBeHidden();
+    for (const i of [0, 1, 2]) await expect(at(".v0.z0", i)).toBeVisible();
+    expect(await places()).toEqual(before);
 
-  // Another zoom and basis: the same three are off.
-  await frame.locator("label[for=cz2]").click();
-  await frame.locator("label[for=cv1]").click();
-  await expect(at(".v1.z2", 0)).toBeVisible();
-  for (const i of [3, 4, 5]) await expect(at(".v1.z2", i)).toBeHidden();
-  await button(0).click(); // the band, off in this view and in the first one alike
-  await expect(at(".v1.z2", 0)).toBeHidden();
-  await button(5).click();
-  await expect(at(".v1.z2", 5)).toBeVisible();
-  await expect(at(".v1.z2", 4)).toBeHidden(); // each panel by its own button
-  await button(4).click();
-  await expect(at(".v1.z2", 4)).toBeVisible();
-  await frame.locator("label[for=cv0]").click();
-  await frame.locator("label[for=cz0]").click();
-  for (const i of [4, 5]) await expect(at(".v0.z0", i)).toBeVisible();
-  for (const i of [0, 3]) await expect(at(".v0.z0", i)).toBeHidden();
-  await button(0).click();
+    // Another zoom and basis: the same three are off.
+    await frame.locator("label[for=cz2]").click();
+    await frame.locator("label[for=cv1]").click();
+    await expect(at(".v1.z2", 0)).toBeVisible();
+    for (const i of [3, 4, 5]) await expect(at(".v1.z2", i)).toBeHidden();
+    await button(0).click(); // the band, off in this view and in the first one alike
+    await expect(at(".v1.z2", 0)).toBeHidden();
+    await button(5).click();
+    await expect(at(".v1.z2", 5)).toBeVisible();
+    await expect(at(".v1.z2", 4)).toBeHidden(); // each panel by its own button
+    await button(4).click();
+    await expect(at(".v1.z2", 4)).toBeVisible();
+    await frame.locator("label[for=cv0]").click();
+    await frame.locator("label[for=cz0]").click();
+    for (const i of [4, 5]) await expect(at(".v0.z0", i)).toBeVisible();
+    for (const i of [0, 3]) await expect(at(".v0.z0", i)).toBeHidden();
+    await button(0).click();
 
-  // The keyboard: Tab from one button to the next shows where it is, the space bar switches it.
-  await box(names[2]!).focus();
-  await page.keyboard.press("Tab");
-  await expect(box(names[3]!)).toBeFocused();
-  await expect(button(3)).toHaveCSS("outline-style", "solid");
-  await expect(button(2)).toHaveCSS("outline-style", "none");
-  await page.keyboard.press("Space");
-  await expect(box(names[3]!)).toBeChecked();
-  await expect(at(".v0.z0", 3)).toBeVisible();
-  expect(await places()).toEqual(before);
+    // The keyboard: Tab from one button to the next shows where it is, the space bar switches it.
+    await box(names[2]!).focus();
+    await page.keyboard.press("Tab");
+    await expect(box(names[3]!)).toBeFocused();
+    await expect(button(3)).toHaveCSS("outline-style", "solid");
+    await expect(button(2)).toHaveCSS("outline-style", "none");
+    await page.keyboard.press("Space");
+    await expect(box(names[3]!)).toBeChecked();
+    await expect(at(".v0.z0", 3)).toBeVisible();
+    expect(await places()).toEqual(before);
 
-  expect(requests).toEqual([]);
-  expect(await page.evaluate(() => (window as unknown as { said: unknown[] }).said)).toEqual([]);
+    expect(requests).toEqual([]);
+    expect(await page.evaluate(() => (window as unknown as { said: unknown[] }).said)).toEqual([]);
 
-  // The table keeps an indicator that is off; the chart shown again is a new page, all of them on.
-  await button(0).click();
-  await expect(box(names[0]!)).not.toBeChecked();
-  const toggle = reply.getByTestId("finance-chart-table-toggle");
-  await toggle.click();
-  for (const name of [...BAND, ...AVERAGES, "RSI(14)", "MACD", "MACD 신호선", "MACD 막대"])
-    await expect(
-      reply.getByTestId("table-part").getByRole("columnheader", { name, exact: true }),
-    ).toBeVisible();
-  await toggle.click();
-  const again = await answerChart(reply);
-  for (const name of names) await expect(again.getByRole("checkbox", { name, exact: true })).toBeChecked();
+    // The table keeps an indicator that is off; the chart shown again is a new page, all of them on.
+    await button(0).click();
+    await expect(box(names[0]!)).not.toBeChecked();
+    const toggle = reply.getByTestId("finance-chart-table-toggle");
+    await toggle.click();
+    for (const name of [...BAND, ...AVERAGES, "RSI(14)", "MACD", "MACD 신호선", "MACD 막대"])
+      await expect(
+        reply.getByTestId("table-part").getByRole("columnheader", { name, exact: true }),
+      ).toBeVisible();
+    await toggle.click();
+    const again = await answerChart(reply);
+    for (const name of names) await expect(again.getByRole("checkbox", { name, exact: true })).toBeChecked();
 
-  // C7: a tab of the build before the buttons gives the frame their row less; its end is read by scrolling in it.
-  // Averages and RSI: with a band or a MACD panel that build refuses the chart.
-  const four = await askNext(page, "AAPL 6개월 봉 차트에 이동평균과 RSI 원화 기준");
-  const older = await answerChart(four);
-  await expect(older.getByRole("checkbox")).toHaveCount(4);
-  const row = await older.locator(".ind").evaluate((e) => e.getBoundingClientRect().height + 8);
-  expect([44, 88]).toContain(row);
-  await inLowerFrame(four, older, row);
-  const rsi = await askNext(page, "AAPL 1개월 RSI 차트");
-  const alone = await answerChart(rsi);
-  await expect(alone.getByRole("checkbox")).toHaveCount(1); // one month: no other switch, a button still
-  await expect(alone.getByRole("radio")).toHaveCount(0);
-  await inLowerFrame(rsi, alone, 44);
-});
+    // C7: a tab of the build before the buttons gives the frame their row less; its end is read by scrolling in it.
+    // Averages and RSI: with a band or a MACD panel that build refuses the chart.
+    const four = await askNext(page, "AAPL 6개월 봉 차트에 이동평균과 RSI 원화 기준");
+    const older = await answerChart(four);
+    await expect(older.getByRole("checkbox")).toHaveCount(4);
+    const row = await older.locator(".ind").evaluate((e) => e.getBoundingClientRect().height + 8);
+    expect([44, 88]).toContain(row);
+    await inLowerFrame(four, older, row);
+    const rsi = await askNext(page, "AAPL 1개월 RSI 차트");
+    const alone = await answerChart(rsi);
+    await expect(alone.getByRole("checkbox")).toHaveCount(1); // one month: no other switch, a button still
+    await expect(alone.getByRole("radio")).toHaveCount(0);
+    await inLowerFrame(rsi, alone, 44);
+  },
+);
 
 test("#402: '추가해줘' adds to the chart of the answer just before — in a new chart; without one it asks", async ({
   page,

@@ -2117,7 +2117,7 @@ export class McpService {
     if (!r.ok) return { ok: false, code: r.code };
     if (stopped()) return { ok: false, code: "finance_failed" };
     const built = buildFinanceArtifacts(r.data, data.title);
-    const told = indicatorsTold(data.indicators ?? [], built.chart.spec);
+    const told = indicatorsTold(r.data.kind, built.chart.spec);
     try {
       // Both artifacts and the record of their pair in one transaction (#306): all three or none. The chart is drawn
       // in the answer for price lines, comparisons and candles; a financials bar chart stays cards and the table.

@@ -262,19 +262,21 @@ const BAND_LOOK = { colour: "currentColor", fill: 0.08, edge: 1, middle: 0.6 };
 
 /**
  * An indicator's line (#402): a day without a value is skipped, as in the price line; a value with none on either side
- * is also a dot — alone it has no line.
+ * is also a dot — alone it has no line. With several symbols (`many`) only a line's single value is: between two
+ * holidays of its market a day stands alone in a line that goes through it.
  */
 function indicatorLine(
   values: readonly (number | null)[],
   x: (i: number) => number,
   y: (v: number) => string,
-  o: { cls: string; colour: string; width: number; dash?: string },
+  o: { cls: string; colour: string; width: number; dash?: string; many?: boolean },
 ): string[] {
-  const pts = values.flatMap((v, i) => (v === null ? [] : [`${x(i).toFixed(2)},${y(v)}`])).join(" ");
+  const pts = values.flatMap((v, i) => (v === null ? [] : [`${x(i).toFixed(2)},${y(v)}`]));
+  const joined = (i: number) => (o.many ? pts.length > 1 : (values[i - 1] ?? values[i + 1] ?? null) !== null);
   return [
-    `<polyline class="line ${o.cls}" points="${pts}" fill="none" stroke="${o.colour}" stroke-width="${o.width}"${o.dash ?? ""}/>`,
+    `<polyline class="line ${o.cls}" points="${pts.join(" ")}" fill="none" stroke="${o.colour}" stroke-width="${o.width}"${o.dash ?? ""}/>`,
     ...values.flatMap((v, i) =>
-      v === null || (values[i - 1] ?? values[i + 1] ?? null) !== null
+      v === null || joined(i)
         ? []
         : [`<circle class="dot ${o.cls}" cx="${x(i).toFixed(2)}" cy="${y(v)}" r="2.5" fill="${o.colour}"/>`],
     ),
@@ -358,7 +360,7 @@ function drawMacd(
 /**
  * One panel (#402) from `top` down, `CHART_PANE_HEIGHT` tall: RSI on its own 0–100 axis with the 30 and 70 guides, one
  * line per series; MACD on an axis of its own values and 0. Then the days' hover bands (the same text as over the
- * price).
+ * price). `many`: under several symbols' lines, each RSI line in its symbol's colour there — that legend names both.
  */
 function drawPane(
   p: ChartPane,
@@ -366,6 +368,7 @@ function drawPane(
   left: number,
   pw: number,
   top: number,
+  many: boolean,
   mark = "",
 ): string[] {
   const y0 = top + 20;
@@ -394,8 +397,9 @@ function drawPane(
       parts.push(
         ...indicatorLine(s.values, x, y, {
           cls: "rsi",
-          colour: COLOURS[(si + 4) % COLOURS.length]!,
+          colour: COLOURS[(many ? si : si + 4) % COLOURS.length]!,
           width: 2,
+          many,
         }),
       ),
     );
@@ -642,7 +646,7 @@ function drawSvg(d: Drawing): string {
     );
   panes.forEach((p, i) => {
     const mark = d.marks ? ` i${d.marks.indexOf(p.label)}` : "";
-    parts.push(...drawPane(p, tips, m.left, pw, DH + i * CHART_PANE_HEIGHT, mark));
+    parts.push(...drawPane(p, tips, m.left, pw, DH + i * CHART_PANE_HEIGHT, d.series.length > 1, mark));
   });
   footer.forEach((l, i) =>
     parts.push(
