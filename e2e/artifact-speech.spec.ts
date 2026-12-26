@@ -416,3 +416,83 @@ test("until the run state is read again an Enter sends nothing; a read that fail
   await h.idle();
   await page.unrouteAll({ behavior: "ignoreErrors" });
 });
+
+/** The `active-run` reads of a conversation, kept unanswered while `on`; `failed` counts those the app gave up on. */
+const holdRunReads = async (page: Page, conversationId: string) => {
+  const path = `/api/conversations/${conversationId}/active-run`;
+  const h = { on: true, reads: [] as Route[], failed: 0 };
+  page.on("requestfailed", (r) => {
+    if (new URL(r.url()).pathname === path) h.failed++;
+  });
+  await page.route(`**${path}`, (route) => {
+    if (h.on) h.reads.push(route);
+    else return route.fallback();
+  });
+  return h;
+};
+
+test("a read of the run state that is never answered is given up after its limit: the next Enter reads again, and one after it sends (C3, C7)", async ({
+  page,
+  baseURL,
+}) => {
+  const h = await open(page, baseURL!);
+  await viaChat(page, h);
+  const run = await holdRunReads(page, h.c.id);
+  const hint = page.getByTestId("busy-hint");
+  await page.clock.install();
+  await button(page).click();
+  await expect.poll(() => run.reads.length).toBe(1);
+  await box(page).press("Enter");
+  await expect(hint).toBeVisible();
+  // The limit (10 s), then the one retry every read has, never answered either.
+  await page.clock.fastForward(10_000);
+  await expect.poll(() => run.failed).toBe(1);
+  await expect.poll(() => run.reads.length).toBe(2);
+  await page.clock.fastForward(10_000);
+  await expect.poll(() => run.failed).toBe(2);
+  await page.waitForTimeout(500);
+  await expect(hint).toBeVisible();
+  await expect(box(page)).toHaveValue(request(h.id, 1));
+  await expect(note(page)).toBeVisible();
+  expect(h.sends).toEqual([]);
+
+  run.on = false;
+  await box(page).press("Enter");
+  await expect(hint).toHaveCount(0);
+  await expect(box(page)).toHaveValue(request(h.id, 1));
+  expect(h.sends).toEqual([]);
+  await box(page).press("Enter");
+  await expect(box(page)).toHaveValue("");
+  await expect(users(page)).toHaveCount(2);
+  expect(h.sends).toEqual([request(h.id, 1).trim()]);
+  await h.idle();
+  await page.unrouteAll({ behavior: "ignoreErrors" });
+});
+
+test("a conversation simply opened waits for its run state as long as it takes: the slow read is never cut short", async ({
+  page,
+  baseURL,
+}) => {
+  const h = await open(page, baseURL!);
+  const name = `speech-${tag()}`;
+  await h.post(`/gate ${name}`);
+  const run = await holdRunReads(page, h.c.id);
+  await page.clock.install();
+  await page.goto(`/c/${h.c.id}`);
+  await expect(users(page)).toHaveCount(2);
+  await expect.poll(() => run.reads.length).toBe(1);
+  await page.clock.fastForward(60_000);
+  await page.waitForTimeout(1_500);
+  expect([run.reads.length, run.failed]).toEqual([1, 0]);
+  // That very read is the one taken: the reply in progress is followed.
+  run.on = false;
+  await run.reads[0]!.continue();
+  await expect(page.getByRole("button", { name: "■ 중지" })).toBeVisible();
+  const other = await newConversation(page.request, baseURL!, `놓기 ${name}`);
+  await page.request.post(`/api/conversations/${other.id}/messages`, {
+    data: { text: `/release ${name}` },
+    headers: csrf(baseURL!),
+  });
+  await h.idle();
+  await page.unrouteAll({ behavior: "ignoreErrors" });
+});

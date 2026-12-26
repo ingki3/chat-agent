@@ -56,6 +56,7 @@ import { rereadQuery } from "../chat/reread.js";
 import { listBusy, olderStep, type OlderAsk } from "../chat/older-pages.js";
 import {
   forgetReadsAfterEnd,
+  limitedSignal,
   nextEnding,
   pageSignal,
   settleEnd,
@@ -200,7 +201,9 @@ export function ChatPage() {
     refetchOnMount: runUnread ? "always" : true,
     queryFn: async ({ signal }) => {
       const asked = Date.now();
-      const r = await conversations.activeRun(id, signal);
+      // That read is given up when it is never answered (the next Enter reads again); any other waits as long as it takes.
+      const limited = runUnread ? limitedSignal(signal) : { signal, done: () => {} };
+      const r = await conversations.activeRun(id, limited.signal).finally(limited.done);
       const cached = qc.getQueryData<Run | null>(["active-run", id]) ?? null;
       const mine = outbox.startedIn(id);
       if (mine && mine.at >= asked && r?.id !== mine.runId) return cached;
