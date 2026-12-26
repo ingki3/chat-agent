@@ -1028,7 +1028,7 @@ export class CodexAdapter implements RuntimeAdapter {
     } catch (e) {
       kill();
       ctx.signal?.removeEventListener("abort", onAbort);
-      await gone(); // for at most 2 s: a process that takes longer is still followed through `sessionStarted` (#470)
+      await gone(); // for at most 2 s: a thread already told of by `sessionStarted` is still followed to its exit (#470)
       if (e instanceof RpcError)
         throw new RuntimeFailure(e.method === "account/login/start" ? "runtime_auth" : "runtime_error");
       throw e;
