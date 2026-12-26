@@ -683,6 +683,25 @@ export class ArtifactStore {
     return v.revertedFrom !== null && this.isReport(id, v.revertedFrom);
   }
 
+  /**
+   * Whether a version is the table or the chart one `finance_chart` call stored (#306), or a copy of such a version (a
+   * revert names an earlier one, so this ends): its numbers are the server's own. By the record that call wrote with
+   * them, never by how the content looks — a version a model wrote is not one, nor is a fork's copy (#524).
+   */
+  isFinance(id: string, version: number): boolean {
+    const v = this.db
+      .select({ runId: artifactVersions.runId, revertedFrom: artifactVersions.revertedFrom })
+      .from(artifactVersions)
+      .where(and(eq(artifactVersions.artifactId, id), eq(artifactVersions.version, version)))
+      .get();
+    if (!v) return false;
+    if (v.runId === null) return v.revertedFrom !== null && this.isFinance(id, v.revertedFrom);
+    return this.financePairs(v.runId).some(
+      (p) =>
+        (p.chartId === id && p.chartVersion === version) || (p.tableId === id && p.tableVersion === version),
+    );
+  }
+
   private kindOf(id: string): ArtifactKind | undefined {
     return this.db.select({ kind: artifacts.kind }).from(artifacts).where(eq(artifacts.id, id)).get()?.kind;
   }

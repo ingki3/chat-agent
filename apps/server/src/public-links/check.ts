@@ -410,6 +410,15 @@ export const countAddresses = (...texts: string[]) => texts.reduce((n, t) => n +
 
 const countOf = (re: RegExp, text: string) => text.match(re)?.length ?? 0;
 
+/** Data with every number 0 (#524), for the coordinates alone: its texts stay, as far apart as they were. */
+function withoutNumbers(content: string): string {
+  try {
+    return JSON.stringify(JSON.parse(content), (_, x: unknown) => (typeof x === "number" ? 0 : x));
+  } catch {
+    return content; // not data (an unreadable version): read whole
+  }
+}
+
 /**
  * What a version holds that the public should not see, or should know about (#204, issue §4):
  * - `secret`: a known secret value (the registry every response is scrubbed with, secrets/known.ts) in its stored
@@ -421,10 +430,11 @@ const countOf = (re: RegExp, text: string) => text.match(re)?.length ?? 0;
  * - `addresses`, `coordinates`, `mapLinks` (#362 Q4 B): how many Korean addresses, coordinate pairs and map links it
  *   shows — a warning only, best effort like the emails and phone numbers; its map links as its page has them, by
  *   `kind` (`countMapLinks`, #362 round 4 — a version of no given kind is read as a text). Left out when none (an
- *   answer for a version without them is exactly what it was before).
+ *   answer for a version without them is exactly what it was before). The numbers of a chart or table the server
+ *   stored as a finance chart's (`finance`: `ArtifactStore.isFinance`, #524) are no coordinates; its texts are read.
  */
 export function checkVersion(
-  v: { version: number; title: string; content: string; kind?: ArtifactKind },
+  v: { version: number; title: string; content: string; kind?: ArtifactKind; finance?: boolean },
   registry?: KnownSecrets,
 ): PublicLinkCheck {
   const opts = registry ? { registry } : {};
@@ -445,7 +455,7 @@ export function checkVersion(
     ...(() => {
       const found = {
         addresses: countAddresses(v.title, v.content),
-        coordinates: countCoordinates(v.title, v.content),
+        coordinates: countCoordinates(v.title, v.finance ? withoutNumbers(v.content) : v.content),
         // The title as a text; the content as its page has it (#362 round 4: by the version's kind). Past a meter
         // (#362 Q1 (가)): the links before the point it stopped — at least 1, the warning's minimum (not a lower
         // bound then: the page may have none), so a version too costly to read whole is never answered with none.

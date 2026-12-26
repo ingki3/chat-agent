@@ -574,18 +574,27 @@ describe("every indicator on every surface (#402 C6, C7, C14)", { timeout: 20_00
     expect((await get("shared", `/api/artifacts/${chart.artifactId}/versions/1`)).statusCode).toBe(403);
 
     // A public link of the chart: what the check before it finds (#367 B6), then the link. No secret, no
-    // personal data, no address outside. (Its `coordinates` warning, a count only, takes some pairs of the chart's
-    // numbers for coordinates: not pinned here.)
+    // personal data, no address outside, and no coordinates: the numbers the server stored are none (#524). So the
+    // table's.
     const checked = await get("owner", `/api/artifacts/${chart.artifactId}/public-links/check?version=1`);
-    expect(checked.statusCode, checked.body).toBe(200);
-    expect(checked.json()).toMatchObject({
+    const none = {
       version: 1,
       secret: false,
       emails: 0,
       phones: 0,
       externalHosts: [],
       externalHostsMore: 0,
-    });
+    };
+    expect(checked.statusCode, checked.body).toBe(200);
+    expect(checked.json()).toEqual(none);
+    const ofTable = await get("owner", `/api/artifacts/${part.artifactId}/public-links/check?version=1`);
+    expect(ofTable.json()).toEqual(none);
+    // The fork's copy has no record of the call that stored it: counted as any chart.
+    const ofCopy = await get(
+      "shared",
+      `/api/artifacts/${copy.chart!.artifactId}/public-links/check?version=${copy.chart!.version}`,
+    );
+    expect((ofCopy.json() as { coordinates?: number }).coordinates).toBeGreaterThan(0);
     const link = await post("owner", `/api/artifacts/${chart.artifactId}/public-links`, {
       version: 1,
       expiresInDays: 7,
