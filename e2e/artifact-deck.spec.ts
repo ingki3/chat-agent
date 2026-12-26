@@ -49,6 +49,31 @@ const at = (f: FrameLocator) => async () => [
 ];
 const slide = (n: number) => [`${n} / ${SLIDES.length}`, n - 1];
 
+/**
+ * One finger over 60% of the frame's width, held still before it lifts (no fling: under half, the slide goes back).
+ * Touch events as a touchscreen sends them, not CDP's `synthesizeScrollGesture`: on Linux headless Chromium that sends a
+ * press and a release with no move in between (see `touchUp` in thread-follow-helpers).
+ */
+async function swipe(page: Page, to: 1 | -1, halfway?: () => Promise<void>) {
+  const box = (await page.getByTestId("artifact-frame").boundingBox())!;
+  const from = box.x + box.width * (to < 0 ? 0.8 : 0.2);
+  const y = box.y + box.height / 2;
+  const cdp = await page.context().newCDPSession(page);
+  try {
+    await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: from, y }] });
+    for (let i = 1; i <= 10; i++) {
+      const x = from + (to * box.width * 0.6 * i) / 10;
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x, y }] });
+      await page.waitForTimeout(16);
+      if (i === 5) await halfway?.();
+    }
+    await page.waitForTimeout(120);
+    await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+  } finally {
+    await cdp.detach();
+  }
+}
+
 test("pages with its buttons and keys, stops at both ends, keeps its slide when the window changes", async ({
   page,
   baseURL,
@@ -128,27 +153,13 @@ test("pages with a swipe, one slide each", async ({ page, baseURL, isMobile }) =
   const f = page.frameLocator("[data-testid=artifact-frame]");
   const shown = at(f);
   await expect.poll(shown).toEqual(slide(1));
-  // Touches reach the frame (a gesture made by hand below waits for nothing).
   await f.getByRole("button", { name: "다음 장" }).tap();
   await expect.poll(shown).toEqual(slide(2));
-  const cdp = await page.context().newCDPSession(page);
-  const swipe = async (to: 1 | -1) => {
-    const box = (await page.getByTestId("artifact-frame").boundingBox())!;
-    await cdp.send("Input.synthesizeScrollGesture", {
-      x: box.x + box.width / 2,
-      y: box.y + box.height / 2,
-      // Over half the frame's width: without a fling, less goes back to the slide it left.
-      xDistance: to * box.width * 0.6,
-      yDistance: 0,
-      gestureSourceType: "touch",
-      speed: 1200,
-    });
-  };
-  await swipe(-1);
+  await swipe(page, -1);
   await expect.poll(shown).toEqual(slide(3));
-  await swipe(-1);
+  await swipe(page, -1);
   await expect.poll(shown).toEqual(slide(4));
-  await swipe(1);
+  await swipe(page, 1);
   await expect.poll(shown).toEqual(slide(3));
   // Turned sideways (the frame as wide as the window by then): the same slide, and the next swipe goes on from it.
   const main = f.locator("main");
@@ -157,8 +168,24 @@ test("pages with a swipe, one slide each", async ({ page, baseURL, isMobile }) =
   await page.setViewportSize({ width: height, height: width });
   await expect.poll(() => main.evaluate((m) => m.clientWidth)).toBeGreaterThan(narrow);
   await expect.poll(shown).toEqual(slide(3));
-  await swipe(-1);
+  await swipe(page, -1);
   await expect.poll(shown).toEqual(slide(4));
+});
+
+test("a swipe goes on when only the frame's height changes under it", async ({ page, baseURL, isMobile }) => {
+  test.skip(!isMobile, "a touch screen's");
+  const { id } = await deck(page, baseURL!);
+  await page.goto(`/a/${id}`);
+  const f = page.frameLocator("[data-testid=artifact-frame]");
+  await expect.poll(at(f)).toEqual(slide(1));
+  const height = () => f.locator("html").evaluate(() => innerHeight);
+  const before = await height();
+  // As a phone's address bar or keyboard does.
+  await swipe(page, -1, async () => {
+    await page.getByTestId("artifact-frame").evaluate((e, h) => (e.style.maxHeight = `${h}px`), before - 60);
+    await expect.poll(height).toBeLessThan(before);
+  });
+  await expect.poll(at(f)).toEqual(slide(2));
 });
 
 test("pages on a public page too, for a visitor without an account", async ({ page, baseURL, browser }) => {

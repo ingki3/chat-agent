@@ -296,9 +296,9 @@ describe("templates", () => {
   };
 
   // #386 (common@15, C1): a format the user names comes first; with none, a written document is html — markdown where
-  // it needs a mermaid diagram or a visual block (drawn only in answers and markdown artifacts). The tool description
-  // says the same. Which kind a real model picks is model output — not tested here (spec default 2); the text it is
-  // given is.
+  // it needs a mermaid diagram or a visual block (drawn only in answers and markdown artifacts; the blocks also in a
+  // deck's slides, #478). The tool description says the same. Which kind a real model picks is model output — not tested
+  // here (spec default 2); the text it is given is.
   it("#386 (common@15): a named format first, else html — the common section and the tool description agree", () => {
     const common = defaultTemplates().common.body;
     const rules = artifactRules().join("\n");
@@ -314,7 +314,7 @@ describe("templates", () => {
     // No sentence makes markdown a written document's default any more (the #172 line is gone).
     expect(common).not.toContain("기본 `markdown`");
     expect(common).not.toContain("요청할 때만 `html`");
-    // The diagram and visual-element lines that name markdown artifacts stay as they were.
+    // The diagram line stays as it was; the visual-element line names a deck's slides (#478) beside markdown artifacts.
     expect(common).toContain("(채팅·마크다운 아티팩트에서 그림이 된다)");
     expect(common).toContain(
       "- 일반 답변과 마크다운 아티팩트, 발표 자료(`artifact_create`의 `slides`, 한 장에 하나까지)에서만 쓴다",
@@ -385,7 +385,7 @@ describe("templates", () => {
     const at = common.indexOf("## 시각 요소");
     expect(at).toBeGreaterThan(0);
     const section = common.slice(at, common.indexOf("\n## ", at + 1));
-    // Where it applies: answers and markdown artifacts, never the deep-research stages.
+    // Where it applies: answers, markdown artifacts and a deck's slides (#478), never the deep-research stages.
     expect(section).toContain(
       "일반 답변과 마크다운 아티팩트, 발표 자료(`artifact_create`의 `slides`, 한 장에 하나까지)에서만",
     );

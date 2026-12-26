@@ -15,18 +15,19 @@ const DECK_STYLE =
   "@media screen and (min-width:1100px) and (min-height:620px){.vz-stats,.vz-steps,.vz-compare,.vz-timeline,.callout{zoom:1.4}}" +
   "nav{display:flex;align-items:center;justify-content:center;gap:16px;padding:6px;font-size:14px}nav[hidden]{display:none}" +
   "nav button{font:inherit;font-size:20px;min-width:56px;height:40px;border:1px solid #8886;border-radius:10px;background:none;color:inherit;cursor:pointer}nav button:disabled{opacity:.35}" +
-  // The PNG export's window is 100px high: every slide under the other.
-  "@media screen and (max-height:160px){html,body{height:auto}main{display:block;overflow:visible}section.md{min-height:450px;border-bottom:1px solid #8886;font-size:20px}nav{display:none}}" +
+  // The PNG export's window is 100px high: every slide under the other, a chart as high as fits one under its heading.
+  "@media screen and (max-height:160px){html,body{height:auto}main{display:block;overflow:visible}section.md{min-height:450px;border-bottom:1px solid #8886;font-size:20px}.vz svg{max-height:300px}nav{display:none}}" +
   "@page{size:13.333in 7.5in;margin:0}" +
   "@media print{html,body{height:auto;display:block}main{display:block;overflow:visible}nav{display:none}" +
   "section.md{display:block;overflow:visible;font-size:26px;break-after:page;position:relative}section.md:last-child{break-after:auto}" +
   ".in{max-width:none;padding:.5in .7in;box-decoration-break:clone;-webkit-box-decoration-break:clone}.md :is(tr,li,h2){break-inside:avoid}.md h2{break-after:avoid}}";
 
+// A new height alone (a phone's address bar, its keyboard) moves nothing: a swipe may be on its way.
 const DECK_SCRIPT = `(function(){var m=document.querySelector("main"),n=document.querySelector("nav"),b=n.querySelectorAll("button"),o=n.querySelector("output"),c=m.children.length,i=0,w=m.clientWidth;
 function show(){o.textContent=(i+1)+" / "+c;b[0].disabled=i===0;b[1].disabled=i===c-1}
 function go(k){i=Math.max(0,Math.min(c-1,k));m.scrollLeft=i*m.clientWidth;show()}
 m.addEventListener("scroll",function(){if(w&&m.clientWidth===w){i=Math.round(m.scrollLeft/w);show()}});
-addEventListener("resize",function(){w=m.clientWidth;go(i)});
+addEventListener("resize",function(){if(m.clientWidth!==w){w=m.clientWidth;go(i)}});
 b[0].onclick=function(){go(i-1)};b[1].onclick=function(){go(i+1)};
 addEventListener("keydown",function(e){if(e.altKey||e.ctrlKey||e.metaKey)return;var k=e.key,on=e.target.closest&&e.target.closest("button,summary,a");
 var t=k==="ArrowRight"||k==="PageDown"||(k===" "&&!on)?i+1:k==="ArrowLeft"||k==="PageUp"?i-1:k==="Home"?0:k==="End"?c-1:-9;

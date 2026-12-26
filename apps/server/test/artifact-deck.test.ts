@@ -191,8 +191,11 @@ describe("a deck's slides over the real MCP path (#478 C3)", () => {
     ["another kind", { slides: ["# 둘"] }, "artifact_bad_input", "markdown"],
     ["61 slides", { slides: Array(ARTIFACT_LIMITS.slides + 1).fill("# 둘") }, "Too big"],
     ["8,001 characters", { slides: [`${long}가`] }, "Too big"],
+    // The text as it was given is measured, blank ends too.
+    ["8,000 characters and a line break", { slides: [`${long}\n`] }, "Too big"],
     ["no slide", { slides: [] }, "Too small"],
-    ["a blank slide", { slides: ["# 둘", " \n"] }, "Too small"],
+    ["a blank slide", { slides: ["# 둘", " \n"] }, "a blank slide"],
+    ["an empty slide", { slides: ["# 둘", ""] }, "a blank slide"],
     // Each slide within its limit, the page they make over a version's.
     ["over 512 KB", { slides: Array(ARTIFACT_LIMITS.slides).fill("가".repeat(3000)) }, "artifact_too_large"],
   ])("are refused, made or changed, and nothing is saved: %s", async (_what, body, error, kind = "html") => {
@@ -212,6 +215,27 @@ describe("a deck's slides over the real MCP path (#478 C3)", () => {
     expect(w.rows()).toEqual(before);
   });
 
+  it.each([
+    ["8,000 characters, a line break one of them", [`${long.slice(1)}\n`], long.slice(1)],
+    [
+      "a slide that begins with indented code",
+      ["    # 값\n    다음 줄\n"],
+      "<pre><code># 값\n다음 줄\n</code></pre>",
+    ],
+  ])("are kept as they were given, made or changed: %s", async (_what, slides, shown) => {
+    const w = await world();
+    const id = await w.make("발표", ["# 하나"]);
+    for (const [r, version] of [
+      [await w.call("artifact_create", { kind: "html", title: "발표", slides }), 1],
+      [await w.call("artifact_update", { artifactId: id, slides }), 2],
+    ] as const) {
+      expect(r).toMatchObject({ isError: false, output: { version } });
+      const { content } = w.store.version(r.output.artifactId, version)!;
+      expect(content).toBe(deckHtml("발표", slides));
+      expect(content).toContain(shown);
+    }
+  });
+
   it("change nothing of another conversation: its artifact is not found", async () => {
     const w = await world();
     const shared = w.f.users.shared.id;
@@ -225,7 +249,7 @@ describe("a deck's slides over the real MCP path (#478 C3)", () => {
     expect(w.rows()).toEqual(before);
   });
 
-  it("60 slides of charts are made well within a second, and stored well within the limit", () => {
+  it("60 slides, 12 of a chart and 48 of text, are made well within a second, and stored well within the limit", () => {
     const slides = Array.from(
       { length: 60 },
       (_, i) => `## 장 ${i}\n\n${i % 5 ? "- 요점\n- 요점" : chart("달마다")}`,

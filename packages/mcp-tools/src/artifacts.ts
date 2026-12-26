@@ -32,7 +32,8 @@ const body = {
       "html, svg, markdown, code: the full text. HTML runs in a sandbox: inline <script> works; external scripts only from the allow-listed CDN URLs (Chart.js 4.4.1 at https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js); inline event attributes (onclick=…) do not run; no network access (fetch is blocked), no cookies or storage of the app.",
     ),
   slides: z
-    .array(z.string().trim().min(1).max(ARTIFACT_LIMITS.slideChars))
+    // The text as it is given: measured with its blank ends, and saved with them (indented code may come first).
+    .array(z.string().max(ARTIFACT_LIMITS.slideChars).regex(/\S/, "a blank slide"))
     .min(1)
     .max(ARTIFACT_LIMITS.slides)
     .optional()
