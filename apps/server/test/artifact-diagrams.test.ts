@@ -309,6 +309,25 @@ describe(
       expect(result.ok && blocks(result.body.toString("utf8"))).toEqual(expected);
     });
 
+    it("time: over by the clock as finding pages is answered, its timer not run yet — no drawing page", async () => {
+      let clock = 0;
+      const { r, pages } = standIn("draw", { limits: { drawMs: 8000 }, test: { now: () => clock } });
+      const send = vi.mocked(CdpPipe.prototype.send).getMockImplementation()!;
+      vi.mocked(CdpPipe.prototype.send).mockImplementation(async function (
+        this: CdpPipe,
+        method,
+        params,
+        id,
+      ) {
+        const reply = await send.call(this, method, params, id);
+        if (method === "Target.setDiscoverTargets") clock = 8000;
+        return reply;
+      });
+      const j = job(mermaid("하나", "둘"));
+      expect(await printed(r, j)).toBe(j.doc.body);
+      expect(pages()).toBe(1);
+    });
+
     it.each([
       ["math", `BAD ${SVG('<math xmlns="http://www.w3.org/1998/Math/MathML"/>')}`],
       ["a known value", `BAD ${SVG("<text><tspan>SynthLate</tspan><tspan>Value03</tspan></text>")}`],

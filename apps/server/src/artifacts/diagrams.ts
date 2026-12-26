@@ -158,9 +158,11 @@ export async function drawDiagrams(cdp: CdpPipe, doc: Served, o: DrawOptions): P
       if (cdp.error) throw e;
       return undefined;
     });
+  /** The time is over — by the clock too: an answer may be read before a timer that is already due. */
+  const late = () => over || now() >= deadline;
   /** The same, undefined too once the time is over (nothing more is sent, a late answer dropped). */
   const ask = async (method: string, params: Record<string, unknown> = {}, sessionId = session) =>
-    over ? undefined : Promise.race([expired, tell(method, params, sessionId)]);
+    late() ? undefined : Promise.race([expired, tell(method, params, sessionId)]);
   const pictures: string[] = [];
 
   /** Draws into `pictures`, up to a limit. */
@@ -207,7 +209,7 @@ export async function drawDiagrams(cdp: CdpPipe, doc: Served, o: DrawOptions): P
     let total = 0;
     for (const [i, source] of sources.entries()) {
       // Here for every way the block before it ended: a picture, or one of the refusals.
-      if (over || now() >= deadline) return;
+      if (late()) return;
       const answer = await ask("Runtime.callFunctionOn", {
         objectId,
         functionDeclaration: "function(source,id){return this.drawForExport(source,id)}",
@@ -224,14 +226,14 @@ export async function drawDiagrams(cdp: CdpPipe, doc: Served, o: DrawOptions): P
         `<p class="diagram"><img alt="다이어그램" width="${width}" height="${height}" ` +
         `src="data:image/svg+xml;base64,${Buffer.from(svg, "utf8").toString("base64")}"></p>`;
       total += svg.length;
-      if (now() >= deadline || total > o.maxDrawnChars) return;
+      if (late() || total > o.maxDrawnChars) return;
       pictures[i] = picture;
     }
   };
 
   try {
     // The page is made only once its end will be told. Its making is waited for past the deadline too: it must be closed.
-    if (!(await ask("Target.setDiscoverTargets", { discover: true }))) return doc;
+    if (!(await ask("Target.setDiscoverTargets", { discover: true })) || late()) return doc;
     const created = await tell("Target.createTarget", { url: "about:blank" });
     if (!created) return doc;
     const { targetId } = Created.parse(created);

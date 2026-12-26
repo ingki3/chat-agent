@@ -9,6 +9,7 @@ import {
   chartLayout,
   chartPaints,
   chartTable,
+  fenceClosed,
   formatNumber,
   isVisualLang,
   parseVisualBlock,
@@ -185,8 +186,11 @@ export function visualHtmlExtension(markdown: string, diagrams = false): HtmlExt
     const [open, close] = f.fences as [number, number];
     const lines: string[] = Array.from({ length: Math.max(0, close - open - 1) }, () => "");
     for (const v of f.values) if (v.line > open && v.line < close) lines[v.line - open - 1] = v.text;
-    // `written`: the document's line breaks as written — the app counts a diagram's length with them (#183).
-    return lines.map((l, i) => (i ? (written?.[open + i - 1] ?? "\n") + l : l)).join("");
+    if (!written) return lines.join("\n");
+    // With the document's line breaks as written, for a diagram's length (#183): the app's parser drops the first and
+    // the last of them from the whole, a CR and the LF of the next line as one where the prefix between them is gone.
+    const all = lines.map((l, i) => written[open + i - 1]! + l).join("") + (written[close - 2] ?? "");
+    return all.replace(/^(\r?\n|\r)|(\r?\n|\r)$/g, "");
   };
 
   const tight = (ctx: Ctx) => {
@@ -269,7 +273,7 @@ export function visualHtmlExtension(markdown: string, diagrams = false): HtmlExt
         this.setData("flowCodeSeenData", true);
         fence?.values.push({ line: token.start.line, text });
       },
-      codeFenced(this: Ctx) {
+      codeFenced(this: Ctx, token: Token) {
         const count = this.getData("fencesCount");
         if (
           count !== undefined &&
@@ -287,8 +291,12 @@ export function visualHtmlExtension(markdown: string, diagrams = false): HtmlExt
         const html = this.resume();
         const f = fence;
         fence = null;
-        if (diagrams && f?.lang === "mermaid" && f.fences.length > 1)
-          return this.raw(diagramBlock(esc(codeOf(f, (breaks ??= markdown.match(/\r\n?|\n/g) ?? [])))));
+        if (diagrams && f?.lang === "mermaid" && f.fences.length > 1) {
+          const code = codeOf(f, (breaks ??= markdown.match(/\r\n?|\n/g) ?? []));
+          // Finished as the app sees it: the same function over the same source.
+          if (fenceClosed(markdown.slice(token.start.offset, token.end.offset), code))
+            return this.raw(diagramBlock(esc(code)));
+        }
         if (!f || !isVisualLang(f.lang)) return this.raw(html);
         const lang = f.lang;
         const failed = (reason: string) =>

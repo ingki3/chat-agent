@@ -633,7 +633,7 @@ MCP 도구 `kr_quote`·`kr_index`·`kr_history`·`kr_search`·`kr_etf`·`fx_usdk
 - **비밀(#292):** PDF를 요청한 순간의 등록 목록으로 원본, 그린 원본, 그림의 글자를 본다(`KnownText`). 하나라도 걸리면 그 블록은 코드다. 수식이 든 그림은 보이는 글자와 SVG의 글자가 다른 경우를 확인해서 언제나 코드로 둔다. 그림 전체의 글자를 보므로 라벨의 경계와 관계없다. 막지 못하는 범위는 지금의 글자 가림과 같다.
 - **멈추는 때:** 탭을 열기 직전부터 8초(`drawMs`) 또는 SVG 합계 8백만 자(`maxDrawnChars`). 블록을 시작하기 전과 그림을 확정하기 직전에 마감을 다시 본다. 그래서 거절된 그림을 확인하다 마감이 지나도 다음 블록을 시작하지 않는다. 앞에서 확정한 그림은 남고 나머지는 코드다. 시간이 다 되면 돌던 스크립트를 멈춘다(`Runtime.terminateExecution`). 탭은 그 알림을 켜는 명령(`Target.setDiscoverTargets`)이 마감 안에 성공한 뒤에만 만든다. 그 명령이 실패하거나 늦으면, 또는 탭 만들기가 거절되면 탭 없이 모두 코드로 인쇄한다. 인쇄는 만든 탭이 없어졌다는 알림(`Target.targetDestroyed`)을 받은 뒤에만 하고, 알림이 오지 않으면 전체 20초에 `export_timeout`이다. 브라우저를 다시 띄우지 않는다.
 - **버린 방법:** 인쇄할 문서에서 그리기(문서의 스크립트 금지를 풀어야 한다), 앱 화면이 그린 SVG 받기(서버가 화면을 믿어야 하고 공개 링크에서 안 된다), CDN의 mermaid(바깥 요청이 생긴다).
-- **시험:** `artifact-export.test.ts`(실제 브라우저 — 종류별 그림, 가림, 끝나지 않는 묶음, 적대적 묶음의 방법별 결과), `artifact-diagrams.test.ts`(가짜 브라우저 — 한도, 늦은 답, 탭의 끝), `artifact-markdown.test.ts`(원본 페이지는 그대로), `apps/web/test/mermaid-export.test.ts`(묶음의 함수), `apps/web/test/visual-parity.test.ts`(원본의 길이를 앱과 똑같이 셈).
+- **시험:** `artifact-export.test.ts`(실제 브라우저 — 종류별 그림, 가림, 끝나지 않는 묶음, 적대적 묶음의 방법별 결과), `artifact-diagrams.test.ts`(가짜 브라우저 — 한도, 늦은 답, 탭의 끝), `artifact-markdown.test.ts`(원본 페이지는 그대로), `apps/web/test/mermaid-export.test.ts`(묶음의 함수), `apps/web/test/visual-parity.test.ts`(원본의 길이를 앱과 똑같이 셈), `apps/web/test/mermaid-source.test.ts`(줄바꿈이 섞여도 원본과 닫힘 판정이 앱과 같음).
 
 ## 인용 검증 (#25)
 `cite`·`sources_list`는 프로세스를 띄우지 않는 서버 도구다(`apps/server/src/citations/`, 도구 정의 `packages/mcp-tools/src/web.ts`). 네트워크에 나가지 않는다 — #50이 저장한 본문만 읽는다. 운영은 `docs/ops.md` §22.
