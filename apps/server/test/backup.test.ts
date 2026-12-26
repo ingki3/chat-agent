@@ -3,13 +3,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
-import { Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { BackupsResponse, CSRF_HEADER } from "@agentlee/shared";
-import { buildApp, type BuildOptions } from "../src/app.js";
-import { initStorage, openServerStorage } from "../src/bootstrap.js";
+import type { BuildOptions } from "../src/app.js";
+import { openServerStorage } from "../src/bootstrap.js";
 import { loadConfig, REPO_ROOT } from "../src/config.js";
 import { createMasterKey, encrypt, loadMasterKey } from "../src/crypto/secrets.js";
 import { MIGRATIONS_DIR, openDb } from "../src/db/client.js";
@@ -36,8 +35,6 @@ import {
 } from "../src/backup/restore.js";
 import { appliedMigrations, checkSchema, codeMigrations } from "../src/backup/schema.js";
 import { BACKUP_CODES as LOGGABLE_BACKUP_CODES } from "../src/observability/policy.js";
-import { RuntimeFailure, RuntimeRegistry, type StartContext } from "../src/runtime/adapter.js";
-import { FakeRuntime } from "../src/runtime/fake.js";
 import {
   acquireDataLock,
   caseInsensitive,
@@ -47,129 +44,12 @@ import {
   sameDataDir,
 } from "../src/storage/data-lock.js";
 import { storagePaths } from "../src/storage/paths.js";
+import { backupNow, closers, DAY, layout, LOCAL, send, start, tmp, type App } from "./helpers/backup-app.js";
 import { createFamily } from "./helpers/permission-matrix.js";
 
-type App = Awaited<ReturnType<typeof buildApp>>;
-const closers: (() => Promise<unknown> | unknown)[] = [];
-afterEach(async () => {
-  while (closers.length) await closers.pop()!();
-});
-
-const DAY = 86_400_000;
-const LOCAL = { host: "localhost:3000" };
 const PW = "matrix-password-1";
 /** A fake credential: after a restore it must decrypt with the recovered key and reach the runtime unchanged. */
 const KEY_SECRET = `sk-ant-BACKUPFAKEKEY${"b".repeat(20)}0037`;
-
-function tmp(): string {
-  // realpath: macOS's /var → /private/var, so path checks compare like with like.
-  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "agentlee-backup-")));
-  closers.push(() => fs.rmSync(dir, { recursive: true, force: true }));
-  return dir;
-}
-
-/** Fails a test unless the run's credential decrypts (wrong key → `runtime_auth`), and records what it got. */
-class CredentialRuntime extends FakeRuntime {
-  readonly secrets: string[] = [];
-  resolveSecret: ((ctx: StartContext) => string | undefined) | undefined;
-  constructor() {
-    super({ needsConnection: true });
-  }
-  override async start(ctx: StartContext) {
-    let secret: string | undefined;
-    try {
-      secret = this.resolveSecret?.(ctx);
-    } catch {
-      secret = undefined;
-    }
-    if (!secret) throw new RuntimeFailure("runtime_auth");
-    this.secrets.push(secret);
-    return super.start(ctx);
-  }
-}
-
-function capture() {
-  const lines: string[] = [];
-  const stream = new Writable({ write: (c, _e, cb) => (lines.push(String(c)), cb()) });
-  return {
-    stream,
-    records: () =>
-      lines
-        .join("")
-        .split("\n")
-        .filter(Boolean)
-        .map((l) => JSON.parse(l) as Record<string, unknown>),
-  };
-}
-
-/** A server on a real data folder (file database), like index.ts builds it. */
-async function start(o: {
-  dataDir: string;
-  keyPath: string;
-  backupDir?: string;
-  backup?: BuildOptions["backup"];
-}) {
-  const config = loadConfig({
-    NODE_ENV: "test",
-    DATA_DIR: o.dataDir,
-    MASTER_KEY_PATH: o.keyPath,
-    ...(o.backupDir ? { BACKUP_DIR: o.backupDir } : {}),
-  });
-  const storage = initStorage(config);
-  const runtime = new CredentialRuntime();
-  const runtimes = new RuntimeRegistry();
-  runtimes.register(runtime);
-  const log = capture();
-  const app = await buildApp(config, {
-    db: storage.db,
-    masterKey: storage.masterKey,
-    logStream: log.stream,
-    runtimes,
-    runs: { flushMs: 0 },
-    notifications: { sender: async () => {} },
-    mcp: {
-      runSkill: async (_skill, input) => {
-        const text = String(input.text);
-        return {
-          ok: true,
-          output: {
-            characters: [...text].length,
-            sha256: crypto.createHash("sha256").update(text, "utf8").digest("hex"),
-            reversed: [...text].reverse().join(""),
-          },
-        };
-      },
-    },
-    connectionTest: { timeoutMs: 5000 },
-    ...(o.backup ? { backup: o.backup } : {}),
-  });
-  runtime.resolveSecret = (ctx) =>
-    app.connections!.store.resolve(ctx.connectionId, app.users!.byId(ctx.userId), "claude-code", {
-      test: true,
-      version: ctx.connectionVersion,
-    })?.secret;
-  let closed = false;
-  const close = async () => {
-    if (closed) return;
-    closed = true;
-    await app.close();
-    storage.db.$client.close();
-  };
-  closers.push(close);
-  return { app, storage, runtime, log, close };
-}
-
-const send = (app: App, cookie: string, method: "GET" | "POST" | "DELETE", url: string, payload?: object) =>
-  app.inject({
-    method,
-    url,
-    headers: {
-      ...LOCAL,
-      cookie,
-      ...(method === "GET" ? {} : { origin: "http://localhost:3000", [CSRF_HEADER]: "1" }),
-    },
-    ...(method === "GET" ? {} : { payload: payload ?? {} }),
-  });
 
 async function login(app: App, email: string): Promise<string> {
   const r = await app.inject({
@@ -180,12 +60,6 @@ async function login(app: App, email: string): Promise<string> {
   });
   expect(r.statusCode).toBe(200);
   return String(r.headers["set-cookie"]).split(";")[0]!;
-}
-
-async function backupNow(app: App, adminCookie: string): Promise<string> {
-  const r = await send(app, adminCookie, "POST", "/api/admin/backups");
-  expect(r.statusCode, r.body).toBe(201);
-  return r.json<{ item: { id: string } }>().item.id;
 }
 
 function walk(dir: string): string[] {
@@ -221,17 +95,6 @@ function tamperDb(backup: string, change: (db: Database.Database) => void) {
   m.db = { ...m.db, bytes: fs.statSync(file).size, sha256: sha256File(file) };
   m.schema = { migrations: rows.length, lastMigrationAt: rows.at(-1) ? Number(rows.at(-1)!.c) : null };
   fs.writeFileSync(path.join(backup, MANIFEST_FILE), JSON.stringify(m));
-}
-
-/** One installation: data folder, key outside it, backups outside both. */
-function layout() {
-  const root = tmp();
-  return {
-    root,
-    dataDir: path.join(root, "data"),
-    keyPath: path.join(root, "keys", "master.key"),
-    backupDir: path.join(root, "backups"),
-  };
 }
 
 describe("rehearsal: restore into a separate folder with the recovered key (#37 완료 기준)", () => {
@@ -1882,68 +1745,6 @@ describe("file errors fail the backup (#37 review P2)", () => {
     // Referenced but never there.
     const t3 = await app({ referencedFiles: () => ["files/u/c/missing.txt"] });
     expect((await post(t3)).json()).toEqual({ error: "backup_failed" });
-  });
-});
-
-describe("retention when backups keep failing (#37 review P2)", () => {
-  it("30 days of failures: the deleted conversation leaves every backup, the admins are told each time", async () => {
-    const L = layout();
-    createMasterKey(L.keyPath);
-    let clock = Date.UTC(2026, 10, 11, 18, 30);
-    let failing = false;
-    const one = await start({
-      ...L,
-      backup: {
-        now: () => clock,
-        afterDbSnapshot: async () => {
-          if (failing) throw new Error("disk");
-        },
-      },
-    });
-    const f = await createFamily(one.app);
-    const conv = one.app.conversations!.create(f.users.owner.id);
-    one.app.conversations!.append(conv.id, {
-      role: "user",
-      parts: [{ type: "text", text: "GONE-IN-7-DAYS-37" }],
-    });
-    await backupNow(one.app, f.cookies.admin);
-    await send(one.app, f.cookies.owner, "DELETE", `/api/conversations/${conv.id}`);
-    failing = true;
-    const holders = () =>
-      fs
-        .readdirSync(L.backupDir)
-        .filter((id) => fs.readFileSync(path.join(L.backupDir, id, DB_FILE)).includes("GONE-IN-7-DAYS-37"));
-    for (let day = 1; day <= 30; day++) {
-      clock += DAY;
-      expect((await one.app.backups!.run("scheduled")).ok).toBe(false);
-      expect(holders().length, `day ${day}`).toBe(day < 7 ? 1 : 0);
-    }
-    expect(fs.readdirSync(L.backupDir)).toEqual([]);
-    const warnings = (userId: string) =>
-      one.storage.db.$client
-        .prepare("SELECT body, url FROM notifications WHERE user_id = ? AND kind = 'system_warning'")
-        .all(userId) as { body: string; url: string }[];
-    const mine = warnings(f.users.admin.id);
-    expect(mine.filter((n) => n.body.includes("백업에 실패했어요"))).toHaveLength(30);
-    expect(mine.filter((n) => n.body.includes("백업이 하나도 남지 않았어요")).length).toBe(30 - 6);
-    expect(new Set(mine.map((n) => n.url))).toEqual(new Set(["/admin?tab=backup"]));
-    // Members are not told.
-    const member = warnings(f.users.owner.id).map((n) => ({ kind: "system_warning", ...n }));
-    expect(member.filter((n) => n.kind === "system_warning")).toEqual([]);
-  });
-
-  it("a server that was off: expired backups go at start, before any new backup", async () => {
-    const L = layout();
-    createMasterKey(L.keyPath);
-    let clock = Date.UTC(2026, 10, 11, 18, 30);
-    const one = await start({ ...L, backup: { now: () => clock } });
-    const f = await createFamily(one.app);
-    await backupNow(one.app, f.cookies.admin);
-    await one.close();
-    clock += 10 * DAY;
-    const two = await start({ ...L, backup: { now: () => clock, schedule: true, catchUpMs: DAY } });
-    await two.app.ready();
-    expect(fs.readdirSync(L.backupDir)).toEqual([]);
   });
 });
 
