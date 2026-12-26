@@ -88,6 +88,55 @@ describe("a stopped run asks no provider and stores nothing more (#402 C16)", ()
   const NOTHING = { after: [], artifacts: 0, pairs: 0, parts: 0, failures: [] };
   const RSI = { indicators: ["rsi14"] };
 
+  // First: five symbols are the most work here, and every app before a test slows it (#407).
+  it("C6: a comparison that takes longer than the model waits, no symbol over its own time: stored, and in the answer of a run still going", async () => {
+    // A clock of its own: every request takes 5 seconds, so five stocks take more than a minute (Codex waits
+    // 60 seconds for a tool) and none of them the 60 seconds a tool call has.
+    let clock = SATURDAY;
+    const fixture = fixtureFinanceWorker(() => SATURDAY);
+    const gate = `late-${crypto.randomUUID()}`;
+    const runtimes = new RuntimeRegistry();
+    runtimes.register(
+      new FakeRuntime({
+        runTools: true,
+        script: () => [{ text: "차트가 늦어요. " }, { gate }, { text: "끝." }],
+      }),
+    );
+    const { app, f, headers } = await start(runtimes, {
+      now: () => clock,
+      worker: async (job, proxy) => {
+        clock += 5_000 * job.steps.length;
+        return fixture(job, proxy);
+      },
+    });
+    const c = app.conversations!.create(f.users.owner.id);
+    const res = await app.inject({
+      method: "POST",
+      url: `/api/conversations/${c.id}/messages`,
+      headers: headers(f.cookies.owner),
+      payload: { text: "차트" },
+    });
+    const { run } = res.json() as { run: Run };
+    const host = (
+      app.mcp! as unknown as { host(): { runTool(n: string, i: unknown, s: unknown): Promise<unknown> } }
+    ).host();
+    // The tool's call as the runtime's client leaves it behind: the model has gone on without its result.
+    const r = (await host.runTool(
+      "finance_chart",
+      { symbols: ["005930", "000660", "005380", "AAPL", "NVDA"], range: "1mo", ...RSI },
+      { userId: f.users.owner.id, conversationId: c.id, runId: run.id },
+    )) as { ok: boolean };
+    expect(r.ok).toBe(true);
+    expect(clock - SATURDAY).toBe(20 * 5_000);
+    releaseGate(gate);
+    const done = await waitRun(app, run.id);
+    expect(done.run.status).toBe("done");
+    expect(app.artifacts!.financePairs(run.id)).toHaveLength(1);
+    const tables = done.parts.flatMap((p) => (p.type === "table" ? [p] : []));
+    expect(tables).toHaveLength(1);
+    expect(tables[0]!.chart).toBeDefined();
+  });
+
   it("the first Korean price page held, stopped, let go after the 3 s grace: no new request, nothing stored", async () => {
     const r = await stopWhile({ symbols: ["005930"], range: "1y" }, (u) => u.includes("/price"), 3000);
     expect(r.before).toHaveLength(1);
@@ -145,52 +194,4 @@ describe("a stopped run asks no provider and stores nothing more (#402 C16)", ()
       expect(app.artifacts!.list(c.id)).toHaveLength(2);
     },
   );
-
-  it("C6: a comparison that takes longer than the model waits, no symbol over its own time: stored, and in the answer of a run still going", async () => {
-    // A clock of its own: every request takes 5 seconds, so five stocks take more than a minute (Codex waits
-    // 60 seconds for a tool) and none of them the 60 seconds a tool call has.
-    let clock = SATURDAY;
-    const fixture = fixtureFinanceWorker(() => SATURDAY);
-    const gate = `late-${crypto.randomUUID()}`;
-    const runtimes = new RuntimeRegistry();
-    runtimes.register(
-      new FakeRuntime({
-        runTools: true,
-        script: () => [{ text: "차트가 늦어요. " }, { gate }, { text: "끝." }],
-      }),
-    );
-    const { app, f, headers } = await start(runtimes, {
-      now: () => clock,
-      worker: async (job, proxy) => {
-        clock += 5_000 * job.steps.length;
-        return fixture(job, proxy);
-      },
-    });
-    const c = app.conversations!.create(f.users.owner.id);
-    const res = await app.inject({
-      method: "POST",
-      url: `/api/conversations/${c.id}/messages`,
-      headers: headers(f.cookies.owner),
-      payload: { text: "차트" },
-    });
-    const { run } = res.json() as { run: Run };
-    const host = (
-      app.mcp! as unknown as { host(): { runTool(n: string, i: unknown, s: unknown): Promise<unknown> } }
-    ).host();
-    // The tool's call as the runtime's client leaves it behind: the model has gone on without its result.
-    const r = (await host.runTool(
-      "finance_chart",
-      { symbols: ["005930", "000660", "005380", "AAPL", "NVDA"], range: "1mo", ...RSI },
-      { userId: f.users.owner.id, conversationId: c.id, runId: run.id },
-    )) as { ok: boolean };
-    expect(r.ok).toBe(true);
-    expect(clock - SATURDAY).toBe(20 * 5_000);
-    releaseGate(gate);
-    const done = await waitRun(app, run.id);
-    expect(done.run.status).toBe("done");
-    expect(app.artifacts!.financePairs(run.id)).toHaveLength(1);
-    const tables = done.parts.flatMap((p) => (p.type === "table" ? [p] : []));
-    expect(tables).toHaveLength(1);
-    expect(tables[0]!.chart).toBeDefined();
-  });
 });

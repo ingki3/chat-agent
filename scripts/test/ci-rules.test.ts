@@ -428,6 +428,11 @@ describe("the test configs (#377)", () => {
     expect(growth).toContain(
       "it(`${kind}: every family grows in proportion to the size`, growth[kind], () => {",
     );
+    // The chart's sentence on its indicators (#402, #407): over 20 s once, when it was one test.
+    const told =
+      read("apps/server/test/finance-chart-rsi.test.ts").match(/^.*"C10, C15: [^\n]*(?:\n[^\n]*){2}/gm) ?? [];
+    expect(told).toHaveLength(2);
+    for (const test of told) expect(test).toMatch(/",\s*\{ tags: \["slow"\], timeout: [\d_]+ \}/);
     // Spelled out in pieces: Vitest reads that pragma anywhere in a test file, so the whole of it here would tag this
     // file `browser` too.
     expect(read("apps/server/test/artifact-export.test.ts").split("\n")[0]).toBe(

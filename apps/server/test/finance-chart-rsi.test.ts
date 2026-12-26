@@ -654,21 +654,29 @@ describe("every indicator on every surface (#402 C6, C7, C14)", { timeout: 20_00
         [[...EVERY].reverse(), SIX],
       ],
     ],
-  ])("C10, C15: `shown` names what is drawn, no more — %s", async (_, rows) => {
-    const said = await teller();
-    for (const [asked, names] of rows) expect(await said(...asked), asked.join()).toBe(names);
-  });
+  ])(
+    "C10, C15: `shown` names what is drawn, no more — %s",
+    { tags: ["slow"], timeout: 20_000 },
+    async (_, rows) => {
+      const said = await teller();
+      for (const [asked, names] of rows) expect(await said(...asked), asked.join()).toBe(names);
+    },
+  );
 
-  it("C10, C15: `shown` with too few closes for one: it is not in the chart, and its values are null", async () => {
-    const some = await teller(25);
-    expect(await some(...EVERY)).toBe(
-      ` in the chart (moving averages and ${BANDS_TOLD} over the price, RSI(14) under it)`,
-    );
-    expect(await some("bollinger", "macd")).toBe(` in the chart (${BANDS_TOLD} over the price)`);
-    const few = await teller(16);
-    expect(await few(...EVERY)).toBe(" in the chart (RSI(14) under the price)");
-    for (const asked of [["bollinger"], ["macd", "sma20"], ["sma20"]]) expect(await few(...asked)).toBe("");
-  });
+  it(
+    "C10, C15: `shown` with too few closes for one: it is not in the chart, and its values are null",
+    { tags: ["slow"], timeout: 20_000 },
+    async () => {
+      const some = await teller(25);
+      expect(await some(...EVERY)).toBe(
+        ` in the chart (moving averages and ${BANDS_TOLD} over the price, RSI(14) under it)`,
+      );
+      expect(await some("bollinger", "macd")).toBe(` in the chart (${BANDS_TOLD} over the price)`);
+      const few = await teller(16);
+      expect(await few(...EVERY)).toBe(" in the chart (RSI(14) under the price)");
+      for (const asked of [["bollinger"], ["macd", "sma20"], ["sma20"]]) expect(await few(...asked)).toBe("");
+    },
+  );
 
   it("C7 (C10, C17): `shown` on a comparison: a line a symbol under the returns; nothing drawn, nothing named", async () => {
     const both = ["005930", "000660"];
