@@ -3179,7 +3179,7 @@ Enter(또는 보내기)를 누르면 입력창이 **바로** 비고, 메시지�
 | `test shard tagged-markdown` | `public-links-location.test.ts`·`public-links-location-growth.test.ts`의 `slow` 시험(판독 시간의 증가율, #362). 두 파일의 태그 없는 시험은 `n-of-4`에서 돎 |
 | `e2e shard <n>-of-6` | desktop·mobile의 `@slow`가 아닌 시험, 시험 개수로 6등분 |
 | `e2e shard slow` | desktop·mobile의 `@slow` 시험(시험마다 `test.setTimeout`) — 늘어 7:00을 넘으면 `--shard`로 나눔 |
-| `e2e shard heavy`·`meeting-tab` | 지금처럼 자기 서버에서(`@heavy` #150, 탭 녹음 #277) |
+| `e2e shard heavy`·`meeting-tab` | 지금처럼 자기 서버에서(`@heavy` #150, 5종목 1년 비교 차트의 RSI #402, 탭 녹음 #277) |
 | `e2e shard big-upload` | 큰 음성·영상(#376): 끊김 30초·2분과 120MB 올리기 e2e(`@heavy @big-upload`, desktop-heavy·mobile-heavy — `heavy` 줄은 `--grep-invert @big-upload`)와 500MB 서버 시험(vitest, `BIG_UPLOAD_SIZE=1` — test 묶음에서는 건너뜀, 시험별 시간은 이 작업 로그에만), 자기 서버에서·재시도 없음·멈춤 상한 15분 |
 | `test`·`e2e` | 필수 검사 — 묶음이 모두 통과했거나, 문서만 바꾼 PR이라 건너뛰었을 때 통과 |
 | `summary` | 시간 표·경고, 20초 넘은 시험, 시험 수 |
@@ -3208,7 +3208,7 @@ Enter(또는 보내기)를 누르면 입력창이 **바로** 비고, 메시지�
 - 판정은 CI의 시험별 시간이다. 묶음마다 모든 시험의 이름·프로젝트·시간을 작업 로그에 찍고(`timing.mjs tests`), 요약이 20초 넘은 시험을 모은다. 일반 묶음에서 20초를 넘은 시험이 보이면 그 PR에서 표시와 제한을 붙이고 묶음 시간을 다시 본다. 결과 파일이 없는 묶음은 '결과 없음'으로 적고 초과 0건으로 치지 않는다.
 - `@heavy`(#150)는 서버를 붙잡는 시험의 표시로 그대로이고, 따로 도는 묶음이라 T6의 표시로도 친다.
 - 태그는 `vitest.config.ts`의 `tags`에 정의한 것만 쓸 수 있다(모르는 태그는 실패). 파일 전체에 붙이는 `// @module-tag <이름>` 주석은 Vitest가 파일 어디에서나 읽으므로, 시험 글이나 문자열에 그 모양을 그대로 쓰지 않는다(그 파일이 통째로 태그를 받음).
-- 앱을 만들 때마다 비밀이 등록되는 시험은 한 파일의 뒤쪽일수록 느리다(등록된 값이 프로세스에 쌓이고, 글을 저장할 때마다 모두 찾는다). 그런 파일의 시험이 기본 제한 5초에 가까워지면 제한을 늘리지 말고 파일을 나눈다(#325). 근본 해결은 #407이다.
+- 앱을 만들 때마다 비밀이 등록되는 시험은 한 파일의 뒤쪽일수록 느리다(등록된 값이 프로세스에 쌓이고, 글을 저장할 때마다 모두 찾는다). 그런 파일의 시험이 기본 제한 5초에 가까워지면 제한을 늘리지 말고 파일을 나눈다(#325). 예: `runs-chat-screen.test.ts`·`backup-failing.test.ts`는 `runs.test.ts`·`backup.test.ts`의 뒤쪽 묶음이었다. 한 파일 안의 시험끼리 격리하는 장치는 만들지 않기로 했다(#407 결정, 2026-12-26). 다시 느려지면 그 시험을 나눈다.
 
 ### 57.5 재시도 없음 (T7)
 - Playwright(`retries: 0`)·vitest(`retry: 0`) 모두 자동 재시도가 없다. 첫 시도에 실패하면 같은 코드에서 실패한 작업만 1번 다시 돌린다(GitHub 'Re-run failed jobs'). 다시 나면 원인 이슈로 고친다. 부하로 시간 제한에 걸리는 시험은 #325에 실행 번호와 함께 모은다.
