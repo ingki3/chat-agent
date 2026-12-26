@@ -150,6 +150,18 @@ export const StopMeetingRequest = z.object({ reason: z.enum(STOP_REASONS).defaul
 export const MEETING_SOURCE_LANGS = ["ko", "en", "ja", "zh", "auto"] as const;
 export const MeetingSourceLang = z.enum(MEETING_SOURCE_LANGS);
 export type MeetingSourceLang = z.infer<typeof MeetingSourceLang>;
+/** Where it is held (#465; fixed at the start): in a `loud_room` voices buried in a steady noise are transcribed too. */
+export const MEETING_PLACES = ["usual", "loud_room"] as const;
+export const MeetingPlace = z.enum(MEETING_PLACES);
+export type MeetingPlace = z.infer<typeof MeetingPlace>;
+/** The places' names on screen, and what each does. */
+export const MEETING_PLACE_TEXT: Record<MeetingPlace, { label: string; help: string }> = {
+  usual: { label: "보통", help: "대부분의 회의에 맞아요. 주변 소리보다 또렷한 목소리를 받아써요." },
+  loud_room: {
+    label: "에어컨 소리가 큰 방",
+    help: "소음에 묻힌 목소리까지 받아써요. 하지 않은 말이 적힐 수 있으니 카페나 식당에서는 쓰지 마세요.",
+  },
+};
 /** What a meeting's confirmed lines may be translated into (null: off — the default). */
 export const MEETING_TARGET_LANGS = ["ko", "en", "ja", "zh"] as const;
 export const MeetingTargetLang = z.enum(MEETING_TARGET_LANGS);
@@ -342,6 +354,8 @@ export const CreateMeetingRequest = z
     settings: ChangeSettingsRequest.optional(),
     sourceLang: MeetingSourceLang.optional(),
     targetLang: MeetingTargetLang.nullable().optional(),
+    /** #465: left out — `usual`. */
+    place: MeetingPlace.optional(),
   })
   .strict();
 export const CreateMeetingResponse = z.object({

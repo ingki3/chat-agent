@@ -198,6 +198,7 @@ export function registerMeetingRoutes(
         const made = meetings.create(user.id, start, {
           sourceLang: body.data.sourceLang,
           targetLang: body.data.targetLang,
+          place: body.data.place,
         });
         return send(reply, 201, {
           conversation: toConversation(made.conversation),

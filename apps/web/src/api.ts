@@ -141,6 +141,7 @@ import {
   MeetingsState,
   MeetingTranscript,
   MeetingView,
+  type MeetingPlace,
   type MeetingSourceLang,
   type MeetingTargetLang,
   UploadPieceResponse,
@@ -1214,10 +1215,14 @@ export const files = {
  */
 export const meetingsApi = {
   state: async () => read(MeetingsState, await ask("GET", "/api/meetings")),
-  /** #287: the source language (fixed) and the translation target (off: null or left out). */
+  /** #287: the source language (fixed) and the translation target (off: null or left out); #465: the place. */
   create: async (
     settings?: ChangeSettingsRequest,
-    langs: { sourceLang?: MeetingSourceLang; targetLang?: MeetingTargetLang | null } = {},
+    langs: {
+      sourceLang?: MeetingSourceLang;
+      targetLang?: MeetingTargetLang | null;
+      place?: MeetingPlace;
+    } = {},
   ) =>
     read(
       CreateMeetingResponse,
@@ -1225,6 +1230,7 @@ export const meetingsApi = {
         ...(settings ? { settings } : {}),
         ...(langs.sourceLang && langs.sourceLang !== "ko" ? { sourceLang: langs.sourceLang } : {}),
         ...(langs.targetLang ? { targetLang: langs.targetLang } : {}),
+        ...(langs.place && langs.place !== "usual" ? { place: langs.place } : {}),
       }),
     ),
   /** `signal`: the live panel's look after its stream failed gives up at its deadline or when the page goes. */
