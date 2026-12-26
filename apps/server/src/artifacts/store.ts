@@ -30,7 +30,7 @@ import {
 } from "../secrets/known.js";
 import { finalHits } from "../secrets/serialized.js";
 import { deckHtml } from "./deck.js";
-import { showsKnown, versionShowsKnown } from "./shown.js";
+import { showsKnown, slidesShowKnown, versionShowsKnown } from "./shown.js";
 
 /**
  * A version as read (round 26): its content scrubbed by kind — canonical JSON value by value, so it stays valid —
@@ -286,13 +286,8 @@ export class ArtifactStore {
     scope: Pick<ArtifactScope, "userId" | "conversationId">,
     call: { kind?: unknown; artifactId?: unknown; content?: unknown; slides?: unknown },
   ): boolean {
-    // A deck's slides (#478) are Markdown whatever the call is for, and each is read by itself, as its page is made.
     const slides = [call.slides].flat().filter((s) => typeof s === "string");
-    if (
-      slides.join("").length <= ARTIFACT_LIMITS.contentBytes &&
-      slides.some((s) => showsKnown("markdown", s))
-    )
-      return true;
+    if (slides.join("").length <= ARTIFACT_LIMITS.contentBytes && slidesShowKnown(slides)) return true;
     // Longer than any version may be: the tool refuses it unread.
     if (typeof call.content !== "string" || call.content.length > ARTIFACT_LIMITS.contentBytes) return false;
     const a = typeof call.artifactId === "string" ? this.get(call.artifactId) : undefined;

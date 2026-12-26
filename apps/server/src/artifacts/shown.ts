@@ -1,8 +1,11 @@
+import crypto from "node:crypto";
 import type { ArtifactKind } from "@agentlee/shared";
+import { ARTIFACT_CREATE_TOOL } from "@agentlee/mcp-tools/artifacts";
 import { readHtml, type HtmlSink } from "../public-links/html-links.js";
 import { readMarkdown } from "../public-links/markdown-links.js";
 import { readSvg } from "../public-links/svg-links.js";
-import { knownSecrets } from "../secrets/known.js";
+import { OUR_TOOL_PREFIX } from "../runtime/lockdown.js";
+import { KNOWN_PLACEHOLDER, knownSecrets } from "../secrets/known.js";
 
 /**
  * Whether a document would show a registered value once its character references (Markdown: its backslashes too) are
@@ -48,4 +51,52 @@ export function versionShowsKnown(
   let shows = judged.get(key);
   if (shows === undefined) judged.set(key, (shows = showsKnown(kind, v.content)));
   return shows;
+}
+
+/** A deck's slides (#478) are Markdown whatever the call is for, and each is read by itself, as its page is made. */
+export const slidesShowKnown = (slides: readonly string[], shows = showsKnown): boolean =>
+  slides.some((s) => shows("markdown", s));
+
+/** A document tool's call without its document: the one form a withheld call is recorded and given in. */
+export const withoutDocument = (input: object): object => ({
+  ...input,
+  ...("content" in input ? { content: KNOWN_PLACEHOLDER } : {}),
+  ...("slides" in input ? { slides: [KNOWN_PLACEHOLDER] } : {}),
+});
+
+/** Every text of a value, its keys too, at any depth (a refused call's field may be of any shape). */
+function textsOf(v: unknown): string[] {
+  const texts: string[] = [];
+  const all = [v]; // grows while it is walked: no nesting is too deep for the stack
+  for (const x of all)
+    if (typeof x === "string") texts.push(x);
+    else if (x && typeof x === "object") for (const [k, y] of Object.entries(x)) all.push(k, y);
+  return texts;
+}
+
+/** `showsKnown` of a call's text, remembered like a version's. */
+const textShowsKnown = (kind: ArtifactKind | undefined, content: string): boolean =>
+  /[&\\]/.test(content) &&
+  versionShowsKnown(kind, {
+    content,
+    contentHash: crypto.createHash("sha256").update(content, "utf8").digest("hex"),
+  });
+
+const READ_KINDS: readonly ArtifactKind[] = ["html", "svg", "markdown"];
+
+/**
+ * A call that makes a document (#533), as it is recorded, streamed and read — whenever the value was registered; a
+ * stored row stays. Its text is judged by the kind the call gives, however long it is; where that kind takes no text
+ * or is none (such a call was refused: there is no document), by every kind that is read. `input`: what the scrub left.
+ */
+export function createShown(name: string, input: unknown): unknown {
+  if (name.replace(OUR_TOOL_PREFIX, "") !== ARTIFACT_CREATE_TOOL.name) return input;
+  if (!input || typeof input !== "object" || !knownSecrets.size()) return input;
+  const call = input as { kind?: unknown; content?: unknown; slides?: unknown };
+  const given = READ_KINDS.filter((k) => k === call.kind);
+  const kinds = given.length ? given : call.kind === "code" ? [] : READ_KINDS;
+  const shows =
+    slidesShowKnown(textsOf(call.slides), textShowsKnown) ||
+    textsOf(call.content).some((t) => kinds.some((k) => textShowsKnown(k, t)));
+  return shows ? withoutDocument(input) : input;
 }
