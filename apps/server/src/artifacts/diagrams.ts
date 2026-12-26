@@ -46,6 +46,9 @@ export const hasDiagram = (body: string) => body.includes("<pre data-diagram>");
 const NAMED: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"', "#39": "'" };
 const plain = (s: string) => s.replace(/&(amp|lt|gt|quot|#39);/g, (_, e: string) => NAMED[e]!);
 
+/** The sources of a page's marked blocks, as they are handed to the drawing page. */
+export const diagramSources = (body: string) => [...body.matchAll(BLOCK)].map((m) => plain(m[1]!));
+
 /** Only in a document with a picture: each on one page, with the heading above it. */
 const STYLE =
   "<style>.md :is(h1,h2,h3){break-after:avoid}.diagram{break-inside:avoid;margin:0 0 12px}" +
@@ -135,7 +138,7 @@ export type DrawOptions = {
 
 /** The document with its diagrams drawn. Throws when the browser is gone or breaks the protocol. */
 export async function drawDiagrams(cdp: CdpPipe, doc: Served, o: DrawOptions): Promise<Served> {
-  const sources = [...doc.body.matchAll(BLOCK)].map((m) => plain(m[1]!));
+  const sources = diagramSources(doc.body);
   if (!sources.length) return doc;
   const now = o.now ?? (() => performance.now());
   const deadline = now() + o.drawMs;
@@ -149,16 +152,15 @@ export async function drawDiagrams(cdp: CdpPipe, doc: Served, o: DrawOptions): P
     // What still runs in the page is stopped: it would hold back the page's own end.
     if (session) void cdp.send("Runtime.terminateExecution", {}, session);
   }, o.drawMs);
-  /** One command's result; undefined when it was refused, or the time is over (nothing more is sent, a late answer dropped). */
-  const ask = async (method: string, params: Record<string, unknown> = {}, sessionId = session) => {
-    if (over) return undefined;
-    try {
-      return await Promise.race([expired, cdp.send(method, params, sessionId)]);
-    } catch (e) {
+  /** One command's result; undefined when it was refused. */
+  const tell = (method: string, params: Record<string, unknown>, sessionId?: string) =>
+    cdp.send(method, params, sessionId).catch((e: unknown) => {
       if (cdp.error) throw e;
       return undefined;
-    }
-  };
+    });
+  /** The same, undefined too once the time is over (nothing more is sent, a late answer dropped). */
+  const ask = async (method: string, params: Record<string, unknown> = {}, sessionId = session) =>
+    over ? undefined : Promise.race([expired, tell(method, params, sessionId)]);
   const pictures: string[] = [];
 
   /** Draws into `pictures`, up to a limit. */
@@ -204,6 +206,8 @@ export async function drawDiagrams(cdp: CdpPipe, doc: Served, o: DrawOptions): P
 
     let total = 0;
     for (const [i, source] of sources.entries()) {
+      // Here for every way the block before it ended: a picture, or one of the refusals.
+      if (over || now() >= deadline) return;
       const answer = await ask("Runtime.callFunctionOn", {
         objectId,
         functionDeclaration: "function(source,id){return this.drawForExport(source,id)}",
@@ -226,10 +230,10 @@ export async function drawDiagrams(cdp: CdpPipe, doc: Served, o: DrawOptions): P
   };
 
   try {
-    const [, created] = await Promise.all([
-      cdp.send("Target.setDiscoverTargets", { discover: true }),
-      cdp.send("Target.createTarget", { url: "about:blank" }),
-    ]);
+    // The page is made only once its end will be told. Its making is waited for past the deadline too: it must be closed.
+    if (!(await ask("Target.setDiscoverTargets", { discover: true }))) return doc;
+    const created = await tell("Target.createTarget", { url: "about:blank" });
+    if (!created) return doc;
     const { targetId } = Created.parse(created);
     // Asked for before the page is told to close: its end may be told before that command's reply.
     const gone = new Promise<void>((resolve) => {

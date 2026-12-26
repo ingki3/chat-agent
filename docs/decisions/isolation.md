@@ -433,7 +433,7 @@ MCP 도구 `kr_quote`·`kr_index`·`kr_history`·`kr_search`·`kr_etf`·`fx_usdk
   - 아티팩트 패널·메시지 안 카드(`artifact_ref` 부분)·목록 화면은 #28(아래 "아티팩트 패널·목록" 절), PNG·PDF 내려받기는 #51(아래 절), 공유는 #29(자원 로더의 `sharedWith`), 공유받은 목록은 #52.
 
 ## 아티팩트 내보내기 (#51)
-차트를 PNG로, HTML·문서를 PDF로 내려받는다(PRD FR-6.4, FR-7.5의 "저장"). 남이 만든 HTML을 서버가 직접 그리는 일이라, 렌더러는 **아티팩트 서빙(#27)과 같은 문서를 #42의 격리 위에서** 연다. 코드: `apps/server/src/artifacts/browser.ts`(브라우저 찾기·스위치·실행기·DevTools 파이프), `export.ts`(렌더러·한도·종류별 형식), 경로는 `routes.ts`, 화면은 `apps/web/src/pages/ArtifactPage.tsx`.
+차트를 PNG로, HTML·문서를 PDF로 내려받는다(PRD FR-6.4, FR-7.5의 "저장"). 남이 만든 HTML을 서버가 직접 그리는 일이라, 렌더러는 **아티팩트 서빙(#27)과 같은 문서를 #42의 격리 위에서** 연다(예외 하나: 마크다운 PDF의 다이어그램 — 아래 "PDF의 다이어그램"). 코드: `apps/server/src/artifacts/browser.ts`(브라우저 찾기·스위치·실행기·DevTools 파이프), `export.ts`(렌더러·한도·종류별 형식), 경로는 `routes.ts`, 화면은 `apps/web/src/pages/ArtifactPage.tsx`.
 
 - **브라우저:** Playwright가 이미 쓰는 **Chrome Headless Shell**(저장소의 `@playwright/test` 1.65.0이 고정한 빌드, 지금 158.0.8127.18 / rev 1254)을 그대로 쓴다. **새 런타임 의존성은 없다**(Playwright 라이브러리도 서버가 불러오지 않는다 — DevTools 프로토콜을 파이프로 직접 말한다). 실행 파일은 `EXPORT_BROWSER`(절대 경로)가 있으면 그것, 없으면 Playwright 캐시(`PLAYWRIGHT_BROWSERS_PATH` 또는 플랫폼 기본 위치)에서 설치가 끝난(`INSTALLATION_COMPLETE`) 가장 새 `chromium_headless_shell-<rev>`. 없으면 내보내기는 `export_unavailable`(503)이다. 설치는 `docs/ops.md` §18.4.
   - 헤드리스 셸은 폴더 하나에 든 단일 실행 파일이라 샌드박스에서 "읽기 전용 프로그램 폴더"(`trusted`)로 열기 쉽다. 전체 Chromium(.app 번들과 도우미 앱)보다 작고 단순하다.
@@ -443,7 +443,7 @@ MCP 도구 `kr_quote`·`kr_index`·`kr_history`·`kr_search`·`kr_etf`·`fx_usdk
   - 2026-11-11 macOS 27.0.1에서 확인: `(deny default)` + `system.sb` + 읽기 = 브라우저 폴더, 쓰기 = 렌더 폴더, fork 없음, 네트워크 = 프록시 포트 하나로 PNG·PDF가 나온다. 한글 글꼴도 `system.sb`가 여는 시스템 글꼴로 그려진다(샘플 PNG·PDF 확인).
 - **앱 쿠키·세션 없음:**
   - 렌더마다 새 빈 프로필 폴더(`mkdtemp` → `profile`·`home`·`tmp`, 0700)를 쓰고 끝나면 지운다. 환경 변수는 `HOME`·`TMPDIR` 둘뿐이다(서버 환경을 물려받지 않음).
-  - 문서는 **앱 주소로 열지 않는다.** 가짜 주소 `https://artifact.invalid/`로 탐색하고 그 요청을 DevTools `Fetch.fulfillRequest`로 채운다. 본문과 헤더는 서빙과 같다(`serveVersion` — HTML은 정책 A·B 두 CSP, 그 밖은 스크립트 없는 CSP). 그래서 렌더러 안의 문서도 불투명 출처(`self.origin === "null"`), `connect-src 'none'`, 스크립트 해시·정확한 CDN URL이다. markdown은 서빙과 같은 렌더링된 페이지(#172), 코드는 제목 + `<pre>`(이스케이프) 페이지로 인쇄한다.
+  - 문서는 **앱 주소로 열지 않는다.** 가짜 주소 `https://artifact.invalid/`로 탐색하고 그 요청을 DevTools `Fetch.fulfillRequest`로 채운다. 본문과 헤더는 서빙과 같다(`serveVersion` — HTML은 정책 A·B 두 CSP, 그 밖은 스크립트 없는 CSP). **예외는 닫힌 mermaid 블록이 있는 마크다운의 본문뿐이다(#183):** 내보낼 때만 그 블록에 표시(`data-diagram`)를 붙이고, 그린 블록은 `data:` 이미지로 바꾸고 그림용 스타일을 더한다. 그때도 CSP는 서빙과 같고 스크립트는 없다. 표시와 이미지는 원본 페이지와 HTML 내려받기에는 없다. 그래서 렌더러 안의 문서도 불투명 출처(`self.origin === "null"`), `connect-src 'none'`, 스크립트 해시·정확한 CDN URL이다. markdown은 서빙과 같은 렌더링된 페이지(#172, 다이어그램은 위의 예외), 코드는 제목 + `<pre>`(이스케이프) 페이지로 인쇄한다.
   - 경로 처리기는 렌더러에 **저장된 버전(본문·제목·종류)만** 넘긴다. 요청·쿠키·세션은 넘어가지 않는다(시험: 작업 객체의 키가 `doc·format·scripts`뿐이고 세션 토큰이 없음).
 - **네트워크 — 세 겹, 각각 따로 막는다:**
   1. **브라우저 안 요청 가로채기**(`Fetch.enable`, 모든 URL): 문서 주소는 한 번만 채우고, `CDN_ALLOW_LIST`의 **정확한 URL**만 계속 보내고, 나머지는 `BlockedByClient`로 실패시킨다. CSP가 막지 못하는 유일한 것 — **문서가 자기 프레임을 다른 주소로 탐색**하는 것(#27 "남은 위험") — 도 여기서 막힌다(시험: `location.href = "http://127.0.0.1:<port>/api/nav"`가 가로채기 목록에 있고 앱 서버에 닿지 않음). 다만 거절된 이동 뒤에는 문서 대신 브라우저의 빈 오류 페이지가 남고, `about:blank`·`blob:`·뒤로 가기는 요청이 없어 여기를 지나지 않는다. 그래서 **찍은 뒤에** 가장 바깥 프레임의 `loaderId`(`Page.getFrameTree`)가 처음 연 문서의 것(`Page.navigate`의 답)과 같을 때만 성공이고, 다르거나 없으면 `export_failed`다(#216). 처음 문서를 여는 일 자체가 실패하면 오류 페이지의 `loaderId`도 `Page.navigate`의 답과 같으므로, 그 답에 `errorText`가 있거나 찍은 뒤 가장 바깥 프레임에 `unreachableUrl`이 있어도 `export_failed`다. `Page.navigate`의 답은 로드 신호를 기다리지 않고 받는 즉시 확인한다. 이동 알림이 오는 순서에는 기대지 않는다. 이동을 취소하고 원래 문서를 찍는 일은 하지 않는다 — 촬영이 끝나기 전에 이동하는 문서는 PNG·PDF를 받을 수 없고 원본 내려받기는 된다. `#` 이동·`history.pushState`·`document.write`는 `loaderId`를 바꾸지 않는다(2026-12-26 macOS의 Headless Shell에서 확인, 시험이 Linux CI에서도 본다).
@@ -628,12 +628,12 @@ MCP 도구 `kr_quote`·`kr_index`·`kr_history`·`kr_search`·`kr_etf`·`fx_usdk
 마크다운 PDF를 만들 때 닫힌 mermaid 블록을 그림으로 넣는다(`apps/server/src/artifacts/diagrams.ts`, 부르는 곳은 `export.ts`의 `run`). 운영은 `docs/ops.md` §18.4.
 
 - **인쇄 문서는 그대로다:** `script-src 'none'`과 브라우저의 스크립트 끔을 풀지 않는다. 그림은 이미 허용된 `data:` 이미지(`<img>`)로 들어간다. 그래서 그림 안의 스크립트, 링크, 바깥 자원은 동작하지 않는다.
-- **그리기 탭:** 인쇄 앞에 같은 브라우저에서 빈 탭을 하나 연다. 그 탭의 요청을 먼저 가로챈 뒤 고정된 빈 문서로 옮기고, 그 문서 한 번 말고는 **CDN을 포함해 모든 요청을 거절한다**. CSP는 앱의 다이어그램 프레임과 같은 제한에서 스크립트 허용만 뺀 것이고(`DRAW_CSP`), 묶음보다 먼저 `RTC…` 생성자를 없앤다. 묶음은 DevTools로 실행하고 원본은 고정된 함수의 **인자로만** 넘긴다. 묶음은 앱 빌드의 것이라 정리, 설정, 상한이 앱과 같다.
+- **그리기 탭:** 인쇄 앞에 같은 브라우저에서 빈 탭을 하나 연다. 그 탭의 요청을 먼저 가로챈 뒤 고정된 빈 문서로 옮기고, 그 문서 한 번 말고는 **CDN을 포함해 모든 요청을 거절한다**. CSP는 앱의 다이어그램 프레임과 같은 제한에서 스크립트 허용만 뺀 것이고(`DRAW_CSP`), 묶음보다 먼저 `RTC…` 생성자를 없앤다. 묶음은 DevTools로 실행하고 원본은 고정된 함수의 **인자로만** 넘긴다. 묶음은 앱 빌드의 것이라 정리, 설정, 상한이 앱과 같다. 원본은 문서에 적힌 줄바꿈(LF, CRLF, CR) 그대로 넘기므로 2만 자도 앱과 같은 값으로 센다.
 - **답은 믿지 않는다:** 모양과 크기를 보고, 표준 XML 파서(`saxes`)로 SVG를 읽는다. 바른 SVG가 아니면 코드로 둔다.
 - **비밀(#292):** PDF를 요청한 순간의 등록 목록으로 원본, 그린 원본, 그림의 글자를 본다(`KnownText`). 하나라도 걸리면 그 블록은 코드다. 수식이 든 그림은 보이는 글자와 SVG의 글자가 다른 경우를 확인해서 언제나 코드로 둔다. 그림 전체의 글자를 보므로 라벨의 경계와 관계없다. 막지 못하는 범위는 지금의 글자 가림과 같다.
-- **멈추는 때:** 탭을 열기 직전부터 8초(`drawMs`) 또는 SVG 합계 8백만 자(`maxDrawnChars`). 확정하기 직전에 다시 본다. 앞에서 확정한 그림은 남고 나머지는 코드다. 시간이 다 되면 돌던 스크립트를 멈춘다(`Runtime.terminateExecution`). 인쇄는 그 탭이 없어졌다는 알림(`Target.targetDestroyed`)을 받은 뒤에만 하고, 알림이 오지 않으면 전체 20초에 `export_timeout`이다. 브라우저를 다시 띄우지 않는다.
+- **멈추는 때:** 탭을 열기 직전부터 8초(`drawMs`) 또는 SVG 합계 8백만 자(`maxDrawnChars`). 블록을 시작하기 전과 그림을 확정하기 직전에 마감을 다시 본다. 그래서 거절된 그림을 확인하다 마감이 지나도 다음 블록을 시작하지 않는다. 앞에서 확정한 그림은 남고 나머지는 코드다. 시간이 다 되면 돌던 스크립트를 멈춘다(`Runtime.terminateExecution`). 탭은 그 알림을 켜는 명령(`Target.setDiscoverTargets`)이 마감 안에 성공한 뒤에만 만든다. 그 명령이 실패하거나 늦으면, 또는 탭 만들기가 거절되면 탭 없이 모두 코드로 인쇄한다. 인쇄는 만든 탭이 없어졌다는 알림(`Target.targetDestroyed`)을 받은 뒤에만 하고, 알림이 오지 않으면 전체 20초에 `export_timeout`이다. 브라우저를 다시 띄우지 않는다.
 - **버린 방법:** 인쇄할 문서에서 그리기(문서의 스크립트 금지를 풀어야 한다), 앱 화면이 그린 SVG 받기(서버가 화면을 믿어야 하고 공개 링크에서 안 된다), CDN의 mermaid(바깥 요청이 생긴다).
-- **시험:** `artifact-export.test.ts`(실제 브라우저 — 종류별 그림, 가림, 끝나지 않는 묶음, 적대적 묶음의 방법별 결과), `artifact-diagrams.test.ts`(가짜 브라우저 — 한도, 늦은 답, 탭의 끝), `artifact-markdown.test.ts`(원본 페이지는 그대로), `apps/web/test/mermaid-export.test.ts`(묶음의 함수).
+- **시험:** `artifact-export.test.ts`(실제 브라우저 — 종류별 그림, 가림, 끝나지 않는 묶음, 적대적 묶음의 방법별 결과), `artifact-diagrams.test.ts`(가짜 브라우저 — 한도, 늦은 답, 탭의 끝), `artifact-markdown.test.ts`(원본 페이지는 그대로), `apps/web/test/mermaid-export.test.ts`(묶음의 함수), `apps/web/test/visual-parity.test.ts`(원본의 길이를 앱과 똑같이 셈).
 
 ## 인용 검증 (#25)
 `cite`·`sources_list`는 프로세스를 띄우지 않는 서버 도구다(`apps/server/src/citations/`, 도구 정의 `packages/mcp-tools/src/web.ts`). 네트워크에 나가지 않는다 — #50이 저장한 본문만 읽는다. 운영은 `docs/ops.md` §22.

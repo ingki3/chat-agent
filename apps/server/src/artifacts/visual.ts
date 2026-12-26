@@ -174,16 +174,19 @@ const calloutOpen = (type: CalloutType) =>
 export function visualHtmlExtension(markdown: string, diagrams = false): HtmlExtension {
   type Fence = { lang: string; values: { line: number; text: string }[]; fences: number[] };
   let fence: Fence | null = null;
+  /** The document's line breaks in order, once a marked block needs them. */
+  let breaks: string[] | undefined;
   /** Each open block quote: a callout's type and where its marker is, whether it turned out to be one. */
   const quotes: { type: CalloutType | null; markerAt: number; callout: boolean; skipping: boolean }[] = [];
 
   /** Every line between the two fences, blank ones too (#265 review): the same code the app and the citation check
    *  parse — the same error line, the same length. (In a tight list the HTML has lost the line breaks.) */
-  const codeOf = (f: Fence) => {
+  const codeOf = (f: Fence, written?: string[]) => {
     const [open, close] = f.fences as [number, number];
     const lines: string[] = Array.from({ length: Math.max(0, close - open - 1) }, () => "");
     for (const v of f.values) if (v.line > open && v.line < close) lines[v.line - open - 1] = v.text;
-    return lines.join("\n");
+    // `written`: the document's line breaks as written — the app counts a diagram's length with them (#183).
+    return lines.map((l, i) => (i ? (written?.[open + i - 1] ?? "\n") + l : l)).join("");
   };
 
   const tight = (ctx: Ctx) => {
@@ -285,7 +288,7 @@ export function visualHtmlExtension(markdown: string, diagrams = false): HtmlExt
         const f = fence;
         fence = null;
         if (diagrams && f?.lang === "mermaid" && f.fences.length > 1)
-          return this.raw(diagramBlock(esc(codeOf(f))));
+          return this.raw(diagramBlock(esc(codeOf(f, (breaks ??= markdown.match(/\r\n?|\n/g) ?? [])))));
         if (!f || !isVisualLang(f.lang)) return this.raw(html);
         const lang = f.lang;
         const failed = (reason: string) =>

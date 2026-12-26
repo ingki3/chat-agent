@@ -39,7 +39,8 @@ let captured = false;
 // and `echo` for the document. A diagram's source says what it is drawn as (`drawn`). `draw-late`: the second diagram is
 // answered only once the server has stopped it; `draw-silent`: never. `draw-open-late`: the page is made after $DRAW_LATE_MS. `draw-early`: the
 // page's end is told before the reply to its closing. `draw-stuck`: never — only its session's end and other pages'.
-// `draw-other`: the printed page is another document (as `page-other`).
+// `draw-other`: the printed page is another document (as `page-other`). `draw-undiscovered`: finding pages is refused;
+// `draw-discover-silent`: never answered; `draw-no-page`: the drawing page is refused.
 const draws = mode.startsWith("draw");
 let pages = 0;
 let late;
@@ -84,7 +85,12 @@ function handle(m) {
     if (mode === "huge") return json({ id: m.id, result: { targetId: "t".repeat(2 * 1024 * 1024) } });
   }
   switch (m.method) {
+    case "Target.setDiscoverTargets":
+      if (mode === "draw-undiscovered") return json({ id: m.id, error: { code: -32000, message: "no" } });
+      return mode === "draw-discover-silent" ? undefined : json({ id: m.id, result: {} });
     case "Target.createTarget": {
+      if (mode === "draw-no-page" && ++pages === 1)
+        return json({ id: m.id, error: { code: -32000, message: "no" } });
       const reply = { id: m.id, result: { targetId: draws ? `t${++pages}` : "t1" } };
       if (mode === "draw-open-late" && pages === 1)
         return setTimeout(() => json(reply), Number(process.env.DRAW_LATE_MS));

@@ -1,5 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { MAX_SOURCE, MAX_SVG } from "../src/chat/mermaid-config.js";
+import {
+  CONFIG_REFUSED,
+  FRAME_RENDER,
+  FRAME_RESULT,
+  MAX_SOURCE,
+  MAX_SVG,
+} from "../src/chat/mermaid-config.js";
 
 /**
  * The bundle's function for the PDF export (#183), mermaid itself replaced: what it draws and what it refuses. The real
@@ -22,6 +28,33 @@ beforeEach(async () => {
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.clearAllMocks();
+});
+
+describe("the app's frame (#182), over the same drawing", () => {
+  it("answers each request: the picture, a config refused, mermaid's error — ready for the next one", async () => {
+    const postMessage = vi.fn();
+    const addEventListener = vi.fn();
+    vi.stubGlobal("window", { __agentleeAppOrigin: "https://app.invalid", addEventListener });
+    vi.stubGlobal("parent", { postMessage });
+    vi.resetModules();
+    await import("../src/mermaid-frame/main.js");
+    const ask = async (id: number) => {
+      const data = { type: FRAME_RENDER, id, text: "flowchart LR", dark: true };
+      const n = postMessage.mock.calls.length;
+      addEventListener.mock.calls[0]![1]({ source: parent, origin: "https://app.invalid", data });
+      await vi.waitFor(() => expect(postMessage.mock.calls.length).toBe(n + 1));
+      return postMessage.mock.lastCall;
+    };
+    const answer = (id: number, m: object) => [{ type: FRAME_RESULT, id, ...m }, "https://app.invalid"];
+    expect(await ask(1)).toEqual(answer(1, { svg: SVG() }));
+    expect(mermaid.initialize.mock.lastCall![0]).toMatchObject({ themeVariables: { darkMode: true } });
+    mermaid.parse.mockResolvedValueOnce({ config: { theme: "dark" } });
+    expect(await ask(2)).toEqual(answer(2, { error: CONFIG_REFUSED }));
+    mermaid.render.mockRejectedValueOnce(new Error("Parse error"));
+    expect(await ask(3)).toEqual(answer(3, { error: "Parse error" }));
+    expect(await ask(4)).toEqual(answer(4, { svg: SVG() }));
+    expect(host.replaceChildren).toHaveBeenCalledTimes(4);
+  });
 });
 
 describe("drawForExport (#183)", () => {

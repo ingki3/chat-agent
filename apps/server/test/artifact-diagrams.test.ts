@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import vm from "node:vm";
 import { SaxesParser } from "saxes";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ArtifactKind } from "@agentlee/shared";
@@ -139,6 +140,42 @@ describe("the drawing page and the document's page", { timeout: 60_000 }, () => 
     expect(JSON.stringify(others)).not.toContain("끝 줄");
   });
 
+  it.each([
+    ["the drawing page: the bundle is run, the block drawn", "https://diagram.invalid/", 1, "picture 하나"],
+    ["another page: neither", "https://elsewhere.invalid/", 0, "code 하나"],
+  ])("the bundle starts by looking at the address — %s", async (_, href, times, expected) => {
+    const { r, sent } = standIn("draw", { diagrams: () => "ran.push(1);var AgentLeeMermaidFrame={}" });
+    const ran: number[] = [];
+    // What is run in the page is run here, at that address.
+    const send = vi.mocked(CdpPipe.prototype.send).getMockImplementation()!;
+    vi.mocked(CdpPipe.prototype.send).mockImplementation(async function (this: CdpPipe, method, params, id) {
+      const reply = await send.call(this, method, params, id);
+      if (method !== "Runtime.evaluate" || id !== "s1") return reply;
+      try {
+        vm.runInNewContext(String(params!.expression), { location: { href }, self: {}, ran });
+        return reply;
+      } catch {
+        return { ...reply, exceptionDetails: {} };
+      }
+    });
+    expect(blocks(await printed(r, job(mermaid("하나"))))).toEqual([expected]);
+    expect(ran).toHaveLength(times);
+    expect(sent.filter((c) => c.method === "Runtime.callFunctionOn")).toHaveLength(times);
+  });
+
+  it.each([
+    ["finding pages is refused", "draw-undiscovered", 1],
+    ["finding pages is not answered in time", "draw-discover-silent", 1],
+    ["the page itself is refused", "draw-no-page", 2],
+  ])("no drawing page — %s: every block as code", async (_, mode, asked) => {
+    const { r, count, pages } = standIn(mode, { limits: { drawMs: 500, timeoutMs: 20_000 } });
+    const j = job(mermaid("하나", "둘"));
+    expect(await printed(r, j)).toBe(j.doc.body);
+    // Only the document's page is made (or asked for again).
+    expect(pages()).toBe(asked);
+    expect(count.runs).toBe(1);
+  });
+
   it("the page never said to be gone (its session's end and another page's do not count): export_timeout, not printed", async () => {
     const { r, sent, count, pages } = standIn("draw-stuck", { limits: { timeoutMs: 2500 } });
     // The limit counts from the browser's start, which alone can use it up on a loaded machine (#207): made again then.
@@ -271,6 +308,33 @@ describe(
       vi.mocked(SaxesParser.prototype.close).mockRestore();
       expect(result.ok && blocks(result.body.toString("utf8"))).toEqual(expected);
     });
+
+    it.each([
+      ["math", `BAD ${SVG('<math xmlns="http://www.w3.org/1998/Math/MathML"/>')}`],
+      ["a known value", `BAD ${SVG("<text><tspan>SynthLate</tspan><tspan>Value03</tspan></text>")}`],
+    ])(
+      "time: used up by the reading of a picture that is refused (%s) — the next is not begun",
+      async (_, second) => {
+        let clock = 0;
+        let read = 0;
+        const close = SaxesParser.prototype.close;
+        vi.spyOn(SaxesParser.prototype, "close").mockImplementation(function (this: SaxesParser) {
+          if (++read === 2) clock += 8000;
+          return close.call(this);
+        });
+        closers.push(() => knownSecrets.remove("SynthLateValue03"));
+        knownSecrets.add("SynthLateValue03");
+        const { r, sent } = standIn("draw", { limits: { drawMs: 8000 }, test: { now: () => clock } });
+        const result = await r.render(job(mermaid("하나", second, "셋")));
+        vi.mocked(SaxesParser.prototype.close).mockRestore();
+        expect(sent.filter((c) => c.method === "Runtime.callFunctionOn")).toHaveLength(2);
+        expect(result.ok && blocks(result.body.toString("utf8")).map((b) => b.split(" ")[0])).toEqual([
+          "picture",
+          "code",
+          "code",
+        ]);
+      },
+    );
 
     it.each([
       ["exactly at it", ["SIZE 400", "SIZE 600"], "pp"],

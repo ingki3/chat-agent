@@ -48,8 +48,8 @@ import { drawDiagrams, KnownText } from "./diagrams.js";
  * Every export is one fresh headless browser process (`browser.ts`) that knows nothing of the app: a new, empty
  * profile folder (no cookies, no storage, no session), an environment of two variables, and a document handed
  * over the debugging pipe — the browser never opens the app's origin. The document is the same as the served
- * original (`serveVersion`), with the same CSP headers (opaque origin, `connect-src 'none'`, scripts by hash and
- * the exact CDN URLs). Around it, three independent network layers:
+ * original (`serveVersion`; but for a markdown page's diagrams, `exportDocument`), with the same CSP headers (opaque
+ * origin, `connect-src 'none'`, scripts by hash and the exact CDN URLs). Around it, three independent network layers:
  *  1. request interception in the browser: the document's own fake URL once, the exact `CDN_ALLOW_LIST` URLs,
  *     nothing else (this also catches the one thing CSP does not stop — the document navigating itself);
  *  2. every connection goes to an egress proxy that allows CONNECT to the CDN host on 443 only (and, being the
@@ -91,7 +91,9 @@ export const exportFormats = (kind: ArtifactKind): readonly ExportFormat[] => AR
 /**
  * The document a version is exported from: the served original (same body, same CSP) — for markdown the page the
  * server renders (#172: headings, lists, tables, code and math, no script), for code its text in a `<pre>`.
- * `report`: a 깊이 조사 report, in its frame (#386). Finished mermaid blocks are marked for the renderer (#183).
+ * `report`: a 깊이 조사 report, in its frame (#386). The one difference (#183): a markdown page's finished mermaid
+ * blocks are marked here, and the renderer puts pictures (`data:` images) in place of those it could draw, with their
+ * style. The CSP is the served one all the same.
  */
 export function exportDocument(
   kind: ArtifactKind,
