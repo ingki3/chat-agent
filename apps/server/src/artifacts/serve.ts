@@ -19,6 +19,7 @@ import {
 } from "@agentlee/shared";
 import { scrubKnown } from "../secrets/known.js";
 import { MARKDOWN_STYLE, markdownHtml, REPORT_STYLE } from "./markdown.js";
+import { hasDiagram } from "./diagrams.js";
 import { VISUAL_STYLE } from "./visual.js";
 
 /**
@@ -870,7 +871,8 @@ export function tableCsv(t: TableData): string {
 }
 
 /** `csp`: the policies to send, one `Content-Security-Policy` header each (all are enforced). */
-export type Served = { type: string; body: string; csp: readonly string[] };
+/** `diagrams`: the body has marked mermaid blocks (PDF export only, #183). */
+export type Served = { type: string; body: string; csp: readonly string[]; diagrams?: true };
 
 /**
  * The one message an artifact page sends the app (#28): Escape pressed inside the sandboxed frame, so the panel can
@@ -909,7 +911,7 @@ export function serveVersion(
   kind: ArtifactKind,
   title: string,
   content: string,
-  opts: { escapeBridge?: boolean; report?: boolean } = {},
+  opts: { escapeBridge?: boolean; report?: boolean; diagrams?: boolean } = {},
 ): Served | undefined {
   const none = [artifactCsp([])];
   switch (kind) {
@@ -934,7 +936,7 @@ export function serveVersion(
             : kind === "markdown"
               ? page(
                   title,
-                  `<style>${MARKDOWN_STYLE}${VISUAL_STYLE}${opts.report ? REPORT_STYLE : ""}</style><article class="md${opts.report ? " report" : ""}">${markdownHtml(content)}</article>`,
+                  `<style>${MARKDOWN_STYLE}${VISUAL_STYLE}${opts.report ? REPORT_STYLE : ""}</style><article class="md${opts.report ? " report" : ""}">${markdownHtml(content, opts.diagrams)}</article>`,
                 )
               : page(
                   title,
@@ -948,7 +950,12 @@ export function serveVersion(
               artifactCsp(kind === "chart" ? [CHART_READY_HASH, ESCAPE_BRIDGE_HASH] : [ESCAPE_BRIDGE_HASH]),
             ],
           }
-        : { type: "text/html; charset=utf-8", body, csp: none };
+        : {
+            type: "text/html; charset=utf-8",
+            body,
+            csp: none,
+            ...(kind === "markdown" && opts.diagrams && hasDiagram(body) ? { diagrams: true as const } : {}),
+          };
     }
     case "document":
       return undefined;

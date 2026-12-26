@@ -69,6 +69,7 @@ import { fixtureImages, fixtureWebWorker } from "./runtime/fake-citations.js";
 import { ArtifactStore } from "./artifacts/store.js";
 import { registerArtifactRoutes, type AppPage } from "./artifacts/routes.js";
 import { findBrowser, onRenderReapIncomplete, startRenderSweeps } from "./artifacts/browser.js";
+import { diagramBundle } from "./artifacts/diagrams.js";
 import { Renderer } from "./artifacts/export.js";
 import { registerSourceRoutes } from "./web/routes.js";
 import { registerReferenceRoutes } from "./references/routes.js";
@@ -1828,6 +1829,8 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
     if (!renderer) {
       const own = new Renderer({
         browser: config.env === "test" ? undefined : findBrowser(config.exportBrowser),
+        // The diagrams of a markdown PDF (#183): drawn with the bundle of the app's own build.
+        diagrams: diagramBundle(opts.webDist ?? DEFAULT_WEB_DIST),
         // Through the worker account once its render check passed (#122).
         account: {
           verified: () => workerGates.verified("render"),

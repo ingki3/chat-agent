@@ -14,10 +14,11 @@ import { visualHtmlExtension } from "./visual.js";
  * - images become links (no request to wherever the markdown points — the CSP refuses them anyway);
  * - math is KaTeX as MathML only (no stylesheet needed), with `trust: false` (no `\href`, `\url`, `\html…`);
  * - charts, cards and callouts (#265) are drawn from their fenced blocks and quotes (`visual.ts`, styles
- *   `VISUAL_STYLE`); a block that is not drawn stays code with its reason.
+ *   `VISUAL_STYLE`); a block that is not drawn stays code with its reason;
+ * - `diagrams` (the PDF export, #183): finished mermaid blocks are marked for the renderer (`diagrams.ts`).
  * The page around it has no script (`serve.ts`).
  */
-export function markdownHtml(markdown: string): string {
+export function markdownHtml(markdown: string, diagrams = false): string {
   const html = micromark(markdown, {
     allowDangerousHtml: false,
     allowDangerousProtocol: false,
@@ -25,7 +26,7 @@ export function markdownHtml(markdown: string): string {
     htmlExtensions: [
       gfmHtml(),
       mathHtml({ output: "mathml", throwOnError: false, trust: false, strict: "ignore" }),
-      visualHtmlExtension(markdown),
+      visualHtmlExtension(markdown, diagrams),
     ],
   });
   // Every `<img` in the output is micromark's own (raw HTML is escaped), with its attributes escaped.

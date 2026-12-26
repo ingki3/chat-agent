@@ -35,6 +35,15 @@ let doc = "";
 // say that the document could not be opened. `*-noload`: the load event never comes.
 const DOC = "D0C";
 let captured = false;
+// `draw*` (#183): two pages, as the real shell gives them — the drawing page (t1, s1), then the document's (t2, s2) —
+// and `echo` for the document. A diagram's source says what it is drawn as (`drawn`). `draw-late`: the second diagram is
+// answered only once the server has stopped it; `draw-silent`: never. `draw-open-late`: the page is made after $DRAW_LATE_MS. `draw-early`: the
+// page's end is told before the reply to its closing. `draw-stuck`: never — only its session's end and other pages'.
+// `draw-other`: the printed page is another document (as `page-other`). `draw-undiscovered`: finding pages is refused;
+// `draw-discover-silent`: never answered; `draw-no-page`: the drawing page is refused.
+const draws = mode.startsWith("draw");
+let pages = 0;
+let late;
 input.on("data", (d) => {
   buf += d.toString("utf8");
   let i;
@@ -54,6 +63,14 @@ function idAt(at) {
   return wrong && (where === at || where === "both") ? wrong : { loaderId: DOC };
 }
 
+/** A diagram as `drawForExport` answers it: its source as the one label; `SIZE n`: n characters; `BAD …`: what follows. */
+function drawn(source) {
+  const [, size, rest] = /^(?:SIZE (\d+)|BAD ([^]*))/.exec(source) ?? [];
+  const svg = (pad) => `<svg xmlns="http://www.w3.org/2000/svg" data-p="${pad}"><text>${source}</text></svg>`;
+  const text = rest ?? svg("x".repeat(size ? Number(size) - svg("").length : 0));
+  return source === "NULL" ? null : { svg: text, width: 90, height: 40, text: source };
+}
+
 function handle(m) {
   if (mode === "hang" || mode === "orphan") return;
   if (first) {
@@ -68,10 +85,43 @@ function handle(m) {
     if (mode === "huge") return json({ id: m.id, result: { targetId: "t".repeat(2 * 1024 * 1024) } });
   }
   switch (m.method) {
-    case "Target.createTarget":
-      return json({ id: m.id, result: { targetId: "t1" } });
+    case "Target.setDiscoverTargets":
+      if (mode === "draw-undiscovered") return json({ id: m.id, error: { code: -32000, message: "no" } });
+      return mode === "draw-discover-silent" ? undefined : json({ id: m.id, result: {} });
+    case "Target.createTarget": {
+      if (mode === "draw-no-page" && ++pages === 1)
+        return json({ id: m.id, error: { code: -32000, message: "no" } });
+      const reply = { id: m.id, result: { targetId: draws ? `t${++pages}` : "t1" } };
+      if (mode === "draw-open-late" && pages === 1)
+        return setTimeout(() => json(reply), Number(process.env.DRAW_LATE_MS));
+      return json(reply);
+    }
     case "Target.attachToTarget":
-      return json({ id: m.id, result: { sessionId: "s1" } });
+      return json({ id: m.id, result: { sessionId: m.params.targetId.replace("t", "s") } });
+    case "Runtime.evaluate":
+      return json({ id: m.id, result: draws && m.sessionId === "s1" ? { result: { objectId: "o1" } } : {} });
+    case "Runtime.callFunctionOn": {
+      const [source, n] = m.params.arguments.map((a) => a.value);
+      const reply = { id: m.id, result: { result: { value: drawn(source) } } };
+      if (n !== 1 || (mode !== "draw-late" && mode !== "draw-silent")) return json(reply);
+      if (mode === "draw-late") late = reply;
+      return;
+    }
+    case "Runtime.terminateExecution":
+      json({ id: m.id, result: {} });
+      if (late) json(late);
+      return;
+    case "Target.closeTarget": {
+      const { targetId } = m.params;
+      const gone = (id) => json({ method: "Target.targetDestroyed", params: { targetId: id } });
+      if (mode === "draw-early") gone(targetId);
+      json({ id: m.id, result: { success: true } });
+      if (mode === "draw-stuck") {
+        json({ method: "Target.detachedFromTarget", params: { sessionId: "s1", targetId } });
+        return gone("t9");
+      }
+      return draws && mode !== "draw-early" ? gone(targetId) : undefined;
+    }
     case "Fetch.enable":
       json({ id: m.id, result: {} });
       if (mode === "bad-params")
@@ -88,17 +138,17 @@ function handle(m) {
         },
       });
       if (mode.endsWith("-noload")) return;
-      if (mode === "echo")
+      if (mode === "echo" || draws)
         return json({
           method: "Fetch.requestPaused",
-          sessionId: "s1",
+          sessionId: m.sessionId,
           params: { requestId: "r1", request: { url: m.params.url }, resourceType: "Document" },
         });
       return json({ method: "Page.loadEventFired", sessionId: "s1", params: { timestamp: 1 } });
     case "Fetch.fulfillRequest":
       doc = m.params.body;
       json({ id: m.id, result: {} });
-      return json({ method: "Page.loadEventFired", sessionId: "s1", params: { timestamp: 1 } });
+      return json({ method: "Page.loadEventFired", sessionId: m.sessionId, params: { timestamp: 1 } });
     case "Page.getLayoutMetrics":
       return json({ id: m.id, result: { cssContentSize: { width: 800, height: 100 } } });
     case "Page.getFrameTree": {
@@ -110,7 +160,7 @@ function handle(m) {
       if (mode === "page-treeless") return json({ id: m.id, result: {} });
       // `page-other`: another document is there once the capture is made — until then, still the one opened. The frame
       // inside the page has the other id (never the page's own) and could not be opened (that is not the page's failure).
-      const other = mode === "page-other" && captured;
+      const other = (mode === "page-other" || mode === "draw-other") && captured;
       const unreachable = { unreachableUrl: "https://artifact.invalid/" };
       const frame = {
         id: "f",
@@ -127,7 +177,7 @@ function handle(m) {
       captured = true;
       return json({
         id: m.id,
-        result: { data: mode === "echo" ? doc : Buffer.from("%PDF-fake").toString("base64") },
+        result: { data: mode === "echo" || draws ? doc : Buffer.from("%PDF-fake").toString("base64") },
       });
     case "Browser.close":
       json({ id: m.id, result: {} });

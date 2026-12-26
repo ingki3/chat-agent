@@ -116,3 +116,47 @@ describe("one `~` is a range, two strike through (#438)", () => {
     expect(page.match(/<del>/g) ?? []).toHaveLength(struck);
   });
 });
+
+describe("mermaid blocks (#183): marked for the PDF export only", () => {
+  const F = "```";
+  const flow = 'flowchart LR\n  A["<가>"] --> B\n\n  B --> C';
+  const doc = [
+    `${F}mermaid\n${flow}\n${F}`,
+    `- 하나\n- 둘\n  ${F}mermaid title\n${flow.replace(/^(?=.)/gm, "  ")}\n  ${F}`,
+    `> ${F}mermaid\n${flow.replace(/^/gm, "> ")}\n> ${F}`,
+    `~~~mermaid\n~~~`,
+    `${F}Mermaid\n${flow}\n${F}`,
+    `${F}js\n${flow}\n${F}`,
+    `${F}mermaid\n${flow}`,
+  ].join("\n\n");
+
+  it("each closed block, its code as the source has it — in a list or a quote too; not one still open, no other language", () => {
+    const html = exportDocument("markdown", "글", doc)!;
+    const marked = [
+      ...html.body.matchAll(/<pre data-diagram><code class="language-mermaid">([^<]*)<\/code><\/pre>/g),
+    ];
+    const code = "flowchart LR\n  A[&quot;&lt;가&gt;&quot;] --&gt; B\n\n  B --&gt; C\n";
+    expect(marked.map((m) => m[1])).toEqual([code, code, code, "\n"]);
+    expect(html.diagrams).toBe(true);
+  });
+
+  // Made before #183: the served original (also the HTML download) of a page with diagrams stays as it was.
+  it("the served original is as it was", () => {
+    const page = serveVersion("markdown", "글", doc)!;
+    expect(page.diagrams).toBeUndefined();
+    expect(/<article.*<\/article>/s.exec(page.body)![0]).toMatchSnapshot();
+  });
+
+  it.each([
+    ["no block", "markdown", "# 제목\n\n글 `<pre data-diagram>`", false],
+    ["only a block still open", "markdown", `앞\n\n${F}mermaid\n${flow}`, false],
+    ["a report", "markdown", "# `제목`\n\n> 줄\n\n본문\n\n## 출처\n\n1. 가\n\n## 한계\n\n- 나", true],
+    ["code", "code", `${F}mermaid\n${flow}\n${F}`, false],
+    ["html", "html", `<pre data-diagram><code class="language-mermaid">x\n</code></pre>`, false],
+    ["table", "table", JSON.stringify({ columns: ["가"], rows: [["<pre data-diagram>"]] }), false],
+  ] as const)("the export is the served original: %s", (_, kind, content, report) => {
+    const exported = exportDocument(kind, "글", content, report)!;
+    expect(exported).toEqual(serveVersion(kind, "글", content, { report })!);
+    expect(exported.body.replace(/<style>.*?<\/style>/gs, "")).toMatchSnapshot();
+  });
+});
