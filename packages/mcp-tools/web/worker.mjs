@@ -658,6 +658,8 @@ export function liveMetaTags(html, xhtml = false, whole = false) {
   let tags = 0;
   const isSpace = isHtmlSpace;
   const prefixes = xhtml && !whole;
+  /** Where the last empty drawing passed over ends: a `<` before that is in its attributes, no drawing of its own. */
+  let passed = 0;
   while (i < n && tags < MAX_TAGS) {
     const lt = html.indexOf("<", i);
     if (lt < 0) break;
@@ -680,7 +682,7 @@ export function liveMetaTags(html, xhtml = false, whole = false) {
     let j = i + (end ? 2 : 1);
     // An XML prefix may also start with "_" or a letter that is not ASCII: only a drawing by such a name is looked at.
     ODD_PREFIX_DRAWING.lastIndex = j;
-    const odd = prefixes && !end && ODD_PREFIX_DRAWING.test(html);
+    const odd = prefixes && !end && i >= passed && ODD_PREFIX_DRAWING.test(html);
     if (!odd && !/[A-Za-z]/.test(html[j] ?? "")) {
       i += 1;
       continue;
@@ -732,8 +734,11 @@ export function liveMetaTags(html, xhtml = false, whole = false) {
       if (!whole) break;
       foreign++;
     }
-    // Empty: passed over like every other tag that does not start with a letter — what follows is read as before #315.
+    // Empty: passed over like every other tag that does not start with a letter, and not counted either — what follows
+    // is read as before #315.
     if (odd) {
+      tags--;
+      passed = i;
       i = lt + 1;
       continue;
     }

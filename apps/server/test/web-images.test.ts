@@ -2363,6 +2363,13 @@ describe("a page's declarations end at its first drawing (#315)", () => {
       }
   });
 
+  it("XHTML: an empty drawing with such a prefix takes nothing off what is read, nor time", () => {
+    // The last tag read (`MAX_TAGS`) is still the declaration: the drawing is not counted, as before #315.
+    expect(raws(`${"<b>".repeat(199_999)}<_:svg/><그림:math/>${M}`, true)).toEqual(["/x.png"]);
+    // Starts of drawings inside one tag: its attributes are read once, not once per start (24 s here otherwise).
+    expect(raws(`${"<_:svg ".repeat(20_000)}/>${M}`, true)).toEqual(["/x.png"]);
+  });
+
   it("an address left out as a candidate still counts where a title or site name spells it", async () => {
     const fx = await startWebFixture();
     closers.push(() => fx.close());
