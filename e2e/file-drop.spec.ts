@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { expect, test, type Locator, type Page } from "@playwright/test";
+import { expect, test, type Locator, type Page, type Response } from "@playwright/test";
 import { ADMIN, SON, csrf, newConversation, newMember, signIn, useAccount } from "./helpers.js";
 import {
   armSwitchDrop,
@@ -21,6 +21,7 @@ import {
   waitFor,
   watchDropUi,
 } from "./file-drop-helpers.js";
+import { FileListResponse, UploadedFile } from "../packages/shared/src/index.js";
 
 /**
  * Files dropped anywhere on a screen (#361, spec v2 C1–C6·C14): the conversation and new-chat screens take them into
@@ -53,24 +54,41 @@ function countUploads(page: Page) {
 }
 
 /**
- * The conversation's file traffic the page has from now on, as answered: the ids of its stored uploads (201), and
- * each answer to a read of its list — whether it came back and the file ids it held.
+ * The conversation's file traffic the page has from now on, as answered: its stored uploads (201) by file id, and each
+ * answer to a read of its list — whether it came back and the file ids it held. An answer that could not be read, or
+ * was not of its shape, is held as `error` for the checks to show, and noted in the test's results even when they pass
+ * (#374) — its kind only, never what it held.
  */
 function fileTraffic(page: Page, conversationId: string) {
-  const seen = { uploaded: [] as string[], lists: [] as { ok: boolean; ids: string[] }[] };
+  const seen = {
+    uploads: [] as { id?: string | undefined; error?: string | undefined }[],
+    lists: [] as { ok: boolean; ids: string[]; error?: string | undefined }[],
+  };
+  const info = test.info();
+  /** The answer's body as `parse` takes it, or what was wrong with it. Never rejects. */
+  const read = async <T>(what: string, r: Response, parse: (body: unknown) => T) => {
+    let error = "unreadable";
+    try {
+      const body: unknown = await r.json();
+      error = "not of its shape";
+      return { value: parse(body) };
+    } catch {
+      info.annotations.push({ type: "file traffic", description: `${what}: ${error}` });
+      return { error: `${what}: ${error}` };
+    }
+  };
   const path = `/api/conversations/${conversationId}/files`;
-  page.on("response", (r) => {
+  page.on("response", async (r) => {
     if (new URL(r.url()).pathname !== path) return;
     const method = r.request().method();
-    if (method === "POST" && r.status() === 201)
-      void r.json().then((f: { id: string }) => void seen.uploaded.push(f.id));
+    if (method === "POST" && r.status() === 201) {
+      const { value, error } = await read("upload answer", r, (b) => UploadedFile.parse(b));
+      seen.uploads.push({ id: value?.id, error });
+    }
     if (method !== "GET") return;
     if (!r.ok()) return void seen.lists.push({ ok: false, ids: [] });
-    void r.json().then(
-      (body: { items: { id: string }[] }) =>
-        void seen.lists.push({ ok: true, ids: body.items.map((f) => f.id) }),
-      () => void seen.lists.push({ ok: false, ids: [] }),
-    );
+    const { value, error } = await read("list answer", r, (b) => FileListResponse.parse(b));
+    seen.lists.push({ ok: !!value, ids: value?.items.map((f) => f.id) ?? [], error });
   });
   return seen;
 }
@@ -183,13 +201,20 @@ test("C1 — right after a switch to another conversation, a drop goes to the co
   // Once the page has B's list back holding the uploaded file — a list answer that came back, not just one that
   // ended — still one chip, done, as long as it is watched (review 2: a list back before the upload's answer once
   // made it two; review 3: a failed read is no such list).
-  await expect.soft.poll(() => traffic.uploaded.length, { message: "B's upload stored" }).toBe(1);
-  const id = traffic.uploaded[0];
   await expect.soft
-    .poll(() => traffic.lists.some((l) => l.ok && !!id && l.ids.includes(id)), {
-      message: "a list of B back with the file",
-    })
-    .toBe(true);
+    .poll(() => traffic.uploads.map((u) => u.error ?? "stored"), { message: "B's upload stored" })
+    .toEqual(["stored"]);
+  const id = traffic.uploads[0]?.id;
+  // The list with the file, or — shown when it never comes — what was wrong with the lists that came.
+  await expect.soft
+    .poll(
+      () =>
+        traffic.lists.some((l) => l.ok && !!id && l.ids.includes(id))
+          ? "back"
+          : traffic.lists.map((l) => l.error ?? (l.ok ? "without the file" : "refused")),
+      { message: "a list of B back with the file" },
+    )
+    .toBe("back");
   for (let i = 0; i < 10; i++) {
     await page.waitForTimeout(50);
     expect

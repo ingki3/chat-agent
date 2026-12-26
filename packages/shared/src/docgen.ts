@@ -21,8 +21,9 @@ export const DOC_HWP_HINT =
 
 /**
  * What the model is told when the conversation's file places are all taken (`doc_too_many_files` of `doc_create` and
- * `xlsx_fill`, fixed words, #340): made files take places like uploads; the user goes on in a new conversation, and a
- * schedule's next run moves to a new one by itself — no file is promised (its input may stay behind).
+ * `xlsx_fill`, the hint of `python_run`; fixed words, #340, #351): made files take places like uploads; the user goes
+ * on in a new conversation, and a schedule's next run moves to a new one by itself — no file is promised (its input
+ * may stay behind).
  */
 export const DOC_TOO_MANY_FILES_HINT = `이 대화의 파일 자리(${FILE_LIMITS.perConversation}개 — 올린 파일과 에이전트가 만든 파일을 합쳐서)가 다 찼어요. 이 대화에서는 파일을 더 만들 수 없으니, 사용자에게 새 대화에서 이어서 하자고 알리세요. 예약이면 다음 회차는 새 예약 대화에서 실행돼요.`;
 

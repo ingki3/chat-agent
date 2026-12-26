@@ -17,7 +17,7 @@ import type { FileKind } from "@agentlee/shared";
  * - DOCX / XLSX / PPTX: a ZIP with `[Content_Types].xml` and `word/document.xml` / `xl/workbook.xml` /
  *   `ppt/presentation.xml` · HWPX: a ZIP with `mimetype` and `Contents/content.hpf`. ZIP64 is not read (refused).
  * - TXT / MD / CSV: no NUL byte anywhere (binary, UTF-16), no known binary signature at the start, and not
- *   markup that a browser would run (`<html`, `<svg`, `<?xml`, `<script` … after a BOM, blanks and HTML
+ *   markup that a browser would run (`<html`, `<svg`, `<?xml`, `<script` … after BOMs, blanks and HTML
  *   comments, however long). Any 8-bit
  *   encoding passes (a CP949 CSV from Excel included).
  */
@@ -70,7 +70,7 @@ const BINARY = [
   ascii("BM"),
   [0x00, 0x00, 0x01, 0x00], // ico
 ];
-/** Markup a browser would render or run, at the start of a "text" file (lower-cased, after BOM and blanks). */
+/** Markup a browser would render or run, at the start of a "text" file (lower-cased, after BOMs and blanks). */
 const ACTIVE_MARKUP = [
   "<!doctype",
   "<html",
@@ -170,7 +170,7 @@ const ZIP_KINDS: Partial<Record<FileKind, readonly string[]>> = {
 
 const BLANK = new Set([0x20, 0x09, 0x0a, 0x0d, 0x0c]);
 /**
- * The first 32 bytes (lower-cased) after a BOM, blanks and HTML comments — however long those are: the whole file
+ * The first 32 bytes (lower-cased) after BOMs, blanks and HTML comments — however long those are: the whole file
  * is walked if need be (review #102: 8 KiB of blanks or a leading `<!-- -->` hid markup from a head-only check).
  */
 function leadAfterBlanks(fd: number, size: number): string {
@@ -184,9 +184,15 @@ function leadAfterBlanks(fd: number, size: number): string {
     }
     return buf[p - base]!;
   };
-  let p = size >= 3 && at(0) === 0xef && at(1) === 0xbb && at(2) === 0xbf ? 3 : 0;
+  const isBom = (i: number) => i + 3 <= size && at(i) === 0xef && at(i + 1) === 0xbb && at(i + 2) === 0xbf;
+  let p = 0;
   for (;;) {
-    while (p < size && BLANK.has(at(p))) p++;
+    // Any number of BOMs, among the blanks too (#350): the same answer as without them.
+    while (p < size) {
+      if (BLANK.has(at(p))) p++;
+      else if (isBom(p)) p += 3;
+      else break;
+    }
     // `<!--` … `-->`
     if (p + 4 <= size && at(p) === 0x3c && at(p + 1) === 0x21 && at(p + 2) === 0x2d && at(p + 3) === 0x2d) {
       p += 4;
