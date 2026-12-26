@@ -107,6 +107,9 @@ describe("#465 what of a unit is looked at again, and what a heard voice adds", 
     expect(restOf(s16(cat(talk(3000, -20), room(3000))), 3 * RATE)).toBeUndefined();
     expect(restOf(s16(cat(silence(3000), noise(80, -40), silence(1000))), 3 * RATE)).toBeUndefined();
     expect(restOf(s16(cat(silence(3000), noise(100, -40), silence(1000))), 3 * RATE)).toBeDefined();
+    // At the unit's very end the last frame is a short one: its own length counts.
+    expect(restOf(s16(cat(silence(3000), noise(99, -40))), 3 * RATE)).toBeUndefined();
+    expect(restOf(s16(cat(silence(3000), noise(100, -40))), 3 * RATE)).toBeDefined();
   });
 
   it("withVoices: up to the last voice that stands out and 0.5 s, inside the unit, never less than what is sent anyway", () => {
@@ -128,6 +131,10 @@ describe("#465 what of a unit is looked at again, and what a heard voice adds", 
     expect(at(0, [4, 5], [8.5, 9.5])).toBe(5.5);
     // Standing out only in the part sent anyway: that is no voice after it.
     expect(at(8.5, [4, 9.8])).toBe(8.5);
+    // To the unit's end is an answer; past it is none, whatever else is in it.
+    expect(at(2, [4, 10])).toBe(10);
+    expect(at(2, [4, 1000])).toBe(2);
+    expect(at(2, [4, 5], [6, 10.1])).toBe(2);
   });
 
   it("withVoices: 0.08 s in a row over the surroundings is enough, shorter clicks are not", () => {

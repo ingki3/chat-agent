@@ -181,21 +181,27 @@ const CLEAR_MIN_FRAMES = 4;
 export function restOf(pcm: Buffer, sure: number): Buffer | undefined {
   const rest = Buffer.from(pcm);
   rest.fill(0, 0, sure * 2);
-  const heard = frameFeatures(rest).filter((f) => f.db >= HEARD_ABS_DB).length;
-  return heard * (GUARD_FRAME / SAMPLES_PER_MS) >= HEARD_MIN_MS ? rest : undefined;
+  const n = rest.length >> 1;
+  let heard = 0;
+  for (const [i, f] of frameFeatures(rest).entries())
+    if (f.db >= HEARD_ABS_DB) heard += Math.min(GUARD_FRAME, n - i * GUARD_FRAME);
+  return heard >= HEARD_MIN_MS * SAMPLES_PER_MS ? rest : undefined;
 }
 
 /**
  * How many samples of a confirmed unit to send, given the voices (seconds) the speaker model heard in `restOf`: up to
  * the last one that stands out of its surroundings and `GUARD_KEEP_SILENCE_MS` more — never less than `sure`. A voice
  * as loud as the sound around it (a crowd's murmur, a steady noise taken for one) does not count, and neither does
- * the sound before `sure`, which the model was not given.
+ * the sound before `sure`, which the model was not given. The model ends its voices inside the unit: an answer with one
+ * past its end is none, and `sure` stands.
  */
 export function withVoices(
   pcm: Buffer,
   sure: number,
   voices: readonly { start: number; end: number }[],
 ): number {
+  const n = pcm.length >> 1;
+  if (voices.some((v) => v.end * RATE > n + GUARD_FRAME)) return sure;
   const db = frameFeatures(pcm).map((f) => f.db);
   const clear = [...db].sort((a, b) => a - b)[Math.floor(db.length * BED_PART)]! + CLEAR_DB;
   const frame = (samples: number) => Math.floor(samples / GUARD_FRAME);
@@ -206,7 +212,7 @@ export function withVoices(
     if (!own.some((x) => (run = x >= clear ? run + 1 : 0) >= CLEAR_MIN_FRAMES)) continue;
     keep = Math.max(keep, Math.round(v.end * RATE) + GUARD_KEEP_SILENCE_MS * SAMPLES_PER_MS);
   }
-  return Math.min(pcm.length >> 1, keep);
+  return Math.min(n, keep);
 }
 
 export type RawSegment = { start: number; end: number; text: string };
