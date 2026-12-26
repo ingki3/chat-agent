@@ -40,6 +40,8 @@ export type ModelsJob = {
   threshold: number;
   /** The shortest voice the diarizer reports, in seconds (none: `AUDIO_LIMITS.minDurationSeconds`). */
   minDuration?: number;
+  /** Parts of the WAV (seconds) transcribed once more, each by itself (the answer's `again`, in the same order). */
+  again?: readonly (readonly [number, number])[];
 };
 export type Fail = { ok: false; code: AudioCode };
 
@@ -55,7 +57,7 @@ export type AudioRunner = {
   transcribe(
     job: ModelsJob,
     signal?: AbortSignal,
-  ): Promise<{ ok: true; segments: Segment[]; language?: string | undefined } | Fail>;
+  ): Promise<{ ok: true; segments: Segment[]; language?: string | undefined; again?: Segment[][] } | Fail>;
   /** The WAV as MP3 pieces of at most `AUDIO_LIMITS.fallbackChunkSeconds`, in order, with their start times. */
   chunks(
     job: { env: AudioEnv; workdir: string; wav: string },
@@ -157,6 +159,7 @@ export function modelsOptions(job: ModelsJob, step: "diarize" | "transcribe"): R
       minDuration: job.minDuration ?? AUDIO_LIMITS.minDurationSeconds,
       mergeGap: AUDIO_LIMITS.mergeGapSeconds,
       fileBytes: 64 * 1024 * 1024,
+      ...(job.again ? { again: job.again } : {}),
     }),
     timeoutMs: AUDIO_LIMITS.transcribeTimeoutMs,
     maxRssBytes: AUDIO_LIMITS.transcribeMemoryBytes,
@@ -266,6 +269,11 @@ const Report = z.object({
         segments: z.array(z.object({ start: z.number(), end: z.number(), text: z.string() })),
         /** #287: the language Whisper used (given, or detected when none was given) — additive, may be absent. */
         language: z.string().max(32).nullable().optional(),
+        /** #465: `again`'s answers (absent: not asked, or they failed; malformed: the same). */
+        again: z
+          .array(z.array(z.object({ start: z.number(), end: z.number(), text: z.string() })))
+          .optional()
+          .catch(undefined),
       }),
       z.object({ ok: z.literal(false), error: z.string() }),
     ])
@@ -352,7 +360,13 @@ export function sandboxedAudioRunner(o: { run?: typeof runIsolated } = {}): Audi
       if (typeof rep === "string") return { ok: false, code: rep };
       if (!rep.stt?.ok) return { ok: false, code: "audio_failed" };
       const language = whisperLanguage(rep.stt.language);
-      return { ok: true, segments: rep.stt.segments.filter(finite), ...(language ? { language } : {}) };
+      const again = rep.stt.again?.map((x) => x.filter(finite));
+      return {
+        ok: true,
+        segments: rep.stt.segments.filter(finite),
+        ...(language ? { language } : {}),
+        ...(again ? { again } : {}),
+      };
     },
     async chunks(job, signal) {
       const f = workFolders(job.workdir);
