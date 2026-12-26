@@ -385,6 +385,7 @@ rm ~/.agentlee/probe-headers.txt
   ```
   - `test/fixtures/claude-*.json`이 갱신된다.
   - 스크립트는 녹화에 자격 증명이 들어 있으면 쓰지 않는다.
+- Claude 실행 파일(`@anthropic-ai/claude-agent-sdk`) 버전을 올릴 때는 macOS에서 `CLAUDE_ONLINE=1 pnpm exec vitest run apps/server/test/claude.test.ts`를 한 번 돌려 통과를 확인한다(#517). Anthropic 실서비스에 닿는 두 시험(가짜 키 401, `@파일`을 풀지 않음)은 기본으로 돌지 않고, CI(리눅스)에서도 돌지 않는다. 서비스에 닿지 못하면 켜도 건너뛰므로 두 시험이 실제로 돌았는지 본다.
 
 ## 12. 웹 푸시 알림 (#34)
 
@@ -3125,7 +3126,7 @@ Enter(또는 보내기)를 누르면 입력창이 **바로** 비고, 메시지�
 - **e2e:** `playwright.config.ts`가 읽힐 때 러너 환경을 같은 `TEST_ENV`로 덮고(워커가 물려받는다), e2e 서버에도 `TEST_ENV`를 준다. e2e 실행 표시(`FAKE_RUNTIME_IN_PRODUCTION=e2e`)가 있으면 서버는 이 이름 중 하나라도 값이 있을 때 시작하지 않는다 — `loadConfig`에서, 데이터 폴더나 공급자를 열기 전에, 이름만 알린다.
 - **러너:** 셸이 띄운 vitest·Playwright 본 프로세스는 셸 환경을 받지만, 설정을 읽는 동안 비우고 시험 코드를 돌리지 않는다.
 - **CI:** `pnpm test`·`pnpm e2e` 단계 환경에 `EXTERNAL_KEY_NAMES`의 이름 전부를 합성 값으로 넣어(`scripts/ci/synthetic-keys.ts`, #377) 이 상황을 매번 재현한다.
-- **범위:** 막는 것은 키가 필요한 외부 호출이다(키가 비어 열리지 않는다). 키 없는 웹 검색·가져오기는 FakeRuntime 서버가 네트워크 전에 실패시킨다(#315, §17.4). 실측 시험은 모두 켜야만 돈다(`AUDIO_LIVE=1`·`YTDLP_LIVE=1`·`E2E_NETWORK=1`). 평소 실행과 CI는 켜지 않는다.
+- **범위:** 막는 것은 키가 필요한 외부 호출이다(키가 비어 열리지 않는다). 키 없는 웹 검색·가져오기는 FakeRuntime 서버가 네트워크 전에 실패시킨다(#315, §17.4). 실측 시험은 모두 켜야만 돈다(`AUDIO_LIVE=1`·`YTDLP_LIVE=1`·`E2E_NETWORK=1`·`CODEX_ONLINE=1`·`CLAUDE_ONLINE=1`). 평소 실행과 CI는 켜지 않는다.
 - **확인:** `apps/server/test/no-external-keys.test.ts`(목록, 시험 프로세스·자식 프로세스, `.env`가 채우지 못함 — 서버처럼 읽는 자식까지, 러너의 첫 단계 확인, e2e 실행 거부 — 실제 서버 시작 경로에서 데이터 폴더를 만들기 전), `e2e/no-external-keys.spec.ts`(워커, e2e 서버에 주는 환경), `e2e/media-admin.spec.ts`(셸에 합성 `OPENROUTER_API_KEY`가 있어도 '키 없음'으로 시작).
 
 ## 56. 대화 스레드 맨 아래 따라가기 (#279)
@@ -3209,7 +3210,7 @@ Enter(또는 보내기)를 누르면 입력창이 **바로** 비고, 메시지�
 |---|---|
 | `changes` | 첫 단계: 더한 줄에 식별 정보의 모양이 있으면 실패(§57.11). 그다음: dev 대상의 문서만 바꾼 PR인지 |
 | `lint` | 지금과 같음 |
-| `typecheck` | `pnpm typecheck`. 제품 코드와 함께 서버 시험과 도우미(`apps/server/test`, 하위 폴더 포함)도 `apps/server/tsconfig.test.json`으로, 공용 패키지의 시험(`packages/shared/test`)도 루트 `tsconfig.json`으로 검사한다(#349). 그 설정의 `exclude`에는 `claude.test.ts` 하나만 있다 — #517에서 정한 뒤 고치고 지우며, 새 파일은 넣지 않는다. 이름이 점으로 시작하는 파일·폴더와 외부 패키지용 폴더(`node_modules` 등)는 검사하지 않는다. 파일 이름에 `.d.`가 든 시험(예: `scenario.d.test.ts`)은 TypeScript가 선언 파일로 읽어 검사를 건너뛰므로, `ci-rules.test.ts`가 두 시험 폴더와 `scripts/test`·`e2e`에서 그런 이름을 거절하고 이름을 바꾸라고 알린다 |
+| `typecheck` | `pnpm typecheck`. 제품 코드와 함께 서버 시험과 도우미(`apps/server/test`, 하위 폴더 포함)도 `apps/server/tsconfig.test.json`으로, 공용 패키지의 시험(`packages/shared/test`)도 루트 `tsconfig.json`으로 검사한다(#349). 서버 시험의 설정에는 `exclude`를 두지 않는다 — 타입 오류가 있는 시험은 빼지 않고 고친다(`ci-rules.test.ts`가 확인한다). 이름이 점으로 시작하는 파일·폴더와 외부 패키지용 폴더(`node_modules` 등)는 검사하지 않는다. 파일 이름에 `.d.`가 든 시험(예: `scenario.d.test.ts`)은 TypeScript가 선언 파일로 읽어 검사를 건너뛰므로, `ci-rules.test.ts`가 두 시험 폴더와 `scripts/test`·`e2e`에서 그런 이름을 거절하고 이름을 바꾸라고 알린다 |
 | `build` | `pnpm build` 한 번. 산출물 `e2e-build`(30일 — GitHub가 실패한 작업을 다시 돌릴 수 있는 기간)에 실행 번호와 커밋(`build-info.txt`)을 함께 둠 |
 | `test shard 1-of-4`~`4-of-4` | 태그 없는 vitest 시험(`--tags-filter '!slow && !browser'`), 파일 단위 4등분. 경로로 빼는 파일: `artifact-export.test.ts`(CI에서는 셸 없이 불러오기도 못 함 — tagged에서 돎), 아래 두 묶음의 파일(T5) |
 | `test shard file-tools` | `apps/server/test/file-tools.test.ts` 하나(태그 없는 시험 — 혼자 4~6분) |

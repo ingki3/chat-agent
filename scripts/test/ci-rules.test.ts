@@ -388,6 +388,8 @@ describe("the test configs (#377)", () => {
     const files = [...server, ...shared, ...scripts, ...e2e];
     const unchecked = files.filter((f) => /\.d\.([cm]?ts|[^/]*\.ts)$/.test(f));
     expect(unchecked, 'rename these files without ".d." — their types are not checked').toEqual([]);
+    // Nor is a test left out by name: the server's list of exceptions is gone (#517).
+    expect(read("apps/server/tsconfig.test.json")).not.toMatch(/"exclude"\s*:/);
   });
 
   it("T6: the tests over 20 s carry the tag `slow` with a time limit of their own; the export tests `browser`", () => {

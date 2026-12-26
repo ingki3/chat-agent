@@ -12,7 +12,6 @@
     "allowJs": true,
     "checkJs": false
   },
-  "include": ["test"],
-  // The last file with type errors from before #349: it leaves once #517 is decided. No new file goes in here.
-  "exclude": ["test/claude.test.ts"]
+  // Every test, with no `exclude`: a file with type errors is fixed, not left out (`ci-rules.test.ts`).
+  "include": ["test"]
 }
