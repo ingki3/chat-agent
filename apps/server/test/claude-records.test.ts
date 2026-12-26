@@ -1,6 +1,4 @@
 import fs from "node:fs";
-import http from "node:http";
-import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -9,6 +7,7 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import { spawnIsolated } from "../src/isolation/sandbox.js";
 import type { RuntimeEvent } from "../src/runtime/adapter.js";
 import { ClaudeAdapter } from "../src/runtime/claude.js";
+import { serveLocal, streamMessage, type LocalHandler } from "./helpers/fake-messages.js";
 
 /**
  * #290 C1 on the real, pinned Claude executable in its sandbox (macOS): an `ephemeral` session keeps no conversation
@@ -25,62 +24,10 @@ afterEach(async () => {
   while (closers.length) await closers.pop()!();
 });
 
-async function serve(handler: (body: string, req: http.IncomingMessage, res: http.ServerResponse) => void) {
-  const server = http.createServer((req, res) => {
-    let body = "";
-    req.on("data", (d: Buffer) => (body += d.toString()));
-    req.on("end", () => handler(body, req, res));
-  });
-  await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
-  closers.push(() => {
-    server.closeAllConnections();
-    return new Promise<void>((r) => server.close(() => r()));
-  });
-  return (server.address() as AddressInfo).port;
-}
-
-/** One streamed Messages API answer: a tool call, or text. */
-function stream(res: http.ServerResponse, block: { tool: string } | { text: string }) {
-  const isTool = "tool" in block;
-  const events = [
-    {
-      type: "message_start",
-      message: {
-        id: "msg_1",
-        type: "message",
-        role: "assistant",
-        model: "claude-haiku-5-5",
-        content: [],
-        stop_reason: null,
-        stop_sequence: null,
-        usage: { input_tokens: 10, output_tokens: 1 },
-      },
-    },
-    {
-      type: "content_block_start",
-      index: 0,
-      content_block: isTool
-        ? { type: "tool_use", id: "toolu_1", name: block.tool, input: {} }
-        : { type: "text", text: "" },
-    },
-    {
-      type: "content_block_delta",
-      index: 0,
-      delta: isTool
-        ? { type: "input_json_delta", partial_json: "{}" }
-        : { type: "text_delta", text: block.text },
-    },
-    { type: "content_block_stop", index: 0 },
-    {
-      type: "message_delta",
-      delta: { stop_reason: isTool ? "tool_use" : "end_turn", stop_sequence: null },
-      usage: { output_tokens: 5 },
-    },
-    { type: "message_stop" },
-  ];
-  res.writeHead(200, { "content-type": "text/event-stream" });
-  for (const e of events) res.write(`event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`);
-  res.end();
+async function serve(handler: LocalHandler) {
+  const server = await serveLocal(handler);
+  closers.push(server.close);
+  return server.port;
 }
 
 /** One question with a tool call. `files`: what the run's folder holds of it at each model request, and at the end. */
@@ -105,7 +52,10 @@ async function ask(ephemeral: boolean) {
     // The CLI writes in batches: it gets a moment before the look, then its answer.
     setTimeout(() => {
       during.push(files());
-      stream(res, body.includes(TOOL_OUTPUT) ? { text: ANSWER } : { tool: "mcp__agentlee__echo_time" });
+      streamMessage(
+        res,
+        body.includes(TOOL_OUTPUT) ? { text: ANSWER } : { tool: "mcp__agentlee__echo_time" },
+      );
     }, 500);
   });
   const mcpPort = await serve((body, req, res) => {

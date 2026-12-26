@@ -21,8 +21,10 @@ import { UserStore } from "../src/auth/users.js";
 import { ConnectionStore } from "../src/connections/store.js";
 import { createTestDb } from "../src/db/client.js";
 import { AppEvents } from "../src/events.js";
-import { runIsolated, type SpawnIsolatedOptions } from "../src/isolation/sandbox.js";
+import { runIsolated, spawnIsolated, type SpawnIsolatedOptions } from "../src/isolation/sandbox.js";
 import { CLAUDE_EGRESS_HOSTS, EgressService } from "../src/isolation/egress.js";
+import { McpTokens } from "../src/isolation/tokens.js";
+import { McpService } from "../src/mcp/service.js";
 import {
   recordingQuery,
   replayQuery,
@@ -31,6 +33,7 @@ import {
   type Recording,
   type ReplayLog,
 } from "./helpers/claude-replay.js";
+import { serveLocal, streamMessage } from "./helpers/fake-messages.js";
 import { runtimeContract } from "./helpers/runtime-contract.js";
 import recorded from "./fixtures/claude-contract.json" with { type: "json" };
 
@@ -268,6 +271,7 @@ describe("Claude adapter (#15): settings it hands to the SDK", () => {
         type: "http",
         url: "http://127.0.0.1:45678/mcp",
         headers: { Authorization: "Bearer run-token-abc" },
+        timeout: 300_000,
       },
     });
     expect(o.model).toBe("claude-haiku-5-5");
@@ -650,6 +654,112 @@ describe.skipIf(!isMac || !realBin)("Claude adapter (#15): real CLI in the sandb
         `process.stdout.write(require("fs").readFileSync(${JSON.stringify(path.join(root, "conn", "own.txt"))},"utf8"))`,
       ),
     ).toBe("OWN");
+  });
+});
+
+/**
+ * #527 on the real CLI: how long it waits for a tool of ours. Everything is local — a stand-in model and a stand-in
+ * search behind our own MCP server; the sandbox opens only those two ports. No tool of `SLOW_TOOLS` is in the run.
+ */
+describe.skipIf(!isMac || !realBin)("Claude adapter (#527): a slow tool on the real CLI (macOS)", () => {
+  const HIT = "SEARCH-HIT-MARKER-527";
+  const closers: (() => unknown)[] = [];
+  afterEach(async () => {
+    while (closers.length) await closers.pop()!();
+  });
+
+  /** A turn whose model asks for one `web_search`; the search answers once `searched`, called as it starts, resolves. */
+  async function turnWithSearch(searched: () => Promise<unknown>) {
+    const seen = { searches: 0, toModel: [] as string[], started: Promise.withResolvers<void>() };
+    const model = await serveLocal((body, req, res) => {
+      if (req.method !== "POST" || !req.url?.startsWith("/v1/messages") || req.url.includes("count_tokens"))
+        return void res.writeHead(404).end("{}");
+      seen.toModel.push(body);
+      streamMessage(
+        res,
+        body.includes('"tool_result"')
+          ? { text: "done" }
+          : { tool: "mcp__agentlee__web_search", input: { query: "q" } },
+      );
+    });
+    closers.push(model.close);
+    const tokens = new McpTokens();
+    const mcp = new McpService(
+      tokens,
+      { byId: () => ({ name: "엄마", active: true, role: "admin" }) as never },
+      {
+        web: {
+          sources: { addSearchResult: (_: unknown, hit: object) => ({ id: "s1", ...hit }) } as never,
+          worker: async () => ({ ok: false, code: "web_failed" }),
+          fetchProxy: {
+            endpoint: async () => ({ url: "http://127.0.0.1:9", port: 9, close: async () => {} }),
+            close: async () => {},
+          },
+          searchProviders: [
+            {
+              name: "stand-in",
+              search: async () => {
+                seen.searches++;
+                seen.started.resolve();
+                await searched();
+                return { ok: true, hits: [{ title: HIT, url: "https://example.com/a", snippet: "" }] };
+              },
+            },
+          ],
+        },
+      },
+    );
+    closers.push(() => mcp.close());
+    const a = new ClaudeAdapter({
+      connection: () => ({ id: "t", dir: path.join(tmp(), "conn"), auth: { kind: "api_key", apiKey: KEY } }),
+      spawn: (o) =>
+        spawnIsolated({
+          ...o,
+          env: { ...o.env, ANTHROPIC_BASE_URL: `http://127.0.0.1:${model.port}` },
+          network: {
+            loopbackPorts: [...(o.network as { loopbackPorts: number[] }).loopbackPorts, model.port],
+          },
+        }),
+    });
+    const session = await a.start(
+      ctx({
+        tools: ["web_search"],
+        mcp: {
+          url: (await mcp.endpoint()).url,
+          token: tokens.issue({ userId: "u-mom", conversationId: "c-1", runId: "r-527" }),
+        },
+      }),
+    );
+    closers.push(() => session.close());
+    return { seen, turn: session.turn({ text: "x", model: "claude-haiku-5-5", effort: "low" }) };
+  }
+
+  // Over a minute: only when asked for (`CLAUDE_SLOW=1`) — for this change, and whenever the SDK is updated.
+  it.runIf(process.env.CLAUDE_SLOW === "1")(
+    "a result that took 62 s reaches the model",
+    { tags: ["slow"], timeout: 100_000 },
+    async () => {
+      const { seen, turn } = await turnWithSearch(() => new Promise((r) => setTimeout(r, 62_000)));
+      const events = await collect(turn.events);
+      const end = events.find((e) => e.type === "tool_end");
+      expect(JSON.stringify(end)).toContain(HIT);
+      expect(end).not.toHaveProperty("isError", true);
+      expect(seen.toModel.at(-1)).toContain(HIT);
+      expect(seen.searches).toBe(1);
+    },
+  );
+
+  it("a stop while the tool runs ends the turn within 3 s", { timeout: 60_000 }, async () => {
+    const search = Promise.withResolvers<void>();
+    closers.push(() => search.resolve());
+    const { seen, turn } = await turnWithSearch(() => search.promise);
+    const ended = collect(turn.events).catch(() => []);
+    await seen.started.promise;
+    const t0 = performance.now();
+    await turn.interrupt();
+    await ended;
+    expect(performance.now() - t0).toBeLessThan(3000);
+    expect(seen.toModel.join()).not.toContain(HIT);
   });
 });
 
