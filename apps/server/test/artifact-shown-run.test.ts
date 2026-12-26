@@ -9,7 +9,7 @@ import { createTestDb } from "../src/db/client.js";
 import { RuntimeRegistry, type RuntimeSession, type StartContext } from "../src/runtime/adapter.js";
 import { renderPriorContext } from "../src/runtime/context.js";
 import { FakeRuntime, type FakeStep } from "../src/runtime/fake.js";
-import { KNOWN_PLACEHOLDER, knownSecrets } from "../src/secrets/known.js";
+import { isRedactedContent, KNOWN_PLACEHOLDER, knownSecrets } from "../src/secrets/known.js";
 import { createFamily } from "./helpers/permission-matrix.js";
 
 /**
@@ -243,17 +243,24 @@ describe("other calls of the document tools (#423)", () => {
     expect(r.call.input).toEqual(input);
   });
 
-  it("the store's own functions are as before: what a report, a revert and a fork's copy write is kept", async () => {
+  it("what a report writes is kept in its row and given to nobody; no revert or copy makes it readable", async () => {
     const w = await world();
     const scope = { userId: w.f.users.owner.id, conversationId: w.c.id, runId: "research:x" };
     const content = `# 보고서\n\n${refs(secret)}`;
     const store = w.app.artifacts!;
     const { artifact } = store.create(scope, { kind: "markdown", title: "보고서", content });
     store.update(scope, artifact.id, { content: "둘째" });
-    expect(store.revert(artifact.id, 1).version).toMatchObject({ version: 3, content });
-    // A fork's copy: into another conversation of the same person.
+    // Kept as written (#423, stored documents: artifact-stored-shown.test.ts).
+    expect(store.readFor(scope, artifact.id, 1)).toMatchObject({ version: { content }, shows: true });
+    const given = store.version(artifact.id, 1)!;
+    expect(isRedactedContent(given.content)).toBe(true);
+    expect(() => store.revert(artifact.id, 1)).toThrow("artifact_redacted");
+    expect(store.get(artifact.id)!.latestVersion).toBe(2);
+    // A fork's copy — of what is given: into another conversation of the same person.
     const to = { userId: scope.userId, conversationId: w.app.conversations!.create(scope.userId).id };
-    const copy = store.copyInto(to, artifact, [{ title: "보고서", language: null, content }]);
-    expect(store.version(copy.id, 1)!.content).toBe(content);
+    const copy = store.copyInto(to, artifact, [{ title: "보고서", language: null, content: given.content }]);
+    knownSecrets.remove(secret);
+    expect(store.version(artifact.id, 1)!.content).toBe(content);
+    expect(isRedactedContent(store.version(copy.id, 1)!.content)).toBe(true);
   });
 });

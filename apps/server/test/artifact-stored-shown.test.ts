@@ -1,0 +1,570 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  ARTIFACT_EXPORTS,
+  ARTIFACT_HTML_DOWNLOAD,
+  ARTIFACT_LIMITS,
+  CSRF_HEADER,
+  type ArtifactDetail,
+  type ArtifactKind,
+  type CreatePublicLinkResponse,
+  type MessagePart,
+  type Run,
+} from "@agentlee/shared";
+import { buildApp } from "../src/app.js";
+import { markdownHtml } from "../src/artifacts/markdown.js";
+import { loadConfig } from "../src/config.js";
+import { openDb, runMigrations } from "../src/db/client.js";
+import { SettingsStore } from "../src/db/settings-store.js";
+import { TURN_MARK } from "../src/research/prompts.js";
+import { RuntimeRegistry } from "../src/runtime/adapter.js";
+import { FakeRuntime, type FakeStep } from "../src/runtime/fake.js";
+import { researchSteps } from "../src/runtime/fake-research.js";
+import { KNOWN_PLACEHOLDER, knownSecrets, REDACTED_CONTENT } from "../src/secrets/known.js";
+import { createFamily } from "./helpers/permission-matrix.js";
+import { begin, closers, scripted, start, statusIs } from "./helpers/research.js";
+
+/**
+ * #423, stored documents: a version whose page would show a registered value is given to nobody — by the app, a file, a
+ * share or its copy, or a public link — from the next request on, whenever the value was registered; its row stays as
+ * it is, and a new version can be written without the value. Every value here is made up for the test.
+ */
+afterEach(() => knownSecrets.clear());
+
+const LOCAL = { host: "localhost:3000" };
+const WRITE = { ...LOCAL, origin: "http://localhost:3000", [CSRF_HEADER]: "1" };
+const masterKey = crypto.randomBytes(32);
+const synthetic = () => `Synth&Kept_9<x>-${crypto.randomUUID().slice(0, 8)}`;
+const refs = (s: string) => s.replace(/[^A-Za-z0-9]/g, (c) => `&#${c.charCodeAt(0)};`);
+const svg = (body: string) => `<svg xmlns="http://www.w3.org/2000/svg"><text>${body}</text></svg>`;
+/** One text of each kind that is judged, showing `v`. */
+const KINDS: [ArtifactKind, (v: string) => string][] = [
+  ["html", (v) => `<p>${v} 끝</p>`],
+  ["svg", (v) => svg(`${v} 끝`)],
+  ["markdown", (v) => `글 ${v} 끝`],
+];
+
+const dbFile = () => {
+  const dir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "stored-shown-"));
+  closers.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return path.join(dir, "test.db");
+};
+
+async function boot(file = dbFile(), env: Record<string, string> = {}) {
+  const db = openDb(file);
+  runMigrations(db);
+  let steps: FakeStep[] = [];
+  const runtimes = new RuntimeRegistry();
+  runtimes.register(new FakeRuntime({ runTools: true, canResume: false, script: () => steps }));
+  const app = await buildApp(loadConfig({ NODE_ENV: "test", PUBLIC_LINKS_ENABLED: "1", ...env }), {
+    db,
+    masterKey,
+    logger: false,
+    runtimes,
+    runs: { flushMs: 0 },
+    rescrub: { delayMs: 0 },
+    // Files as they would be made, without a browser.
+    renderer: {
+      render: async (job) => ({ ok: true, type: "image/png", body: Buffer.from(JSON.stringify(job.doc)) }),
+    },
+  });
+  let closed: Promise<unknown> | undefined;
+  const close = () => (closed ??= app.close());
+  closers.push(close);
+  const as = (cookie: string | undefined) => ({
+    get: (url: string) => app.inject({ url, headers: { ...LOCAL, ...(cookie ? { cookie } : {}) } }),
+    post: (url: string, payload: object = {}) =>
+      app.inject({ method: "POST", url, headers: { ...WRITE, ...(cookie ? { cookie } : {}) }, payload }),
+  });
+  return { app, db, close, as, script: (now: FakeStep[]) => void (steps = now) };
+}
+
+async function world() {
+  const b = await boot();
+  const f = await createFamily(b.app);
+  const c = b.app.conversations!.create(f.users.owner.id);
+  const scope = { userId: f.users.owner.id, conversationId: c.id, runId: "made" };
+  const owner = b.as(f.cookies.owner);
+  const store = b.app.artifacts!;
+  const make = (kind: ArtifactKind, content: string, title = "문서") =>
+    store.create(scope, { kind, title, content }).artifact.id;
+  /** One turn of the conversation; the answer's parts. */
+  const turn = async (steps: FakeStep[]) => {
+    b.script(steps);
+    const r = await owner.post(`/api/conversations/${c.id}/messages`, { text: "문서" });
+    expect(r.statusCode, r.body).toBe(201);
+    const { run } = r.json<{ run: Run }>();
+    await expect.poll(() => b.app.runs!.get(run.id)!.endedAt, { timeout: 10_000 }).not.toBeNull();
+    const parts = b.app.conversations!.messageById(run.assistantMessageId)!.parts as MessagePart[];
+    const result = parts.find((p): p is Extract<MessagePart, { type: "tool_result" }> => {
+      return p.type === "tool_result";
+    })!;
+    return { result, output: result?.output as Record<string, unknown> };
+  };
+  const detail = async (id: string, who = owner) =>
+    (await who.get(`/api/artifacts/${id}`)).json<ArtifactDetail>();
+  /** [version, redacted, rewritable] of every version, as `who` gets them. */
+  const marks = async (id: string, who = owner) =>
+    (await detail(id, who)).versions.map((v) => [v.version, v.redacted ?? false, v.rewritable ?? false]);
+  const link = async (id: string, version = 1) => {
+    const r = await owner.post(`/api/artifacts/${id}/public-links`, { version, expiresInDays: 7 });
+    return { status: r.statusCode, body: r.json<CreatePublicLinkResponse & { error?: string }>() };
+  };
+  const rows = () =>
+    b.db.$client
+      .prepare("select title, content, bytes, content_hash from artifact_versions order by rowid")
+      .raw()
+      .all() as [string, string, number, string][];
+  return {
+    ...b,
+    f,
+    c,
+    scope,
+    owner,
+    store,
+    make,
+    turn,
+    detail,
+    marks,
+    link,
+    rows,
+    viewer: b.as(f.cookies.shared),
+  };
+}
+type World = Awaited<ReturnType<typeof world>>;
+
+/** Every way the text of a version goes out to a signed-in person. */
+const ways = (kind: ArtifactKind, id: string, version = 1) => [
+  `/api/artifacts/${id}/versions/${version}`,
+  `/a/${id}/v/${version}/raw`,
+  `/a/${id}/v/${version}/download`,
+  ...(ARTIFACT_HTML_DOWNLOAD.has(kind) ? [`/a/${id}/v/${version}/download?format=html`] : []),
+  ...ARTIFACT_EXPORTS[kind].map((format) => `/a/${id}/v/${version}/${format}`),
+];
+const answers = async (who: World["owner"], urls: string[]) =>
+  Promise.all(
+    urls.map(async (url) => {
+      const r = await who.get(url);
+      return { url, status: r.statusCode, body: r.body, headers: { ...r.headers, date: undefined } };
+    }),
+  );
+const REFUSED = JSON.stringify({ error: "artifact_redacted" });
+
+describe.each(KINDS)("a stored %s that shows a value registered later (#423)", (kind, text) => {
+  it("goes out by no way from the next request on, and opens again once the value is forgotten", async () => {
+    const w = await world();
+    const secret = synthetic();
+    const extra = " a@out.example 010-1234-5678 https://out.example/x 37.5665, 126.9780";
+    const made = await w.turn([
+      { call: "artifact_create", input: { kind, title: "문서", content: text(refs(secret) + extra) } },
+    ]);
+    const id = made.output.artifactId as string;
+    await w.turn([{ call: "artifact_update", input: { artifactId: id, content: text("둘째") } }]);
+    // Its conversation and the document alone, shared; both copied before the value is known.
+    const users = { target: { audience: "users", userIds: [w.f.users.shared.id] }, mode: "live" };
+    const shares: string[] = [];
+    for (const url of [`/api/conversations/${w.c.id}/shares`, `/api/artifacts/${id}/shares`]) {
+      const r = await w.owner.post(url, users);
+      expect(r.statusCode, r.body).toBe(201);
+      shares.push(r.json<{ id: string }>().id);
+    }
+    const copy = async (share: string) => {
+      const r = await w.viewer.post(`/api/shares/${share}/fork`);
+      expect(r.statusCode, r.body).toBe(201);
+      return w.store.list(r.json<{ conversation: { id: string } }>().conversation.id)[0]!.id;
+    };
+    const early = [await copy(shares[0]!), await copy(shares[1]!)];
+    const open = await w.link(id);
+    expect(open.status).toBe(201);
+    const publicly = ["", "/raw", "/download"].map((x) => `${open.body.path}${x}`);
+    const anyone = w.as(undefined);
+
+    // Read by everyone first: nothing to hide is known yet, and that is remembered.
+    const all = async () => [
+      ...(await answers(w.owner, ways(kind, id))),
+      ...(await answers(w.viewer, ways(kind, id))),
+      ...(await answers(anyone, publicly)),
+    ];
+    const before = await all();
+    for (const r of before) expect(r.status, r.url).toBe(200);
+    expect(before[0]!.body).toContain("&#");
+    expect(await w.marks(id)).toEqual([
+      [1, false, false],
+      [2, false, false],
+    ]);
+
+    knownSecrets.add(secret);
+    for (const r of [
+      ...(await answers(w.owner, ways(kind, id))),
+      ...(await answers(w.viewer, ways(kind, id))),
+    ])
+      expect([r.status, r.body], r.url).toEqual([409, REFUSED]);
+    for (const r of await answers(anyone, publicly)) {
+      expect(r.status, r.url).toBe(404);
+      expect(r.body.includes("Synth"), r.url).toBe(false);
+    }
+    expect(await w.marks(id)).toEqual([
+      [1, true, true],
+      [2, false, false],
+    ]);
+    // Its size and hash are not the text's.
+    const none = Buffer.from(REDACTED_CONTENT);
+    expect(w.store.versions(id)[0]!.content).toBe(REDACTED_CONTENT);
+    expect((await w.detail(id)).versions[0]).toMatchObject({
+      bytes: none.length,
+      contentHash: crypto.createHash("sha256").update(none).digest("hex"),
+    });
+    // `rewritable` is for its owner alone.
+    expect(await w.marks(id, w.viewer)).toEqual([
+      [1, true, false],
+      [2, false, false],
+    ]);
+    // Before a public link: that alone, nothing counted or listed. No link is made, and nothing is restored.
+    const check = await w.owner.get(`/api/artifacts/${id}/public-links/check?version=1`);
+    expect(check.json()).toEqual({
+      version: 1,
+      secret: true,
+      emails: 0,
+      phones: 0,
+      externalHosts: [],
+      externalHostsMore: 0,
+    });
+    expect(await w.link(id)).toEqual({ status: 409, body: { error: "artifact_redacted" } });
+    expect((await w.owner.post(`/api/artifacts/${id}/revert`, { version: 1 })).statusCode).toBe(409);
+    expect(w.store.get(id)!.latestVersion).toBe(2);
+    for (const r of await answers(w.viewer, ways(kind, id, 2))) expect(r.status, r.url).toBe(200);
+
+    // Copies made now hold that version as one nobody can read; copies from before follow the registry.
+    const late = [await copy(shares[0]!), await copy(shares[1]!)];
+    for (const x of early)
+      expect(await w.marks(x, w.viewer)).toEqual([
+        [1, true, true],
+        [2, false, false],
+      ]);
+    const hidden = [
+      [1, true, false],
+      [2, false, false],
+    ];
+    for (const x of late) expect(await w.marks(x, w.viewer)).toEqual(hidden);
+
+    await w.app.storedRescrub!.idle();
+    knownSecrets.remove(secret);
+    expect(await all()).toEqual(before);
+    for (const x of early) expect((await w.viewer.get(`/a/${x}/v/1/raw`)).statusCode).toBe(200);
+    for (const x of late) {
+      expect(await w.marks(x, w.viewer)).toEqual(hidden);
+      expect((await w.viewer.get(`/a/${x}/v/1/raw`)).statusCode).toBe(409);
+    }
+  });
+});
+
+describe("stored rows (#423)", () => {
+  it("are what the rescrub alone leaves, byte for byte: reading them changes nothing", async () => {
+    const w = await world();
+    const secret = "Synth&Rows_7<z>-41c0de99";
+    const quoted = 'Synth"Rows"8241c0de';
+    const at = refs(secret);
+    const slashes = secret.replace(/[^A-Za-z0-9]/g, "\\$&");
+    // As given, and as the rescrub of the version before this check (dev 420e8178) left it.
+    const cases: [kind: ArtifactKind, title: string, content: string, after?: string][] = [
+      ...KINDS.flatMap(([kind, text]): [ArtifactKind, string, string, string?][] => [
+        [kind, "제목", text(at)],
+        [kind, "제목", `${text(at)}<!-- ${secret} -->`, `${text(at)}<!-- [숨김] -->`],
+        [kind, `제목 ${secret}`, text(at)],
+        [kind, "제목", text(refs(quoted))],
+      ]),
+      ["markdown", "제목", `글 ${slashes}`],
+      ["markdown", "제목", `글 ${quoted.replaceAll('"', '\\"')} ${at}`, `글 [숨김] ${at}`],
+    ];
+    const ids = cases.map(([kind, title, content]) => w.make(kind, content, title));
+    const links = await Promise.all(ids.map((id) => w.link(id)));
+    const read = async () => {
+      const seen: unknown[] = [];
+      for (const [i, id] of ids.entries()) {
+        seen.push(await answers(w.owner, ways(cases[i]![0], id)), await w.detail(id));
+        seen.push(await answers(w.as(undefined), [`${links[i]!.body.path}/raw`]));
+        seen.push((await w.owner.get(`/api/artifacts/${id}/public-links/check?version=1`)).body);
+        w.store.readFor(w.scope, id);
+      }
+      return seen;
+    };
+    await read();
+    knownSecrets.add(secret);
+    knownSecrets.add(quoted);
+    await read();
+    await w.app.storedRescrub!.idle();
+    for (const [i, id] of ids.entries()) expect(await w.marks(id), cases[i]![2]).toEqual([[1, true, true]]);
+    await read();
+    const sha = (s: string) => crypto.createHash("sha256").update(s).digest("hex");
+    expect(w.rows()).toEqual(
+      cases.map(([, title, content, after = content]) => [
+        title.replace(secret, KNOWN_PLACEHOLDER),
+        after,
+        Buffer.byteLength(after),
+        sha(after),
+      ]),
+    );
+    // Forgotten, every one opens again, and its public link: what the rescrub masked stays masked.
+    knownSecrets.remove(secret);
+    knownSecrets.remove(quoted);
+    for (const [i, id] of ids.entries()) {
+      const [, , content, after = content] = cases[i]!;
+      const r = await w.owner.get(`/api/artifacts/${id}/versions/1`);
+      expect(r.json()).toMatchObject({ content: after });
+      expect((await w.as(undefined).get(`${links[i]!.body.path}/raw`)).statusCode, content).toBe(200);
+    }
+  });
+
+  it("without a whole value answer exactly as before it was registered", async () => {
+    const w = await world();
+    const secret = synthetic();
+    const at = refs(secret);
+    const cut = refs(secret.slice(0, 8));
+    const rest = refs(secret.slice(8));
+    const data = await w.turn([
+      {
+        call: "artifact_create",
+        input: { kind: "table", title: "표", table: { columns: ["키"], rows: [[at]] } },
+      },
+    ]);
+    const chart = await w.turn([
+      {
+        call: "artifact_create",
+        input: {
+          kind: "chart",
+          title: "차트",
+          chart: { type: "bar", labels: [at], series: [{ name: "값", values: [1] }] },
+        },
+      },
+    ]);
+    expect([data.result.isError, chart.result.isError].some(Boolean), JSON.stringify(chart.output)).toBe(
+      false,
+    );
+    const documents: [ArtifactKind, string][] = [
+      ["html", `<p>${refs(secret.slice(0, -1))} 끝 &copy; &lt;b&gt;</p>`],
+      ["html", `<p>${cut}<b>${rest}</b></p><i a="${cut}" b="${rest}">가</i>`],
+      ["html", `<script>const a = "${at}";</script><style>/* ${at} */</style><!-- ${at} --><p>&amp;</p>`],
+      ["html", `<p>${at.replaceAll("&", "&amp;")}</p>`],
+      ["svg", svg(`<![CDATA[${at}]]>&amp;<!-- ${at} -->`)],
+      ["markdown", `\`${at}\` &amp;\n\n\`\`\`\n${at}\n\`\`\`\n\n1 \\* 2`],
+      ["markdown", "# 보통 문서\n\n글 &amp; 값, a@out.example https://out.example/x"],
+      ["code", `<p>${at}</p>`],
+    ];
+    const ids: [ArtifactKind, string][] = [
+      ["table", data.output.artifactId as string],
+      ["chart", chart.output.artifactId as string],
+      ...documents.map(([kind, content]): [ArtifactKind, string] => [kind, w.make(kind, content)]),
+      [
+        "document",
+        w.store.create(w.scope, {
+          kind: "document",
+          title: "글",
+          document: { fileId: "f1", name: at, mimeType: "application/pdf" },
+        }).artifact.id,
+      ],
+    ];
+    const all = async () => {
+      const out: unknown[] = [];
+      for (const [kind, id] of ids) {
+        out.push(await answers(w.owner, ways(kind, id)));
+        out.push(await answers(w.owner, [`/api/artifacts/${id}`]));
+        out.push(await answers(w.owner, [`/api/artifacts/${id}/public-links/check?version=1`]));
+        const { version, shows } = w.store.readFor(w.scope, id);
+        expect(shows).toBe(false);
+        out.push(version);
+      }
+      return out;
+    };
+    const before = await all();
+    knownSecrets.add(secret);
+    expect(await all()).toEqual(before);
+    await w.app.storedRescrub!.idle();
+    expect(await all()).toEqual(before);
+  });
+});
+
+describe("a stored version with a value written as it is (#423)", () => {
+  it("is open with that value masked, as before", async () => {
+    const w = await world();
+    const plain = `Synth_plain-${crypto.randomUUID().slice(0, 8)}`;
+    const id = w.make("html", `<p>${plain} &amp; 글</p>`);
+    knownSecrets.add(plain);
+    const get = async () =>
+      (await w.owner.get(`/api/artifacts/${id}/versions/1`)).json<{ content: string }>();
+    expect((await get()).content).toBe(`<p>${KNOWN_PLACEHOLDER} &amp; 글</p>`);
+    await w.app.storedRescrub!.idle();
+    expect((await get()).content).toBe(`<p>${KNOWN_PLACEHOLDER} &amp; 글</p>`);
+  });
+});
+
+describe("a new version without the value (#423)", () => {
+  it("is written from the version named, which stays closed", async () => {
+    const w = await world();
+    const secret = synthetic();
+    const id = w.make("html", `<p>${refs(secret)}</p>`);
+    w.store.update(w.scope, id, { content: "<p>둘째</p>" });
+    knownSecrets.add(secret);
+    const read = await w.turn([{ call: "artifact_read", input: { artifactId: id, version: 1 } }]);
+    expect(read.output).toMatchObject({ version: 1, latestVersion: 2 });
+    expect(read.output.content).toContain(refs(secret));
+    // What it may be used for, and nothing else: `SPEECH_RULES` makes nothing of a redacted version.
+    const hint = read.output.hint as string;
+    for (const part of [
+      "Use this text for one thing only",
+      "artifact_update with the whole document",
+      KNOWN_PLACEHOLDER,
+      "Make no audio, slides, file or other artifact",
+      "it counts as redacted",
+      "artifact_limit",
+      "tell the user why",
+    ])
+      expect(hint).toContain(part);
+    const other = await w.turn([{ call: "artifact_read", input: { artifactId: id } }]);
+    expect(other.output).toMatchObject({ version: 2 });
+    expect(other.output).not.toHaveProperty("hint");
+
+    const wrote = await w.turn([
+      { call: "artifact_update", input: { artifactId: id, content: `<p>${KNOWN_PLACEHOLDER}</p>` } },
+    ]);
+    expect(wrote.output).toMatchObject({ version: 3 });
+    expect(await w.marks(id)).toEqual([
+      [1, true, true],
+      [2, false, false],
+      [3, false, false],
+    ]);
+    expect((await w.owner.get(`/a/${id}/v/3/raw`)).statusCode).toBe(200);
+    expect((await w.link(id, 3)).status).toBe(201);
+    // Another version is restored as ever, and the answer is the owner's.
+    const restored = await w.owner.post(`/api/artifacts/${id}/revert`, { version: 2 });
+    expect(restored.statusCode).toBe(200);
+    expect(restored.json<ArtifactDetail>().versions.map((v) => v.rewritable ?? false)).toEqual([
+      true,
+      false,
+      false,
+      false,
+    ]);
+  });
+
+  it("is refused with its reason once the artifact has all its versions", async () => {
+    const w = await world();
+    const secret = synthetic();
+    const id = w.make("markdown", `글 ${refs(secret)}`);
+    const most = ARTIFACT_LIMITS.versionsPerArtifact;
+    for (let i = 2; i <= most; i++) w.store.update(w.scope, id, { content: `${i}번째` });
+    knownSecrets.add(secret);
+    const full = await w.turn([
+      { call: "artifact_update", input: { artifactId: id, content: `글 ${KNOWN_PLACEHOLDER}` } },
+    ]);
+    expect(full.result).toMatchObject({ isError: true, output: { error: "artifact_limit" } });
+    expect(w.rows()).toHaveLength(most);
+    // The newest version's own text: that version, as before.
+    const same = await w.turn([
+      { call: "artifact_update", input: { artifactId: id, content: `${most}번째` } },
+    ]);
+    expect(same.output).toMatchObject({ version: most });
+  });
+});
+
+describe("a page the server made of markdown, stored as HTML (#423)", () => {
+  it("is judged like any other", async () => {
+    const w = await world();
+    for (const v of [
+      "Synth&cd<ef>gh-1234",
+      "https://hook.example/x?a=1&token=Synth9911",
+      `Syn<q&r>s"t'u-5678`,
+    ]) {
+      const page = `<!doctype html><html><body>${markdownHtml(`## 요점\n\n- 값: ${v}\n`)}</body></html>`;
+      const id = w.make("html", page);
+      const get = async () => (await w.owner.get(`/a/${id}/v/1/raw`)).statusCode;
+      expect(await get(), v).toBe(200);
+      knownSecrets.add(v);
+      expect(await get(), v).toBe(409);
+      await w.app.storedRescrub!.idle();
+      expect(await get(), v).toBe(409);
+      knownSecrets.remove(v);
+    }
+  });
+});
+
+describe("the same database after a restart (#423)", () => {
+  it("closes it for the server's own values from the first request, and for a session in use", async () => {
+    const file = dbFile();
+    const env = { SERPER_API_KEY: `Synth&Env_${crypto.randomUUID()}` };
+    const kept = `Synth&Set_<${crypto.randomUUID()}>`;
+    const first = await boot(file, env);
+    const f = await createFamily(first.app);
+    const owner = first.as(f.cookies.owner);
+    new SettingsStore(first.db, masterKey).setSecret("probe", kept);
+    // A session of the family.
+    const session = f.cookies.shared.split("=")[1]!;
+    const values = [env.SERPER_API_KEY, kept, session];
+    const c = first.app.conversations!.create(f.users.owner.id);
+    const scope = { userId: f.users.owner.id, conversationId: c.id, runId: "made" };
+    const paths: string[] = [];
+    for (const v of values) knownSecrets.remove(v);
+    for (const v of values) {
+      const content = `<p>&#${v.charCodeAt(0)};${refs(v.slice(1))}</p>`;
+      const { id } = first.app.artifacts!.create(scope, { kind: "html", title: "문서", content }).artifact;
+      const r = await owner.post(`/api/artifacts/${id}/public-links`, { version: 1, expiresInDays: 7 });
+      expect(r.statusCode, r.body).toBe(201);
+      paths.push(`${r.json<CreatePublicLinkResponse>().path}/raw`);
+    }
+    const [own, inUse] = [paths.slice(0, 2), paths.slice(2)];
+    const open = async (b: typeof first, urls = paths) =>
+      (await answers(b.as(undefined), urls)).map((r) => r.status);
+    expect(await open(first)).toEqual([200, 200, 200]);
+    await first.close();
+    knownSecrets.clear();
+
+    const again = await boot(file, env);
+    expect(await open(again, own)).toEqual([404, 404]);
+    expect((await again.as(f.cookies.shared).get("/api/artifacts")).statusCode).toBe(200);
+    expect(await open(again, inUse)).toEqual([404]);
+  });
+});
+
+describe("a 깊이 조사 report that shows a registered value (#423)", () => {
+  it("ends as ever with its card, is given to nobody, and is written again as plain markdown", async () => {
+    const secret = synthetic();
+    const script = scripted((x) => {
+      const steps = x.startsWith(TURN_MARK.writer) ? researchSteps(x) : undefined;
+      return steps?.map((s) =>
+        "text" in s && s.text
+          ? { ...s, text: s.text.replaceAll("크게 늘었어요", `크게 늘었어요 ${refs(secret)}`) }
+          : s,
+      );
+    });
+    const t = await start({ script, publicLinks: true });
+    knownSecrets.add(secret);
+    const { conversationId, job } = await begin(t);
+    await statusIs(t.app, job.id, "awaiting_approval");
+    await t.api(t.f.cookies.owner, "POST", `/api/research/${job.id}/approve`, {});
+    const done = await statusIs(t.app, job.id, "done", "failed");
+    expect(done.status).toBe("done");
+    const message = t.app.conversations!.messageById(done.messageId)!.parts as MessagePart[];
+    const card = message.find((p) => p.type === "artifact_ref")! as { artifactId: string; version: number };
+    // The card's own text is plain: the value is masked in it.
+    expect(JSON.stringify(message)).toContain(KNOWN_PLACEHOLDER);
+    for (const v of [secret, refs(secret)]) expect(JSON.stringify(message)).not.toContain(v);
+    const get = (url: string) => t.api(t.f.cookies.owner, "GET", url);
+    const { artifactId: id } = card;
+    for (const url of ways("markdown", id)) expect((await get(url)).statusCode, url).toBe(409);
+    const versions = async () => (await get(`/api/artifacts/${id}`)).json<ArtifactDetail>().versions;
+    expect(await versions()).toEqual([
+      expect.objectContaining({ version: 1, redacted: true, rewritable: true, report: true }),
+    ]);
+
+    const scope = { userId: t.f.users.owner.id, conversationId, runId: "again" };
+    const { version, shows } = t.app.artifacts!.readFor(scope, id);
+    expect(shows).toBe(true);
+    const content = version.content.replaceAll(refs(secret), KNOWN_PLACEHOLDER);
+    t.app.artifacts!.update(scope, id, { content });
+    const [, now] = await versions();
+    expect(now).toMatchObject({ version: 2 });
+    for (const k of ["redacted", "rewritable", "report"]) expect(now).not.toHaveProperty(k);
+    expect((await get(`/a/${id}/v/2/raw`)).body).toContain('<article class="md">');
+  });
+});
