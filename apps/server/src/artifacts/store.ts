@@ -29,6 +29,7 @@ import {
   scrubKnownDeep,
 } from "../secrets/known.js";
 import { finalHits } from "../secrets/serialized.js";
+import { deckHtml } from "./deck.js";
 import { showsKnown, versionShowsKnown } from "./shown.js";
 
 /**
@@ -66,6 +67,8 @@ export type ArtifactScope = { userId: string; conversationId: string; runId: str
 /** The kind-specific field of a tool call; exactly the one of the artifact's kind is given. */
 export type ArtifactBody = {
   content?: string | undefined;
+  /** `html` only, instead of `content` (#478): a deck, one Markdown text a slide — stored as the page `deckHtml` makes. */
+  slides?: readonly string[] | undefined;
   language?: string | undefined;
   chart?: unknown;
   table?: unknown;
@@ -177,6 +180,20 @@ export function scrubStored(kind: ArtifactKind | undefined, content: string): st
   return scrubbed === content ? content : checkStructured(kind, scrubbed);
 }
 
+/**
+ * The body a version is made from: a deck's slides (#478) as the page they are stored as, any other body as it is. The
+ * slides go through the secrets known now before the page is made of them — it writes `&` and `<` as references — and
+ * the page is then judged like any HTML (`showsKnown`). Nothing is saved when it is refused.
+ */
+function pageOf(kind: ArtifactKind, title: string, raw: ArtifactBody): ArtifactBody {
+  const { slides, ...body } = raw;
+  if (slides === undefined) return body;
+  if (kind !== "html" || body.content !== undefined) throw new ArtifactError("artifact_bad_input");
+  const content = deckHtml(title, scrubKnownDeep(slides));
+  if (showsKnown("html", content)) throw new ArtifactError("artifact_redacted");
+  return { ...body, content };
+}
+
 /** A title as given, through the secrets known now (anything else is refused by `cleanTitle`). */
 const scrubTitle = (t: unknown): unknown => (typeof t === "string" ? scrubKnown(t) : t);
 
@@ -267,8 +284,15 @@ export class ArtifactStore {
    */
   callShowsKnown(
     scope: Pick<ArtifactScope, "userId" | "conversationId">,
-    call: { kind?: unknown; artifactId?: unknown; content?: unknown },
+    call: { kind?: unknown; artifactId?: unknown; content?: unknown; slides?: unknown },
   ): boolean {
+    // A deck's slides (#478) are Markdown whatever the call is for, and each is read by itself, as its page is made.
+    const slides = [call.slides].flat().filter((s) => typeof s === "string");
+    if (
+      slides.join("").length <= ARTIFACT_LIMITS.contentBytes &&
+      slides.some((s) => showsKnown("markdown", s))
+    )
+      return true;
     // Longer than any version may be: the tool refuses it unread.
     if (typeof call.content !== "string" || call.content.length > ARTIFACT_LIMITS.contentBytes) return false;
     const a = typeof call.artifactId === "string" ? this.get(call.artifactId) : undefined;
@@ -284,7 +308,7 @@ export class ArtifactStore {
     if (!this.owns(scope)) throw new ArtifactError("artifact_not_allowed");
     // A runtime's artifact never stores a known secret (review round 23) — by the same decision as every read.
     const title = cleanTitle(scrubTitle(raw.title));
-    const { content, language } = encodeScrubbed(raw.kind, raw, chartSpec);
+    const { content, language } = encodeScrubbed(raw.kind, pageOf(raw.kind, title, raw), chartSpec);
     return this.db.transaction((tx) => {
       const n = tx
         .select({ n: count() })
@@ -336,7 +360,7 @@ export class ArtifactStore {
     if (!a || a.conversationId !== scope.conversationId || a.userId !== scope.userId)
       throw new ArtifactError("artifact_not_found");
     const title = raw.title === undefined ? a.title : cleanTitle(scrubTitle(raw.title));
-    const enc = encodeScrubbed(a.kind, raw);
+    const enc = encodeScrubbed(a.kind, pageOf(a.kind, title, raw));
     const latest = this.version(a.id, a.latestVersion);
     const language =
       a.kind === "code" && raw.language === undefined ? (latest?.language ?? null) : enc.language;

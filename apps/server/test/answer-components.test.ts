@@ -201,10 +201,11 @@ describe("the earlier components' instructions are unchanged (#367 C8, #362 C17)
     const t = read("apps/server/instructions/common.md");
     // common@14 (#383) and common@15 (#386) changed the '출처' and '아티팩트' sections only; common@16 (#391, on dev)
     // added one line to '시각 요소' (a report's notes in a `[!NOTE]` box) — dev's, not this PR's: pinned as dev has it.
-    // common@17 (#396) changed the opening words only.
-    expect(versionOf(t)).toBe("17");
+    // common@17 (#396) changed the opening words only. common@18 (#478) names slide decks in one line of '시각 요소' (and
+    // one of '아티팩트').
+    expect(versionOf(t)).toBe("18");
     expect(sha(section(t, "## 다이어그램", "## 출처"))).toBe(
-      "95af04d51e2b7b42d35f370c2e465c26432e489121b31c92a890354f1743c265",
+      "7059d73299e66fd65f60a819f78621efd8f9c4675f5c76d6d6fbeed3811a2a99",
     );
   });
 
