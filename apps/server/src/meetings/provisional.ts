@@ -180,11 +180,12 @@ const GOES_ON = 100 * SAMPLES_PER_MS;
 /**
  * The sound the speaker model is asked about: the whole unit with its first `sure` samples — what the speech check
  * sends anyway — silenced, so a faint voice is not judged beside a loud one and times stay the unit's. Undefined when
- * there is nothing to hear after them.
+ * there is nothing to hear after them. `alone`: words asked about wherever they are.
  */
-export function restOf(pcm: Buffer, sure: number): Buffer | undefined {
+export function restOf(pcm: Buffer, sure: number, alone: readonly Alone[] = []): Buffer | undefined {
   const rest = Buffer.from(pcm);
   rest.fill(0, 0, sure * 2);
+  for (const a of alone) pcm.copy(rest, a.from * 2, a.from * 2, a.to * 2);
   const n = rest.length >> 1;
   let heard = 0;
   for (const [i, f] of frameFeatures(rest).entries())
@@ -227,6 +228,123 @@ export function withVoices(
     keep = Math.max(keep, Math.round(v.end * RATE) + GUARD_KEEP_SILENCE_MS * SAMPLES_PER_MS);
   }
   return Math.min(n, keep);
+}
+
+/**
+ * A short sound standing alone in a unit (#465, samples): `from`–`to` is the span transcribed for it (0.3 s before,
+ * 0.5 s after), `after`–`before` the quiet around it: from the end of the sound before to the start of the next one.
+ */
+export type Alone = { start: number; end: number; from: number; to: number; after: number; before: number };
+/** At most this long, with nothing over the surroundings for this long on each side (a unit's edge is quiet). */
+const ALONE_LONG_MS = 2200;
+const ALONE_GAP_MS = 1500;
+const ALONE_QUIET_DB = 5;
+const ALONE_LEAD_MS = 300;
+/** A shorter unit (a tail, a short last piece) has no such word: Whisper writes one that is nearly all it gets. */
+const ALONE_UNIT_MIN_MS = 4000;
+/** At most this many words of a unit are transcribed again (the step's time). */
+const ALONE_MAX = 6;
+
+/** The short sounds standing alone in a unit, by level only; whether one is a voice is the speaker model's to say. */
+export function aloneIn(pcm: Buffer): Alone[] {
+  const n = pcm.length >> 1;
+  if (n < ALONE_UNIT_MIN_MS * SAMPLES_PER_MS) return [];
+  const db = frameFeatures(pcm).map((f) => f.db);
+  const bed = [...db].sort((a, b) => a - b)[Math.floor(db.length * BED_PART)]!;
+  /** Sounds this far over the surroundings, `CLEAR_MIN_FRAMES` or longer; ones closer than `join` samples are one. */
+  const sounds = (over: number, join: number) => {
+    const out: { start: number; end: number }[] = [];
+    let run = 0;
+    for (const [i, x] of db.entries()) {
+      run = x >= Math.max(bed + over, HEARD_ABS_DB) ? run + 1 : 0;
+      if (run < CLEAR_MIN_FRAMES) continue;
+      const start = (i + 1 - run) * GUARD_FRAME;
+      const end = Math.min(n, (i + 1) * GUARD_FRAME);
+      const last = out.at(-1);
+      if (last && start - last.end < join) last.end = end;
+      else out.push({ start, end });
+    }
+    return out;
+  };
+  const gap = ALONE_GAP_MS * SAMPLES_PER_MS;
+  const lead = ALONE_LEAD_MS * SAMPLES_PER_MS;
+  const near = sounds(ALONE_QUIET_DB, 0);
+  return sounds(CLEAR_DB, gap)
+    .filter((s) => s.end - s.start <= ALONE_LONG_MS * SAMPLES_PER_MS)
+    .map((s) => {
+      // Its own faint edges are no neighbour.
+      const others = near.filter((x) => x.start < s.start - lead || x.end > s.end + lead);
+      return {
+        ...s,
+        from: Math.max(0, s.start - lead),
+        to: Math.min(n, s.end + GUARD_KEEP_SILENCE_MS * SAMPLES_PER_MS),
+        after: Math.max(0, ...others.filter((x) => x.start < s.start).map((x) => x.end)),
+        before: Math.min(n, ...others.filter((x) => x.end > s.end).map((x) => x.start)),
+      };
+    })
+    .filter((s) => (!s.after || s.after <= s.start - gap) && (s.before === n || s.before >= s.end + gap));
+}
+
+/** Of `alone`, the ones the model heard a voice in (`HEARD_MIN_MS`). An answer past the unit's end is none (`withVoices`). */
+export function saidAlone(
+  pcm: Buffer,
+  alone: readonly Alone[],
+  voices: readonly { start: number; end: number }[],
+): Alone[] {
+  if (voices.some((v) => v.end * RATE > (pcm.length >> 1) + GUARD_FRAME)) return [];
+  const least = HEARD_MIN_MS * SAMPLES_PER_MS;
+  return alone
+    .filter((a) =>
+      voices.some((v) => Math.min(v.end * RATE, a.to) - Math.max(v.start * RATE, a.from) >= least),
+    )
+    .slice(0, ALONE_MAX);
+}
+
+const letters = (s: string) => s.replace(/[^\p{L}\p{N}]/gu, "").toLowerCase();
+
+/** A unit's words with their times in it (ms, inside the sound sent). */
+type Said = { start: number; end: number; text: string };
+
+/**
+ * Whether a unit's words already have the word standing alone at `at` (#465; the one rule, for adding it and for
+ * measuring): a segment lies in the quiet around it (its times up to 0.3 s loose), or one from before that quiet ends
+ * in the word with what it says (`said`). One that runs on past the quiet is the next sentence, whatever it begins with.
+ */
+export function hasWord(
+  segments: readonly Said[],
+  at: Pick<Alone, "start" | "end" | "after" | "before">,
+  said: string,
+): boolean {
+  const word = letters(said);
+  return segments.some((s) => {
+    const text = letters(s.text);
+    const [from, to] = [s.start * SAMPLES_PER_MS, s.end * SAMPLES_PER_MS];
+    const loose = ALONE_LEAD_MS * SAMPLES_PER_MS;
+    if (!text || to <= at.start - ALONE_GAP_MS * SAMPLES_PER_MS || to > at.before + loose) return false;
+    return from >= at.after - loose || (!!word && to > at.start && text.endsWith(word));
+  });
+}
+
+/**
+ * What a unit's words lack (#465), in order: `answers[i]`, transcribed of `alone[i]` by itself, kept inside its span
+ * when the unit's own words do not have it (`hasWord`) and it is more than known invented phrases. An answer missing:
+ * none of them is taken (which is whose cannot be told).
+ */
+export function missedWords(
+  segments: readonly Said[],
+  alone: readonly Alone[],
+  answers: readonly (readonly Said[])[],
+): Said[] {
+  if (answers.length !== alone.length) return [];
+  return alone.flatMap((a, i) => {
+    const [from, to] = [Math.floor(a.from / SAMPLES_PER_MS), Math.ceil(a.to / SAMPLES_PER_MS)];
+    const own = answers[i]!.filter((s) => s.start >= from && s.start < to).map((s) => ({
+      ...s,
+      end: Math.min(s.end, to),
+    }));
+    const said = own.map((s) => s.text).join(" ");
+    return onlyPhrases(said) || hasWord(segments, a, said) ? [] : own;
+  });
 }
 
 export type RawSegment = { start: number; end: number; text: string };

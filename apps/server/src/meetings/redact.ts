@@ -1,4 +1,10 @@
-import { KNOWN_PLACEHOLDER, knownMasks, knownSecrets, type KnownSecrets } from "../secrets/known.js";
+import {
+  KNOWN_PLACEHOLDER,
+  knownMasks,
+  knownSafeEnd,
+  knownSecrets,
+  type KnownSecrets,
+} from "../secrets/known.js";
 
 /**
  * Known secrets out of a meeting's words across its piece boundaries (#273, PR #274 replan 2, locked after review r5).
@@ -92,6 +98,27 @@ function rangesOf(joined: string, known: readonly Range[], registry: KnownSecret
     ...knownMasks(joined, { tail: true, all: true, registry }).map(([a, b]) => ({ a, b, marker: true })),
     ...known,
   ]);
+}
+
+/**
+ * #465: whether words may go in before each of `at` (indexes into a new unit's `texts`; its length: after them all)
+ * without parting a value from itself: the held words and the unit, as they are without them, hold no known range
+ * across that place, and nothing before it may still become a value with what comes next (`knownSafeEnd` — a first
+ * letter is enough). What cannot be told is no.
+ */
+export function mayInsert(
+  held: Held | undefined,
+  texts: readonly string[],
+  at: readonly number[],
+  registry: KnownSecrets = knownSecrets,
+): boolean {
+  const joined = [...(held?.parts ?? []).map((p) => p.raw), ...texts].join("");
+  const ranges = rangesOf(joined, held?.masks ?? [], registry);
+  const safe = knownSafeEnd(joined, registry);
+  return at.every((i) => {
+    const p = joined.length - texts.slice(i).join("").length;
+    return p <= safe && !ranges.some((r) => r.a < p && p < r.b);
+  });
 }
 
 /** Masked words to append to one segment. */
