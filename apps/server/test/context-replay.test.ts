@@ -362,6 +362,31 @@ describe("a session's note that cannot be masked is not kept (#290 C6)", () => {
   });
 });
 
+describe("a session past 48 hours is not resumed (#470)", () => {
+  for (const rt of RUNTIMES)
+    it(`${rt}: every other condition met, only its age decides — the new session gets the earlier messages`, async () => {
+      const t = await start();
+      t.connect(rt);
+      const c = await t.newConversation();
+      if (rt === "codex") await t.chip(c, { runtime: "codex" });
+      const age = (ms: number) =>
+        t.db.$client.prepare("UPDATE runtime_sessions SET created_at = ?").run(Date.now() - ms);
+      const a = t.check(await t.send(c, "관심 종목은 삼성전자"));
+      age(48 * 60 * 60_000 - 60_000); // 47:59
+      expect(t.check(await t.send(c, "목표가는 25만원"))).toMatchObject({
+        fresh: false,
+        sessionId: a.sessionId,
+      });
+      age(48 * 60 * 60_000);
+      const b = t.check(await t.send(c, "그 종목 뭐였지?"));
+      expect(b.fresh).toBe(true);
+      expect(b.sessionId).not.toBe(a.sessionId);
+      expect(b.before).toHaveLength(4);
+      // The new one is resumed as usual, whatever the old row says.
+      expect(t.check(await t.send(c, "좋아"))).toMatchObject({ fresh: false, sessionId: b.sessionId });
+    });
+});
+
 describe("내 지침 with both real runtimes' recorded protocols (#144, AC-14 step 1)", () => {
   /** The start prompt of the last fresh session of a runtime: Claude's system prompt, Codex's base instructions. */
   const startPrompt = (t: Awaited<ReturnType<typeof start>>, rt: string) =>

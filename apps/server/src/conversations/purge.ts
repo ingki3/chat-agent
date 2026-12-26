@@ -10,7 +10,7 @@ import { plainDir, startedHere } from "../runtime/forget.js";
 import type { SessionRef } from "../runtime/runs.js";
 import { CLEANUP_PENDING_KEY, deleteKey, setKey } from "../secrets/markers.js";
 import { storagePaths } from "../storage/paths.js";
-import type { ConversationStore } from "./store.js";
+import { sessionCutoff, type ConversationStore } from "./store.js";
 
 const SAFE_ID = /^[A-Za-z0-9_-]{1,128}$/;
 
@@ -19,6 +19,8 @@ export const RECONCILE_PENDING_KEY = "deletion.reconcile_incomplete";
 
 export type PurgeOptions = {
   dataDir: string;
+  /** The database is not this folder's own: its jobs stay, none is run on this folder (#470). */
+  foreign?: boolean;
   runtimes: RuntimeRegistry;
   /** The run manager: a deleted conversation's jobs wait until its dropped runs have really stopped. */
   runs?: { quiet(conversationId: string): Promise<boolean> } | undefined;
@@ -36,7 +38,16 @@ export type PurgeOptions = {
   /** Backoff after a failed attempt: `retryMs · 2^(attempts-1)`, at most `maxRetryMs`. */
   retryMs?: number;
   maxRetryMs?: number;
+  /** No job runs before this long after the start (default 0; the real server: `JOBS_START_MS`). */
+  startMs?: number;
 };
+
+/**
+ * How long after its start a server that took over the folder runs no job (#470): a runtime process of the server
+ * before it is not known here and may still write what a job would remove. After a crash Claude's CLI goes on asking
+ * the model it no longer reaches, and writes its record as it gives up: 174 s when measured (docs/ops.md §38.3).
+ */
+export const JOBS_START_MS = 10 * 60_000;
 
 type JobRow = {
   id: string;
@@ -109,6 +120,7 @@ export class ConversationPurge {
   private readonly now: () => number;
   private readonly retryMs: number;
   private readonly maxRetryMs: number;
+  private readonly startAt: number;
   /**
    * Backoff kept in memory for jobs whose own backoff could not be written (the database refused the write): the
    * loop does not pick them up again before this time.
@@ -125,6 +137,7 @@ export class ConversationPurge {
     this.now = opts.now ?? Date.now;
     this.retryMs = opts.retryMs ?? 30_000;
     this.maxRetryMs = opts.maxRetryMs ?? 3_600_000;
+    this.startAt = performance.now() + (opts.startMs ?? 0);
     conversations.onDelete((id) => this.beforeRows(id));
     conversations.onDeleted((c) => {
       this.opts.cleanup?.();
@@ -263,6 +276,42 @@ export class ConversationPurge {
   }
 
   /**
+   * Sessions past their limit (#470, `sessionCutoff` — `openSession` resumes none of them): each row becomes a job, in
+   * one transaction; what the runtime keeps of it is forgotten once the conversation's runs have stopped (a turn still
+   * running on it ends first). At most `limit` at a time, the oldest first. Returns how many.
+   */
+  retire(limit = 20): number {
+    const sql = this.db.$client;
+    const t = this.now();
+    const claim = sql.prepare(CLAIM_JOB);
+    const drop = sql.prepare("DELETE FROM runtime_sessions WHERE id = ?");
+    const count = sql.transaction(() => {
+      const old = sql
+        .prepare(
+          `SELECT s.id, s.conversation_id AS conv, c.owner_id AS owner, s.runtime, s.connection_id AS conn,
+                  s.external_session_id AS ext
+             FROM runtime_sessions s JOIN conversations c ON c.id = s.conversation_id
+            WHERE s.created_at <= ? ORDER BY s.created_at LIMIT ?`,
+        )
+        .all(sessionCutoff(t), limit) as {
+        id: string;
+        conv: string;
+        owner: string;
+        runtime: string;
+        conn: string | null;
+        ext: string;
+      }[];
+      for (const s of old) {
+        claim.run(crypto.randomUUID(), "runtime_session", s.conv, s.owner, s.runtime, s.conn, s.ext, t, t);
+        drop.run(s.id);
+      }
+      return old.length;
+    })();
+    if (count) this.schedule(0);
+    return count;
+  }
+
+  /**
    * Start-up reconciliation (only on the data folder's own database, before anything runs): every session a runtime
    * keeps state of in `runtimes/<connection>/<user>/` (`RuntimeAdapter.storedSessions`) that no `runtime_sessions` row
    * of that connection names becomes a job. That is a session whose row was never saved — the server died between the
@@ -366,7 +415,7 @@ export class ConversationPurge {
   }
 
   private schedule(delay: number): void {
-    if (this.closed) return;
+    if (this.closed || this.opts.foreign) return;
     if (this.running) {
       this.again = true;
       return;
@@ -375,6 +424,7 @@ export class ConversationPurge {
       if (delay > 0) return;
       clearTimeout(this.timer);
     }
+    const wait = Math.max(delay, this.startAt - performance.now());
     this.timer = setTimeout(() => {
       this.timer = undefined;
       this.running = this.work()
@@ -386,7 +436,7 @@ export class ConversationPurge {
             this.schedule(0);
           } else this.scheduleNext();
         });
-    }, delay);
+    }, wait);
     this.timer.unref();
   }
 
