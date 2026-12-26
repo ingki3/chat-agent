@@ -11,6 +11,10 @@ import type { WebWorker, WorkerOutput } from "../../src/web/service.js";
 // The worker itself (plain JS), run in-process here; the macOS test runs it in the sandbox.
 import { run as runWorker } from "../../../../packages/mcp-tools/web/worker.mjs";
 
+type Run<R> = (job: Parameters<WebWorker>[0], o: { proxy: string; ca?: string }) => Promise<R>;
+// Plain JS says `ok: boolean`: what it does return is checked first, then narrowed to the server's union.
+const runJob = runWorker satisfies Run<{ ok: boolean; code?: string }> as Run<WorkerOutput>;
+
 /**
  * A pretend internet for the web tools (#50). One loopback HTTP server plays every public site; the real web
  * egress proxy (public mode, ports 80/443) sits in front, with name resolution and the upstream connection
@@ -255,9 +259,8 @@ export async function startWebFixture(): Promise<WebFixture> {
       return net.connect(1, "127.0.0.1");
     },
   });
-  const worker: WebWorker = (job, p) => runWorker(job, { proxy: p.url }) as Promise<WorkerOutput>;
-  const tlsWorker: WebWorker = (job, p) =>
-    runWorker(job, { proxy: p.url, ca: TEST_CA }) as Promise<WorkerOutput>;
+  const worker: WebWorker = (job, p) => runJob(job, { proxy: p.url });
+  const tlsWorker: WebWorker = (job, p) => runJob(job, { proxy: p.url, ca: TEST_CA });
   return {
     proxy,
     worker,

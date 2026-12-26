@@ -369,6 +369,13 @@ describe("the test configs (#377)", () => {
     expect(turnsOn).toEqual([]);
   });
 
+  // TypeScript takes `x.d.ts` and `x.d.<anything>.ts` for declarations, which `skipLibCheck` leaves unchecked.
+  it("#349: no server test file is named like a declaration, which `pnpm typecheck` would pass over", () => {
+    const files = fs.readdirSync(path.join(root, "apps/server/test"), { recursive: true, encoding: "utf8" });
+    const unchecked = files.filter((f) => /\.d\.([^/]*\.)?[cm]?tsx?$/.test(f));
+    expect(unchecked, 'rename these files without ".d." — their types are not checked').toEqual([]);
+  });
+
   it("T6: the tests over 20 s carry the tag `slow` with a time limit of their own; the export tests `browser`", () => {
     const slow: [string, string][] = [
       [
