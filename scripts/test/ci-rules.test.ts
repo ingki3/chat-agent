@@ -371,7 +371,7 @@ describe("the test configs (#377)", () => {
 
   // TypeScript takes `x.d.ts` (`.d.mts`, `.d.cts`) and `x.d.<anything>.ts` for declarations, which `skipLibCheck`
   // leaves unchecked. The same holds for the tests of `scripts` and `e2e`.
-  it("#349: no server or shared-package test file is named like a declaration, which `pnpm typecheck` would pass over", () => {
+  it("#349: no test file of the server, the shared package, scripts or e2e is named like a declaration, which `pnpm typecheck` would pass over", () => {
     const filesIn = (dir: string) =>
       fs
         .readdirSync(path.join(root, dir), { recursive: true, withFileTypes: true })

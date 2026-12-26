@@ -2089,8 +2089,8 @@ describe("the run: what it may touch, and what its answer may say", () => {
     // The worker's list says names and sizes only — no kind, no verdict.
     return unzip({ mode: "list" }, { buffer: fixture("c8.zip") }).then((r) => {
       const entries: object[] | undefined = r.entries;
-      expect(entries).toBeDefined();
-      for (const e of entries ?? []) expect(Object.keys(e).sort()).toEqual(["i", "name", "size"]);
+      if (!Array.isArray(entries)) throw new Error("the worker gave no list");
+      for (const e of entries) expect(Object.keys(e).sort()).toEqual(["i", "name", "size"]);
     });
   });
 

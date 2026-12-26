@@ -17,6 +17,7 @@
   "exclude": [
     "test/artifact-export.test.ts",
     "test/backup.test.ts",
+    "test/claude.test.ts",
     "test/file-tools.test.ts",
     "test/finance-chart.test.ts",
     "test/finance.test.ts",
