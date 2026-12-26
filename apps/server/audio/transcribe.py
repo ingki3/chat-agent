@@ -49,13 +49,12 @@ def diarize(job):
 
 
 def sure_enough(s):
-    # Where Whisper itself would guess again (its own -1.0), or a score or time that is no number: not taken — and never
-    # in the report, which would then be no JSON.
-    try:
-        score, start, end = (float(s[k]) for k in ("avg_logprob", "start", "end"))
-    except (KeyError, TypeError, ValueError):
+    # Where Whisper itself would guess again (its own -1.0), or a score, time or text of another type (looked at before
+    # anything is converted): not taken — and never in the report, which would then be no JSON.
+    numbers = [s.get(k) for k in ("avg_logprob", "start", "end")]
+    if not isinstance(s.get("text"), str) or not all(type(x) in (int, float) for x in numbers):
         return False
-    return all(math.isfinite(x) for x in (score, start, end)) and score >= -1.0
+    return all(math.isfinite(x) for x in numbers) and numbers[0] >= -1.0
 
 
 def transcribe(job):
@@ -91,8 +90,8 @@ def transcribe(job):
                 generate(language, sure_enough, clip_timestamps=list(part), temperature=0.0)[0]
                 for part in job["again"]
             ]
-    except Exception:
-        pass  # the whole WAV's words stand
+    except (Exception, SystemExit):
+        pass  # the whole WAV's words stand (an interrupt is not swallowed)
     return answer
 
 

@@ -285,7 +285,10 @@ export function aloneIn(pcm: Buffer): Alone[] {
     .filter((s) => (!s.after || s.after <= s.start - gap) && (s.before === n || s.before >= s.end + gap));
 }
 
-/** Of `alone`, the ones the model heard a voice in (`HEARD_MIN_MS`). An answer past the unit's end is none (`withVoices`). */
+/**
+ * Of `alone`, the ones the model heard a voice in: for `HEARD_MIN_MS` of the clear sound itself — a voice only beside it,
+ * in the span transcribed around it, is another's. An answer past the unit's end is none (`withVoices`).
+ */
 export function saidAlone(
   pcm: Buffer,
   alone: readonly Alone[],
@@ -295,7 +298,7 @@ export function saidAlone(
   const least = HEARD_MIN_MS * SAMPLES_PER_MS;
   return alone
     .filter((a) =>
-      voices.some((v) => Math.min(v.end * RATE, a.to) - Math.max(v.start * RATE, a.from) >= least),
+      voices.some((v) => Math.min(v.end * RATE, a.end) - Math.max(v.start * RATE, a.start) >= least),
     )
     .slice(0, ALONE_MAX);
 }
@@ -327,8 +330,8 @@ export function hasWord(
 
 /**
  * What a unit's words lack (#465), in order: `answers[i]`, transcribed of `alone[i]` by itself, kept inside its span
- * when the unit's own words do not have it (`hasWord`) and it is more than known invented phrases. An answer missing:
- * none of them is taken (which is whose cannot be told).
+ * when the unit's own words do not have it (`hasWord`) and it is more than known invented phrases. Only text with a
+ * letter or a digit in it. An answer missing: none of them is taken (which is whose cannot be told).
  */
 export function missedWords(
   segments: readonly Said[],
@@ -338,12 +341,12 @@ export function missedWords(
   if (answers.length !== alone.length) return [];
   return alone.flatMap((a, i) => {
     const [from, to] = [Math.floor(a.from / SAMPLES_PER_MS), Math.ceil(a.to / SAMPLES_PER_MS)];
-    const own = answers[i]!.filter((s) => s.start >= from && s.start < to).map((s) => ({
+    const own = answers[i]!.filter((s) => s.start >= from && s.start < to && letters(s.text)).map((s) => ({
       ...s,
       end: Math.min(s.end, to),
     }));
     const said = own.map((s) => s.text).join(" ");
-    return onlyPhrases(said) || hasWord(segments, a, said) ? [] : own;
+    return onlyPhrases(letters(said.normalize("NFC"))) || hasWord(segments, a, said) ? [] : own;
   });
 }
 

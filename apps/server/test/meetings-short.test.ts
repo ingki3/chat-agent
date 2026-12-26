@@ -226,6 +226,25 @@ describe("#465 aloneIn: the short sounds standing alone in a unit", () => {
     expect(saidAlone(pcm, all, [span(all[0]!), { start: n - 1, end: n + 0.01 }])).toEqual([all[0]]);
     expect(saidAlone(pcm, all, [span(all[0]!), { start: n - 1, end: n + 0.03 }])).toEqual([]);
   });
+
+  it("C3-1: the voice is in the clear sound itself, not beside it; one of 0.1 s can be heard, of 0.08 s never", () => {
+    const pcm = unit([3000, 0], [600, 20], [3000, 0]);
+    const all = aloneIn(pcm);
+    expect(all.map((a) => [a.from, a.start, a.end, a.to].map((n) => n / RATE))).toEqual([[2.7, 3, 3.6, 4.1]]);
+    const heard = (start: number, end: number) => saidAlone(pcm, all, [{ start, end }]).length;
+    expect([heard(2.5, 3), heard(3.6, 4.1), heard(2.5, 3.09), heard(3.51, 4.1)]).toEqual([0, 0, 0, 0]);
+    expect([heard(2.5, 3.11), heard(3.49, 4.1), heard(2.5, 4.1)]).toEqual([1, 1, 1]);
+    // Two voices, one on each side.
+    expect(saidAlone(pcm, all, turns([2.5, 3], [3.6, 4.1]))).toEqual([]);
+    for (const [len, n] of [
+      [100, 1],
+      [80, 0],
+    ] as const) {
+      const short = unit([3000, 0], [len, 20], [3000, 0]);
+      expect(aloneIn(short)).toHaveLength(1);
+      expect(saidAlone(short, aloneIn(short), turns([2, 5]))).toHaveLength(n);
+    }
+  });
 });
 
 describe("#465 what a unit's words lack", () => {
@@ -275,8 +294,27 @@ describe("#465 what a unit's words lack", () => {
 
   it("C3-2: known phrases and marks alone are not taken, nor what begins outside the span; an end past it is cut", () => {
     expect(word([seg(9.9, 10.6, "네.")])).toEqual([inMs(seg(9.9, 10.6, "네."))]);
-    for (const text of ["감사합니다.", "시청해 주셔서 감사합니다.", "…", "?!"])
+    for (const text of ["감사합니다.", "시청해 주셔서 감사합니다.", "…", "?!", "요ぜ".normalize("NFD")])
       expect(word([seg(9.9, 10.6, text)]), text).toEqual([]);
+    // Marks a variation selector (U+FE0F) follows, emoji, blanks: no letter or digit in them.
+    const vs = String.fromCodePoint(0xfe0f);
+    const joined = ["👩", "💻"].join(String.fromCodePoint(0x200d));
+    for (const text of [
+      `‼${vs}`,
+      `…${vs}`,
+      `❤${vs}`,
+      "👍",
+      "👍🏽",
+      joined,
+      "♪♪",
+      "",
+      "  ",
+      vs,
+      `감사합니다‼${vs}`,
+    ])
+      expect(word([seg(9.9, 10.6, text)]), JSON.stringify(text)).toEqual([]);
+    expect(word([seg(9.9, 10.2, "네."), seg(10.2, 10.6, `‼${vs}`)])).toEqual([inMs(seg(9.9, 10.2, "네."))]);
+    for (const text of [`네‼${vs}`, "3", "OK 👍"]) expect(word([seg(9.9, 10.6, text)]), text).toHaveLength(1);
     expect(word([seg(9.69, 10.6, "네.")])).toEqual([]);
     expect(word([seg(11, 11.4, "네.")])).toEqual([]);
     expect(word([seg(9.7, 13, "네.")])).toEqual([inMs(seg(9.7, 11, "네."))]);
@@ -334,7 +372,7 @@ describe("#465 the transcribing program (transcribe.py over a fake library)", ()
         "    def generate(self, wav, **options):",
         "        with open(CALLS, 'a') as f: f.write(json.dumps(options) + '\\n')",
         "        a = ANSWERS[self.n]; self.n += 1",
-        "        if isinstance(a, Exception): raise a",
+        "        if isinstance(a, BaseException): raise a",
         "        o = Out(); o.language = options['language'] or 'ko'",
         "        o.segments = [dict(start=s, end=e, text=t, avg_logprob=p) for s, e, t, p in a]",
         "        return o",
@@ -414,6 +452,48 @@ describe("#465 the transcribing program (transcribe.py over a fake library)", ()
         language: "ko",
         again: [[seg(3, 4, "아니요.")], ...parts.map(() => []), [seg(5, 6, "네.")]],
       });
+    },
+  );
+
+  it.skipIf(!py)(
+    "C3-3: a score, a time or a text of another type (a boolean, a number in quotes, none) loses that word only",
+    () => {
+      const parts = [
+        ...["True", "'-0.1'", "[-0.1]"].map((p) => `[(1, 2, '틀림', ${p})]`),
+        ...["True", "'1'", "None"].flatMap((x) => [`[(${x}, 2, '틀림', -0.1)]`, `[(0, ${x}, '틀림', -0.1)]`]),
+        ...["None", "7", "True", "['틀림']"].map((x) => `[(1, 2, ${x}, -0.1)]`),
+      ];
+      const r = program(`[${[WHOLE, ...parts, "[(5, 6, '네.', -0.2)]"].join(", ")}]`, {
+        language: "ko",
+        again: [...parts, ""].map((_, i): [number, number] => [i, i + 1]),
+      });
+      const again = [...parts.map(() => []), [seg(5, 6, "네.")]];
+      expect(r.stt).toEqual({ ok: true, segments: whole, language: "ko", again });
+      // The whole's own segments: taken as before, whatever their types.
+      const odd = program("[[('0', 8, None, True)]]", { language: "ko" });
+      expect(odd.stt).toEqual({ ok: true, segments: [seg(0, 8, "None")], language: "ko" });
+    },
+  );
+
+  it.skipIf(!py)(
+    "C5-2: a word's own call ends the program (SystemExit): the whole's words stand; an interrupt is not swallowed",
+    () => {
+      const again: [number, number][] = [
+        [10, 11],
+        [20, 21],
+      ];
+      const word = "[(10, 11, '네.', -0.1)]";
+      for (const calls of [`SystemExit(1), ${word}`, `${word}, SystemExit()`])
+        expect(program(`[${WHOLE}, ${calls}]`, { language: "ko", again }).stt, calls).toEqual({
+          ok: true,
+          segments: whole,
+          language: "ko",
+        });
+      for (const [calls, error] of [
+        [`${WHOLE}, KeyboardInterrupt()`, "KeyboardInterrupt"],
+        ["SystemExit(1)", "SystemExit"],
+      ])
+        expect(program(`[${calls}]`, { language: "ko", again }).stt).toEqual({ ok: false, error });
     },
   );
 
@@ -688,6 +768,36 @@ describe("#465 a short word, through the service", () => {
       expect("again" in r.jobs[0]!).toBe(false);
       expect(r.said).toEqual(TODAY);
     }
+  });
+
+  it("C3-1: a voice only beside the clear sound, or in less than 0.1 s of it, is not transcribed by itself; 0.1 s is", async () => {
+    const [a] = aloneIn(s16(sound()));
+    const [from, start, end, to] = [a!.from, a!.start, a!.end, a!.to].map((n) => n / RATE) as [
+      number,
+      number,
+      number,
+      number,
+    ];
+    const cases: [number, number, boolean][] = [
+      [from, start, false],
+      [end, to, false],
+      [from, start + 0.09, false],
+      [end - 0.09, to, false],
+      [from, start + 0.11, true],
+      [end - 0.11, to, true],
+    ];
+    for (const [x, y, heard] of cases) {
+      const look: Look = (n) => ({ ok: true, turns: n === 1 ? turns([15, 22.9]) : turns([x, y]) });
+      const r = await run({ again: NE, look });
+      expect(r.asked).toHaveLength(2);
+      expect("again" in r.jobs[0]!, `${x}–${y}`).toBe(heard);
+      expect(r.said, `${x}–${y}`).toEqual(heard ? [TODAY[0], ["네.", 10_900, 12_000], TODAY[1]] : TODAY);
+    }
+  });
+
+  it("C3-2: marks alone, one with a variation selector (U+FE0F) or an emoji, are not stored", async () => {
+    for (const text of [`‼${String.fromCodePoint(0xfe0f)}`, "👍"])
+      expect((await run({ again: [[seg(10.9, 12, text)]] })).said, text).toEqual(TODAY);
   });
 
   it("C2-1, C3-2: a word the unit already has, or known invented phrases, is not added", async () => {
