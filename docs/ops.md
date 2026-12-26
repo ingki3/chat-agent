@@ -548,12 +548,9 @@ pnpm skills:status                        # 설치 상태·python·설정된 비
    - 비밀은 `secrets`에, 접속할 호스트는 `hosts`에 적는다.
    - 금융 스킬이면 `finance: true`로 하고 `instructions/assemble.ts`의 `FINANCE_SKILLS`에도 넣는다(시험이 둘이 같은지 확인한다).
 3. `apps/server/test/skills.test.ts`에 인자 거부 시험을 추가한다.
-4. 실제 스킬로 한 번 확인한다(macOS, 네트워크):
-   ```
-   SKILLS_LIVE=1 pnpm vitest run apps/server/test/skills.test.ts
-   ```
-   `TEST_SKILL_PYTHON` 또는 uv가 필요하다. 시험은 셸에 키가 있어도 외부 키를 늘 빈 값으로 돌리므로(55절, #312), 키가 필요한 호출(`ALPHAVANTAGE_API_KEY`, `SERPER_API_KEY`)은 이 확인에서 언제나 `skill_unconfigured`로 끝난다 — 키 없는 실제 조회(뉴스·국내 주식)만 돈다. 이 실측은 `SKILLS_LIVE=1`을 줄 때만 돌고, 평소 시험(`pnpm test`)은 실제 API를 부르지 않는다(목 서버·합성 키).
-5. `pnpm skills:install <이름>` 후 재시작한다.
+4. `pnpm skills:install <이름>` 후 재시작한다.
+5. 실제 확인은 앱에서 그 스킬이 필요한 질문을 해 보는 것이다. **답만 보지 말고, 답변의 도구 줄에서 그 스킬이 불렸는지와 결과가 맞는지를 직접 본다** — 다른 도구가 대신 답할 수 있다.
+   - 평소 시험(`pnpm test`·`pnpm e2e`)은 실제 API를 부르지 않는다(목 서버·합성 키). 뉴스·국내 주식·지수의 실제 응답을 자동으로 확인하던 시험은 #315에서 지웠다. 그래서 원본 스킬이나 공급자의 응답이 바뀐 것은 시험으로 드러나지 않는다.
 
 ## 16. 사용량 기록 (#44)과 화면·비용 (#32)
 
@@ -736,7 +733,7 @@ pnpm skills:status                        # 설치 상태·python·설정된 비
 **로그·코드**
 - 로그에는 `web.finished`(도구 `web_image_attach`, `webCode`, 시간, ID)만 남는다. 주소·호스트·캡션은 남지 않는다.
 - 코드: `web_image_none`(이번 실행의 핸들이 아님), `web_image_refused`(이 턴의 사용자 메시지가 그림을 거절함, 또는 읽을 턴이 없음 — #328 전 이름 `web_image_not_requested`), `web_image_limit`(답당 3장), `web_image_file_limit`(대화 파일 20개), `web_image_unavailable`(디코더 없음·준비 실패), 그 밖에 가져오기 코드(`web_blocked`·`web_http_error`·`web_too_large`·`web_unsupported_type`·`web_bad_content` …). 로그에만 남는 `web_secret_blocked`는 모델에게 `web_blocked`로 보인다.
-- 시험은 합성 이미지·가짜 인터넷(`test/helpers/web-fixture.ts`)·목 Serper만 쓴다. 실제 ffmpeg 디코드 시험은 ffmpeg가 있는 macOS에서만 돈다(`test/web-images.test.ts`). FakeRuntime(e2e) 서버는 등록된 합성 그림만 받는다: 다른 그림 작업은 네트워크 전에 실패하고, 대본 디코더는 등록된 바이트가 아니면 거부한다. 합성 그림은 색 블록이다(`runtime/fixture-pictures.ts` — `/cite image`의 320×200, `/cite shapes`의 300×500·120×600·1600×200). 처음 쓸 때 만들고 운영 서버가 뜰 때는 만들지 않는다.
+- 시험은 합성 이미지·가짜 인터넷(`test/helpers/web-fixture.ts`)·목 Serper만 쓴다. 실제 ffmpeg 디코드 시험은 ffmpeg가 있는 macOS에서만 돈다(`test/web-images.test.ts`). FakeRuntime(e2e) 서버는 등록된 페이지·검색·합성 그림만 답한다: 그 밖의 페이지·검색·그림 작업은 네트워크 전에 실패하고(설치된 검색 스킬도 부르지 않는다, #315 — `test/fake-web-offline.test.ts`), 대본 디코더는 등록된 바이트가 아니면 거부한다. 합성 그림은 색 블록이다(`runtime/fixture-pictures.ts` — `/cite image`의 320×200, `/cite shapes`의 300×500·120×600·1600×200). 처음 쓸 때 만들고 운영 서버가 뜰 때는 만들지 않는다.
 
 ## 18. 아티팩트 (#27)
 방식과 근거는 `docs/decisions/isolation.md` "아티팩트 서빙 (#27)"에 있다.
@@ -3089,7 +3086,7 @@ Enter(또는 보내기)를 누르면 입력창이 **바로** 비고, 메시지�
 - **e2e:** `playwright.config.ts`가 읽힐 때 러너 환경을 같은 `TEST_ENV`로 덮고(워커가 물려받는다), e2e 서버에도 `TEST_ENV`를 준다. e2e 실행 표시(`FAKE_RUNTIME_IN_PRODUCTION=e2e`)가 있으면 서버는 이 이름 중 하나라도 값이 있을 때 시작하지 않는다 — `loadConfig`에서, 데이터 폴더나 공급자를 열기 전에, 이름만 알린다.
 - **러너:** 셸이 띄운 vitest·Playwright 본 프로세스는 셸 환경을 받지만, 설정을 읽는 동안 비우고 시험 코드를 돌리지 않는다.
 - **CI:** `pnpm test`·`pnpm e2e` 단계 환경에 `EXTERNAL_KEY_NAMES`의 이름 전부를 합성 값으로 넣어(`scripts/ci/synthetic-keys.ts`, #377) 이 상황을 매번 재현한다.
-- **범위:** 막는 것은 키가 필요한 외부 호출이다(키가 비어 열리지 않는다). 키 없는 바깥 호출 — 가짜 웹 작업자가 등록되지 않은 검색·가져오기를 실제 작업자로 넘기는 것, `SKILLS_LIVE=1` 실측의 키 없는 조회 — 은 #315에서 다룬다. 실측 시험은 모두 켜야만 돈다(`SKILLS_LIVE=1`·`AUDIO_LIVE=1`·`YTDLP_LIVE=1`·`E2E_NETWORK=1`). 평소 실행과 CI는 켜지 않는다.
+- **범위:** 막는 것은 키가 필요한 외부 호출이다(키가 비어 열리지 않는다). 키 없는 웹 검색·가져오기는 FakeRuntime 서버가 네트워크 전에 실패시킨다(#315, §17.4). 실측 시험은 모두 켜야만 돈다(`AUDIO_LIVE=1`·`YTDLP_LIVE=1`·`E2E_NETWORK=1`). 평소 실행과 CI는 켜지 않는다.
 - **확인:** `apps/server/test/no-external-keys.test.ts`(목록, 시험 프로세스·자식 프로세스, `.env`가 채우지 못함 — 서버처럼 읽는 자식까지, 러너의 첫 단계 확인, e2e 실행 거부 — 실제 서버 시작 경로에서 데이터 폴더를 만들기 전), `e2e/no-external-keys.spec.ts`(워커, e2e 서버에 주는 환경), `e2e/media-admin.spec.ts`(셸에 합성 `OPENROUTER_API_KEY`가 있어도 '키 없음'으로 시작).
 
 ## 56. 대화 스레드 맨 아래 따라가기 (#279)
