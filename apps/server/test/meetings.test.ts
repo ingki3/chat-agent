@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  ACCOUNT_HEADER,
   MEETING_LIMITS,
   MEETING_SESSION_HEADER,
   type CreateMeetingResponse,
@@ -26,6 +27,7 @@ import { shareWithShared } from "./helpers/permission-matrix.js";
 import { meterWork } from "./helpers/work-meter.js";
 import {
   AVAILABLE,
+  type Script,
   closers,
   FAKE_ENV,
   pcmOf,
@@ -203,6 +205,21 @@ describe("making a meeting", () => {
     ).toThrow(/UNIQUE/);
     // Nothing half-made: one meeting conversation of the owner's (the one above, plus the bare test row).
     expect(t.db.select().from(meetings).all()).toHaveLength(1);
+  });
+
+  it("#301: started for another account than the session's: 409, no meeting; for its own: made", async () => {
+    const t = await start();
+    const as = (account: string) =>
+      t.app.inject({
+        method: "POST",
+        url: "/api/meetings",
+        headers: { ...WRITE, cookie: t.f.cookies.owner, [ACCOUNT_HEADER]: account },
+        payload: {},
+      });
+    const other = await as(t.f.users.stranger.id);
+    expect([other.statusCode, other.json()]).toEqual([409, { error: "account_mismatch" }]);
+    expect(t.db.select().from(meetings).all()).toEqual([]);
+    expect((await as(t.f.users.owner.id)).statusCode).toBe(201);
   });
 
   it("not allowed to use the local transcription, or not installed: refused, nothing made", async () => {
@@ -746,6 +763,37 @@ describe("no recovery (확정 사항 4)", () => {
       (await u.api(u.f.cookies.stranger, "POST", `/api/meetings/${m2.conversation.id}/stop`, {})).statusCode,
     ).toBe(403);
   });
+});
+
+it("#301: a stop while finishing (the page lost the finish's answer) — the meeting stops, the piece not transcribed is discarded, the stored words stay", async () => {
+  const hold: { block?: Promise<void> } = {};
+  const long = "첫 조각에서 받아쓴 긴 문장이에요. ".repeat(12).trim();
+  const script: Script = { texts: { 100: long } };
+  Object.defineProperty(script, "block", { get: () => hold.block });
+  const t = await start({ script });
+  const m = await t.create();
+  const id = m.conversation.id;
+  await t.upload(m, 1, piece(SPEECH(100)));
+  await t.idle();
+  // The second piece's transcription never ends.
+  hold.block = new Promise<void>(() => {});
+  await t.upload(m, 2, piece(SPEECH(200)));
+  expect((await t.finish(m, 2)).statusCode).toBe(200);
+  expect((await t.view(id)).status).toBe("finishing");
+  const s = await t.api(t.f.cookies.owner, "POST", `/api/meetings/${id}/stop`, { reason: "upload_failed" });
+  expect([s.statusCode, s.json().status, s.json().errorCode]).toEqual([
+    200,
+    "stopped",
+    "meeting_upload_failed",
+  ]);
+  await t.idle();
+  const tr = await t.transcript(id);
+  expect(tr.pieces.map((p) => [p.seq, p.status])).toEqual([
+    [1, "done"],
+    [2, "discarded"],
+  ]);
+  expect(tr.pieces[0]!.segments.map((x) => x.text).join("")).toBe(long);
+  expect((await t.view(id)).status).toBe("stopped");
 });
 
 describe("owner only (확정 사항 7) and deleting", () => {

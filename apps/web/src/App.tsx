@@ -66,6 +66,22 @@ export function App() {
 
 export const AUTH_KEY = ["auth"] as const;
 
+/** Whether the sign-in as last read is `account`'s and not marked to be read again (another tab's change, a failure). */
+export function signedInAs(client: QueryClient, account: string): boolean {
+  const s = client.getQueryState<AuthState>(AUTH_KEY);
+  return !!s && !s.isInvalidated && s.data?.user?.id === account;
+}
+
+/**
+ * The answer of a sign-in or settings request (a changed password): shown at once. While the sign-in was marked to be
+ * read again it may be an older account's, late — it does not confirm anything: the sign-in is read again after it.
+ */
+export function applyAuth(client: QueryClient, s: AuthState): void {
+  const unsure = client.getQueryState(AUTH_KEY)?.isInvalidated;
+  client.setQueryData(AUTH_KEY, s);
+  if (unsure) void client.invalidateQueries({ queryKey: AUTH_KEY });
+}
+
 /** Other tabs of this browser learn about logins and logouts at once (no stale account on screen). */
 const authChannel =
   typeof BroadcastChannel === "undefined" ? undefined : new BroadcastChannel("agentlee-auth");
@@ -90,7 +106,7 @@ function AuthGate() {
   const { data, isError, error, dataUpdatedAt } = useQuery({ queryKey: AUTH_KEY, queryFn: auth.state });
   useNotificationOpen();
   const set = (s: AuthState) => {
-    qc.setQueryData(AUTH_KEY, s);
+    applyAuth(qc, s);
     authChannel?.postMessage("changed");
   };
   useEffect(() => {
@@ -210,7 +226,7 @@ function AccountData({
   );
   // Messages on their way (#308): this account's only — the text typed is dropped with it, and a late answer of one of
   // its sends starts nothing more.
-  const [outbox] = useState(() => new Outbox(account));
+  const [outbox] = useState(() => new Outbox(account, Date.now, () => signedInAs(authClient, account)));
   // Big audio and video uploads (#376): this account's only — a sign-out or another account stops them.
   // Its lists of conversations' files are written to this account's cache — one writer (#376 U3).
   const [bigUploads] = useState(() => new BigUploads(account, { cache: client }));

@@ -5,11 +5,15 @@ import { MemoryRouter } from "react-router";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   CaptureError,
+  captureFailureText,
   DISPLAY_CONSTRAINTS,
   MIC_CONSTRAINTS,
+  NO_SYSTEM_AUDIO,
   NO_TAB_AUDIO,
   openCapture,
   openSource,
+  SYSTEM_CONSTRAINTS,
+  systemAudioSupport,
   tabAudioSupport,
   type Capture,
 } from "../src/meeting/capture.js";
@@ -55,6 +59,10 @@ type Opt = {
   mic?: Error;
   running?: boolean;
   throwIn?: "source";
+  /** The sound every analyser reads (0: silence). */
+  level?: number;
+  /** What this browser says it knows of a track's constraints. */
+  known?: Record<string, boolean>;
 };
 function env(o: Opt = {}) {
   const order: string[] = [];
@@ -99,7 +107,7 @@ function env(o: Opt = {}) {
       return {
         fftSize: 0,
         ...node("analyser"),
-        getFloatTimeDomainData: (b: Float32Array) => b.fill(0.25),
+        getFloatTimeDomainData: (b: Float32Array) => b.fill(o.level ?? 0.25),
       };
     }
     resume() {
@@ -122,7 +130,7 @@ function env(o: Opt = {}) {
       if (o.mic) throw o.mic;
       return mic as unknown as MediaStream;
     }),
-    getSupportedConstraints: () => ({}),
+    getSupportedConstraints: () => o.known ?? {},
   };
   return {
     e: { media, AudioContext: FakeContext as unknown as typeof AudioContext, resumeMs: 10 },
@@ -278,6 +286,117 @@ it("review R4/R10: the microphone mode is the raw stream, echo cancellation on, 
   expect(denied.media.getDisplayMedia).not.toHaveBeenCalled();
 });
 
+it("#301 T2: the share's request — the tab's as before; the system's the same but for the screen, its sound and this page's own left out", () => {
+  expect(DISPLAY_CONSTRAINTS).toEqual({
+    video: true,
+    audio: {
+      echoCancellation: false,
+      noiseSuppression: false,
+      autoGainControl: false,
+      suppressLocalAudioPlayback: false,
+    },
+    selfBrowserSurface: "exclude",
+    preferCurrentTab: false,
+    surfaceSwitching: "exclude",
+    systemAudio: "exclude",
+    windowAudio: "exclude",
+    monitorTypeSurfaces: "exclude",
+  });
+  expect(SYSTEM_CONSTRAINTS).toEqual({
+    ...DISPLAY_CONSTRAINTS,
+    video: { displaySurface: "monitor" },
+    audio: { ...DISPLAY_CONSTRAINTS.audio, restrictOwnAudio: true },
+    systemAudio: "include",
+    monitorTypeSurfaces: "include",
+  });
+});
+
+it("#301 T2, T4: the system's sound with the microphone or alone — the share first, the video stopped, mixed, closed once; where restrictOwnAudio is not known too", async () => {
+  for (const known of [{ restrictOwnAudio: true }, {}] as Record<string, boolean>[]) {
+    const f = env({ surface: "monitor", known });
+    const c = await openCapture("system_mic", f.e);
+    expect(f.order).toEqual(["display", "mic"]);
+    expect(f.media.getDisplayMedia.mock.calls).toEqual([[SYSTEM_CONSTRAINTS]]);
+    expect(f.media.getUserMedia).toHaveBeenCalledWith(MIC_CONSTRAINTS);
+    expect(stops(f)).toEqual({ video: 1, tab: 0, mic: 0, dest: 0, ctx: [0] });
+    expect(f.contexts).toHaveLength(1);
+    expect(f.contexts[0]!.sources).toEqual([f.display, f.mic]);
+    expect(f.gains).toEqual([{ value: 1 }, { value: 1 }]);
+    expect(c).toMatchObject({ mode: "system_mic", tab: f.tabAudio, mic: f.micTrack });
+    expect(c.levels()).toEqual({ mic: 0.25, tab: 0.25 });
+    c.close();
+    c.close();
+    expect(stops(f)).toEqual({ video: 1, tab: 1, mic: 1, dest: 1, ctx: [1] });
+  }
+  // Alone: no microphone asked for. A silent Mac (or no permission of macOS): taken, its level 0.
+  const f = env({ surface: "monitor", level: 0 });
+  const c = await openCapture("system", f.e);
+  expect(f.order).toEqual(["display"]);
+  expect(f.contexts[0]!.sources).toEqual([f.display]);
+  expect(c.mic).toBeNull();
+  expect(c.levels()).toEqual({ mic: null, tab: 0 });
+  c.close();
+  c.close();
+  expect(stops(f)).toEqual({ video: 1, tab: 1, mic: 0, dest: 1, ctx: [1] });
+});
+
+it("#301 T3: the system's share refused or wrongly chosen, the microphone refused, the meeting not made — all closed once, nothing handed over, the mode's words, and the next try starts", async () => {
+  const { startMeeting } = await import("../src/meeting/Meeting.js");
+  const no = new DOMException("no", "NotAllowedError");
+  const wrong = "전체 화면을 고르고 '시스템 오디오 공유'를 켜 주세요.";
+  const cases: [string, Opt, string, Partial<ReturnType<typeof stops>>][] = [
+    ["refused", { display: no }, "화면 및 시스템 오디오 녹음", { video: 0, tab: 0, mic: 0 }],
+    ["a window", { surface: "window" }, wrong, { video: 1, tab: 1, mic: 0 }],
+    ["a tab", { surface: "browser" }, wrong, { video: 1, tab: 1, mic: 0 }],
+    ["no sound", { audio: false }, wrong, { video: 1, mic: 0 }],
+    ["no video", { video: false }, wrong, { tab: 1, mic: 0 }],
+    ["microphone refused", { mic: no }, "마이크를 쓸 수 없어요", { video: 1, tab: 1, mic: 0 }],
+    [
+      "cannot start",
+      { running: false },
+      "시스템 소리를 받을 수 없어요",
+      { video: 1, tab: 1, mic: 1, dest: 1 },
+    ],
+  ];
+  for (const [what, o, words, closed] of cases) {
+    const f = env({ surface: "monitor", ...o });
+    const make = vi.fn(async () => "made");
+    const hand = vi.fn();
+    const e = await startMeeting("system_mic", { open: (m) => openSource(m, f.e), make, hand }).then(
+      () => null,
+      (x: unknown) => x,
+    );
+    expect(e, what).toBeInstanceOf(CaptureError);
+    const text = captureFailureText((e as CaptureError).kind, "system_mic");
+    expect(text, what).toContain(words);
+    expect(text, what).not.toContain("탭");
+    expect(stops(f), what).toMatchObject(closed);
+    expect([make.mock.calls.length, hand.mock.calls.length], what).toEqual([0, 0]);
+  }
+  // The meeting's creation refused: closed once, nothing handed over.
+  const g = env({ surface: "monitor" });
+  const hand = vi.fn();
+  await expect(
+    startMeeting("system_mic", {
+      open: (m) => openSource(m, g.e),
+      make: () => Promise.reject(new Error("create")),
+      hand,
+    }),
+  ).rejects.toThrow("create");
+  expect(stops(g)).toEqual({ video: 1, tab: 1, mic: 1, dest: 1, ctx: [1] });
+  expect(hand).not.toHaveBeenCalled();
+  // Tried again at once: it starts.
+  const again = env({ surface: "monitor" });
+  await startMeeting("system_mic", { open: (m) => openSource(m, again.e), make: async () => "made", hand });
+  expect(hand).toHaveBeenCalledTimes(1);
+  // The tab modes' words are as they were.
+  expect(captureFailureText("cancelled", "tab")).toBe("회의 탭 공유를 받지 못했어요. 다시 시도해 주세요.");
+  expect(captureFailureText("no_tab_audio", "tab_mic")).toBe(
+    "회의 탭을 고르고 '탭 오디오 공유'를 켜 주세요.",
+  );
+  expect(captureFailureText("capture_failed", "tab")).toBe("회의 탭 소리를 받을 수 없어요.");
+});
+
 it("review R3: before the handover the start flow closes what it opened — settings or creation refused; after it, never", async () => {
   const { startMeeting } = await import("../src/meeting/Meeting.js");
   const capture = () => {
@@ -355,7 +474,7 @@ async function renderStart() {
 const radio = (html: string, mode: string) =>
   html.match(new RegExp(`<input[^>]*data-testid="meeting-source-${mode}"[^>]*>`))?.[0] ?? "";
 
-it("the start screen: three sources, the microphone chosen; the tab ones off where unsupported, with the reason", async () => {
+it("the start screen: the microphone chosen; the tab ones off where unsupported, with the reason", async () => {
   let html = await renderStart();
   expect(html).toContain("🎙️ 회의록 모드로 시작");
   expect(radio(html, "mic")).toContain('checked=""');
@@ -382,6 +501,45 @@ it("the start screen: three sources, the microphone chosen; the tab ones off whe
   expect(html).toContain("다른 참석자의 목소리도 녹음돼요. 녹음 사실을 참석자에게 알려 주세요.");
 });
 
+it("#301 T1: five sources, the microphone chosen; each kind off with its own reason; the participants' and the earphones' notices always", async () => {
+  const at = (o: { display?: boolean; suppress?: boolean }) => {
+    vi.stubGlobal("window", { AudioContext: class {} });
+    vi.stubGlobal("navigator", {
+      mediaDevices: {
+        getUserMedia() {},
+        ...(o.display ? { getDisplayMedia() {} } : {}),
+        getSupportedConstraints: () => (o.suppress ? { suppressLocalAudioPlayback: true } : {}),
+      },
+    });
+  };
+  const OWN = "알림, 다른 앱, 이 페이지의 소리도 녹음될 수 있어요.";
+  for (const [o, tab, system] of [
+    [{ display: true, suppress: true }, true, true],
+    [{ display: true, suppress: false }, false, true],
+    [{ display: false, suppress: false }, false, false],
+  ] as const) {
+    at(o);
+    expect(tabAudioSupport()).toBe(tab ? null : NO_TAB_AUDIO);
+    expect(systemAudioSupport()).toBe(system ? null : NO_SYSTEM_AUDIO);
+    const html = await renderStart();
+    expect(html.match(/type="radio"/g)).toHaveLength(5);
+    expect(html.match(/checked=""/g)).toHaveLength(1);
+    expect(radio(html, "mic")).toContain('checked=""');
+    expect(radio(html, "mic")).not.toContain("disabled");
+    for (const m of ["tab", "tab_mic"]) expect(radio(html, m).includes("disabled")).toBe(!tab);
+    for (const m of ["system", "system_mic"]) expect(radio(html, m).includes("disabled")).toBe(!system);
+    expect(html.includes(NO_TAB_AUDIO)).toBe(!tab);
+    expect(html.includes(NO_SYSTEM_AUDIO)).toBe(!system);
+    expect(html.includes(OWN)).toBe(system);
+    expect(html).toContain("이어폰을 쓰면 더 깨끗해요.");
+    expect(html).toContain("다른 참석자의 목소리도 녹음돼요. 녹음 사실을 참석자에게 알려 주세요.");
+  }
+  // Web Audio is needed for both.
+  at({ display: true, suppress: true });
+  vi.stubGlobal("window", {});
+  expect([tabAudioSupport(), systemAudioSupport()]).toEqual([NO_TAB_AUDIO, NO_SYSTEM_AUDIO]);
+});
+
 it("review R9: the tab's end as accumulated minutes and two-digit seconds", async () => {
   const { mmss, tabLostText } = await import("../src/meeting/Meeting.js");
   expect([0, 999, 65_000, 3_599_000, 3_600_000, 7_265_000].map(mmss)).toEqual([
@@ -396,6 +554,11 @@ it("review R9: the tab's end as accumulated minutes and two-digit seconds", asyn
   expect(tabLostText({ startedAt: 1000, tabLostAt: 66_000 })).toBe("탭 소리 끊김(01:05)");
   expect(tabLostText({ startedAt: 0, tabLostAt: 3_600_000 })).toBe("탭 소리 끊김(60:00)");
   expect(tabLostText({ startedAt: 0, tabLostAt: null })).toBeNull();
+  // #301: by its mode.
+  expect(tabLostText({ startedAt: 0, tabLostAt: 65_000, source: "tab_mic" })).toBe("탭 소리 끊김(01:05)");
+  expect(tabLostText({ startedAt: 0, tabLostAt: 65_000, source: "system_mic" })).toBe(
+    "시스템 소리 끊김(01:05)",
+  );
 });
 
 it("review R7: the page's own end words only for a finish that was taken; any failure's reason first", async () => {
@@ -459,6 +622,23 @@ it("review R7: the page's own end words only for a finish that was taken; any fa
   // The microphone mode as before: its own code first.
   expect(endText(mine("done", "meeting_mic_lost", "mic"), v("ended"))).toContain("마이크 연결이 끊겨");
   expect(endText(null, v("stopped", "meeting_idle"))).toContain("녹음 조각이 한동안 오지 않아");
+});
+
+it("#301 T6: the system's own end words once its finish was taken; the server's reason first, as in the tab modes", async () => {
+  const { endText } = await import("../src/meeting/Meeting.js");
+  const v = (status: string, errorCode: string | null = null) => ({ status, errorCode }) as never;
+  const mine = (phase: string, endCode: string, source: string, stoppedAs: string | null = null) =>
+    ({ phase, endCode, source, stoppedAs }) as never;
+  const ended = mine("done", "meeting_system_lost", "system");
+  for (const s of ["finishing", "ended", "finalizing", "done"])
+    expect(endText(ended, v(s))).toBe("시스템 소리 공유가 끝나 녹음을 마쳤어요. 받아쓴 내용은 남아 있어요.");
+  expect(endText(mine("finishing", "meeting_system_lost", "system"), v("recording"))).toBeNull();
+  expect(endText(ended, v("stopped", "meeting_idle"))).toContain("녹음 조각이 한동안 오지 않아");
+  for (const source of ["system", "system_mic"]) {
+    const refused = mine("failed", "meeting_upload_failed", source, "meeting_upload_failed");
+    expect(endText(refused, v("stopped", "meeting_stopped_by_user"))).toContain("녹음을 중단했어요.");
+    expect(endText(refused, v("stopped", "meeting_upload_failed"))).toContain("계속 보내지 못해");
+  }
 });
 
 it("the panel: tab + microphone without the microphone mode's one bar; the tab's end noted — and still shown once it is over", async () => {

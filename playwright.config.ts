@@ -30,6 +30,12 @@ const HEAVY_DEPS = process.env.E2E_HEAVY_ALONE === "1" ? ["setup"] : ["desktop",
  */
 const MEETING_TAB_TITLE = "MEETING-TAB-E2E";
 const MEETING_TAB_SPEC = /meeting-tab\.spec\.ts/;
+/**
+ * The system's sound (#301, e2e/meeting-system.spec.ts): the opposite options — the browser answers the share itself
+ * with a fake screen whose sound is the same tone file — so a browser, and a project, of its own.
+ */
+const MEETING_SYSTEM_SPEC = /meeting-system\.spec\.ts/;
+const MEETING_SHARE_SPECS = [MEETING_TAB_SPEC, MEETING_SYSTEM_SPEC];
 const FAKE_MIC = path.join(os.tmpdir(), "agentlee-e2e-mic-330hz-v1.wav");
 /** Five minutes of a 330 Hz tone at -10 dBFS, 16 kHz mono (made once; every run of the project reads the same file). */
 function fakeMic(): string {
@@ -80,14 +86,14 @@ export default defineConfig({
       use: { ...devices["Desktop Chrome"] },
       dependencies: ["setup"],
       grepInvert: HEAVY,
-      testIgnore: MEETING_TAB_SPEC,
+      testIgnore: MEETING_SHARE_SPECS,
     },
     {
       name: "mobile",
       use: { ...devices["Pixel 7"] },
       dependencies: ["setup"],
       grepInvert: HEAVY,
-      testIgnore: MEETING_TAB_SPEC,
+      testIgnore: MEETING_SHARE_SPECS,
     },
     // Tests tagged @heavy keep the one server busy for seconds (e.g. a reply with 30 real citation calls, #150):
     // they run after everything else, so the timing-sensitive specs (streaming, scrolling) never share the server
@@ -97,14 +103,14 @@ export default defineConfig({
       use: { ...devices["Desktop Chrome"] },
       dependencies: HEAVY_DEPS,
       grep: HEAVY,
-      testIgnore: MEETING_TAB_SPEC,
+      testIgnore: MEETING_SHARE_SPECS,
     },
     {
       name: "mobile-heavy",
       use: { ...devices["Pixel 7"] },
       dependencies: HEAVY_DEPS,
       grep: HEAVY,
-      testIgnore: MEETING_TAB_SPEC,
+      testIgnore: MEETING_SHARE_SPECS,
     },
     // The meeting-tab capture (#277): after desktop and mobile as the heavy ones (it never shares the server's one
     // recording with e2e/meeting.spec.ts); in CI, in a job of its own (E2E_HEAVY_ALONE=1, ci.yml).
@@ -121,6 +127,25 @@ export default defineConfig({
             "--disable-audio-output",
             "--autoplay-policy=no-user-gesture-required",
             `--auto-select-tab-capture-source-by-title=${MEETING_TAB_TITLE}`,
+            "--use-fake-device-for-media-stream",
+            `--use-file-for-fake-audio-capture=${fakeMic()}%noloop`,
+          ],
+        },
+      },
+    },
+    // After it, on the same server (one recording at a time).
+    {
+      name: "meeting-system",
+      testMatch: MEETING_SYSTEM_SPEC,
+      dependencies: ["meeting-tab"],
+      use: {
+        ...devices["Desktop Chrome"],
+        channel: "chromium",
+        launchOptions: {
+          ignoreDefaultArgs: ["--mute-audio"],
+          args: [
+            "--disable-audio-output",
+            "--use-fake-ui-for-media-stream",
             "--use-fake-device-for-media-stream",
             `--use-file-for-fake-audio-capture=${fakeMic()}%noloop`,
           ],

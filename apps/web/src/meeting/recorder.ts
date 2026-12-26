@@ -1,6 +1,14 @@
 import { MEETING_LIMITS, MEETING_MIME } from "@agentlee/shared";
 import { ApiError, meetingsApi } from "../api.js";
-import { isCapture, type Capture, type Levels, type Source, type SourceMode } from "./capture.js";
+import {
+  hasMic,
+  isCapture,
+  isSystem,
+  type Capture,
+  type Levels,
+  type Source,
+  type SourceMode,
+} from "./capture.js";
 import { LiveSender } from "./live.js";
 
 /**
@@ -18,7 +26,8 @@ import { LiveSender } from "./live.js";
  * #277: it records the raw microphone stream as before (microphone mode), or a tab capture's mix (`capture.ts`) — then
  * it owns the capture from the moment it is handed over (review R3) and is the one judge of its sources' ends (lock
  * L6): the microphone's end stops the meeting as before; the tab's end is noted (tab + microphone: the recording goes
- * on with the microphone) or, with the tab alone, finishes the meeting normally (확정 사항 2).
+ * on with the microphone) or, with the tab alone, finishes the meeting normally (확정 사항 2). #301: the system's sound
+ * (a shared screen's) goes by the same rules — `tab` below is the shared sound's, a tab's or the system's.
  */
 
 export type RecorderPhase = "recording" | "finishing" | "done" | "failed";
@@ -35,9 +44,9 @@ export type RecorderState = {
   endCode: string | null;
   /** When the recording stopped taking sound (회의 종료, the limit, a failure): its shown length stops there. */
   closedAt: number | null;
-  /** What it records (#277): the microphone, the meeting tab with the microphone, or the tab alone. */
+  /** What it records (#277, #301): the microphone, or a tab's or the system's sound with it or alone. */
   source: SourceMode;
-  /** Tab + microphone: when the tab's sound ended (its first end; the recording went on), or null. */
+  /** With the microphone: when the shared sound ended (its first end; the recording went on), or null. */
   tabLostAt: number | null;
   /**
    * The server's code for the stop this tab itself sent (`meeting_upload_failed`, `meeting_mic_lost`), or null: a
@@ -60,8 +69,12 @@ export const WEB_FAIL_TEXT: Record<string, string> = {
 
 export const WEB_END_TEXT: Record<string, string> = {
   meeting_tab_lost: "회의 탭 공유가 끝나 녹음을 마쳤어요. 받아쓴 내용은 남아 있어요.",
+  meeting_system_lost: "시스템 소리 공유가 끝나 녹음을 마쳤어요. 받아쓴 내용은 남아 있어요.",
   meeting_capture_failed: "녹음 입력에 문제가 생겨 녹음을 마쳤어요. 받아쓴 내용은 남아 있어요.",
 };
+
+/** The shared sound's end, where it ends the recording. */
+const shareLost = (mode: SourceMode) => (isSystem(mode) ? "meeting_system_lost" : "meeting_tab_lost");
 
 /** Why this browser cannot record a meeting (a Korean sentence), or null when it can. */
 export function unsupportedReason(): string | null {
@@ -158,8 +171,8 @@ class Recording {
         return;
       }
       if (capture.tab.readyState === "ended") {
-        if (capture.mode === "tab") {
-          void this.finish("meeting_tab_lost");
+        if (!hasMic(capture.mode)) {
+          void this.finish(shareLost(capture.mode));
           return;
         }
         this.s = { ...this.s, tabLostAt: this.s.startedAt };
@@ -201,13 +214,13 @@ class Recording {
   }
 
   /**
-   * The tab's end (확정 사항 2): the tab alone finishes the meeting normally; with the microphone, its first end is
+   * The shared sound's end (확정 사항 2): alone, it finishes the meeting normally; with the microphone, its first end is
    * noted and the recording goes on (review R2: noting it and ending the recording are separate). Ignored once the
    * recording is no longer recording, or was replaced.
    */
   private tabEnded(): void {
     if (this.s.phase !== "recording" || this.abandoned) return;
-    if (this.s.source === "tab") void this.finish("meeting_tab_lost");
+    if (!hasMic(this.s.source)) void this.finish(shareLost(this.s.source));
     else if (this.s.tabLostAt === null) this.set({ tabLostAt: Date.now() });
   }
 

@@ -1830,8 +1830,11 @@ label.inline {
 .md.plain {
   white-space: pre-wrap;
 }
+/* #325: "✎ 수정" goes while an answer is written. The line keeps the button's height (a line of text, its padding and its
+   border), so the text below does not move as it comes back. */
 .msg.user .meta {
   justify-content: flex-end;
+  min-height: calc(1lh + 4px);
 }
 
 /* ---- schedules (#55) ---- */
@@ -2270,7 +2273,7 @@ fieldset.plain {
 .meeting-start p {
   margin: 0;
 }
-/* #277: the sound source — the microphone, the meeting tab with it, or the tab alone. */
+/* #277, #301: the sound source — the microphone, or the meeting tab's or the system's sound with it or alone. */
 .meeting-source {
   border: 0;
   margin: 0;

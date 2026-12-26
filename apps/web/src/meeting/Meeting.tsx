@@ -13,6 +13,8 @@ import {
   MEETING_CODE_TEXT,
   MEETING_FAILED_TEXT,
   MEETING_LANG_TEXT,
+  MEETING_PLACE_TEXT,
+  MEETING_PLACES,
   MEETING_PRIVACY_NOTICE,
   MEETING_PROVISIONAL_OFF_TEXT,
   MEETING_SOURCE_LANGS,
@@ -29,6 +31,7 @@ import {
   type ChatSettings,
   type MeetingLine,
   type MeetingLineTranslation,
+  type MeetingPlace,
   type MeetingProvisional,
   type MeetingSourceLang,
   type MeetingTargetLang,
@@ -36,15 +39,19 @@ import {
   type MeetingView,
   type RuntimeId,
 } from "@agentlee/shared";
-import { errorText, meetingsApi } from "../api.js";
+import { ApiError, errorText, meetingsApi } from "../api.js";
 import { CONVERSATIONS_KEY } from "../Sidebar.js";
 import { onStreamOpen } from "../build-version.js";
+import { useOutbox } from "../chat/outbox.js";
 import { recorder, unsupportedReason, WEB_END_TEXT, WEB_FAIL_TEXT, type RecorderState } from "./recorder.js";
 import {
-  CAPTURE_FAILURE_TEXT,
   CaptureError,
+  captureFailureText,
   closeSource,
+  hasMic,
+  isSystem,
   openSource,
+  systemAudioSupport,
   tabAudioSupport,
   type Levels,
   type Source,
@@ -168,13 +175,19 @@ const SOURCES: { mode: SourceMode; label: string; help: string }[] = [
   { mode: "mic", label: "마이크", help: "이 기기 마이크로 녹음해요." },
   { mode: "tab_mic", label: "회의 탭 + 마이크", help: "회의 탭의 소리와 내 마이크를 함께 녹음해요." },
   { mode: "tab", label: "회의 탭만", help: "회의 탭의 소리만 녹음해요." },
+  {
+    mode: "system_mic",
+    label: "시스템 소리 + 마이크",
+    help: "이 Mac에서 나는 소리 전체와 내 마이크를 함께 녹음해요.",
+  },
+  { mode: "system", label: "시스템 소리만", help: "이 Mac에서 나는 소리 전체를 녹음해요." },
 ];
 
 /**
  * "🎙️ 회의록 모드로 시작" (shown only while the admin's switch is on and this account may transcribe). Checks the
  * browser first — nothing is made where it cannot record — then opens the chosen sound source (#277: the microphone,
- * the meeting tab with the microphone, or the tab alone), then makes the meeting; on any failure what was opened is
- * closed at once. A second click while starting does nothing. The choice is not remembered: the microphone each time.
+ * the meeting tab or — #301 — the system's sound, with the microphone or alone), then makes the meeting; on any
+ * failure what was opened is closed at once. A second click while starting does nothing. The choice is not remembered: the microphone each time.
  */
 export function MeetingStart(props: {
   settings: () => Promise<ChangeSettingsRequest | undefined>;
@@ -206,7 +219,10 @@ export function MeetingStart(props: {
   // #287: the source language (fixed for the meeting) and the translation (off by default).
   const [sourceLang, setSourceLang] = useState<MeetingSourceLang>("ko");
   const [targetLang, setTargetLang] = useState<MeetingTargetLang | null>(null);
+  // #465: where it is held (fixed for the meeting).
+  const [place, setPlace] = useState<MeetingPlace>("usual");
   const busy = useRef(false);
+  const outbox = useOutbox();
   const s = state.data;
   if (!s?.enabled) return null;
   // The chip's own choice is asked about (RA9): its answer, or 확인 중 / 확인 실패 — never the default's meanwhile.
@@ -221,11 +237,17 @@ export function MeetingStart(props: {
           ? { available: false, reason: START_CHECKING }
           : (access.data ?? { available: false, reason: START_CHECK_FAILED });
   const noTranslation = startTranslationReason(props.runtime ?? sel?.runtime, choiceAccess);
-  // Lock L3: standard features only; where they are missing the tab choices are off and say why.
+  // Lock L3: standard features only; where they are missing the tab's or the system's choices are off and say why.
   const noTab = tabAudioSupport();
+  const noSystem = systemAudioSupport();
+  const offOf = (m: SourceMode) => (m === "mic" ? null : isSystem(m) ? noSystem : noTab);
+  // #301 (C9): the sign-in may be another's now (or is being read again) — nothing is started for it.
+  const checkAccount = () => {
+    if (!outbox.sure) throw new ApiError(0, "account_unsure");
+  };
   const start = async () => {
     if (busy.current) return;
-    const why = unsupportedReason() ?? (mode === "mic" ? null : noTab);
+    const why = unsupportedReason() ?? offOf(mode);
     if (why) {
       setNotice(why);
       return;
@@ -235,12 +257,17 @@ export function MeetingStart(props: {
     setNotice(null);
     try {
       const made = await startMeeting(mode, {
-        make: async () =>
-          meetingsApi.create(await props.settings(), {
-            sourceLang,
-            targetLang: noTranslation ? null : targetLang,
-          }),
+        make: async () => {
+          const settings = await props.settings();
+          checkAccount();
+          return meetingsApi.create(
+            settings,
+            { sourceLang, targetLang: noTranslation ? null : targetLang, place },
+            outbox.account,
+          );
+        },
         hand: (source, m) => {
+          checkAccount();
           qc.setQueryData(["conversation", m.conversation.id], m.conversation);
           qc.setQueryData(meetingKey(m.conversation.id), m.meeting);
           recorder.begin(source, {
@@ -255,7 +282,7 @@ export function MeetingStart(props: {
       void qc.invalidateQueries({ queryKey: MEETINGS_KEY });
       navigate(`/c/${made.conversation.id}`);
     } catch (e) {
-      if (e instanceof CaptureError) setNotice(CAPTURE_FAILURE_TEXT[e.kind]);
+      if (e instanceof CaptureError) setNotice(captureFailureText(e.kind, mode));
       else {
         setNotice(errorText(e));
         void qc.invalidateQueries({ queryKey: MEETINGS_KEY });
@@ -274,7 +301,9 @@ export function MeetingStart(props: {
       ) : (
         <>
           <button type="button" className="primary" disabled={starting} onClick={() => void start()}>
-            {starting ? (mode === "mic" ? "마이크 준비 중…" : "회의 탭 준비 중…") : "🎙️ 회의록 모드로 시작"}
+            {starting
+              ? `${mode === "mic" ? "마이크" : isSystem(mode) ? "시스템 소리" : "회의 탭"} 준비 중…`
+              : "🎙️ 회의록 모드로 시작"}
           </button>
           <fieldset className="meeting-source" data-testid="meeting-source" disabled={starting}>
             <legend className="small">소리 출처</legend>
@@ -285,7 +314,7 @@ export function MeetingStart(props: {
                   name="meeting-source"
                   value={o.mode}
                   checked={mode === o.mode}
-                  disabled={o.mode !== "mic" && !!noTab}
+                  disabled={!!offOf(o.mode)}
                   onChange={() => setMode(o.mode)}
                   data-testid={`meeting-source-${o.mode}`}
                 />{" "}
@@ -295,20 +324,41 @@ export function MeetingStart(props: {
             <p className="muted small" data-testid="meeting-source-hint">
               Chrome 탭 회의의 상대 목소리는 &apos;회의 탭 + 마이크&apos;로 받아요.
             </p>
-            {noTab ? (
+            {noTab && (
               <p className="muted small" data-testid="meeting-source-unsupported">
                 {noTab}
               </p>
-            ) : (
-              <>
-                <p className="muted small" data-testid="meeting-source-echo">
-                  스피커로 들으면 상대 목소리가 마이크에도 들어갈 수 있어요. 이어폰을 쓰면 더 깨끗해요.
-                </p>
-                <p className="muted small" data-testid="meeting-source-consent">
-                  다른 참석자의 목소리도 녹음돼요. 녹음 사실을 참석자에게 알려 주세요.
-                </p>
-              </>
             )}
+            <p className="muted small" data-testid="meeting-source-system-hint">
+              {noSystem ??
+                "'시스템 소리'는 공유 창에서 전체 화면을 고르고 '시스템 오디오 공유'를 켜야 녹음돼요. 알림, 다른 앱, 이 페이지의 소리도 녹음될 수 있어요. 시작한 뒤 '시스템 소리' 막대가 움직이는지 봐 주세요."}
+            </p>
+            <p className="muted small" data-testid="meeting-source-echo">
+              스피커로 들으면 상대 목소리가 마이크에도 들어갈 수 있어요. 이어폰을 쓰면 더 깨끗해요.
+            </p>
+            <p className="muted small" data-testid="meeting-source-consent">
+              다른 참석자의 목소리도 녹음돼요. 녹음 사실을 참석자에게 알려 주세요.
+            </p>
+          </fieldset>
+          <fieldset className="meeting-langs" data-testid="meeting-place" disabled={starting}>
+            <legend className="small">회의 환경</legend>
+            <label className="small">
+              장소{" "}
+              <select
+                value={place}
+                onChange={(e) => setPlace(e.target.value as MeetingPlace)}
+                data-testid="meeting-place-choice"
+              >
+                {MEETING_PLACES.map((p) => (
+                  <option key={p} value={p}>
+                    {MEETING_PLACE_TEXT[p].label}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <p className="muted small" data-testid="meeting-place-help">
+              {MEETING_PLACE_TEXT[place].help}
+            </p>
           </fieldset>
           <fieldset className="meeting-langs" data-testid="meeting-langs" disabled={starting}>
             <legend className="small">언어</legend>
@@ -588,9 +638,16 @@ export function mmss(ms: number): string {
   return `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
 }
 
-/** The '탭 소리 끊김(mm:ss)' note of a tab + microphone recording (from its start), or null. */
-export const tabLostText = (r: Pick<RecorderState, "startedAt" | "tabLostAt"> | null | undefined) =>
-  r?.tabLostAt == null ? null : `탭 소리 끊김(${mmss(r.tabLostAt - r.startedAt)})`;
+/** The '탭 소리 끊김(mm:ss)' ('시스템 소리 …') note of a recording with the microphone (from its start), or null. */
+export const tabLostText = (
+  r:
+    | (Pick<RecorderState, "startedAt" | "tabLostAt"> & Partial<Pick<RecorderState, "source">>)
+    | null
+    | undefined,
+) =>
+  r?.tabLostAt == null
+    ? null
+    : `${r.source && isSystem(r.source) ? "시스템" : "탭"} 소리 끊김(${mmss(r.tabLostAt - r.startedAt)})`;
 
 /**
  * The code the panel words (review R7): this tab's recording's own code first — but the page's own end codes
@@ -605,7 +662,7 @@ export function endText(
 ): string | null {
   const local = mine?.endCode ?? null;
   const web = local !== null && (WEB_END_TEXT[local] || WEB_FAIL_TEXT[local]) ? local : null;
-  const tabMode = mine?.source === "tab" || mine?.source === "tab_mic";
+  const tabMode = !!mine?.source && mine.source !== "mic";
   const server =
     tabMode &&
     (v?.status === "stopped" || v?.status === "failed") &&
@@ -903,8 +960,10 @@ export function MeetingPanel({
             <span style={{ width: `${Math.min(100, Math.round(level * 400))}%` }} />
           </span>
         )}
-        {levels && mine?.source === "tab_mic" && <LevelBar label="마이크" level={levels.mic} id="mic" />}
-        {levels && <LevelBar label="회의 탭" level={levels.tab} id="tab" />}
+        {levels && mine && hasMic(mine.source) && <LevelBar label="마이크" level={levels.mic} id="mic" />}
+        {levels && mine && (
+          <LevelBar label={isSystem(mine.source) ? "시스템 소리" : "회의 탭"} level={levels.tab} id="tab" />
+        )}
         {tabLost && (
           <span className="notice warn small" data-testid="meeting-tab-lost">
             {tabLost}
