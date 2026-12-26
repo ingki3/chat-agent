@@ -23,9 +23,10 @@ import {
   rangeStart,
   type BuiltArtifacts,
   type ChartInput,
+  type SymbolData,
   type FinanceDataset,
 } from "../src/finance/chart.js";
-import { deviation } from "../src/finance/providers.js";
+import { deviation, type FinanceCode } from "../src/finance/providers.js";
 import { FinanceService, splitJobs } from "../src/finance/service.js";
 import { fakeBars, fixtureFinanceWorker } from "../src/runtime/fake-finance.js";
 import {
@@ -1813,6 +1814,8 @@ describe("indicators on the price line and the candles (#402)", () => {
    * a number is an answer of that status, a text an answer with that body.
    */
   type NaverRow = { localTradedAt: string; closePrice: string | null };
+  /** The stock's rows and its RSI, or the code the request failed with. */
+  type KrAnswer = Partial<SymbolData & { rsi: (number | null)[]; code: FinanceCode }>;
   const krAll: NaverRow[] = [];
   const krFrom = (pages: (all: NaverRow[]) => (NaverRow[] | number | string)[]) => {
     const fixture = fixtureFinanceWorker(() => SATURDAY);
@@ -1848,7 +1851,7 @@ describe("indicators on the price line and the candles (#402)", () => {
       async () => ({ url: "http://127.0.0.1:9", port: 9 }),
       { now: () => SATURDAY },
     );
-    return async (input: Partial<ChartInput>) => {
+    return async (input: Partial<ChartInput>): Promise<KrAnswer> => {
       const r = await fetchDataset({ symbols: ["005930"], ...input }, run(svc), () => true, SATURDAY);
       if (!r.ok) return { code: r.code };
       if (r.data.kind === "financials") throw new Error("kind");

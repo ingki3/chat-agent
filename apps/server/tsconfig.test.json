@@ -15,7 +15,6 @@
   "include": ["test"],
   // Files with type errors from before #349: fix a file and take it out. No new file goes in here.
   "exclude": [
-    "test/artifact-export.test.ts",
     "test/backup.test.ts",
     "test/claude.test.ts",
     "test/file-tools.test.ts",

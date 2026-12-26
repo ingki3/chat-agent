@@ -517,7 +517,7 @@ describe("review #107: secrets now, active messages only, file text inside the b
     expect((outputs(withFile)[0]!.items as unknown[]).length).toBe(1);
     expect(withFile.results[1]!.isError ?? false).toBe(false);
     // Editing the first message cuts off everything after it — the message the file went with included.
-    expect(app.conversations!.edit(c.id, first.run.userMessageId, "다시 안녕")).toBeDefined();
+    expect(app.conversations!.edit(c.id, first.run.userMessageId!, "다시 안녕")).toBeDefined();
     const after = await send(f.cookies.owner, c.id, `/calls ${file.id}`);
     const [list, read, search] = after.results;
     expect((list!.output as { items: unknown[] }).items).toEqual([]);
@@ -708,7 +708,7 @@ describe("scrubSegment and approximate units (review #107)", () => {
 });
 
 /** The six spellings `scrubKnown` matches: the value, base64, base64url, hex, percent-encoding, JSON `\u` escapes. */
-function encodings(secret: string): Record<string, string> {
+function encodings(secret: string) {
   return {
     raw: secret,
     base64: Buffer.from(secret).toString("base64"),
@@ -1966,7 +1966,7 @@ describe("review #107 8차: the cut-off-secret rule only where the text ended ea
     const { FileTools } = await import("../src/files/text.js");
     const { CitationStore } = await import("../src/citations/store.js");
     const tools = new FileTools(app.files!, app.fileExtracts!, app.conversations!, 50);
-    const db = (app.fileExtracts as unknown as { db: Parameters<typeof CitationStore>[0] }).db;
+    const db = (app.fileExtracts as unknown as { db: ConstructorParameters<typeof CitationStore>[0] }).db;
     const cites = new CitationStore(db);
     const scope = { userId: f.users.owner.id, conversationId: c.id, runId: crypto.randomUUID() };
     const cite = async () => {
@@ -3971,7 +3971,7 @@ describe("#186 review 1차: list numbers, the whole snippet, the earlier place",
     const stored = JSON.stringify(
       app
         .conversations!.messageById(first.run.assistantMessageId)!
-        .parts.filter((p) => p.type === "citation_note"),
+        .parts.filter((p) => (p as { type?: string }).type === "citation_note"),
     );
     expect(stored).not.toContain("보류");
     expect(stored).not.toContain("보류".normalize("NFD"));
