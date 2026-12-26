@@ -2,6 +2,11 @@ import { createContext, useState } from "react";
 
 /** px from the bottom that still counts as "at the bottom". */
 export const NEAR = 80;
+/**
+ * One gesture's move of up to this many px is a slip, not meant (#485) — and this near the bottom is the very end. Chosen,
+ * not measured: over the 12 px a send's buttons take with them, under an arrow key's 40 px.
+ */
+export const SLIP = 16;
 /** A user's gesture lasts this long after its last input, or after the last scroll it made (a wheel's animation, a fling). */
 export const GESTURE_MS = 300;
 /**
@@ -82,14 +87,16 @@ type Phase = "idle" | "loose" | "gesture";
  * how far it has risen (from its lowest point) and come down (from its highest) since its segment started — a gesture,
  * a stop or a resume starts one.
  *
- * **Decisions — the only ones.** Stop following: a gesture's rise over NEAR, ending more than NEAR from the bottom, or
- * the page's move on purpose (`release`: a result link, a jump to a paragraph). Follow again: a gesture's way down
- * ending within NEAR of the bottom, or `toBottom` (a send, "↓ 맨 아래로", a thread just bound). Nothing else changes it
+ * **Decisions — the only ones.** Stop following: a gesture's rise over SLIP, ending more than SLIP from the bottom
+ * (#485: at the first small move up, so none is ever added up over gestures), or the page's move on purpose (`release`: a
+ * result link, a jump to a paragraph). Follow again: a gesture's way down over SLIP ending within NEAR of the bottom, or
+ * any way down ending within SLIP of it (2 px back as a finger lifts, 40 px up, is neither), or `toBottom` (a send,
+ * "↓ 맨 아래로", a thread just bound). Nothing else changes it
  * — no scroll event, change of size or input on its own.
  *
  * **Following.** At every change of size (the content's or the thread's own) the thread goes to its end, at once —
  * unless the user's real move up is under way (a gesture's rise of REAL px or more), a loose move up would stop the
- * following once an input claims it (a rise over NEAR, kept up to LOOSE_MS), or for a short while that never outlasts
+ * following once an input claims it (a rise over SLIP, kept up to LOOSE_MS), or for a short while that never outlasts
  * GESTURE_MS: an input that says "up" has not moved anything yet (a key's or a wheel's scroll starts a frame later), or
  * a press is down (a mouse button, a finger on the thread — and CLICK_MS after it is let go: a click or a tap lands
  * where it was pressed). Inputs that move nothing — or move it down — never hold it longer, nor does a smaller loose
@@ -293,11 +300,11 @@ export class Follower {
     this.tell();
     const d = distance(this.box);
     if (this.follows) {
-      if (this.moved - this.low > NEAR && d > NEAR) {
+      if (this.moved - this.low > SLIP && d > SLIP) {
         this.follows = false;
         this.segment();
       }
-    } else if (this.high - this.moved > 0 && d <= NEAR) {
+    } else if (this.high - this.moved > (d <= SLIP ? 0 : SLIP) && d <= NEAR) {
       this.follows = true;
       this.segment();
     }
@@ -313,7 +320,7 @@ export class Follower {
     this.userMoved();
   }
 
-  /** Whether the thread is held: the user's move up under way, may be (loose, over NEAR), about to be, or a click. */
+  /** Whether the thread is held: the user's move up under way, may be (loose, over SLIP), about to be, or a click. */
   private held() {
     const rise = this.moved - this.low;
     const now = this.clock.now();
@@ -321,7 +328,7 @@ export class Follower {
       // A press's click, whatever phase the movement is in (its gesture may be over before the click comes).
       now < this.still ||
       (this.phase === "gesture" && (rise >= REAL || now < this.wants)) ||
-      (this.phase === "loose" && rise > NEAR)
+      (this.phase === "loose" && rise > SLIP)
     );
   }
 
