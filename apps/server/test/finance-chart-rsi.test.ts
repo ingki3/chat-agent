@@ -6,10 +6,12 @@ import {
   CitationRefPart,
   DividerPart,
   FileRefPart,
+  FINANCE_DISCLAIMER,
   FinanceChartSpec,
+  FinanceKind,
   FinanceMissing,
   FinanceNotePart,
-  FinanceSource,
+  ISO_WITH_OFFSET,
   Message,
   type MessagePart,
   ReasoningPart,
@@ -220,7 +222,19 @@ const Before306Message = z.object({
       DividerPart,
       z.object({
         type: z.literal("finance_note"),
-        sources: z.array(FinanceSource).max(12),
+        // A source's six fields then: no `market` (#324), no `queried` (#310).
+        sources: z
+          .array(
+            z.object({
+              source: z.string().trim().min(1).max(80),
+              asOf: z.string().regex(ISO_WITH_OFFSET),
+              timeZone: z.string().min(1).max(64),
+              delayed: z.boolean(),
+              kind: FinanceKind,
+              label: z.string().min(1).max(160),
+            }),
+          )
+          .max(12),
         missing: z.array(FinanceMissing),
         disclaimer: z.string(),
       }),
@@ -653,7 +667,31 @@ describe("every indicator on every surface (#402 C6, C7, C14)", { timeout: 20_00
   });
 
   it("#367 T3: a build from before the chart in the answer (#306) reads the message list and the shared view: the table's rows and columns, no chart", async () => {
-    const { c, part, get, post } = await asked();
+    const { app, c, part, get, post } = await asked();
+    // The rate's source is stored with `market` (#324). Another answer whose source was only the time asked (#310:
+    // `queried`), as the server stores it.
+    const queried: FinanceNotePart = {
+      type: "finance_note",
+      sources: [
+        {
+          source: "네이버 증권",
+          asOf: "2026-12-14T10:15:00+09:00",
+          timeZone: "Asia/Seoul",
+          delayed: true,
+          kind: "intraday",
+          queried: true,
+          label: "네이버 증권 · 2026-12-14 10:15 KST 조회 기준 장중 (지연)",
+        },
+      ],
+      missing: [],
+      disclaimer: FINANCE_DISCLAIMER,
+    };
+    app.conversations!.append(c.id, { role: "user", parts: [{ type: "text", text: "삼성전자 최근 3일" }] });
+    app.conversations!.append(c.id, {
+      role: "assistant",
+      status: "complete",
+      parts: [{ type: "text", text: "최근 3일이에요." }, queried],
+    });
     const shared = await post("owner", `/api/conversations/${c.id}/shares`, {
       target: { audience: "family" },
       mode: "live",
@@ -665,6 +703,8 @@ describe("every indicator on every surface (#402 C6, C7, C14)", { timeout: 20_00
     for (const res of [list, view]) {
       expect(res.statusCode, res.body).toBe(200);
       expect(res.body).toContain(`"chart":{"artifactId":"${part.chart!.artifactId}"`); // what that build is sent
+      expect(res.body).toContain('"market":"FX"');
+      expect(res.body).toContain('"queried":true');
     }
     for (const messages of [
       z.array(Before306Message).parse((list.json() as { items: unknown }).items),
@@ -675,6 +715,19 @@ describe("every indicator on every surface (#402 C6, C7, C14)", { timeout: 20_00
       expect(tables[0]).not.toHaveProperty("chart");
       expect(tables[0]!.columns).toEqual(part.columns);
       expect(tables[0]!.rows).toEqual(part.rows);
+      // Its sources as that build knows them: the fields added since are dropped, the labels stay.
+      const notes = messages.flatMap((m) => m.parts).filter((p) => p.type === "finance_note");
+      expect(notes).toHaveLength(2);
+      expect(notes[1]!.sources[0]!.label).toBe(queried.sources[0]!.label);
+      for (const source of notes.flatMap((n) => n.sources))
+        expect(Object.keys(source).sort()).toEqual([
+          "asOf",
+          "delayed",
+          "kind",
+          "label",
+          "source",
+          "timeZone",
+        ]);
     }
   });
 

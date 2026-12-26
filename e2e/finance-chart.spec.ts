@@ -223,6 +223,13 @@ test("coming back to the window checks the chart again at once: a version no lon
   await expect(reply.getByTestId("finance-chart-off")).toBeVisible({ timeout: 10_000 });
   await expect(reply.getByTestId("finance-chart")).toHaveCount(0);
   await expect(reply.getByTestId("finance-chart-open")).toHaveCount(0);
+  // The table's own version is still readable (#367 T2): "표로 보기" shows it, its columns too.
+  await reply.getByTestId("finance-chart-table-toggle").click();
+  const table = reply.getByTestId("table-part");
+  await expect(table).toBeVisible();
+  for (const name of ["종가", "출처", "기준 시각"])
+    await expect(table.getByRole("columnheader", { name, exact: true })).toBeVisible();
+  await expect(reply.getByTestId("finance-chart-off")).toHaveCount(0);
 });
 
 test("offline when the tab comes back: the chart and '크게 보기' stay away until a new round's check succeeds", async ({
@@ -1138,8 +1145,13 @@ test("#367 T4, T5: the chart in the answer — its frame named, the table by key
   page,
   baseURL,
 }) => {
-  const { host } = new URL(baseURL!);
-  // From before the first page: every request of the tab and its frames (`data:` and `blob:` leave nothing).
+  // What may be asked for: the app's own origin — protocol, host and port, not the host alone — and a WebSocket only
+  // at that origin's own form of it (ws for http, wss for https; the app opens none today). `data:` and `blob:` are
+  // read in the browser and never go out: not counted. Any other protocol is.
+  const { origin } = new URL(baseURL!);
+  const allowed = [origin, origin.replace(/^http/, "ws")];
+  const local = ["data:", "blob:"];
+  // From before the first page: every request of the tab and its frames.
   const requests: URL[] = [];
   page.on("request", (r) => requests.push(new URL(r.url())));
   page.on("websocket", (w) => requests.push(new URL(w.url())));
@@ -1157,8 +1169,8 @@ test("#367 T4, T5: the chart in the answer — its frame named, the table by key
   await answerChart(reply);
   // The record has the chart's own page (twice: drawn again after the table), and nothing outside the app.
   expect(requests.filter((u) => /^\/a\/[^/]+\/v\/1\/raw$/.test(u.pathname)).length).toBeGreaterThanOrEqual(2);
-  const outside = requests.filter((u) => !["data:", "blob:"].includes(u.protocol) && u.host !== host);
-  expect(outside.map((u) => u.origin)).toEqual([]);
+  const outside = requests.filter((u) => !local.includes(u.protocol) && !allowed.includes(u.origin));
+  expect(outside.map((u) => `${u.protocol}//${u.host}`)).toEqual([]);
 });
 
 test("관심 종목 is gone (#187): no sidebar shortcut, and the old address goes home", async ({ page }) => {

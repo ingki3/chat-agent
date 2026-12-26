@@ -136,13 +136,21 @@ describe("the registry (#367 F9 — C12)", () => {
 
   it.each([
     [ENTRIES.map, 15],
-    [ENTRIES["finance-chart"], 3],
+    [ENTRIES["finance-chart"], 12],
   ])(
-    "the evidence of %s: each `name` (`file:line`) is a file of the repository whose lines hold that name",
+    "the evidence of %s: every bound B1–B7 has its own, each `name` (`file:line`) a file of the repository whose lines hold that name",
     (title, least) => {
       const f6 = entryOf(title).find((l) => l.startsWith("| F6 "))!;
-      const refs = [...f6.matchAll(/`([A-Za-z_][A-Za-z0-9_.]*)` \(`([^`:]+):(\d+)(?:-(\d+))?`\)/g)];
-      // Every B line with a reference of its own (B3 has none: not applicable).
+      const REF = /`([A-Za-z_][A-Za-z0-9_.]*)` \(`([^`:]+):(\d+)(?:-(\d+))?`\)/g;
+      // Its parts, each from its bold heading (`**B1**`, `**B1 예외**`) to the next bold one: a reference of its own,
+      // or "해당 없음" with the reason in brackets.
+      const parts = f6.split(/(?=\*\*(?:B\d|원칙))/).slice(1);
+      const bound = (part: string) => /^\*\*(B\d)/.exec(part)?.[1];
+      expect(parts.map(bound).filter(Boolean)).toEqual(["B1", "B2", "B3", "B4", "B5", "B6", "B7"]);
+      for (const part of parts.filter(bound))
+        if (!/^\*\*B\d\*\* 해당 없음\([^()]{5,}\)/.test(part))
+          expect(part.match(REF)?.length ?? 0, `${title} ${bound(part)}`).toBeGreaterThan(0);
+      const refs = [...f6.matchAll(REF)];
       expect(refs.length).toBeGreaterThanOrEqual(least);
       for (const [, name, file, from, to] of refs) {
         const lines = read(file!).split("\n");
