@@ -790,6 +790,21 @@ describe("changes of size an input saying up kept back: caught up with at the ne
     expect(f.following).toBe(true);
   });
 
+  it("kept back by a move up no input made (over NEAR): a key down ends that move and catches up; a wheel's turn down makes it the user's, stopped", () => {
+    for (const early of [false, true]) {
+      const { box, clock, f } = following();
+      box.move(-120);
+      f.scrolled();
+      box.grow(77);
+      f.resized();
+      expect(box.gap).toBe(197);
+      clock.tick(10);
+      f.input("down", early);
+      expect(box.gap).toBe(early ? 197 : 0);
+      expect(f.following).toBe(!early);
+    }
+  });
+
   it("only an input saying down: any other one drops the up, and leaves the catching up to the end of its gesture", () => {
     const { box, clock, f } = kept();
     f.input(); // Tab

@@ -412,6 +412,9 @@ test("#356 C4: 스레드 밖에서 ↑를 누르는 동안 답이 자랐으면, 
 }, info) => {
   test.skip(info.project.name !== "desktop", "a keyboard: the desktop project");
   test.setTimeout(60_000);
+  // The page's clock, stopped from the first ↑ and moved on between the keys: however slow the machine, no ↑ is over
+  // (300 ms) before the key after it.
+  await page.clock.install();
   const c = await seeded(page, baseURL!, "밀린 변화 따라잡기");
   await page.evaluate(() => {
     const el = document.querySelector('[data-testid="thread"]')!;
@@ -433,21 +436,24 @@ test("#356 C4: 스레드 밖에서 ↑를 누르는 동안 답이 자랐으면, 
   await expect(outside).toBeFocused();
   // ↑ held down (a key repeats) until the answer is over: nothing grows after it, so nothing else brings the thread down.
   const stop = page.getByRole("button", { name: "■ 중지" });
+  await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
   await expect(async () => {
     await page.keyboard.press("ArrowUp");
+    await page.clock.runFor(40);
     expect(await reply.getAttribute("data-status")).toBe("complete");
     expect(await stop.count()).toBe(0);
   }).toPass({ intervals: [40], timeout: 20_000 });
   // The rest of what the end changes (the buttons) is drawn under it too.
   for (let i = 0; i < 5; i++) {
     await page.keyboard.press("ArrowUp");
-    await page.waitForTimeout(40);
+    await page.clock.runFor(40);
   }
   await page.keyboard.press("ArrowUp");
   for (let i = 0; i < 6; i++) {
     await page.keyboard.press("ArrowDown");
-    await page.waitForTimeout(240);
+    await page.clock.runFor(240);
   }
+  await page.clock.resume();
   const downs = await page.evaluate(() => (window as unknown as { __downs: Downs }).__downs);
   info.annotations.push({ type: "downs", description: JSON.stringify(downs) });
   expect(downs).toHaveLength(6);
