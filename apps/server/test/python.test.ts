@@ -618,6 +618,12 @@ describe("python_run: working folder, inputs and outputs (scripted runner)", () 
     expect(fits.outputFile?.name).toBe("python-output.txt");
     expect(fits.skipped).toEqual([{ name: "b.png", reason: "unsupported_kind" }]);
     expect(fits).not.toHaveProperty("hint");
+    // A place still free after everything is stored: no hint either.
+    const spare = await run(3, ["a.txt"], long);
+    expect(spare.files.map((x) => x.name)).toEqual(["a.txt"]);
+    expect(spare.outputFile?.name).toBe("python-output.txt");
+    expect(spare.skipped).toEqual([]);
+    expect(spare).not.toHaveProperty("hint");
   });
 
   it("an output file owned by a third uid is rejected (injected fstat; server and account uids accepted) (#121 round 3)", async () => {
