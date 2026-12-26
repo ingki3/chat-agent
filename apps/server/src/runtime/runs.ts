@@ -2132,14 +2132,21 @@ export class RunManager {
     if (prev && context.trimmed) this.conversations.invalidateSession(prev.id);
     else if (prev) {
       let resumed: RuntimeSession | undefined;
+      let exited: (() => Promise<void>) | undefined;
       try {
-        resumed = await adapter.resume(prev.externalSessionId, rescrub(ctx));
+        resumed = await adapter.resume(prev.externalSessionId, {
+          ...rescrub(ctx),
+          sessionStarted: (_id, done) => void (exited = done),
+        });
         if (prev.model !== null && prev.model !== run.model) {
           await resumed.setModel(run.model);
           this.conversations.setSessionModel(prev.id, run.model);
         }
         return { session: resumed, sessionRowId: prev.id, revision: conv.revision };
       } catch (e) {
+        // Its process counts until it has really exited, like a failed start's: its records are not removed before (#470).
+        exited = resumed?.exited?.bind(resumed) ?? exited;
+        if (exited) live.exits.push(exited());
         if (resumed) await resumed.close().catch(() => {});
         // Gone, or the model could not be switched in it: a fresh session (any other failure fails the run).
         if (!(e instanceof SessionGoneError) && !resumed) throw e;

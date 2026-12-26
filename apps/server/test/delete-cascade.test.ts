@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { Writable } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CSRF_HEADER, type Message, type Run, type Share } from "@agentlee/shared";
 import { buildApp, type BuildOptions } from "../src/app.js";
@@ -21,8 +22,8 @@ import { noteStarted } from "../src/runtime/forget.js";
 import { readKey } from "../src/secrets/markers.js";
 import { CODEX_MODELS, CodexAdapter } from "../src/runtime/codex.js";
 import { replayQuery, sdk, type ReplayLog } from "./helpers/claude-replay.js";
-import { newLog, replaySpawn } from "./helpers/codex-replay.js";
-import { CLAUDE_KEY } from "./helpers/context-harness.js";
+import { cx, newLog, replaySpawn } from "./helpers/codex-replay.js";
+import { CLAUDE_KEY, CODEX_KEY } from "./helpers/context-harness.js";
 import { findSnippet, verifyStats } from "../src/citations/verify.js";
 
 /**
@@ -1059,7 +1060,7 @@ describe("runtime sessions past 48 hours (#470)", () => {
       rows: db.$client.prepare(`SELECT * FROM ${t} WHERE conversation_id = ? ORDER BY id`).all(id),
     }));
   /** A server started on what an earlier one left (its runtime keeps Claude's layout, like `world`'s). */
-  const restart = async (dataDir: string, db: Db) => {
+  const restart = async (dataDir: string, db: Db, extra: Partial<BuildOptions> = {}) => {
     const runtimes = new RuntimeRegistry();
     const fake = new FakeRuntime();
     const claude = new ClaudeAdapter({ connection: () => undefined });
@@ -1069,6 +1070,7 @@ describe("runtime sessions past 48 hours (#470)", () => {
       db,
       logger: false,
       runtimes,
+      ...extra,
     });
     cleanups.push(() => app.close());
     await app.ready();
@@ -1286,15 +1288,156 @@ describe("runtime sessions past 48 hours (#470)", () => {
     await until(() => there(s) === 0 && w.app.purge!.pendingFor() === 0);
   });
 
-  it("a hand-over that fails keeps the row and leaves no job; the next tick does it", async () => {
-    handIntervals();
+  it("Codex: a resume that failed counts until its process has exited — the records stay, then go", async () => {
+    const { dataDir, db } = folder("agentlee.db");
+    const log = newLog();
+    const replay: NonNullable<Parameters<typeof replaySpawn>[2]> = { delayMs: 1 };
+    const play = replaySpawn({ q1: cx.answer("답"), q2: cx.answer("답") }, log, replay);
+    const running = new Set<number>(); // by the order they started in
+    const runtimes = new RuntimeRegistry();
+    runtimes.register(
+      new CodexAdapter({
+        connection: (r) => ({
+          id: r.connectionId!,
+          dir: path.join(dataDir, "runtimes", r.connectionId!, r.userId),
+          auth: { kind: "api_key", apiKey: CODEX_KEY },
+        }),
+        spawn: (o) => {
+          const child = play(o);
+          const n = log.spawns.length;
+          running.add(n);
+          child.once("exit", () => running.delete(n));
+          return child;
+        },
+        bundledCatalog: async () => ({ models: CODEX_MODELS.map((m) => ({ slug: m.id })) }),
+        executable: "/nonexistent/codex",
+      }),
+    );
+    const w = await world({ dataDir, db, extra: { runtimes } });
+    const conn = w.app.connections!.store.create({
+      runtime: "codex",
+      authType: "api_key",
+      scope: "personal",
+      owner: w.f.users.owner,
+      createdBy: w.f.users.owner.id,
+      secret: CODEX_KEY,
+    });
+    w.app.connections!.store.setTestResult(conn.id, "passed", "ok", 1);
+    const c = conversation(w);
+    const chip = await w.owner.send("PUT", `/api/conversations/${c}/settings`, { runtime: "codex" });
+    expect(chip.statusCode, chip.body).toBe(200);
+    expect((await w.waitRun((await w.say(c, "q1")).run.id)).status).toBe("done");
+    const [id] = rows(db);
+    const left = () =>
+      (fs.readdirSync(path.join(dataDir, "runtimes"), { recursive: true }) as string[]).filter((f) =>
+        f.includes(id!),
+      ).length;
+    const deletes = () => log.requests.filter((r) => r.method === "thread/delete").length;
+    await until(() => running.size === 0);
+    expect(left()).toBe(2);
+    // The next question resumes it: refused (another thread shows up), and its process takes 3.4 s to go — longer than
+    // the failed resume waits for it.
+    const other = "01a1c86a-0000-7000-8000-00000000beef";
+    replay.atStart = [{ method: "thread/started", params: { thread: { id: other, turns: [] } } }];
+    replay.exitDelayMs = 3400;
+    expect((await w.waitRun((await w.say(c, "q2")).run.id)).status).toBe("failed");
+    replay.atStart = [];
+    replay.exitDelayMs = 0;
+    const resumed = log.spawns.length;
+    expect(running.has(resumed)).toBe(true); // the run is over, its process is not
+    startedAt(db, Date.now() - H48);
+    expect(w.app.purge!.retire()).toBe(1);
+    while (running.has(resumed)) {
+      expect([left(), deletes()]).toEqual([2, 0]);
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    await until(() => left() === 0 && w.app.purge!.pendingFor() === 0);
+    expect(deletes()).toBe(1);
+  });
+
+  it("a resumed session whose model cannot be switched counts the same", async () => {
     const w = await world();
+    const c = conversation(w);
+    await w.say(c, "1");
+    let exit!: () => void;
+    const exited = new Promise<void>((r) => (exit = r));
+    const resume = w.fake.resume.bind(w.fake);
+    w.fake.resume = async (id, ctx) =>
+      Object.assign(await resume(id, ctx), {
+        setModel: () => Promise.reject(new Error("no")),
+        exited: () => exited,
+      });
+    const other = await w.owner.send("PUT", `/api/conversations/${c}/settings`, { model: "fake-small" });
+    expect(other.statusCode, other.body).toBe(200);
+    await w.say(c, "2"); // on a new session
+    expect([w.fake.opened, w.fake.resumed]).toEqual([3, 1]);
+    expect(await w.app.runs!.quiet(c, 100)).toBe(false);
+    exit();
+    expect(await w.app.runs!.quiet(c, 1000)).toBe(true);
+  });
+
+  it("a server just started removes nothing yet: a process of the one before it may still write", async () => {
+    const { dataDir, db } = folder("agentlee.db");
+    const a = await world({ dataDir, db });
+    const [gone, old, open] = [conversation(a), conversation(a), conversation(a)];
+    const s = [gone, old, open].map((c) => a.session(c, "x"));
+    startedAt(db, Date.now() - H48, s[1]!.id);
+    a.app.purge!.close(); // it stops before the deleted conversation's session is forgotten
+    expect((await a.owner.send("DELETE", `/api/conversations/${gone}`)).statusCode).toBe(200);
+    await a.app.close();
+    // A server that holds the data folder (the real one) waits on its own.
+    const real = await restart(dataDir, db, { dataLock: { held: () => true } });
+    await new Promise((r) => setTimeout(r, 200));
+    expect(s.map(there)).toEqual([2, 2, 2]);
+    await real.close();
+    const t0 = performance.now();
+    const b = await restart(dataDir, db, { purge: { startMs: 600 } });
+    b.conversations!.delete(open);
+    expect(rows(db)).toEqual([]); // the past one handed over, the others deleted — each one a job
+    await until(() => s.some((x) => there(x) < 2));
+    expect(performance.now() - t0).toBeGreaterThanOrEqual(600);
+    await until(() => s.every((x) => there(x) === 0) && b.purge!.pendingFor() === 0);
+  });
+
+  it("jobs another folder's database already holds are not run on this folder: they stay", async () => {
+    const { dataDir, db } = folder("other.db");
+    const a = await world({ dataDir, db });
+    const c = conversation(a);
+    const s = a.session(c, "x");
+    const upload = a.app.files!.pathOf(a.app.files!.get(await a.upload(c, "본문"))!);
+    await a.app.close();
+    // Copied from this folder's own database, with a job for a session (and a folder) this folder still uses.
+    const job = db.$client.prepare(
+      `INSERT INTO deletion_jobs (id, kind, conversation_id, user_id, runtime, connection_id, external_session_id,
+         attempts, next_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, 0)`,
+    );
+    const owner = a.f.users.owner.id;
+    job.run(crypto.randomUUID(), "runtime_session", c, owner, "claude-code", "conn-1", s.id);
+    job.run(crypto.randomUUID(), "conversation_files", c, owner, null, null, null);
+    const b = await restart(dataDir, db);
+    b.purge!.resume();
+    await b.purge!.idle();
+    await new Promise((r) => setTimeout(r, 100)); // they had their chance
+    expect([there(s), fs.existsSync(upload), b.purge!.pendingFor()]).toEqual([2, true, 2]);
+  });
+
+  it("a hand-over that fails keeps the row and leaves no job, and says so; the next tick does it", async () => {
+    handIntervals();
+    const lines: string[] = [];
+    const w = await world({
+      extra: { logStream: new Writable({ write: (l, _e, cb) => (lines.push(String(l)), cb()) }) },
+    });
     const s = w.session(conversation(w), "x");
     startedAt(w.db, Date.now() - H48);
     for (const on of ["INSERT ON deletion_jobs", "DELETE ON runtime_sessions"]) {
       w.db.$client.exec(`CREATE TRIGGER no BEFORE ${on} BEGIN SELECT RAISE(ABORT, 'no'); END;`);
       vi.advanceTimersByTime(TICK);
       expect([rows(w.db), w.app.purge!.pendingFor(), there(s)], on).toEqual([[s.id], 0, 2]);
+      const said = lines.splice(0).filter((l) => l.includes("conversation.forget_failed"));
+      expect(said.map((l) => JSON.parse(l) as object)).toEqual([
+        expect.objectContaining({ level: 40, errorCode: "db_error" }),
+      ]);
+      expect(said[0]).not.toContain(s.id);
       w.db.$client.exec("DROP TRIGGER no");
     }
     vi.advanceTimersByTime(TICK);

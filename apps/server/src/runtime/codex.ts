@@ -808,6 +808,7 @@ export class CodexAdapter implements RuntimeAdapter {
     if (resumeId !== undefined) {
       noteStarted(resumeId);
       void exitedP.then(() => noteEnded(resumeId));
+      ctx.sessionStarted?.(resumeId, () => exitedP); // a failed resume stops waiting for it, the caller does not (#470)
     }
     const gone = (ms = 2000) => Promise.race([exitedP, new Promise<void>((r) => setTimeout(r, ms).unref())]);
     // A cancel while the session opens kills the process: the pending request fails, the open throws below.

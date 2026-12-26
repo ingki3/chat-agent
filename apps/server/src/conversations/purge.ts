@@ -19,6 +19,8 @@ export const RECONCILE_PENDING_KEY = "deletion.reconcile_incomplete";
 
 export type PurgeOptions = {
   dataDir: string;
+  /** The database is not this folder's own (another file): its jobs stay, none is run on this folder (#470). */
+  foreign?: boolean;
   runtimes: RuntimeRegistry;
   /** The run manager: a deleted conversation's jobs wait until its dropped runs have really stopped. */
   runs?: { quiet(conversationId: string): Promise<boolean> } | undefined;
@@ -36,7 +38,16 @@ export type PurgeOptions = {
   /** Backoff after a failed attempt: `retryMs · 2^(attempts-1)`, at most `maxRetryMs`. */
   retryMs?: number;
   maxRetryMs?: number;
+  /** No job runs before this long after the start (default 0; the real server: `JOBS_START_MS`). */
+  startMs?: number;
 };
+
+/**
+ * How long after its start a server that took over the folder runs no job (#470): a runtime process of the server
+ * before it is not known here and may still write what a job would remove. After a crash Claude's CLI goes on asking
+ * the model it no longer reaches, and writes its record as it gives up: 174 s when measured (docs/ops.md §38.3).
+ */
+export const JOBS_START_MS = 10 * 60_000;
 
 type JobRow = {
   id: string;
@@ -109,6 +120,7 @@ export class ConversationPurge {
   private readonly now: () => number;
   private readonly retryMs: number;
   private readonly maxRetryMs: number;
+  private readonly startAt: number;
   /**
    * Backoff kept in memory for jobs whose own backoff could not be written (the database refused the write): the
    * loop does not pick them up again before this time.
@@ -125,6 +137,7 @@ export class ConversationPurge {
     this.now = opts.now ?? Date.now;
     this.retryMs = opts.retryMs ?? 30_000;
     this.maxRetryMs = opts.maxRetryMs ?? 3_600_000;
+    this.startAt = performance.now() + (opts.startMs ?? 0);
     conversations.onDelete((id) => this.beforeRows(id));
     conversations.onDeleted((c) => {
       this.opts.cleanup?.();
@@ -402,7 +415,7 @@ export class ConversationPurge {
   }
 
   private schedule(delay: number): void {
-    if (this.closed) return;
+    if (this.closed || this.opts.foreign) return;
     if (this.running) {
       this.again = true;
       return;
@@ -411,6 +424,7 @@ export class ConversationPurge {
       if (delay > 0) return;
       clearTimeout(this.timer);
     }
+    const wait = Math.max(delay, this.startAt - performance.now());
     this.timer = setTimeout(() => {
       this.timer = undefined;
       this.running = this.work()
@@ -422,7 +436,7 @@ export class ConversationPurge {
             this.schedule(0);
           } else this.scheduleNext();
         });
-    }, delay);
+    }, wait);
     this.timer.unref();
   }
 
