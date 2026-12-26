@@ -573,9 +573,17 @@ test("폼: 거절 뒤에 어떤 기본값이 와도 거절 안내는 남고, 런
   await expect(page.getByRole("alert")).toHaveText(PICK_ONE);
   await expect(page.getByText(PICK_ONE)).toHaveCount(2);
   expect(asked).toHaveLength(1);
-  // Nor are the ones read because the page is looked at again.
+  // Nor are the ones being read again, as the page is looked at again, while the next save is refused.
   await lookAgain(page);
   await expect.poll(() => asked.length).toBe(2);
+  const refused = page.waitForResponse(
+    (r) => r.url().endsWith("/api/schedules") && r.request().method() === "POST",
+  );
+  await saveButton(page).click();
+  expect((await refused).status()).toBe(409);
+  await settledIn(page);
+  await expect(page.getByRole("alert")).toHaveText(PICK_ONE);
+  await expect(page.getByText(PICK_ONE)).toHaveCount(2);
   await arrives(after);
   await expect(page.getByRole("alert")).toHaveText(PICK_ONE);
   await expect(page.getByText(PICK_ONE)).toHaveCount(2);
