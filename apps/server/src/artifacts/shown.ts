@@ -90,7 +90,8 @@ const READ_KINDS: readonly ArtifactKind[] = ["html", "svg", "markdown"];
  * or is none (such a call was refused: there is no document), by every kind that is read. `input`: what the scrub left.
  */
 export function createShown(name: string, input: unknown): unknown {
-  if (name.replace(OUR_TOOL_PREFIX, "") !== ARTIFACT_CREATE_TOOL.name) return input;
+  const tool = ARTIFACT_CREATE_TOOL.name;
+  if (name !== tool && name !== `${OUR_TOOL_PREFIX}${tool}`) return input; // these two names, no other tool's
   if (!input || typeof input !== "object" || !knownSecrets.size()) return input;
   const call = input as { kind?: unknown; content?: unknown; slides?: unknown };
   const given = READ_KINDS.filter((k) => k === call.kind);

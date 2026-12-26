@@ -777,6 +777,22 @@ describe("the stored calls of the document tools (#533)", () => {
     expect(await w.own()).toEqual([...twice, ...twice].map(withheld));
   });
 
+  it("are judged under those two names only: a name that merely holds them is another tool's", async () => {
+    const w = await calls();
+    const secret = synthetic();
+    const made = MADE(secret);
+    const names = [
+      `artifact_create${OUR_TOOL_PREFIX}`,
+      `artifact_${OUR_TOOL_PREFIX}create`,
+      `x${OUR_TOOL_PREFIX}artifact_create`,
+      "artifact_create_2",
+    ];
+    const steps = made.flatMap((input): FakeStep[] => names.map((tool) => ({ tool, ms: 0, input })));
+    await w.say(steps);
+    knownSecrets.add(secret);
+    expect(await w.own()).toEqual(made.flatMap((x) => names.map(() => x)));
+  });
+
   it("are read and recorded byte for byte where no whole value would show", async () => {
     const w = await calls();
     const secret = synthetic();
