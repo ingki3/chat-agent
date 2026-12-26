@@ -133,34 +133,77 @@ function leaks(hay: string, forms: readonly string[]): string | undefined {
 }
 
 describe("known-secret scrubber", () => {
-  it("finds every encoding, split anywhere, and leaves ordinary text alone", () => {
-    const reg = new KnownSecrets();
+  /** 300 secrets, each in a text in one encoding and cut into pieces: drawn once, in one order, from one seed. */
+  const cases = (() => {
     const r = rng(23);
-    for (let n = 0; n < 300; n++) {
+    return Array.from({ length: 300 }, () => {
       const secret = randomSecret(r);
-      reg.add(secret);
       const name = r.pick(Object.keys(ENCODINGS));
       const enc = ENCODINGS[name]!(secret, r);
       const text = `앞 문장 ${enc} 뒤 문장`;
-      const once = scrubKnown(text, { registry: reg });
-      expect(once, `${name} ${JSON.stringify(secret)}`).not.toContain(enc);
-      expect(once).toContain("[숨김]");
-      const s = new StreamScrubber(reg);
-      const streamed =
-        chunks(text, r)
-          .map((c) => s.push(c))
-          .join("") + s.end();
-      expect(streamed, `${name} streamed`).not.toContain(enc);
-      expect(streamed).toContain("[숨김]");
-    }
-    const prose = '평범한 문장이에요. console.log("hello") %20 \\u0041 aGVsbG8= deadbeef 1234567890';
+      return { secret, name, enc, text, pieces: chunks(text, r) };
+    });
+  })();
+
+  // Every check looks for every registered value: 75 of the texts a test, so none comes near the time limit (#407).
+  it.each([0, 75, 150, 225])(
+    "finds every encoding, split anywhere, with 300 secrets known: the 75 texts from %i",
+    (from) => {
+      const reg = new KnownSecrets();
+      for (const { secret } of cases) reg.add(secret);
+      for (const { secret, name, enc, text, pieces } of cases.slice(from, from + 75)) {
+        const once = scrubKnown(text, { registry: reg });
+        expect(once, `${name} ${JSON.stringify(secret)}`).not.toContain(enc);
+        expect(once).toContain("[숨김]");
+        const s = new StreamScrubber(reg);
+        const streamed = pieces.map((c) => s.push(c)).join("") + s.end();
+        expect(streamed, `${name} streamed`).not.toContain(enc);
+        expect(streamed).toContain("[숨김]");
+      }
+    },
+  );
+
+  it("leaves ordinary text alone with 300 secrets known", () => {
+    const reg = new KnownSecrets();
+    for (const { secret } of cases) reg.add(secret);
+    // Cut by hand: the "%" comes alone, so it is held back and must come out again with what follows it.
+    const pieces = [
+      "평범한 문장이에요. ",
+      "console.log",
+      '("h',
+      'ello") ',
+      "%",
+      "20 \\u0041 aGVsbG8= deadbeef 1234",
+      "567890",
+    ];
+    const prose = pieces.join("");
     expect(scrubKnown(prose, { registry: reg })).toBe(prose);
     const s = new StreamScrubber(reg);
-    expect(
-      chunks(prose, r)
-        .map((c) => s.push(c))
-        .join("") + s.end(),
-    ).toBe(prose);
+    expect(pieces.map((c) => s.push(c)).join("") + s.end()).toBe(prose);
+  });
+
+  it("a secret registered after a check is found by the next one, a stream already open too", () => {
+    const reg = new KnownSecrets();
+    const s = new StreamScrubber(reg);
+    const r = rng(23);
+    for (const { secret } of cases.slice(0, 10)) {
+      const text = `앞 문장 ${secret} 뒤 문장 `;
+      const known = reg.size();
+      expect(scrubKnown(text, { registry: reg }), `${known} known`).toBe(text);
+      reg.add(secret);
+      expect(scrubKnown(text, { registry: reg }), `${known + 1} known`).toBe("앞 문장 [숨김] 뒤 문장 ");
+      expect(s.push(text), `${known + 1} known, streamed`).toBe("앞 문장 [숨김] 뒤 문장 ");
+      // In every encoding too: they are looked up in other indexes than the value as it is.
+      for (const [name, encode] of Object.entries(ENCODINGS)) {
+        const enc = encode(secret, r);
+        const encoded = `앞 문장 ${enc} 뒤 문장 `;
+        const streamed = chunks(encoded, r).map((c) => s.push(c));
+        for (const out of [scrubKnown(encoded, { registry: reg }), streamed.join("")]) {
+          expect(out, `${known + 1} known, ${name}`).not.toContain(enc);
+          expect(out, `${known + 1} known, ${name}`).toContain("[숨김]");
+        }
+      }
+    }
   });
 
   it("masks a secret cut off at the very end of a finished text", () => {
