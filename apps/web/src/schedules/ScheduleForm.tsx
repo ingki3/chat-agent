@@ -394,6 +394,7 @@ export function ScheduleForm(props: {
         <div className="row wrap" aria-labelledby={f("rt")}>
           <RuntimeChip
             settings={shown}
+            reading={defaults.isPending}
             options={usable.data}
             onChange={change}
             locked={saving}

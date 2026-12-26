@@ -171,7 +171,6 @@ async function fillNew(page: Page, name: string) {
 }
 async function pickCodex(page: Page) {
   await chip(page).click();
-  // By its name: the popover opens to the chip's left, its radios may lie out of the form's view.
   await popover(page).getByText("Codex", { exact: true }).click();
 }
 /** The defaults answered as an account with nothing to start on now (the server's own answer, `start` null). */
@@ -609,6 +608,7 @@ test("폼: 시작할 기본값이 없다고 읽은 뒤 다시 읽기에 실패�
   await noStart(page);
   await fillNew(page, "기본값 다시 읽기 실패");
   await expect(page.getByText(PICK_ONE)).toHaveCount(1);
+  await expect(chip(page)).toHaveText("쓸 수 있는 런타임 없음");
   await page.unroute("**/api/settings/defaults");
   await page.route("**/api/settings/defaults", (route) =>
     route.fulfill({ status: 503, json: { error: "unavailable" } }),
@@ -617,6 +617,7 @@ test("폼: 시작할 기본값이 없다고 읽은 뒤 다시 읽기에 실패�
   const failed = page.getByText("기본값을 불러오지 못했어요 — 런타임을 골라 주세요.");
   await expect(failed).toBeVisible({ timeout: 10_000 });
   await expect(page.getByText(PICK_ONE)).toHaveCount(0);
+  await expect(chip(page)).toHaveText("쓸 수 있는 런타임 없음");
   await pickCodex(page);
   await expect(failed).toHaveCount(0);
 });

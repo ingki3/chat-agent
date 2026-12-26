@@ -837,6 +837,7 @@ export function ChatPage() {
         chip={
           <RuntimeChip
             settings={chatSettings}
+            reading={conv.isPending}
             options={usable.data}
             onChange={changeSettings}
             notice={notice?.id === id ? notice.text : null}
@@ -1295,7 +1296,14 @@ export function NewChatPage() {
         outgoing={{ target: null, draft, go }}
         onDraft={keepDraft}
         autoFocus
-        chip={<RuntimeChip settings={shown} options={usable.data} onChange={change} />}
+        chip={
+          <RuntimeChip
+            settings={shown}
+            reading={defaults.isPending}
+            options={usable.data}
+            onChange={change}
+          />
+        }
         conversation={conversation}
         existingFiles={
           targetState.kind === "reading"

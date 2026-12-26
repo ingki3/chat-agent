@@ -16,9 +16,13 @@ export const RUNTIME_NAME: Record<string, string> = { "claude-code": "Claude Cod
 export const modelLabel = (options: RuntimeOption[] | undefined, runtime: string, model: string) =>
   options?.find((o) => o.runtime === runtime)?.models.find((m) => m.id === model)?.label ?? model;
 
-/** `Claude Code · Opus 5.5` */
-export function chipLabel(s: { runtime: string; model: string } | null, options?: RuntimeOption[]): string {
-  if (!s) return "쓸 수 있는 런타임 없음";
+/** `Claude Code · Opus 5.5`; with none to show, `reading`: what it comes from is still being read (#326). */
+export function chipLabel(
+  s: { runtime: string; model: string } | null,
+  options?: RuntimeOption[],
+  reading = false,
+): string {
+  if (!s) return reading ? "불러오는 중…" : "쓸 수 있는 런타임 없음";
   const name = RUNTIME_NAME[s.runtime] ?? s.runtime;
   return s.model ? `${name} · ${modelLabel(options, s.runtime, s.model)}` : name;
 }
