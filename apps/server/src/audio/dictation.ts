@@ -56,7 +56,8 @@ const HEARD_DB = -65;
 
 /**
  * The words of the model's answer; "" when nothing was said. Only a text of nothing but known invented phrases, over
- * sound the speech check finds no speech in, is dropped — never a real "감사합니다", nor a text in another script.
+ * sound the speech check finds no speech in, is dropped. So a "감사합니다" really said, but too quietly or briefly for that
+ * check (under 0.3 s of speech), goes too: it cannot be told from an invented one. A text in another script stays.
  */
 export function dictatedText(pcm: Buffer, segments: readonly Segment[]): string {
   if (filterAnswer(segments, null).filtered && !speechInput(pcm)) return "";

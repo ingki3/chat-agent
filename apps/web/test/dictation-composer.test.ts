@@ -238,6 +238,53 @@ describe("C1: into the composer, after what is typed (#477)", () => {
   });
 });
 
+describe("C6: refused for the account's permission (#477)", () => {
+  it("taken away meanwhile: said once, 🎤 gone, the text kept", async () => {
+    const t = await scene();
+    await t.type("쓰던 글");
+    await t.speak();
+    // The server says no from now on.
+    vi.mocked(dictationApi.available).mockResolvedValue(false);
+    t.written[0]!.no(new ApiError(403, "dictation_not_allowed"));
+    await t.tick();
+    expect(t.button(MIC)).toBeUndefined();
+    expect(t.said()).toContain(DICTATION_TEXT.denied);
+    expect(t.area()).toMatchObject({ value: "쓰던 글", readOnly: false });
+    await t.type("쓰던 글!");
+    expect(t.said()).not.toContain(DICTATION_TEXT.denied);
+    expect(t.button(MIC)).toBeUndefined();
+  });
+
+  it("gone at once, before the server is asked again; back if it says yes by then", async () => {
+    const t = await scene();
+    await t.speak();
+    let answer!: (yes: boolean) => void;
+    vi.mocked(dictationApi.available).mockImplementation(() => new Promise((r) => (answer = r)));
+    t.written[0]!.no(new ApiError(403, "dictation_not_allowed"));
+    await t.tick();
+    expect(t.button(MIC)).toBeUndefined();
+    answer(true);
+    await t.tick();
+    expect(t.button(MIC)).toBeDefined();
+  });
+
+  it.each([
+    new ApiError(500, "dictation_failed"),
+    new ApiError(503, "dictation_unavailable"),
+    new ApiError(409, "dictation_busy"),
+    new ApiError(403, "access_denied"),
+    new ApiError(403, "unknown"),
+    new TypeError("Failed to fetch"),
+  ])("any other failure keeps 🎤 (%s)", async (e) => {
+    const t = await scene();
+    await t.speak();
+    t.written[0]!.no(e);
+    await t.tick();
+    expect(t.button(MIC)).toBeDefined();
+    expect(dictationApi.available).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe("T2: nothing is sent while it is busy (#477, C2)", () => {
   it.each(STAGES)(
     "%s: Enter, 보내기 and 깊이 조사 send nothing and say why; the text cannot be changed",
@@ -290,6 +337,25 @@ describe("T2: nothing is sent while it is busy (#477, C2)", () => {
     expect(t.area()!.value).toBe("내일 날씨");
     expect(t.sent).not.toHaveBeenCalled();
   });
+
+  it.each(["보내기", "깊이 조사"])(
+    "%s: a held Enter's repeats press nothing; a new Enter or a space does",
+    async (name) => {
+      const t = await scene();
+      await t.type("쓰던 글");
+      const stopped = (key: string, repeat: boolean) => {
+        const preventDefault = vi.fn();
+        const down = t.propsOf(t.button(name)!).onKeyDown as ((e: unknown) => void) | undefined;
+        down?.({ key, repeat, nativeEvent: {}, preventDefault });
+        return preventDefault.mock.calls.length > 0;
+      };
+      expect([stopped("Enter", true), stopped("Enter", false), stopped(" ", false)]).toEqual([
+        true,
+        false,
+        false,
+      ]);
+    },
+  );
 
   it.each(["before the run ended", "the send's timer already set"])(
     "a queued Enter is dropped by 🎤 — %s",

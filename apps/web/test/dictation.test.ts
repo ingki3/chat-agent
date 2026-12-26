@@ -166,6 +166,29 @@ describe("T3: the recorder's states (#477)", () => {
     }
   });
 
+  it("listening: the microphone is silenced (`mute`, a call) — said at once, nothing sent", async () => {
+    const t = setup();
+    await t.at.listening();
+    t.mic.tracks[0]!.dispatchEvent(new Event("mute"));
+    expect(t.sent).toEqual([]);
+    await t.dropped(DICTATION_TEXT.lost);
+  });
+
+  it.each(["closing", "writing"] as const)(
+    "%s: a `mute` of the microphone it closed itself changes nothing — the words come in",
+    async (stage) => {
+      const t = setup();
+      await t.at[stage]();
+      t.mic.tracks[0]!.dispatchEvent(new Event("mute"));
+      expect(t.voice.snapshot().phase).toBe(stage);
+      if (stage === "closing") t.mic.recorder().deliver();
+      await t.turn();
+      t.sent[0]!.ok("내일 날씨");
+      await t.turn();
+      expect(t.typed).toEqual(["내일 날씨"]);
+    },
+  );
+
   it("listening: no recorder can be made — said, the microphone closed", async () => {
     const t = setup();
     vi.stubGlobal(
@@ -231,6 +254,7 @@ describe("T3: the recorder's states (#477)", () => {
 
   it.each([
     [new ApiError(409, "dictation_busy"), DICTATION_TEXT.busy],
+    [new ApiError(403, "dictation_not_allowed"), DICTATION_TEXT.denied],
     [new ApiError(500, "dictation_failed"), DICTATION_TEXT.failed],
     [new TypeError("Failed to fetch"), DICTATION_TEXT.failed],
   ])("writing: refused (%s) — said", async (e, text) => {
