@@ -248,6 +248,10 @@ export function registerPublicLinkRoutes(app: FastifyInstance, o: PublicLinkRout
   };
   /** The pre-publish check of a stored version (its text as written: a secret registered later is still found). */
   const check = (artifactId: string, version: number): PublicLinkCheck | undefined => {
+    // A version nobody can read (#423): that alone — nothing is counted or listed of a text that is not given out.
+    const given = artifacts.version(artifactId, version);
+    if (given && isRedactedContent(given.content))
+      return { version, secret: true, emails: 0, phones: 0, externalHosts: [], externalHostsMore: 0 };
     const v = store.storedVersion(artifactId, version);
     const finance = artifacts.isFinance(artifactId, version);
     return v && checkVersion({ version, title: v.title, content: v.content, kind: v.kind, finance });

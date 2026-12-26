@@ -4,6 +4,7 @@ import {
   ARTIFACT_EXPORTS,
   ARTIFACT_HTML_DOWNLOAD,
   ARTIFACT_REDACTED_NOTICE,
+  artifactRewriteNotice,
   artifactDownloadPath,
   artifactExportPath,
   artifactRawPath,
@@ -572,7 +573,7 @@ export function ArtifactBody({ v }: { v: ArtifactViewer }) {
   const { data, version } = v;
   if (v.revoked) return <ArtifactRevoked />;
   if (!data || version === undefined) return null;
-  if (isRedactedVersion(v)) return <ArtifactRedacted />;
+  if (isRedactedVersion(v)) return <ArtifactRedacted v={v} />;
   if (data.kind === "document")
     return (
       <DocumentBody
@@ -673,10 +674,11 @@ export function ViewerBody({ v }: { v: ArtifactViewer }) {
 }
 
 /** What replaces a redacted version (#53 review): no frame, nothing of it is requested. */
-export function ArtifactRedacted() {
+export function ArtifactRedacted({ v }: { v: Pick<ArtifactViewer, "data" | "version"> }) {
+  const info = v.data?.versions.find((x) => x.version === v.version);
   return (
     <div className="empty" role="alert" data-testid="artifact-redacted">
-      <p>{ARTIFACT_REDACTED_NOTICE}</p>
+      <p>{info?.rewritable ? artifactRewriteNotice(v.data!.id, info.version) : ARTIFACT_REDACTED_NOTICE}</p>
     </div>
   );
 }

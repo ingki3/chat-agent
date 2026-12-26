@@ -161,7 +161,7 @@ export function registerArtifactRoutes(
             versions: store.versionInfos(a.id).filter((v) => visible.includes(v.version)),
           };
         })()
-      : { ...toArtifact(a), versions: store.versionInfos(a.id), ...speechFor(req.ctx.user!.id) };
+      : { ...toArtifact(a), versions: store.versionInfos(a.id, true), ...speechFor(req.ctx.user!.id) };
     return reply.header("Cache-Control", "no-store").send(detail);
   });
 
@@ -192,7 +192,7 @@ export function registerArtifactRoutes(
         const { artifact } = store.revert(req.params.id, body.data.version);
         const detail: ArtifactDetail = {
           ...toArtifact(artifact),
-          versions: store.versionInfos(artifact.id),
+          versions: store.versionInfos(artifact.id, true),
         };
         return reply.header("Cache-Control", "no-store").send(detail);
       } catch (e) {

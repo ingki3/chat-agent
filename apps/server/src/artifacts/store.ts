@@ -29,7 +29,7 @@ import {
   scrubKnownDeep,
 } from "../secrets/known.js";
 import { finalHits } from "../secrets/serialized.js";
-import { showsKnown } from "./shown.js";
+import { showsKnown, versionShowsKnown } from "./shown.js";
 
 /**
  * A version as read (round 26): its content scrubbed by kind — canonical JSON value by value, so it stays valid —
@@ -41,6 +41,20 @@ function scrubVersion(v: ArtifactVersionRow, kind: ArtifactKind | undefined): Ar
   const out = { ...scrubKnownDeep(rest), content: scrubbed };
   if (scrubbed === content) return out.title === v.title && out.language === v.language ? v : out;
   return { ...out, bytes: Buffer.byteLength(scrubbed, "utf8"), contentHash: sha256(scrubbed) };
+}
+
+/** A stored row as read: scrubbed, and whether its page would still show a known value (#423, `showsKnown`). */
+type ReadVersion = { version: ArtifactVersionRow; shows: boolean };
+function readVersion(row: ArtifactVersionRow, kind: ArtifactKind | undefined): ReadVersion {
+  const version = scrubVersion(row, kind);
+  return { version, shows: versionShowsKnown(kind, version) };
+}
+
+/** What is given out of it: a version that would show one is unreadable, on the way out only — its row stays. */
+function givenOut({ version, shows }: ReadVersion): ArtifactVersionRow {
+  if (!shows) return version;
+  const content = REDACTED_CONTENT;
+  return { ...version, content, bytes: Buffer.byteLength(content, "utf8"), contentHash: sha256(content) };
 }
 
 export type ArtifactRow = typeof artifacts.$inferSelect;
@@ -337,21 +351,22 @@ export class ArtifactStore {
 
   /**
    * One version (default the latest) of an artifact of the scope's conversation, for `artifact_read` (#53): the
-   * same checks as `update` — an id from another conversation (or user) is not found. Scrubbed like every read.
+   * same checks as `update` — an id from another conversation (or user) is not found. Scrubbed like every read. One
+   * that `shows` a known value (#423) is given with that said: a new version without it is written from this text.
    */
   readFor(
     scope: ArtifactScope,
     artifactId: string,
     version?: number,
-  ): { artifact: ArtifactRow; version: ArtifactVersionRow } {
+  ): { artifact: ArtifactRow } & ReadVersion {
     if (!this.owns(scope)) throw new ArtifactError("artifact_not_allowed");
     const a = this.get(artifactId);
     if (!a || a.conversationId !== scope.conversationId || a.userId !== scope.userId)
       throw new ArtifactError("artifact_not_found");
-    const v = this.version(a.id, version ?? a.latestVersion);
-    if (!v) throw new ArtifactError("artifact_not_found");
-    if (isRedactedContent(v.content)) throw new ArtifactError("artifact_redacted");
-    return { artifact: a, version: v };
+    const r = this.read(a.id, version ?? a.latestVersion);
+    if (!r) throw new ArtifactError("artifact_not_found");
+    if (isRedactedContent(r.version.content)) throw new ArtifactError("artifact_redacted");
+    return { artifact: a, ...r };
   }
 
   /** Restores version `version` by copying it (title, content, language) as the newest version. */
@@ -648,6 +663,10 @@ export class ArtifactStore {
 
   /** Versions of one artifact, oldest first (API responses leave the content out: `toVersionInfo`). */
   versions(id: string): ArtifactVersionRow[] {
+    return this.readAll(id).map(givenOut);
+  }
+
+  private readAll(id: string): ReadVersion[] {
     const kind = this.kindOf(id);
     return this.db
       .select()
@@ -655,14 +674,18 @@ export class ArtifactStore {
       .where(eq(artifactVersions.artifactId, id))
       .orderBy(asc(artifactVersions.version))
       .all()
-      .map((v) => scrubVersion(v, kind));
+      .map((v) => readVersion(v, kind));
   }
 
-  /** The versions as the API lists them (no content), a report's marked (`isReport`). */
-  versionInfos(id: string): ArtifactVersionInfo[] {
-    return this.versions(id).map((v) => ({
-      ...toVersionInfo(v),
-      ...(this.isReport(id, v.version) ? { report: true as const } : {}),
+  /**
+   * The versions as the API lists them (no content), a report's marked (`isReport`) — for their `owner`, also the ones
+   * a new version can be written from (`rewritable`, #423).
+   */
+  versionInfos(id: string, owner = false): ArtifactVersionInfo[] {
+    return this.readAll(id).map((r) => ({
+      ...toVersionInfo(givenOut(r)),
+      ...(owner && r.shows ? { rewritable: true as const } : {}),
+      ...(this.isReport(id, r.version.version) ? { report: true as const } : {}),
     }));
   }
 
@@ -707,11 +730,16 @@ export class ArtifactStore {
   }
 
   version(id: string, version: number): ArtifactVersionRow | undefined {
+    const r = this.read(id, version);
+    return r && givenOut(r);
+  }
+
+  private read(id: string, version: number): ReadVersion | undefined {
     const v = this.db
       .select()
       .from(artifactVersions)
       .where(and(eq(artifactVersions.artifactId, id), eq(artifactVersions.version, version)))
       .get();
-    return v && scrubVersion(v, this.kindOf(id));
+    return v && readVersion(v, this.kindOf(id));
   }
 }
