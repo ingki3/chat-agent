@@ -321,6 +321,9 @@ const MACD_STYLE: Record<MacdPane["series"][number]["style"], { colour: string; 
   bar: { colour: "#888", dash: "" },
 };
 
+/** The panel's name: with its symbol where there is a panel a symbol. */
+const macdName = (p: MacdPane) => (p.symbol ? `${p.symbol} ${p.label}` : p.label);
+
 /**
  * The inside of MACD's panel: bars from the zero line up or down, that line over them, then the two lines — and the
  * three names at the right of the panel's own.
@@ -383,7 +386,7 @@ function drawPane(
   const y = (v: number) => (y0 + ph - ((v - lo) / (hi - lo)) * ph).toFixed(2);
   const band = pw / tips.length;
   const x = (i: number) => left + band * (i + 0.5);
-  const name = p.kind === "macd" ? `${p.label} · ${p.unit}` : p.label;
+  const name = p.kind === "macd" ? `${macdName(p)} · ${p.unit}` : p.label;
   const parts = [`<text x="${left}" y="${top + 12}" font-size="12">${escapeHtml(name)}</text>`];
   for (const [v, text] of ticks) {
     const guide = p.kind === "rsi" && v % 100 !== 0;
@@ -625,7 +628,8 @@ function drawSvg(d: Drawing): string {
           return v === null ? [] : [`${s.name} ${tip.format(v)}`];
         });
         const asOf = p.series[0]?.asOf?.[i];
-        if (said.length) lines.push(`${p.label}: ${said.join(" · ")} ${p.unit}${asOf ? ` · ${asOf}` : ""}`);
+        if (said.length)
+          lines.push(`${macdName(p)}: ${said.join(" · ")} ${p.unit}${asOf ? ` · ${asOf}` : ""}`);
         continue;
       }
       for (const s of p.series) {
