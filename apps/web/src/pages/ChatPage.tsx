@@ -69,7 +69,7 @@ import { IDLE, enter, free, type Deferred, type Queued } from "../chat/deferred-
 import { DividerView, FileRef, Parts, RUNTIME_LABEL, textOf } from "../chat/Parts.js";
 import { RuntimeChip } from "../chat/RuntimeChip.js";
 import { appendSaid, Dictation, DICTATION_KEY } from "../chat/dictation.js";
-import { GoingButton, VoiceInput, fingerOnBox } from "../chat/VoiceInput.js";
+import { GoingButton, VoiceInput, useBoxPresses } from "../chat/VoiceInput.js";
 import { ThreadFollow, useStickToBottom } from "../chat/scroll.js";
 import { useFirstDisplay } from "../chat/first-display.js";
 import { useRunStream, type LiveReply } from "../chat/stream.js";
@@ -1736,6 +1736,7 @@ function Composer(props: {
       }),
   );
   const talking = useSyncExternalStore(voice.subscribe, () => voice.busy());
+  const whole = useBoxPresses(voice);
   useEffect(() => {
     const stop = outbox.subscribe(() => {
       if (outbox.locked) voice.cancel();
@@ -2259,12 +2260,12 @@ function Composer(props: {
       )}
       {/* Files dropped on the box, or anywhere else on the screen, come through `useDropTarget` above (#361). */}
       <div
+        ref={whole}
         className="box"
         role="group"
         aria-label="메시지 쓰기"
         tabIndex={-1}
         data-testid="composer"
-        onTouchStart={fingerOnBox}
       >
         <AttachmentChips items={attach.items} onRemove={removeFile} />
         <ZipNotes notes={attach.notes} onDismiss={attach.dismissNote} />
