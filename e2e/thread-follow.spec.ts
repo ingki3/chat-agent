@@ -556,7 +556,7 @@ test("C4a+C5: 결과 링크로 옮긴 뒤 대화 읽기가 실패했다 같은 �
   let fail = false;
   await page.route(`**/api/conversations/${r.id}`, async (route) => {
     if (route.request().method() !== "GET" || !fail) return route.fallback();
-    return route.fulfill({ status: 503, json: { error: "unavailable" } });
+    return route.fulfill({ status: 403, json: { error: "forbidden" } });
   });
   await page.goto(r.url);
   await expect(target).toBeInViewport({ timeout: 10_000 });
@@ -625,7 +625,7 @@ test("C5: 대화 읽기가 실패했다가 같은 화면에서 다시 읽히면,
   await page.route(`**/api/conversations/${c.id}`, async (route) => {
     if (route.request().method() !== "GET") return route.fallback();
     await gate;
-    if (fail) return route.fulfill({ status: 503, json: { error: "unavailable" } });
+    if (fail) return route.fulfill({ status: 403, json: { error: "forbidden" } });
     return route.fallback();
   });
   await page.goto(`/c/${c.id}`);

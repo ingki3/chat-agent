@@ -93,6 +93,7 @@ import { ResearchToggle } from "../citations/ResearchToggle.js";
 import { ReferencesButton } from "../citations/ReferencesExport.js";
 import { MY_ARTIFACTS_KEY } from "../artifacts/viewer.js";
 import { markStartedHere, useAutoShow } from "../artifacts/ArtifactCard.js";
+import { readOpen, retryUnlessClosed, useClosed } from "../closed.js";
 import { FileViewContext } from "../files/context.js";
 import { DiagramFixContext, type DiagramFix } from "../chat/diagram-fix.js";
 import { MeetingPanel, MeetingStart } from "../meeting/Meeting.js";
@@ -160,8 +161,9 @@ export function ChatPage() {
     queryKey: ["conversation", id],
     queryFn: () => {
       readStarts.bump();
-      return conversations.get(id);
+      return readOpen(qc, ["conversation", id], id, () => conversations.get(id));
     },
+    retry: retryUnlessClosed,
     refetchInterval: 60_000,
   });
   // Newest page first; "이전 메시지 보기" loads older pages (shown above).
@@ -390,18 +392,17 @@ export function ChatPage() {
   const tookHandover = useCallback(() => setHandedOver(undefined), []);
   // Deleted (its read answers 404): what was sent to it is the new chat's to take care of (#308).
   // Only the server's own answer says so (a proxy's 404 page is not a deleted conversation).
-  const missing =
-    conv.error instanceof ApiError && conv.error.status === 404 && conv.error.code === "not_found";
+  const closed = useClosed(conv);
+  const missing = isGone(closed);
   useEffect(() => {
     if (missing) outbox.targetGone(id);
   }, [missing, id, outbox]);
   // Not readable by this account (403: a share turned off): what it held for it never goes — to the tray (#308).
-  const unreadable = conv.error instanceof ApiError && conv.error.status === 403;
   useEffect(() => {
-    if (unreadable) outbox.refuseHeld(id, errorText(conv.error), "forbidden");
-  }, [unreadable, id, outbox, conv.error]);
+    if (closed && !missing) outbox.refuseHeld(id, errorText(closed), "forbidden");
+  }, [closed, missing, id, outbox]);
   // Its thread is on screen: its unknown messages show there (not in the tray).
-  const showing = !conv.isError;
+  const showing = !closed;
   useEffect(() => {
     if (!showing) return;
     outbox.view(id, true);
@@ -669,7 +670,7 @@ export function ChatPage() {
   // …and drawn (#358): the thread on screen — not the "can't open" view of a failed read of the conversation — with the
   // result in its shown list. While the first display waits it is not seen: leaving then keeps "새 결과".
   const resultShown =
-    resultLoaded && !conv.isError && !!shown && (resultId === null || shown.some((m) => m.id === resultId));
+    resultLoaded && !closed && !!shown && (resultId === null || shown.some((m) => m.id === resultId));
   const linkOk = !target || found || foundOnce;
   // The link's own search (searching / found / stopped; the hash stays after it is found): only while it is
   // searching, or stopped on this very result, does it stand in for the refresh below — a found link, or a newer
@@ -724,7 +725,9 @@ export function ChatPage() {
     setNotice(null);
   };
 
-  if (conv.isError) return <Missing error={conv.error} />;
+  // Only the app's own "gone" or "not yours" takes the screen away: any other failure, a first read's too, leaves it
+  // with what is typed there (#499), and says so.
+  if (closed) return <Missing error={closed} />;
   // 회의록 모드 (#273 stage ③): the owner's meeting conversation has the meeting beside it (its bar, level and live
   // transcript) — questions are asked in the composer while it records.
   const meeting = conv.data?.kind === "meeting" && conv.data.owned === true;
@@ -808,6 +811,11 @@ export function ChatPage() {
           오프라인이에요 — 다시 연결되면 이어서 받아와요.
         </div>
       )}
+      {conv.isError && (
+        <div className="notice warn banner" role="status" data-testid="read-failed">
+          {conv.data ? "최신 내용을 읽지 못했어요." : `대화를 열 수 없어요. ${errorText(conv.error)}`}
+        </div>
+      )}
       {searchStopped === linkKey && !found && (
         <div className="notice warn banner" role="alert" data-testid="link-search-stopped">
           결과 메시지를 찾지 못했어요.{" "}
@@ -842,7 +850,7 @@ export function ChatPage() {
         chip={
           <RuntimeChip
             settings={chatSettings}
-            reading={conv.isPending}
+            reading={!conv.data}
             options={usable.data}
             onChange={changeSettings}
             notice={notice?.id === id ? notice.text : null}

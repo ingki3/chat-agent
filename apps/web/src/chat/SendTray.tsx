@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { conversations, errorText, ApiError } from "../api.js";
+import { isClosed } from "../closed.js";
 import { CONVERSATIONS_KEY } from "../Sidebar.js";
 import { isGone, restorable, trayOf, useOutbox, type Outgoing } from "./outbox.js";
 import { sendEntry } from "./send.js";
@@ -126,7 +127,7 @@ export function SendTray() {
           if (outbox.closed) return;
           if (isGone(err)) outbox.targetGone(t);
           else if (!current()) return;
-          else if (err instanceof ApiError && err.status === 403) {
+          else if (isClosed(err)) {
             outbox.refuseHeld(t, errorText(err), "forbidden");
             outbox.markForbidden(t, errorText(err));
           }

@@ -6,6 +6,7 @@ import { errorText, schedules, SCHEDULES_KEY, settings as settingsApi } from "..
 import { TopBar } from "../Shell.js";
 import { CONVERSATIONS_KEY } from "../Sidebar.js";
 import { chipLabel } from "../chat/chip.js";
+import { readOpen, retryUnlessClosed, useClosed } from "../closed.js";
 import { ScheduleForm } from "../schedules/ScheduleForm.js";
 import {
   CODE_LABEL,
@@ -209,20 +210,30 @@ export function ScheduleDetailPage() {
   const [params, setParams] = useSearchParams();
   const qc = useQueryClient();
   const editing = params.get("edit") === "1";
-  const one = useQuery({ queryKey: scheduleKey(id), queryFn: () => schedules.get(id) });
+  const one = useQuery({
+    queryKey: scheduleKey(id),
+    queryFn: () => readOpen(qc, scheduleKey(id), id, () => schedules.get(id)),
+    retry: retryUnlessClosed,
+  });
   const s = one.data;
+  const closed = useClosed(one);
   return (
     <>
       <TopBar title={<Link to="/schedules">⏰ 예약</Link>} />
       <div className="page wide">
-        {one.isError ? (
+        {closed || (one.isError && !s) ? (
           <div className="notice err" role="alert">
-            예약을 불러오지 못했어요. {errorText(one.error)}
+            예약을 불러오지 못했어요. {errorText(closed ?? one.error)}
           </div>
         ) : !s ? (
           <div className="empty muted">불러오는 중…</div>
         ) : (
           <>
+            {one.isError && (
+              <p className="notice warn small" role="status" data-testid="read-failed">
+                최신 내용을 읽지 못했어요.
+              </p>
+            )}
             <ScheduleItem schedule={s} detail />
             {editing && (
               <section className="panel" aria-labelledby="sched-edit-h">

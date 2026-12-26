@@ -361,6 +361,17 @@ describe("NewChatTarget — each state's lifetime (#376 review 4)", () => {
     expect(t.state.kind).toBe("own");
   });
 
+  it("the conversation closed to this account while its messages are read (#499): the files listed before that decide nothing — its own conversation", async () => {
+    const m = held(false);
+    const { t } = target({ files: [async () => [file({ uploadId: "u1" })]], messages: m.read });
+    t.open();
+    await until(() => lists.latest(C) !== undefined);
+    lists.drop(C);
+    m.go();
+    await until(() => t.state.kind !== "reading");
+    expect(t.state.kind).toBe("own");
+  });
+
   it("a file's read answered after a newer one applied (a send's check: a message there now): the newer view decides — its own", async () => {
     const f1 = file({ uploadId: "u1" });
     const r = held<readonly UploadedFile[]>([f1]);

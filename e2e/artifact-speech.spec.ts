@@ -316,7 +316,7 @@ test("the version on screen when it is pressed: an older one, or the newest show
   let fail = true;
   await page.route(`**/api/conversations/${h.c.id}`, (route) =>
     fail && route.request().method() === "GET"
-      ? route.fulfill({ status: 503, json: { error: "unavailable" } })
+      ? route.fulfill({ status: 403, json: { error: "forbidden" } })
       : route.fallback(),
   );
   const refocus = () => page.evaluate(() => window.dispatchEvent(new Event("visibilitychange")));

@@ -391,9 +391,9 @@ test("예약 결과 — 대화를 다시 읽지 못해 스레드 대신 '열 수
       convReads++;
       if (!refuse) return route.continue();
       return route.fulfill({
-        status: 503,
+        status: 403,
         contentType: "application/json",
-        body: JSON.stringify({ error: { code: "unavailable", message: "synthetic" } }),
+        body: JSON.stringify({ error: "forbidden" }),
       });
     },
   );

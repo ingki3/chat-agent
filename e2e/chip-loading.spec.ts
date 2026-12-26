@@ -133,8 +133,8 @@ test("nothing to show once read, or the defaults not read: the chip says so as b
   await page.unroute(chat.read);
   await page.route(chat.read, unavailable);
   await page.goto(chat.url);
-  await expect(page.getByRole("heading", { name: "대화를 열 수 없어요" })).toBeVisible({ timeout: 10_000 });
-  await expect(chip(page)).toHaveCount(0);
+  await expect(page.getByTestId("read-failed")).toContainText("대화를 열 수 없어요", { timeout: 10_000 });
+  await says(page, LOADING);
 });
 
 test("what was read stays on the chip while it is read again and when that fails; a conversation then is the error screen (#326)", async ({
@@ -165,9 +165,9 @@ test("what was read stays on the chip while it is read again and when that fails
     await (await givenUp).finished();
     await drawn(page);
     if (url === chat.url) {
-      await expect(page.getByRole("heading", { name: "대화를 열 수 없어요" })).toBeVisible();
-      await expect(chip(page)).toHaveCount(0);
-    } else await says(page, OPUS);
+      await expect(page.getByTestId("read-failed")).toHaveText("최신 내용을 읽지 못했어요.");
+    }
+    await says(page, OPUS);
     await page.unroute(read);
   }
 });
