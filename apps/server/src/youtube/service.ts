@@ -21,7 +21,7 @@ import { folderUsage } from "../python/runner.js";
 import { removeTree } from "../python/service.js";
 import { carriesSecret, urlTexts } from "../secrets/egress.js";
 import { scrubKnown, scrubKnownDeep } from "../secrets/known.js";
-import { storagePaths } from "../storage/paths.js";
+import { scratchEntries, storagePaths } from "../storage/paths.js";
 import type { YoutubeState } from "./packages.js";
 import { AudioFormat, type ProbeInfo, type YoutubeRunner } from "./runner.js";
 
@@ -194,12 +194,8 @@ export class YoutubeAudioFetcher {
   /** Removes the working folders left by an earlier process (server start). Never throws. */
   sweep(): boolean {
     const root = storagePaths(this.opts.dataDir).youtubeScratch;
-    let names: string[];
-    try {
-      names = fs.readdirSync(root);
-    } catch {
-      return true;
-    }
+    const names = scratchEntries(this.opts.dataDir, root);
+    if (!names) return false;
     let ok = true;
     for (const n of names) if (!removeTree(path.join(root, n))) ok = false;
     return ok;

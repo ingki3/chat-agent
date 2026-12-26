@@ -6,6 +6,7 @@ import { StringDecoder } from "node:string_decoder";
 import type { RunResult } from "../isolation/sandbox.js";
 import { launcherKilled, REAP_RETRIES } from "../python/runner.js";
 import { removeTree } from "../python/service.js";
+import { scratchEntries } from "../storage/paths.js";
 import {
   reapWorker,
   runWorkerCleanSync,
@@ -75,26 +76,19 @@ export function removeWorkerJob(
 /**
  * Removes the job folders left by an earlier process (server start, before any job runs). Keeps the root and its
  * `.ctl` control folder (the installed ACL is on the root and inherited by both). A leftover is removed through the
- * launcher's `clean` when there is an account (by its UUID name), then by the server. Never throws.
+ * launcher's `clean` when there is an account (by its UUID name), then by the server. Nothing is removed and the
+ * launcher is not called unless both folders could be listed (`scratchEntries`). Never throws.
  */
 export function sweepWorkerScratch(dataDir: string, account?: WorkerAccount): boolean {
   const root = workerScratchRoot(dataDir);
-  let names: string[];
-  try {
-    names = fs.readdirSync(root);
-  } catch {
-    return true;
-  }
+  const names = scratchEntries(dataDir, root);
+  const jobs = names && scratchEntries(root, path.join(root, ".ctl"));
+  if (!names || !jobs) return false;
   let ok = true;
   const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
   for (const n of names) {
     if (n === ".ctl") {
-      try {
-        for (const j of fs.readdirSync(path.join(root, ".ctl")))
-          if (!removeTree(path.join(root, ".ctl", j))) ok = false;
-      } catch {
-        ok = false;
-      }
+      for (const j of jobs) if (!removeTree(path.join(root, ".ctl", j))) ok = false;
       continue;
     }
     if (account && uuid.test(n)) runWorkerCleanSync(account, n);

@@ -15,7 +15,7 @@ import { RUNNER_ENTRY, SCRATCHPAD_DIR, type PythonEnv } from "./packages.js";
  * - **reads** the interpreter's install folder, the runner's folder and the pinned package folder (program folders,
  *   trusted, read-only), and its working folder; nothing else — no other conversation's working folder, no stored
  *   file, no home folder;
- * - **writes** its working folder only (`scratch/<user>/<conversation>/<call>`, made fresh for the call);
+ * - **writes** its working folder only (`scratch/<job id>`, made fresh for the call);
  * - **no network** (not even loopback), **no child processes** (no `process-fork`), an environment of a few fixed
  *   variables — no secret, nothing inherited from the server;
  * - **limits**: wall clock and CPU time, resident memory, output, the size of one file (RLIMIT_FSIZE) and of the
