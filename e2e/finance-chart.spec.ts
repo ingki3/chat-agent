@@ -820,28 +820,50 @@ test(
       ...symbols.map((s) => `${s} MACD(12, 26, 9)`),
     ]);
     expect(await said()).toEqual(Array(7).fill(day));
-    // One button for the five, kept over basis and zoom; the returns and RSI stay, and still say the MACD of the day.
+    // A button for the RSI and one for the five MACDs, each its own and kept over basis and zoom.
     await expect(frame.getByRole("checkbox")).toHaveCount(2);
-    const macd = (view: string) => frame.locator(`${view} g.pane.i1`);
-    const shown = async (view: string, visible: boolean) => {
-      await expect(macd(view)).toHaveCount(5);
-      for (let i = 0; i < 5; i++) await expect(macd(view).nth(i)).toBeVisible({ visible });
-      await expect(frame.locator(`${view} g.pane.i0`)).toBeVisible();
+    const shown = async (view: string, { rsi = true, macd = true } = {}) => {
+      const panes = (of: string) => frame.locator(`${view} g.pane.${of}`);
+      await expect(panes("i0")).toHaveCount(1);
+      await expect(panes("i0")).toBeVisible({ visible: rsi });
+      await expect(panes("i1")).toHaveCount(5);
+      for (let i = 0; i < 5; i++) await expect(panes("i1").nth(i)).toBeVisible({ visible: macd });
     };
-    await shown(".v0.z0", true);
+    await shown(".v0.z0");
+    // The RSI's: the returns and the five MACDs stay, and still say the RSI of the day.
+    await frame.locator("label[for=ci0]").click();
+    await shown(".v0.z0", { rsi: false });
+    expect(await said()).toEqual([day, null, day, day, day, day, day]);
+    await expect(all.locator("svg > polyline.line")).toHaveCount(5);
+    await frame.locator("label[for=cv1]").click();
+    await frame.locator("label[for=cz2]").click();
+    await expect(frame.locator(".v1.z2 svg")).toBeVisible();
+    await shown(".v1.z2", { rsi: false });
+    await frame.locator("label[for=ci0]").click();
+    await shown(".v1.z2");
+    // The last day may be Korea's alone: the RSI is read on the days both US symbols have a return — there are some.
+    const days = await frame.locator(".v1.z2 g.pane.i0 rect.hit title").allTextContents();
+    const names = days.map((d) => d.split("\n").map((l) => l.split(":")[0]));
+    const both = names.filter((d) => d.includes("AAPL") && d.includes("NVDA"));
+    expect(both.length).toBeGreaterThan(0);
+    for (const d of both) expect(d).toEqual(expect.arrayContaining(["AAPL RSI(14)", "NVDA RSI(14)"]));
+    await frame.locator("label[for=cv0]").click();
+    await frame.locator("label[for=cz0]").click();
+    await shown(".v0.z0");
+    // The MACDs': the returns and the RSI stay, and still say the MACD of the day.
     await frame.locator("label[for=ci1]").click();
-    await shown(".v0.z0", false);
+    await shown(".v0.z0", { macd: false });
     expect(await said()).toEqual([day, day, null, null, null, null, null]);
     await expect(all.locator("svg > polyline.line")).toHaveCount(5);
     await frame.locator("label[for=cv1]").click();
     await frame.locator("label[for=cz2]").click();
     await expect(frame.locator(".v1.z2 svg")).toBeVisible();
-    await shown(".v1.z2", false);
+    await shown(".v1.z2", { macd: false });
     await frame.locator("label[for=ci1]").click();
-    await shown(".v1.z2", true);
+    await shown(".v1.z2");
     await frame.locator("label[for=cv0]").click();
     await frame.locator("label[for=cz0]").click();
-    await shown(".v0.z0", true);
+    await shown(".v0.z0");
     expect(await said()).toEqual(Array(7).fill(day));
     if (hasTouch) {
       // A finger dragging over the chart, taller than the screen, scrolls the conversation.

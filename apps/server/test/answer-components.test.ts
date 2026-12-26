@@ -162,7 +162,7 @@ describe("the earlier components' instructions are unchanged (#367 C8, #362 C17)
     ];
     // #306's second line is as it was.
     expect(sha(lines[5]!)).toBe("11b4a08fb0d6d88b92e02d675fb4ff712bb15164a389023366128821d89dad3c");
-    expect(sha(lines.join("\n"))).toBe("2aa826651742522ce4ac620270cdbc671d6d7bc96113ed8d019db27fde3e673a");
+    expect(sha(lines.join("\n"))).toBe("d718c2f7f0e7b3b1ece47cf06369e082e716cdcb5b51a7f5e31aaa34de3a25ae");
   });
 
   it("pictures.md: the whole file, its front matter too (answer pictures) — pictures@1", () => {
