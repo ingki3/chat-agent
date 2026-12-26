@@ -1830,8 +1830,11 @@ label.inline {
 .md.plain {
   white-space: pre-wrap;
 }
+/* #325: "✎ 수정" goes while an answer is written. The line keeps the button's height (a line of text, its padding and its
+   border), so the text below does not move as it comes back. */
 .msg.user .meta {
   justify-content: flex-end;
+  min-height: calc(1lh + 4px);
 }
 
 /* ---- schedules (#55) ---- */
