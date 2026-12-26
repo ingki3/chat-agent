@@ -753,6 +753,7 @@ test(
   "#402: five symbols over a year, compared, with RSI and MACD — a line a symbol, a panel a symbol in its colour; a day's words, buttons, zoom, basis, table",
   { tag: "@heavy" },
   async ({ page, baseURL, hasTouch }) => {
+    test.setTimeout(90_000); // about 25 s in CI
     // A narrower phone, so that the chart itself is 360 px wide (its frame: the screen less the answer's margins).
     if (hasTouch) await page.setViewportSize({ width: 386, height: 780 });
     const symbols = ["005930", "000660", "005380", "AAPL", "NVDA"];
