@@ -78,13 +78,10 @@ export async function saveSchedule(
 }
 
 /** The server's refusal of a create with nothing to start on. */
-export const NO_RUNTIME = "no_usable_runtime";
+const NO_RUNTIME = "no_usable_runtime";
 
-/**
- * A pick or a save that failed, and when (#326): never kept as words — `formNotes` says it as things stand now.
- * `startRead`: the read of the defaults the form had then.
- */
-export type Failure = { error: unknown; at: number; startRead: number };
+/** A pick or a save that failed, and when (#326): never kept as words — `formNotes` says it as things stand now. */
+export type Failure = { error: unknown; at: number };
 
 /**
  * What the form says about its runtime (#326), worked out in this one place from what is known now: `chip`, the line
@@ -99,19 +96,17 @@ export function formNotes(q: {
   optionsFailed: boolean;
   /**
    * The defaults: being read, not readable, or read with something to start on now or not — there may still be
-   * something to pick then: the shared connection while one's own is at its limit. `startRead`: which read this is,
-   * only ever compared for being another one — when an answer came says nothing about when it was worked out.
+   * something to pick then: the shared connection while one's own is at its limit.
    */
   start: "loading" | "failed" | "none" | "ready";
-  startRead: number;
   failure: Failure | null;
   now: number;
 }): { chip: string | null; failed: string | null } {
   const { failure } = q;
   const code = failure && errorCode(failure.error);
-  // The server's word on the defaults, until another read of them can be started on: one asked for after it — the
-  // form drops the read on its way when it is refused.
-  const refused = code === NO_RUNTIME && !(q.start === "ready" && q.startRead !== failure!.startRead);
+  // The server's word on the defaults, before whatever is read of them: said until the next save or pick, which start
+  // with no failure (`failure` null).
+  const refused = code === NO_RUNTIME;
   const chip = () => {
     if (q.optionsFailed) return "런타임 목록을 불러오지 못했어요 — 화면을 새로 고쳐 주세요.";
     if (q.shown && !refused) return null;
@@ -124,7 +119,7 @@ export function formNotes(q: {
   };
   const failed = () => {
     if (!failure) return null;
-    if (code === NO_RUNTIME) return refused ? chip() : null;
+    if (refused) return chip();
     return failure.error instanceof CreateUnanswered
       ? "예약이 만들어졌는지 확인하지 못했어요. 연결이 돌아오면 화면을 새로 고쳐 예약 목록을 확인해 주세요."
       : errorText(failure.error);
