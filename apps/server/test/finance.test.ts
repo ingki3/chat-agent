@@ -2874,10 +2874,16 @@ describe("#369 (C4): the numbers in an indicator's name are not checked; every o
   it("whole names joined by any of these are names; a number's own comma or sign joins none (review rounds 1, 2)", () => {
     for (const a of NAMES)
       for (const b of NAMES)
-        for (const by of [",", "+", " + ", "·", "/"])
-          for (const text of [`${a}${by}${b}`, `**${a}**${by}**${b}**`, `**${a}**${by}${b}`])
+        for (const by of [",", "+", " + ", "·", "/"]) {
+          const whole = `${a}${by}${b}`;
+          for (const text of [whole, `**${whole}**`, `~~${whole}~~`])
             expect(check(`${text}을 더했어요.`), text).toEqual([]);
+          // Emphasized one by one: the "+" no longer stands right between the names, and is a number's sign again.
+          for (const text of [`**${a}**${by}**${b}**`, `**${a}**${by}${b}`, `${a}${by}**${b}**`])
+            expect(check(`${text}을 더했어요.`), text).toEqual(by === "+" && /^\d/.test(b) ? BOTH : []);
+        }
     expect(check("RSI(14)+20일 이동평균+50일 이동평균을 더했어요.")).toEqual([]);
+    expect(check("**RSI(14)+20일 이동평균+50일 이동평균**을 더했어요.")).toEqual([]);
     for (const text of [
       "1,020일 이동평균도 더했어요.",
       "1,200일 이동평균도 더했어요.",
@@ -2897,6 +2903,31 @@ describe("#369 (C4): the numbers in an indicator's name are not checked; every o
       "349.8+20일 이동평균도 더했어요.",
     ])
       expect(check(text), text).toEqual(BOTH);
+  });
+
+  it("only a bare + joins two names: any mark beside it, paired or not, leaves the number checked (review round 3)", () => {
+    const averages = NAMES.filter((name) => /^\d/.test(name));
+    expect(NAMES.length * averages.length).toBe(70);
+    for (const a of NAMES)
+      for (const b of averages) {
+        expect(check(`${a}+${b}도 더했어요.`), `${a}+${b}`).toEqual([]);
+        for (const mark of ["~", "*", "_", "`", "**", "__", "~~"])
+          for (const by of [`${mark}+`, `+${mark}`, `${mark}+${mark}`])
+            expect(check(`${a}${by}${b}도 더했어요.`), `${a}${by}${b}`).toEqual(BOTH);
+      }
+    for (const text of [
+      "**RSI(14)**+20일 이동평균도 더했어요.",
+      "RSI(14)+**20일 이동평균**도 더했어요.",
+      // A name that is none joins nothing after it.
+      "RSI(14)~+20일 이동평균+50일 이동평균도 더했어요.",
+    ])
+      expect(check(text), text).toEqual(BOTH);
+    const checked = (text: string) =>
+      figuresOf(text)
+        .filter((f) => !f.inName)
+        .map((f) => f.n);
+    expect(checked("RSI(14)~+20일 이동평균+50일 이동평균")).toEqual([20, 50]);
+    expect(checked("RSI(14)+20일 이동평균~+50일 이동평균")).toEqual([50]);
   });
 
   it("a sentence with a name does not become the paragraph's header: another value still needs its own source", () => {

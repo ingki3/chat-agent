@@ -309,8 +309,7 @@ const INDICATOR_NAMES = new RegExp(
   "g",
 );
 
-/** What stands between two whole names joined by a "+"; and a sign before what follows, marks or not. */
-const JOINED = new RegExp(String.raw`^${ANY_MARKS}\+${ANY_MARKS}$`);
+/** A sign before what follows, marks between them or not. */
 const SIGNED = new RegExp(String.raw`[+-]${ANY_MARKS}$`);
 
 /**
@@ -321,9 +320,10 @@ function indicatorNames(text: string, left: string) {
   const names: { start: number; end: number }[] = [];
   let [at, isName] = [0, false]; // where the last match ended, and whether it was a name
   for (const m of text.matchAll(INDICATOR_NAMES)) {
-    // A "+" right after a whole name joins the next one to it (`RSI(14)+20일 이동평균`); any other is the number's sign.
+    // A bare "+" between two whole names joins them (`RSI(14)+20일 이동평균`); any other is the number's sign, and with
+    // a mark beside it too (`RSI(14)~+20일 이동평균`, `**RSI(14)**+20일 이동평균`): marks are not paired up here.
     const before = text.slice(at, m.index);
-    const joined = isName && JOINED.test(before);
+    const joined = isName && before === "+";
     isName = !/^\d/.test(m[0]) || (left[m.index] !== " " && (joined || !SIGNED.test(before)));
     at = m.index + m[0].length;
     if (isName) names.push({ start: m.index - (joined ? 1 : 0), end: at });
