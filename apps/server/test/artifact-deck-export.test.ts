@@ -143,4 +143,24 @@ describe.skipIf(!BROWSER)("a deck's files (real headless shell)", { timeout: 120
     await render("pdf", slides);
     expect(measured.map((m) => m.chart)).toEqual([442]);
   });
+
+  it("a tall chart is as high as its letters need, up to a limit that keeps the slides after it", async () => {
+    const bars = (rows: number, series: number) =>
+      `## bars\n\n${"```"}chart\n${JSON.stringify({
+        type: "hbar",
+        labels: Array.from({ length: rows }, (_, i) => `row ${i + 1}`),
+        series: Array.from({ length: series }, (_, k) => ({
+          name: `s${k + 1}`,
+          values: Array.from({ length: rows }, (_, i) => 100 + i + k),
+        })),
+      })}\n${"```"}`;
+    const { rows } = darkRows(await render("png", [bars(12, 3), bars(60, 1), bars(60, 8), "## last"]));
+    const [some, long, huge] = measured;
+    expect(some!.letters).toBeGreaterThanOrEqual(10);
+    expect(long!.letters).toBeGreaterThanOrEqual(10);
+    // The largest a chart can be: its letters give way, the slide after it does not.
+    expect(huge!.chart).toBe(1800);
+    expect(rows.length).toBeLessThan(RENDER_LIMITS.maxHeight * 2);
+    expect(rows.slice(-900, -4).some((dark) => dark > 0)).toBe(true);
+  });
 });

@@ -11,12 +11,14 @@ const DECK_STYLE =
   ".md h1{font-size:1.9em;line-height:1.25}.md h2{font-size:1.45em;line-height:1.3;margin:0 0 .6em}.md h3{font-size:1.1em}.md li{margin:.25em 0}" +
   ".md code{font-size:.85em}.md :is(th,td)[align=right]{text-align:right}" +
   // The narrow drawing at every width: its letters are twice as large in the same height.
-  ".vz-w{display:none}.vz-n{display:block}.vz svg{width:100%;max-height:60vh}@media print{.vz svg{max-height:4.6in}}" +
+  ".vz-w{display:none}.vz-n{display:block}.vz svg{--c:60vh;width:100%;max-height:var(--c)}@media print{.vz svg{max-height:4.6in}}" +
+  // Horizontal bars grow with their rows: up to the drawing's own height, where its letters are 11px, and 1800px.
+  "@media screen{[data-chart=hbar] svg{max-height:max(var(--c),min(var(--h),1800px))}}" +
   "@media screen and (min-width:1100px) and (min-height:620px){.vz-stats,.vz-steps,.vz-compare,.vz-timeline,.callout{zoom:1.4}}" +
   "nav{display:flex;align-items:center;justify-content:center;gap:16px;padding:6px;font-size:14px}nav[hidden]{display:none}" +
   "nav button{font:inherit;font-size:20px;min-width:56px;height:40px;border:1px solid #8886;border-radius:10px;background:none;color:inherit;cursor:pointer}nav button:disabled{opacity:.35}" +
   // The PNG export's window is 100px high: every slide under the other, a chart as high as fits one under its heading.
-  "@media screen and (max-height:160px){html,body{height:auto}main{display:block;overflow:visible}section.md{min-height:450px;border-bottom:1px solid #8886;font-size:20px}.vz svg{max-height:300px}nav{display:none}}" +
+  "@media screen and (max-height:160px){html,body{height:auto}main{display:block;overflow:visible}section.md{min-height:450px;border-bottom:1px solid #8886;font-size:20px}.vz svg{--c:300px}nav{display:none}}" +
   "@page{size:13.333in 7.5in;margin:0}" +
   "@media print{html,body{height:auto;display:block}main{display:block;overflow:visible}nav{display:none}" +
   "section.md{display:block;overflow:visible;font-size:26px;break-after:page;position:relative}section.md:last-child{break-after:auto}" +
@@ -37,11 +39,13 @@ n.hidden=false;show()})()`;
 /**
  * One slide's Markdown as the server's HTML (its text escaped, so these are the renderer's own marks): a link opens a
  * new tab — in the app's frame that is refused, so a tap never replaces the deck — and no `xmlns` address, which
- * inline SVG and MathML do not need and the public link's check would list as an outside site.
+ * inline SVG and MathML do not need and the public link's check would list as an outside site. A chart's narrow drawing
+ * says how high it is (`--h`), for the style above.
  */
 const slideHtml = (markdown: string) =>
   markdownHtml(markdown)
     .replaceAll('<a href="', '<a target="_blank" rel="noreferrer" href="')
+    .replace(/viewBox="0 0 360 (\d+)"/g, '$& style="--h:$1px"')
     .replace(/ xmlns="http:\/\/www\.w3\.org\/[^"]*"/g, "");
 
 export function deckHtml(title: string, slides: readonly string[]): string {
