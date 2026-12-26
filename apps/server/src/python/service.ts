@@ -21,7 +21,7 @@ import { conversations, messages, runs } from "../db/schema.js";
 import { contentMatches } from "../files/detect.js";
 import { cleanName, FileLimitError, type FileRow, type FileStore } from "../files/store.js";
 import { scrubKnown, scrubKnownDeep } from "../secrets/known.js";
-import { storagePaths } from "../storage/paths.js";
+import { scratchEntries, storagePaths } from "../storage/paths.js";
 import { SCRATCHPAD_DIR, type ScratchpadState } from "./packages.js";
 import { JOB_ID, jobWorkdir, runLauncherCleanSync, scratchRoot, type PythonAccount } from "./account.js";
 import type { PythonJob, PythonReport, PythonRunner } from "./runner.js";
@@ -184,26 +184,19 @@ export class PythonScratchpad {
    * root and its `.ctl` control dir so the installed ACL (inherited by every job dir) survives — review #121 round
    * 3: deleting the root dropped the ACL and later jobs lost account access. An account-owned leftover is removed
    * through the launcher's `clean` (the account restores modes it may have cleared); anything else by the server.
+   * Nothing is removed and the launcher is not called unless both folders could be listed (`scratchEntries`).
    * Never throws: false when something is left (logged by the caller; the server starts anyway).
    */
   sweep(account?: PythonAccount): boolean {
     const root = scratchRoot(this.opts.dataDir);
+    const names = scratchEntries(this.opts.dataDir, root);
+    const jobs = names && scratchEntries(root, path.join(root, ".ctl"));
+    if (!names || !jobs) return false;
     let ok = true;
-    let names: string[];
-    try {
-      names = fs.readdirSync(root);
-    } catch {
-      // No scratch yet: nothing to sweep (ensureLayout/makeWorkdir create it).
-      return true;
-    }
     for (const n of names) {
       if (n === ".ctl") {
         // Keep the control dir itself; clear its stale per-job entries.
-        try {
-          for (const j of fs.readdirSync(path.join(root, ".ctl"))) removeTree(path.join(root, ".ctl", j));
-        } catch {
-          ok = false;
-        }
+        for (const j of jobs) removeTree(path.join(root, ".ctl", j));
         continue;
       }
       if (account && JOB_ID.test(n)) runLauncherCleanSync(account, n);

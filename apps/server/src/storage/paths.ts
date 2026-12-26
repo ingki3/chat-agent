@@ -112,3 +112,41 @@ export function ensureLayout(dataDir: string): StoragePaths {
   }
   return p;
 }
+
+/**
+ * A working-folder root `<dataDir>/<name>`, checked: a real folder (not a link) whose resolved path is exactly
+ * `<resolved dataDir>/<name>`. `missing` when it does not exist; `bad` for anything else (a link, a file,
+ * a folder that resolves elsewhere, an error reading it) — nothing below such a root is touched.
+ */
+export function scratchRoot(dataDir: string, root: string): { ok: string } | "missing" | "bad" {
+  let st: fs.Stats | undefined;
+  try {
+    st = fs.lstatSync(root, { throwIfNoEntry: false });
+  } catch {
+    return "bad";
+  }
+  if (!st) return "missing";
+  if (st.isSymbolicLink() || !st.isDirectory()) return "bad";
+  try {
+    const real = fs.realpathSync.native(root);
+    const want = path.join(fs.realpathSync.native(dataDir), path.basename(root));
+    return real === want ? { ok: real } : "bad";
+  } catch {
+    return "bad";
+  }
+}
+
+/**
+ * What a start-up sweep finds in `root` (`<dataDir>/<name>`, #518): nothing when there is no such folder yet; undefined
+ * when it cannot be listed or is not a plain folder (`scratchRoot`) — the sweep then touches nothing and says so.
+ */
+export function scratchEntries(dataDir: string, root: string): string[] | undefined {
+  const at = scratchRoot(dataDir, root);
+  if (at === "missing") return [];
+  if (at === "bad") return undefined;
+  try {
+    return fs.readdirSync(at.ok);
+  } catch {
+    return undefined;
+  }
+}

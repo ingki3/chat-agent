@@ -6,7 +6,7 @@ import { FILE_LIMITS, MEDIA_TOOL_LIMITS } from "@agentlee/shared";
 import { ffmpegOf, type Ffmpeg } from "../audio/packages.js";
 import { runIsolated, type RunIsolatedOptions, type RunResult } from "../isolation/sandbox.js";
 import { removeTree } from "../python/service.js";
-import { storagePaths } from "../storage/paths.js";
+import { scratchRoot, storagePaths } from "../storage/paths.js";
 
 /**
  * The audio side of a long `speech_generate` (#248): every answer is checked, decoded and measured, and the stored
@@ -65,32 +65,6 @@ export const SPEECH_AUDIO_LIMITS = {
   joinTimeoutMs: MEDIA_TOOL_LIMITS.speechJoinTimeoutMs,
   memoryBytes: 1024 * 1024 * 1024,
 } as const;
-
-/**
- * The `speech-scratch` folder, checked: a real folder (not a link) whose resolved path is exactly
- * `<resolved DATA_DIR>/speech-scratch`. `missing` when it does not exist; `bad` for anything else (a link, a file,
- * a folder that resolves elsewhere, an error reading it) — nothing below such a root is touched.
- */
-function scratchRoot(
-  dataDir: string,
-  root: string = storagePaths(dataDir).speechScratch,
-): { ok: string } | "missing" | "bad" {
-  let st: fs.Stats | undefined;
-  try {
-    st = fs.lstatSync(root, { throwIfNoEntry: false });
-  } catch {
-    return "bad";
-  }
-  if (!st) return "missing";
-  if (st.isSymbolicLink() || !st.isDirectory()) return "bad";
-  try {
-    const real = fs.realpathSync.native(root);
-    const want = path.join(fs.realpathSync.native(dataDir), path.basename(root));
-    return real === want ? { ok: real } : "bad";
-  } catch {
-    return "bad";
-  }
-}
 
 const WORKDIR_NAME = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
