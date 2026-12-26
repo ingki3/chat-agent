@@ -338,22 +338,49 @@ describe("T2: nothing is sent while it is busy (#477, C2)", () => {
     expect(t.sent).not.toHaveBeenCalled();
   });
 
-  it.each(["보내기", "깊이 조사"])(
-    "%s: a held Enter's repeats press nothing; a new Enter or a space does",
-    async (name) => {
-      const t = await scene();
-      await t.type("쓰던 글");
-      const stopped = (key: string, repeat: boolean) => {
-        const preventDefault = vi.fn();
-        const down = t.propsOf(t.button(name)!).onKeyDown as ((e: unknown) => void) | undefined;
-        down?.({ key, repeat, nativeEvent: {}, preventDefault });
-        return preventDefault.mock.calls.length > 0;
-      };
-      expect([stopped("Enter", true), stopped("Enter", false), stopped(" ", false)]).toEqual([
-        true,
-        false,
-        false,
-      ]);
+  it("보내기: a held Enter's repeats press nothing (■ 중지 was the same element); a new Enter or a space does", async () => {
+    const t = await scene();
+    await t.type("쓰던 글");
+    const stopped = (key: string, repeat: boolean) => {
+      const preventDefault = vi.fn();
+      const down = t.propsOf(t.button("보내기")!).onKeyDown as ((e: unknown) => void) | undefined;
+      down?.({ key, repeat, nativeEvent: {}, preventDefault });
+      return preventDefault.mock.calls.length > 0;
+    };
+    expect([stopped("Enter", true), stopped("Enter", false), stopped(" ", false)]).toEqual([
+      true,
+      false,
+      false,
+    ]);
+  });
+
+  describe.each(["보내기", "깊이 조사"])(
+    "%s while it is busy is another button, that sends nothing",
+    (name) => {
+      it.each(["the words", "a failure", "취소"])("until %s: the one that sends is new", async (end) => {
+        const t = await scene();
+        await t.type("쓰던 글");
+        const before = t.button(name)!;
+        await t.speak();
+        const held = t.button(name)!;
+        expect(held).not.toBe(before);
+        expect(t.propsOf(held)).toMatchObject({ "aria-disabled": true, disabled: false });
+        const press = t.propsOf(held).onClick as () => void;
+        if (end === "the words") t.written[0]!.ok("내일 날씨");
+        else if (end === "a failure") t.written[0]!.no(new ApiError(500, "dictation_failed"));
+        else t.press("취소");
+        await t.tick();
+        const after = t.button(name)!;
+        expect(after).not.toBe(held);
+        expect(t.propsOf(after)["aria-disabled"]).toBeUndefined();
+        // The one that is gone, pressed after all: nothing.
+        press();
+        await t.tick();
+        expect([t.sent.mock.calls, t.asked.mock.calls]).toEqual([[], []]);
+        t.press(name);
+        await t.tick();
+        expect(t.sent.mock.calls.length + t.asked.mock.calls.length).toBe(1);
+      });
     },
   );
 

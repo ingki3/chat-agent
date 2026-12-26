@@ -9,8 +9,10 @@ import {
   useState,
   useSyncExternalStore,
   type ClipboardEvent,
+  type ComponentProps,
   type KeyboardEvent,
   type ReactNode,
+  type RefObject,
 } from "react";
 import { flushSync } from "react-dom";
 import { RecheckTick, useReadStarts } from "../rounds.js";
@@ -1638,8 +1640,33 @@ const AssistantMessage = memo(function AssistantMessage({
 });
 
 /**
- * On every button that sends the composer (#477): a held Enter's repeats press nothing, as in its text (`onKey`) — else
- * they would send the words said the moment those are in and the button works again.
+ * In a sending button's place while the composer is dictated into (#477): it looks the same, and only says why nothing
+ * is sent. An element of its own, never the one that sends: a press begun on it (a key, the mouse, a finger) and let go
+ * once the words are in sends nothing. If it has the focus as it goes, the composer itself takes it: a key still held
+ * would press the new button or 🎤, or type a space into the text — there it does nothing, and Tab goes on to the text.
+ * A finger's tap alone is given by the browser to whatever is there as it is lifted: the button that went refuses it.
+ */
+function HeldButton({
+  composer,
+  ...look
+}: ComponentProps<"button"> & { composer: RefObject<HTMLElement | null> }) {
+  const self = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(() => {
+    const [me, whole] = [self.current!, composer.current];
+    // (Heard after it went too: a touch ends where it began.)
+    me.addEventListener("touchend", (e) => {
+      if (!me.isConnected) e.preventDefault();
+    });
+    return () => {
+      if (document.activeElement === me) whole?.focus();
+    };
+  }, [composer]);
+  return <button {...look} ref={self} type="button" aria-disabled />;
+}
+
+/**
+ * On 보내기 (#477): a held Enter's repeats press nothing, as in the text (`onKey`). ■ 중지 is the same element in the same
+ * place: an Enter held on it would go on to send what the composer holds.
  */
 const noHeldEnter = (e: KeyboardEvent<HTMLButtonElement>) => {
   if (e.key === "Enter" && e.repeat) e.preventDefault();
@@ -1758,6 +1785,7 @@ function Composer(props: {
   const [speechNote, setSpeechNote] = useState(() => !!props.initial?.speech);
   if (speechNote && !text.trim()) setSpeechNote(false);
   const box = useRef<HTMLTextAreaElement>(null);
+  const whole = useRef<HTMLDivElement>(null);
   const { onInitialTaken } = props;
   /** This composer instance (#308): its own sends' refusals come back to it by itself; the tray may hand it others. */
   const [composerId] = useState(() => `c-${crypto.randomUUID()}`);
@@ -2110,7 +2138,7 @@ function Composer(props: {
   useEffect(() => () => outbox.setComposer(composerId, null), [outbox, composerId]);
   /** Sends the composer's text and files as a 깊이 조사 question (never queued: a plan card comes first). */
   const startResearch = async () => {
-    if (!props.research || !text.trim() || voice.refuses()) return;
+    if (!props.research || !text.trim()) return;
     if (isMaybeAsked(text, attach.ready)) return;
     // The new chat's first question: its target checked first, as a send's (#376 review 3).
     if (props.target) {
@@ -2234,6 +2262,29 @@ function Composer(props: {
     e.preventDefault();
     addFiles(e.clipboardData.files);
   };
+  // What 깊이 조사 and 보내기 look like — the same while it is dictated into, when others stand there (`HeldButton`).
+  const researchLook = props.research && {
+    className: "small research-start",
+    "data-testid": "research-start",
+    disabled:
+      !!props.research.disabled || !text.trim() || sending || checking || props.busy || attach.uploading,
+    title:
+      props.research.disabled ??
+      "입력한 질문을 깊이 조사해요: 계획을 먼저 보여 드리고, 승인하면 여러 출처를 찾아 검증한 보고서를 만들어요 (최대 30분)",
+    "aria-label": props.research.disabled ? `깊이 조사 — ${props.research.disabled}` : "깊이 조사",
+    children: (
+      <>
+        <span aria-hidden>🔬</span>
+        <span className="research-label"> 깊이 조사</span>
+      </>
+    ),
+  };
+  const sendLook = {
+    className: "primary",
+    disabled: !text.trim() || sending || checking || props.busy || attach.uploading,
+    title: attach.uploading ? "파일을 다 올린 뒤에 보낼 수 있어요" : undefined,
+    children: "보내기",
+  };
   return (
     <div className="composer">
       {speechNote && (
@@ -2242,7 +2293,14 @@ function Composer(props: {
         </p>
       )}
       {/* Files dropped on the box, or anywhere else on the screen, come through `useDropTarget` above (#361). */}
-      <div className="box" data-testid="composer">
+      <div
+        ref={whole}
+        className="box"
+        role="group"
+        aria-label="메시지 쓰기"
+        tabIndex={-1}
+        data-testid="composer"
+      >
         <AttachmentChips items={attach.items} onRemove={removeFile} />
         <ZipNotes notes={attach.notes} onDismiss={attach.dismissNote} />
         <textarea
@@ -2360,48 +2418,21 @@ function Composer(props: {
           )}
           <span className="grow" />
           {props.chip}
-          {props.research && !stop && (
-            <button
-              type="button"
-              className="small research-start"
-              data-testid="research-start"
-              disabled={
-                !!props.research.disabled ||
-                !text.trim() ||
-                sending ||
-                checking ||
-                props.busy ||
-                attach.uploading
-              }
-              title={
-                props.research.disabled ??
-                "입력한 질문을 깊이 조사해요: 계획을 먼저 보여 드리고, 승인하면 여러 출처를 찾아 검증한 보고서를 만들어요 (최대 30분)"
-              }
-              aria-disabled={talking || undefined}
-              aria-label={props.research.disabled ? `깊이 조사 — ${props.research.disabled}` : "깊이 조사"}
-              onKeyDown={noHeldEnter}
-              onClick={() => void startResearch()}
-            >
-              <span aria-hidden>🔬</span>
-              <span className="research-label"> 깊이 조사</span>
-            </button>
-          )}
+          {researchLook &&
+            !stop &&
+            (talking ? (
+              <HeldButton {...researchLook} composer={whole} onClick={() => voice.refuses()} />
+            ) : (
+              <button {...researchLook} type="button" onClick={() => void startResearch()} />
+            ))}
           {stop ? (
             <button type="button" onClick={stop}>
               ■ 중지
             </button>
+          ) : talking ? (
+            <HeldButton {...sendLook} composer={whole} onClick={() => voice.refuses()} />
           ) : (
-            <button
-              type="button"
-              className="primary"
-              disabled={!text.trim() || sending || checking || props.busy || attach.uploading}
-              aria-disabled={talking || undefined}
-              title={attach.uploading ? "파일을 다 올린 뒤에 보낼 수 있어요" : undefined}
-              onKeyDown={noHeldEnter}
-              onClick={submit}
-            >
-              보내기
-            </button>
+            <button {...sendLook} type="button" onKeyDown={noHeldEnter} onClick={submit} />
           )}
         </div>
       </div>
