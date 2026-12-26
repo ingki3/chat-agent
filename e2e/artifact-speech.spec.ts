@@ -135,8 +135,11 @@ test("a held Enter only fills the composer in; a new Enter sends it once with wh
 }) => {
   const h = await open(page, baseURL!);
   await button(page).focus();
+  // Until this answer an Enter sends nothing (its own test below).
+  const runRead = page.waitForResponse(`**/api/conversations/${h.c.id}/active-run`);
   await page.keyboard.down("Enter");
   await expect(box(page)).toBeFocused();
+  await (await runRead).finished();
   // Still held: the browser goes on repeating it, now into the composer.
   for (let i = 0; i < 5; i++) await page.keyboard.down("Enter");
   await page.keyboard.up("Enter");
@@ -306,5 +309,110 @@ test("the version on screen when it is pressed: an older one, or the newest show
   await expect(box(page)).toHaveValue("");
   await expect(note(page)).toHaveCount(0);
   expect(h.sends).toEqual([]);
+  await page.unrouteAll({ behavior: "ignoreErrors" });
+});
+
+/** The conversation opened (its run state read: none), then the artifact's card — all in the app, nothing reloaded. */
+const viaChat = async (page: Page, h: { c: { id: string }; id: string }) => {
+  await page.goto(`/c/${h.c.id}`);
+  await expect(users(page)).toHaveCount(1);
+  await expect(page.getByRole("button", { name: "보내기" })).toBeVisible();
+  await page.locator(`a[href^="/a/${h.id}"]`).first().click();
+  await expect(button(page)).toBeVisible();
+};
+
+test("back in a conversation where a reply was started elsewhere meanwhile: a new Enter sends nothing, says to wait, and keeps the text and the notice (C3, C7)", async ({
+  page,
+  baseURL,
+}) => {
+  const h = await open(page, baseURL!);
+  const name = `speech-${tag()}`;
+  await viaChat(page, h);
+  await h.post(`/gate ${name}`);
+  await button(page).click();
+  await expect(box(page)).toHaveValue(request(h.id, 1));
+  await page.keyboard.type("짧게");
+  await page.keyboard.press("Enter");
+  await expect(page.getByTestId("busy-hint")).toHaveText("답변이 끝난 뒤에 보낼 수 있어요.");
+  await expect(box(page)).toHaveValue(`${request(h.id, 1)}짧게`);
+  await expect(note(page)).toBeVisible();
+  // The reply shows as running; the hint stays with it.
+  await expect(page.getByRole("button", { name: "■ 중지" })).toBeVisible();
+  await expect(page.getByTestId("busy-hint")).toBeVisible();
+  await expect(queued(page)).toHaveCount(0);
+  expect(h.sends).toEqual([]);
+
+  const other = await newConversation(page.request, baseURL!, `놓기 ${name}`);
+  await page.request.post(`/api/conversations/${other.id}/messages`, {
+    data: { text: `/release ${name}` },
+    headers: csrf(baseURL!),
+  });
+  await expect(page.getByRole("button", { name: "보내기" })).toBeEnabled();
+  await expect(box(page)).toHaveValue(`${request(h.id, 1)}짧게`);
+  await expect(note(page)).toBeVisible();
+  expect(h.sends).toEqual([]);
+  await box(page).press("Enter");
+  await expect(box(page)).toHaveValue("");
+  await expect(users(page)).toHaveCount(3);
+  expect(h.sends).toEqual([`${request(h.id, 1)}짧게`]);
+  await h.idle();
+  await page.unrouteAll({ behavior: "ignoreErrors" });
+});
+
+test("until the run state is read again an Enter sends nothing; a read that failed is asked again by the next Enter (C3, C7)", async ({
+  page,
+  baseURL,
+}) => {
+  const h = await open(page, baseURL!);
+  await viaChat(page, h);
+  const reads: Route[] = [];
+  let mode: "hold" | "fail" | "pass" = "hold";
+  let failed = 0;
+  await page.route(`**/api/conversations/${h.c.id}/active-run`, (route) => {
+    if (mode === "hold") reads.push(route);
+    else if (mode === "fail") {
+      failed++;
+      return route.fulfill({ status: 503, json: { error: "unavailable" } });
+    } else return route.fallback();
+  });
+  const hint = page.getByTestId("busy-hint");
+  const kept = async () => {
+    await expect(box(page)).toHaveValue(request(h.id, 1));
+    await expect(note(page)).toBeVisible();
+    expect(h.sends).toEqual([]);
+  };
+  await button(page).click();
+  await expect.poll(() => reads.length).toBeGreaterThan(0);
+  await box(page).press("Enter");
+  await expect(hint).toBeVisible();
+  await kept();
+  // Offline: said as ever.
+  await page.context().setOffline(true);
+  await box(page).press("Enter");
+  await expect(page.getByTestId("composer").getByRole("alert")).toContainText("오프라인");
+  await kept();
+  await page.context().setOffline(false);
+  // The read fails, and its one retry: still not known.
+  mode = "fail";
+  for (const r of reads.splice(0)) await r.fulfill({ status: 503, json: { error: "unavailable" } });
+  await expect.poll(() => failed).toBe(1);
+  await page.waitForTimeout(500);
+  await box(page).press("Enter");
+  await expect(hint).toBeVisible();
+  await expect.poll(() => failed).toBe(3);
+  await page.waitForTimeout(500);
+  await expect(hint).toBeVisible();
+  await kept();
+  // Asked again by the next Enter: none is running, so the hint goes — that Enter itself is never sent later.
+  mode = "pass";
+  await box(page).press("Enter");
+  await expect(hint).toHaveCount(0);
+  await page.waitForTimeout(300);
+  await kept();
+  await box(page).press("Enter");
+  await expect(box(page)).toHaveValue("");
+  await expect(users(page)).toHaveCount(2);
+  expect(h.sends).toEqual([request(h.id, 1).trim()]);
+  await h.idle();
   await page.unrouteAll({ behavior: "ignoreErrors" });
 });

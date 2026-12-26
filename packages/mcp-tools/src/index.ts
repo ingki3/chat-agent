@@ -68,6 +68,11 @@ export type McpHost = {
   toolsFor?(userId: string, scope?: ToolScope): readonly ServerToolInfo[];
   runTool?(name: string, input: Record<string, unknown>, scope: ToolScope): Promise<SkillResult>;
   /**
+   * What a call of a tool this request's list leaves out is told, when the host has words for it (#478: one switched
+   * off since the run was given its list). The tool is never listed and nothing runs. Absent or undefined: not found.
+   */
+  unlisted?(name: string, scope: ToolScope): Extract<SkillResult, { ok: false }> | undefined;
+  /**
    * #297: every result's value as it is sent — success, error, hint, `echo_time` — made safe as the JSON text it becomes
    * (the host's check of the final serialized string; an error's code is never masked); undefined: it cannot be sent
    * (the host's refusal goes instead, `blocked`).
@@ -127,8 +132,22 @@ function resultOf(host: McpHost) {
   };
 }
 
-/** A fresh MCP server bound to one authenticated request (stateless transport: one server per HTTP request). */
-function serverFor(host: McpHost, token: string, scope: ToolScope): McpServer {
+/** The tool a request's body calls — a single `tools/call`, never a batch (which may also ask for the list). */
+function calledTool(body: unknown): string | undefined {
+  const b = body as { method?: unknown; params?: { name?: unknown } } | null;
+  return b?.method === "tools/call" && typeof b.params?.name === "string" ? b.params.name : undefined;
+}
+
+const failure = (r: Extract<SkillResult, { ok: false }>) => ({
+  error: r.code,
+  ...(r.hint ? { hint: r.hint } : {}),
+});
+
+/**
+ * A fresh MCP server bound to one authenticated request (stateless transport: one server per HTTP request).
+ * `called`: the tool this request calls.
+ */
+function serverFor(host: McpHost, token: string, scope: ToolScope, called?: string): McpServer {
   const server = new McpServer({ name: MCP_SERVER_NAME, version: "0.1.0" });
   const result = resultOf(host);
   // A run can end (and its token be revoked) while a tool is working: its result then goes nowhere.
@@ -171,10 +190,19 @@ function serverFor(host: McpHost, token: string, scope: ToolScope): McpServer {
         const r = await host.runTool(tool.name, input, scope);
         if (!stillValid()) return result({ error: "unauthorized" }, true);
         host.onToolCall?.(tool.name, scope, r.ok);
-        return r.ok ? result(r.output) : result({ error: r.code, ...(r.hint ? { hint: r.hint } : {}) }, true);
+        return r.ok ? result(r.output) : result(failure(r), true);
       },
     );
   }
+  // Left out of the list, yet called: the host's words, if it has any (this request is that call — it lists nothing).
+  const left =
+    called !== undefined && !tools.some((t) => t.name === called)
+      ? host.unlisted?.(called, scope)
+      : undefined;
+  if (called !== undefined && left)
+    server.registerTool(called, {}, () =>
+      stillValid() ? result(failure(left), true) : result({ error: "unauthorized" }, true),
+    );
 
   for (const skill of host.skillsFor(scope.userId, scope, tools)) {
     server.registerTool(
@@ -257,7 +285,7 @@ export function createMcpHandler(host: McpHost, port: () => number) {
         return deny(host, res, 400, "invalid_json");
       }
 
-      const server = serverFor(host, token, scope);
+      const server = serverFor(host, token, scope, calledTool(body));
       // Stateless (no session id option): every request is authenticated on its own, nothing is kept between them.
       const transport = new StreamableHTTPServerTransport({ enableJsonResponse: true });
       res.on("close", () => {

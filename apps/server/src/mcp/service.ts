@@ -126,7 +126,7 @@ import { hasGapMarks, visibleIndex } from "../citations/verify.js";
  * say "try again"), then not to call it again by itself — a call may have been paid. `media_bad_option` stays as it is:
  * refused before the script is sent or paid for, its hint is how the model learns the voices.
  */
-function speechFailure(r: Extract<SkillResult, { ok: false }>): SkillResult {
+function speechFailure(r: Extract<SkillResult, { ok: false }>): Extract<SkillResult, { ok: false }> {
   if (r.code === "media_bad_option") return r;
   const own = r.hint === MEDIA_TOOL_HINTS.media_failed ? undefined : r.hint;
   const why = own ?? `음성을 만들지 못했어요.${r.code === "media_failed" ? " 비용이 나갔을 수 있어요." : ""}`;
@@ -1199,6 +1199,18 @@ export class McpService {
     );
   }
 
+  /**
+   * `speech_generate` called while the tool list leaves it out (#478 C6): switched off since the run was given its list.
+   * A run that could have had it gets one fixed failure, whatever the reason (off, no model, no key); any other (a
+   * schedule's, a 깊이 조사 step's without it) is told nothing — not found, as for every other tool.
+   */
+  private speechWithdrawn(name: string, scope: ToolScope): Extract<SkillResult, { ok: false }> | undefined {
+    if (!this.mediaTools.some((t) => t.kind === "speech" && t.name === name)) return undefined;
+    if (scope.skills || !this.users.byId(scope.userId)?.active) return undefined;
+    if (!this.tokens.permits(scope.runId, name)) return undefined;
+    return speechFailure({ ok: false, code: "media_disabled", hint: MEDIA_TOOL_HINTS.media_disabled! });
+  }
+
   /** Whether this user may use at least one of these skills now (`allows`). */
   allowsAny(userId: string, skills: readonly string[]): boolean {
     return skills.some((s) => this.allows(userId, s));
@@ -1354,6 +1366,7 @@ export class McpService {
         ...this.toolsFor(userId, scope),
         ...(scope ? this.meetingToolsFor(userId, scope) : []),
       ],
+      unlisted: (name, scope) => this.speechWithdrawn(name, scope),
       runTool: async (name, input, scope) => {
         const t0 = now();
         // A 깊이 조사 step's own limits (#211): its tools only, its call budget — refused before anything runs.

@@ -191,8 +191,13 @@ export function ChatPage() {
     },
     [qc],
   );
+  const { state: navState, pathname, search: query, hash: navHash } = useLocation();
+  // Opened with a request for speech (#478 C3): what was known of a run here may be from before another screen started
+  // one — read again now, and until that answer an Enter is taken as while a reply is written.
+  const [runUnread, setRunUnread] = useState(() => !!handoverOf(navState)?.speech);
   const active = useQuery({
     queryKey: ["active-run", id],
+    refetchOnMount: runUnread ? "always" : true,
     queryFn: async ({ signal }) => {
       const asked = Date.now();
       const r = await conversations.activeRun(id, signal);
@@ -243,6 +248,12 @@ export function ChatPage() {
     },
     () => void qc.invalidateQueries({ queryKey: ["active-run", id] }),
   );
+  // (A run found: known once it is followed — the composer is busy from then on.)
+  if (runUnread && active.isFetchedAfterMount && active.isSuccess && (active.data?.endedAt !== null || live))
+    setRunUnread(false);
+  const readRun = () => {
+    if (!active.isFetching) void active.refetch();
+  };
   // No run in progress, yet the latest reply reads as unfinished: opened as its run ended (the messages read before
   // the end, the run after it), or a reply sent from another tab — settled like any end (#103 review).
   const lastAssistant = list?.findLast((m) => m.role === "assistant");
@@ -360,7 +371,6 @@ export function ChatPage() {
   // The new chat moved here as soon as this conversation was made (#308): what its composer held comes along, once —
   // taken out of the history entry at once (going back or reloading never brings it again).
   const navigate = useNavigate();
-  const { state: navState, pathname, search: query, hash: navHash } = useLocation();
   // Taken once, by the first composer: a composer mounted again later (the conversation read again) starts empty.
   const [handedOver, setHandedOver] = useState(() => handoverOf(navState));
   useEffect(() => {
@@ -813,6 +823,7 @@ export function ChatPage() {
         key={id}
         busy={busy}
         finishing={finishing}
+        readRun={runUnread ? readRun : undefined}
         onSend={send}
         // Before the owner is known too: an Enter then is held in the account's outbox (sent once it is known).
         outgoing={!conv.data || conv.data.owned === true ? { target: id, draft: null, go } : undefined}
@@ -1615,6 +1626,11 @@ function Composer(props: {
   /** Busy only until the ended run is confirmed (#141): an Enter is queued instead of ignored. */
   finishing?: boolean;
   /**
+   * Given while it is not known yet whether a reply is being written here (#478): an Enter sends nothing, as while one
+   * is, and has it read again (the read may have failed).
+   */
+  readRun?: (() => void) | undefined;
+  /**
    * Without `outgoing` (a reader of a shared conversation, or before ownership is known): sent as before — the text
    * stays in the composer until the server has it.
    */
@@ -2084,13 +2100,16 @@ function Composer(props: {
     // (#376 review 3, spec ⑥).
     if (checkingRef.current) return;
     if (props.target && (props.target.reading || !attach.settled())) return setTargetHint(true);
+    // (Offline, as `deliverNow` sees it: said there as ever — nothing goes, nor can be read.)
+    const unread = !!props.readRun && navigator.onLine;
+    if (unread) props.readRun?.();
     const step = enter(deferred, {
       text,
       fileIds: attach.ready,
       sending: sending || inFlight.current || ownSending(),
       uploading: attach.uploading,
-      busy: props.busy,
-      finishing: !!props.finishing,
+      busy: props.busy || unread,
+      finishing: !!props.finishing && !unread,
     });
     setDeferred(step.next);
     if (step.send) deliver(step.send);
@@ -2098,7 +2117,8 @@ function Composer(props: {
   // Free again (the run confirmed ended, and the owner known): a queued Enter goes now, as it was — only if the
   // composer still holds it.
   // Not while locked (#308 RY8): the queue stays as it is until the account is known again.
-  const ready = !props.busy && !sending && !attach.uploading && !props.ownerUnknown && !outbox.locked;
+  const ready =
+    !props.busy && !props.readRun && !sending && !attach.uploading && !props.ownerUnknown && !outbox.locked;
   const onReady = useEffectEvent(() => {
     if (outbox.locked) return;
     const step = free(deferred, { text, fileIds: attach.ready });
@@ -2246,7 +2266,7 @@ function Composer(props: {
               </button>
             </span>
           )}
-          {deferred.hint === "busy" && (props.busy || sending) && (
+          {deferred.hint === "busy" && (props.busy || sending || props.readRun) && (
             <span className="muted small" role="status" data-testid="busy-hint">
               답변이 끝난 뒤에 보낼 수 있어요.
             </span>

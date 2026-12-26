@@ -50,7 +50,14 @@ const settings = (
 };
 const ON = { enabled: true, model: "fixture/voice-one" };
 
-async function start(o: { key?: string | null; post?: () => Response; get?: () => Response } = {}) {
+type Rpc = {
+  result?: { content?: { text: string }[]; isError?: boolean; tools?: { name: string }[] };
+  error?: { code: number; message: string };
+};
+
+async function start(
+  o: { key?: string | null; post?: () => Response; get?: () => Response; publicLinks?: boolean } = {},
+) {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "agentlee-artifact-speech-")));
   closers.push(() => fs.rmSync(dir, { recursive: true, force: true }));
   const registry = new RuntimeRegistry();
@@ -69,6 +76,7 @@ async function start(o: { key?: string | null; post?: () => Response; get?: () =
       DATA_DIR: path.join(dir, "data"),
       MASTER_KEY_PATH: path.join(dir, "master.key"),
       ...(o.key === null ? {} : { OPENROUTER_API_KEY: KEY }),
+      ...(o.publicLinks ? { PUBLIC_LINKS_ENABLED: "1" } : {}),
     }),
     {
       db,
@@ -98,32 +106,49 @@ async function start(o: { key?: string | null; post?: () => Response; get?: () =
   const scope = { userId: f.users.owner.id, conversationId, runId: run.id };
   const detail = (id: string, cookie: string) =>
     app.inject({ method: "GET", url: `/api/artifacts/${id}`, headers: { ...LOCAL, cookie } });
-  /** `tools/call` on the real MCP server, as a runtime calls it. */
-  const call = async (name: string, args: Record<string, unknown>) => {
+  const post = (url: string, cookie: string, payload: object) =>
+    app.inject({
+      method: "POST",
+      url,
+      headers: { ...LOCAL, origin: "http://localhost:3000", [CSRF_HEADER]: "1", cookie },
+      payload,
+    });
+  /** One request of a run to the real MCP server, as a runtime makes it (`narrow`: a schedule's or a step's scope). */
+  const rpc = async (
+    method: string,
+    params: object = {},
+    narrow: { skills?: string[]; limits?: { tools: string[] } } = {},
+  ) => {
     const { url } = await app.mcp!.endpoint();
+    const { limits, ...skills } = narrow;
+    const token = app.runs!.mcpTokens.issue({ ...scope, ...skills }, undefined, limits);
     const res = await fetch(url, {
       method: "POST",
       headers: {
         "content-type": "application/json",
         accept: "application/json, text/event-stream",
-        authorization: `Bearer ${app.runs!.mcpTokens.issue(scope)}`,
+        authorization: `Bearer ${token}`,
       },
-      body: JSON.stringify({
-        jsonrpc: "2.0",
-        id: 1,
-        method: "tools/call",
-        params: { name, arguments: args },
-      }),
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
     });
-    const j = (await res.json()) as { result: { content: { text: string }[]; isError?: boolean } };
-    const text = j.result.content[0]!.text;
-    return { isError: !!j.result.isError, text, out: parsed(text) };
+    return (await res.json()) as Rpc;
+  };
+  const listed = async () => (await rpc("tools/list")).result!.tools!.map((x) => x.name);
+  /** `tools/call`, as a runtime calls it. */
+  const call = async (name: string, args: Record<string, unknown>) => {
+    const { result } = await rpc("tools/call", { name, arguments: args });
+    const text = result!.content![0]!.text;
+    return { isError: !!result!.isError, text, out: parsed(text) };
   };
   return {
     app,
+    db,
     f,
     scope,
     detail,
+    post,
+    rpc,
+    listed,
     call,
     posts: () => posts,
     enable: (s: MediaSettings) => app.media!.settings.set(s),
@@ -170,6 +195,60 @@ describe("the owner's artifact detail says whether speech can be made (#478 C8, 
     t.app.users!.deactivate(t.f.users.owner.id);
     expect((await t.detail(artifact.id, t.f.cookies.owner)).statusCode).toBe(401);
     expect(t.app.mcp!.offersSpeech(t.f.users.owner.id)).toBe(false);
+    expect(t.posts()).toBe(0);
+  });
+
+  it("what a share, a public link and a copy really answer: only the copy's new owner gets it, for the copy (T1, T4, T9)", async () => {
+    const t = await start({ publicLinks: true });
+    t.enable(settings(ON));
+    const { artifact } = t.app.artifacts!.create(t.scope, {
+      kind: "markdown",
+      title: "보고서",
+      content: "# 글",
+    });
+    t.db.$client.prepare("UPDATE runs SET ended_at = 1 WHERE id = ?").run(t.scope.runId);
+    const { owner, shared: reader } = t.f.cookies;
+    const get = (url: string, cookie: string) =>
+      t.app.inject({ method: "GET", url, headers: { ...LOCAL, cookie } });
+
+    // The public link's page and its document, opened without a login.
+    const made = await t.post(`/api/artifacts/${artifact.id}/public-links`, owner, { version: 1 });
+    expect(made.statusCode, made.body).toBe(201);
+    const { path: link } = made.json<{ path: string }>();
+    for (const url of [link, `${link}/raw`]) {
+      const page = await get(url, "");
+      expect(page.statusCode).toBe(200);
+      expect(page.body).not.toMatch(/speech|음성/);
+    }
+
+    // The share as its reader sees it: the view and the artifact in it.
+    const share = await t.post(`/api/conversations/${t.scope.conversationId}/shares`, owner, {
+      target: { audience: "users", userIds: [t.f.users.shared.id] },
+      mode: "live",
+    });
+    expect(share.statusCode, share.body).toBe(201);
+    const shareId = share.json<{ id: string }>().id;
+    const view = await get(`/api/shares/${shareId}/view`, reader);
+    expect(view.statusCode).toBe(200);
+    expect(view.body).toContain(artifact.id);
+    expect(view.body).not.toContain("speech");
+    const theirs = await t.detail(artifact.id, reader);
+    expect(theirs.statusCode).toBe(200);
+    expect(theirs.json()).not.toHaveProperty("speech");
+
+    // Copied ("이어서 대화하기"): the copy is the reader's own, with an id of its own — the first one stays without.
+    const fork = await t.post(`/api/shares/${shareId}/fork`, reader, {});
+    expect(fork.statusCode, fork.body).toBe(201);
+    const copyIn = fork.json<{ conversation: { id: string } }>().conversation.id;
+    const copy = t.db.$client.prepare("SELECT id FROM artifacts WHERE conversation_id = ?").all(copyIn) as {
+      id: string;
+    }[];
+    expect(copy).toHaveLength(1);
+    expect(copy[0]!.id).not.toBe(artifact.id);
+    const mine = ArtifactDetail.parse((await t.detail(copy[0]!.id, reader)).json());
+    expect(mine).toMatchObject({ id: copy[0]!.id, conversationId: copyIn, speech: true });
+    expect((await t.detail(artifact.id, reader)).json()).not.toHaveProperty("speech");
+    expect((await t.detail(copy[0]!.id, owner)).statusCode).toBe(403);
     expect(t.posts()).toBe(0);
   });
 
@@ -272,6 +351,63 @@ describe("a failed speech_generate tells the model not to call again (#478 C6, T
     expect((await t.call("speech_generate", { text: "안녕하세요." })).out.hint).toBe(
       `사용자에게 전할 이유: "${timeout}" ${NO_RECALL}`,
     );
+  });
+});
+
+describe("speech switched off after a run was given its tool list (#478 C6)", () => {
+  const OFF = `사용자에게 전할 이유: "${MEDIA_TOOL_HINTS.media_disabled}" ${NO_RECALL}`;
+  const NOT_FOUND = /Tool \w+ not found/;
+  const told = async (t: Awaited<ReturnType<typeof start>>, name: string, ...rest: [object, object?]) => {
+    const r = await t.rpc("tools/call", { name, arguments: rest[0] }, rest[1]);
+    return r.error?.message ?? r.result!.content![0]!.text;
+  };
+
+  it("a call gets the fixed failure, the list still leaves it out; other tools and runs that never had it: as before", async () => {
+    const t = await start();
+    t.enable(settings(ON));
+    expect(await t.listed()).toContain("speech_generate");
+    for (const kind of [
+      { enabled: false, model: "fixture/voice-one" },
+      { enabled: false, model: null },
+    ]) {
+      t.enable({
+        ...settings(kind),
+        kinds: { ...settings(kind).kinds, image: { enabled: false, model: null } },
+      });
+      // Its arguments right or wrong: the same words.
+      for (const args of [{ text: "안녕하세요." }, { nothing: 1 }])
+        expect(await t.call("speech_generate", args)).toMatchObject({
+          isError: true,
+          out: { error: "media_disabled", hint: OFF },
+        });
+      expect(await t.listed()).not.toContain("speech_generate");
+      expect(await told(t, "image_generate", { prompt: "고양이" })).toMatch(NOT_FOUND);
+      expect(await told(t, "no_such_tool", {})).toMatch(NOT_FOUND);
+      // A schedule's run never has it: told nothing about it.
+      expect(await told(t, "speech_generate", { text: "안녕" }, { skills: [] })).toMatch(NOT_FOUND);
+    }
+    // On again: the tool itself answers.
+    t.enable(settings(ON));
+    expect((await t.call("speech_generate", { text: "안녕", voice: "Morgan Freeman" })).out.error).toBe(
+      "media_bad_option",
+    );
+    expect(await told(t, "speech_generate", { text: "안녕" }, { skills: [] })).toMatch(NOT_FOUND);
+    // A 깊이 조사 step without it in its tools: nothing either (last: its limits hold for the run).
+    t.enable(settings({ enabled: false, model: null }));
+    expect(await told(t, "speech_generate", { text: "안녕" }, { limits: { tools: ["cite"] } })).toMatch(
+      NOT_FOUND,
+    );
+    expect(t.posts()).toBe(0);
+  });
+
+  it("the key gone: the same words, nothing about the key", async () => {
+    const t = await start({ key: null });
+    t.enable(settings(ON));
+    expect(await t.listed()).not.toContain("speech_generate");
+    expect((await t.call("speech_generate", { text: "안녕하세요." })).out).toEqual({
+      error: "media_disabled",
+      hint: OFF,
+    });
   });
 });
 
