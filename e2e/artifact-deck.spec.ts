@@ -125,33 +125,40 @@ test("pages with a swipe, one slide each", async ({ page, baseURL, isMobile }) =
   test.skip(!isMobile, "a touch screen's");
   const { id } = await deck(page, baseURL!);
   await page.goto(`/a/${id}`);
-  const shown = at(page.frameLocator("[data-testid=artifact-frame]"));
+  const f = page.frameLocator("[data-testid=artifact-frame]");
+  const shown = at(f);
   await expect.poll(shown).toEqual(slide(1));
-  let box = (await page.getByTestId("artifact-frame").boundingBox())!;
+  // Touches reach the frame (a gesture made by hand below waits for nothing).
+  await f.getByRole("button", { name: "다음 장" }).tap();
+  await expect.poll(shown).toEqual(slide(2));
   const cdp = await page.context().newCDPSession(page);
-  // Over half the frame's width: without a fling, less goes back to the slide it left.
-  const swipe = (to: 1 | -1) =>
-    cdp.send("Input.synthesizeScrollGesture", {
+  const swipe = async (to: 1 | -1) => {
+    const box = (await page.getByTestId("artifact-frame").boundingBox())!;
+    await cdp.send("Input.synthesizeScrollGesture", {
       x: box.x + box.width / 2,
       y: box.y + box.height / 2,
+      // Over half the frame's width: without a fling, less goes back to the slide it left.
       xDistance: to * box.width * 0.6,
       yDistance: 0,
       gestureSourceType: "touch",
       speed: 1200,
     });
-  await swipe(-1);
-  await expect.poll(shown).toEqual(slide(2));
+  };
   await swipe(-1);
   await expect.poll(shown).toEqual(slide(3));
+  await swipe(-1);
+  await expect.poll(shown).toEqual(slide(4));
   await swipe(1);
-  await expect.poll(shown).toEqual(slide(2));
-  // Turned sideways: the same slide, and the next swipe goes on from it.
+  await expect.poll(shown).toEqual(slide(3));
+  // Turned sideways (the frame as wide as the window by then): the same slide, and the next swipe goes on from it.
+  const main = f.locator("main");
+  const narrow = await main.evaluate((m) => m.clientWidth);
   const { width, height } = page.viewportSize()!;
   await page.setViewportSize({ width: height, height: width });
-  await expect.poll(shown).toEqual(slide(2));
-  box = (await page.getByTestId("artifact-frame").boundingBox())!;
-  await swipe(-1);
+  await expect.poll(() => main.evaluate((m) => m.clientWidth)).toBeGreaterThan(narrow);
   await expect.poll(shown).toEqual(slide(3));
+  await swipe(-1);
+  await expect.poll(shown).toEqual(slide(4));
 });
 
 test("pages on a public page too, for a visitor without an account", async ({ page, baseURL, browser }) => {

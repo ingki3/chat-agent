@@ -184,40 +184,44 @@ describe("a deck's slides over the real MCP path (#478 C3)", () => {
     expect(own).toMatchObject({ isError: false, output: { version: 3 } });
   });
 
-  it("are refused and nothing is saved: with content, without either, for another kind, over a limit", async () => {
+  const long = "가".repeat(ARTIFACT_LIMITS.slideChars);
+  it.each<[what: string, body: Record<string, unknown>, error: string, kind?: string]>([
+    ["with content", { slides: ["# 둘"], content: "<p>둘</p>" }, "artifact_bad_input"],
+    ["neither slides nor content", {}, "artifact_bad_input"],
+    ["another kind", { slides: ["# 둘"] }, "artifact_bad_input", "markdown"],
+    ["61 slides", { slides: Array(ARTIFACT_LIMITS.slides + 1).fill("# 둘") }, "Too big"],
+    ["8,001 characters", { slides: [`${long}가`] }, "Too big"],
+    ["no slide", { slides: [] }, "Too small"],
+    ["a blank slide", { slides: ["# 둘", " \n"] }, "Too small"],
+    // Each slide within its limit, the page they make over a version's.
+    ["over 512 KB", { slides: Array(ARTIFACT_LIMITS.slides).fill("가".repeat(3000)) }, "artifact_too_large"],
+  ])("are refused, made or changed, and nothing is saved: %s", async (_what, body, error, kind = "html") => {
     const w = await world();
-    const deck = await w.make("발표", ["# 하나"]);
-    const note = (await w.call("artifact_create", { kind: "markdown", title: "글", content: "글" })).output;
+    const { id } = w.store.create(
+      { userId: w.f.users.owner.id, conversationId: w.c.id, runId: "none" },
+      { kind: kind as "html" | "markdown", title: "발표", content: "하나" },
+    ).artifact;
+    const before = w.rows();
+    for (const r of [
+      await w.call("artifact_create", { kind, title: "둘", ...body }),
+      await w.call("artifact_update", { artifactId: id, ...body }),
+    ]) {
+      expect(r.isError).toBe(true);
+      expect(r.output.error).toContain(error);
+    }
+    expect(w.rows()).toEqual(before);
+  });
+
+  it("change nothing of another conversation: its artifact is not found", async () => {
+    const w = await world();
     const shared = w.f.users.shared.id;
-    const other = w.store.create(
+    const { id } = w.store.create(
       { userId: shared, conversationId: w.app.conversations!.create(shared).id, runId: "none" },
       { kind: "html", title: "남의 것", content: "<p>글</p>" },
     ).artifact;
     const before = w.rows();
-    const long = "가".repeat(ARTIFACT_LIMITS.slideChars);
-    const cases: [body: Record<string, unknown>, error: string | RegExp, kind?: string][] = [
-      [{ slides: ["# 둘"], content: "<p>둘</p>" }, "artifact_bad_input"],
-      [{}, "artifact_bad_input"],
-      [{ slides: ["# 둘"] }, "artifact_bad_input", "markdown"],
-      [{ slides: Array(ARTIFACT_LIMITS.slides + 1).fill("# 둘") }, /Too big/],
-      [{ slides: [`${long}가`] }, /Too big/],
-      [{ slides: [] }, /Too small/],
-      [{ slides: ["# 둘", " \n"] }, /Too small/],
-      // Each slide within its limit, the page they make over a version's.
-      [{ slides: Array(ARTIFACT_LIMITS.slides).fill("가".repeat(3000)) }, "artifact_too_large"],
-    ];
-    for (const [body, error, kind = "html"] of cases)
-      for (const r of [
-        await w.call("artifact_create", { kind, title: "둘", ...body }),
-        await w.call("artifact_update", { artifactId: kind === "html" ? deck : note.artifactId, ...body }),
-      ]) {
-        const where = `${kind} ${JSON.stringify(body).slice(0, 60)}`;
-        expect(r.isError, where).toBe(true);
-        if (typeof error === "string") expect(r.output.error, where).toBe(error);
-        else expect(JSON.stringify(r.output), where).toMatch(error);
-      }
-    const theirs = await w.call("artifact_update", { artifactId: other.id, slides: ["# 둘"] });
-    expect(theirs).toMatchObject({ isError: true, output: { error: "artifact_not_found" } });
+    const r = await w.call("artifact_update", { artifactId: id, slides: ["# 둘"] });
+    expect(r).toMatchObject({ isError: true, output: { error: "artifact_not_found" } });
     expect(w.rows()).toEqual(before);
   });
 
@@ -245,65 +249,76 @@ describe.each([
   ["the record first", false],
   ["the call first", true],
 ])("a registered value in a deck's slides, %s (#478 C7)", (_order, callsFirst) => {
-  it("is in nothing the app keeps or sends: masked, or the call refused", async () => {
+  const secret = synthetic();
+  const plain = `SynthDeck${crypto.randomUUID().slice(0, 8)}`;
+  /** A world where both are registered, a deck in it, and what must be in nothing it keeps or sends. */
+  const watched = async () => {
     const w = await world(callsFirst);
-    const secret = synthetic();
-    const plain = `SynthDeck${crypto.randomUUID().slice(0, 8)}`;
     for (const v of [secret, plain]) knownSecrets.add(v);
-    const id = await w.make("발표", ["# 하나"]);
+    const scope = { userId: w.f.users.owner.id, conversationId: w.c.id, runId: "none" };
+    const { id } = w.store.create(scope, { kind: "html", title: "발표", slides: ["# 하나"] }).artifact;
+    const nowhere = (sent: string) => {
+      const texts = [plain, ...[(s: string) => s, refs, slashes, escapes, named].map((as) => as(secret))];
+      expect(w.held(texts)).toEqual([]);
+      for (const [where, text] of [
+        ["events", sent],
+        ["logs", w.logs()],
+      ] as const)
+        for (const t of texts)
+          expect(text.includes(t) || text.includes(JSON.stringify(t).slice(1, -1)), where).toBe(false);
+    };
+    return { ...w, id, nowhere };
+  };
+
+  it.each([
+    ["a plain value", [`값 ${plain}`]],
+    ["a value the page writes another way", [`값 ${secret}`]],
+    ["a value in a chart's data", ["# 표지", chart(escapes(secret))]],
+  ])("the scrub sees it: masked and saved, kept and sent nowhere — %s", async (_what, slides) => {
+    const w = await watched();
     let sent = "";
-
-    // As the scrub sees it: masked, and the deck saved.
-    for (const slides of [[`하나 ${plain}`], [`둘 ${secret}`], ["# 표지", chart(escapes(secret))]]) {
-      const at = w.store.get(id)!.latestVersion;
-      for (const r of [
-        await w.call("artifact_create", { kind: "html", title: `제목 ${secret}`, slides }),
-        await w.call("artifact_update", { artifactId: id, slides }),
-      ]) {
-        expect(r.isError).toBe(false);
-        const v = w.store.version(r.output.artifactId, r.output.version)!;
-        expect(v.content).toContain(KNOWN_PLACEHOLDER);
-        expect(JSON.stringify(r.input.slides)).toContain(KNOWN_PLACEHOLDER);
-        sent += r.sent;
-      }
-      expect(w.store.get(id)!.latestVersion).toBe(at + 1);
+    for (const r of [
+      await w.call("artifact_create", { kind: "html", title: `제목 ${secret}`, slides }),
+      await w.call("artifact_update", { artifactId: w.id, slides }),
+    ]) {
+      expect(r.isError).toBe(false);
+      expect(w.store.version(r.output.artifactId, r.output.version)!.content).toContain(KNOWN_PLACEHOLDER);
+      expect(JSON.stringify(r.input.slides)).toContain(KNOWN_PLACEHOLDER);
+      sent += r.sent;
     }
+    expect(w.store.get(w.id)!.latestVersion).toBe(2);
+    w.nowhere(sent);
+  });
 
-    // As only the page would show it: refused, the record without the slides, the version before still the newest.
+  it.each([
+    ["references", [`값 ${refs(secret)}`]],
+    ["backslashes", [`값 ${slashes(secret)}`]],
+    ["a table of a later slide", ["# 표지", `## 둘\n\n| 값 |\n|---|\n| ${refs(secret)} |`]],
+    ["a slide after one of code", [`${FENCE}\n글`, `값 ${refs(secret)}`]],
+  ])("only the page would show it: refused, recorded without the slides — %s", async (_what, slides) => {
+    const w = await watched();
     const before = w.rows();
-    for (const slides of [
-      [`값 ${refs(secret)}`],
-      [`값 ${slashes(secret)}`],
-      ["# 표지", `## 둘\n\n| 값 |\n|---|\n| ${refs(secret)} |`],
-      [`${FENCE}\n글`, `값 ${refs(secret)}`],
-    ])
-      for (const [name, input] of [
-        ["artifact_create", { kind: "html", title: "발표", slides }],
-        ["artifact_update", { artifactId: id, slides }],
-        ["artifact_update", { artifactId: id, slides, content: "<p>글</p>" }],
-        ["artifact_create", { kind: "markdown", title: "발표", slides }],
-      ] as const) {
-        const r = await w.call(name, input);
-        expect(r.isError).toBe(true);
-        expect(r.output.error).toBe("artifact_redacted");
-        expect(r.output.hint).toContain("Not saved");
-        expect(r.input).toEqual({
-          ...input,
-          slides: [KNOWN_PLACEHOLDER],
-          ...("content" in input ? { content: KNOWN_PLACEHOLDER } : {}),
-        });
-        sent += r.sent;
-      }
+    let sent = "";
+    for (const [name, input] of [
+      ["artifact_create", { kind: "html", title: "발표", slides }],
+      ["artifact_update", { artifactId: w.id, slides }],
+      ["artifact_update", { artifactId: w.id, slides, content: "<p>글</p>" }],
+      ["artifact_create", { kind: "markdown", title: "발표", slides }],
+    ] as const) {
+      const r = await w.call(name, input);
+      expect(r.isError).toBe(true);
+      expect(r.output.error).toBe("artifact_redacted");
+      expect(r.output.hint).toContain("Not saved");
+      expect(r.input).toEqual({
+        ...input,
+        slides: [KNOWN_PLACEHOLDER],
+        ...("content" in input ? { content: KNOWN_PLACEHOLDER } : {}),
+      });
+      sent += r.sent;
+    }
+    // The version before is still the newest, as it was.
     expect(w.rows()).toEqual(before);
-
-    const texts = [plain, ...[(s: string) => s, refs, slashes, escapes, named].map((as) => as(secret))];
-    expect(w.held(texts)).toEqual([]);
-    for (const [where, text] of [
-      ["events", sent],
-      ["logs", w.logs()],
-    ] as const)
-      for (const t of texts)
-        expect(text.includes(t) || text.includes(JSON.stringify(t).slice(1, -1)), where).toBe(false);
+    w.nowhere(sent);
   });
 });
 
