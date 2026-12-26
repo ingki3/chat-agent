@@ -191,7 +191,7 @@ describe("#465 withVoices: a buried voice", () => {
     expect(of(clear, 0, [4, 26.01])).toEqual([26, 26]);
   });
 
-  it("an answer with a voice past the unit's end is none in both", () => {
+  it("an answer with a voice more than 20 ms past the unit's end is none in both", () => {
     expect(at(2, [3, 10])).toEqual([2, 10]);
     expect(at(2, [3, 11])).toEqual([2, 2]);
     expect(at(2, [3, 5], [6, 10.1])).toEqual([2, 2]);

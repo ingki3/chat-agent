@@ -197,7 +197,7 @@ export function restOf(pcm: Buffer, sure: number): Buffer | undefined {
  * the last one that stands out of its surroundings and `GUARD_KEEP_SILENCE_MS` more — never less than `sure`. A voice
  * as loud as the sound around it (a crowd's murmur, a steady noise taken for one) does not count, and neither does
  * the sound before `sure`, which the model was not given. The model ends its voices inside the unit: an answer with one
- * past its end is none, and `sure` stands. `buried` (`loud_room`): a voice as loud as its surroundings counts too, when
+ * more than 20 ms past its end is none, and `sure` stands. `buried` (`loud_room`): a voice as loud as its surroundings counts too, when
  * what is left of it after `sure` is long or goes on from the sound before `sure` (never from another buried voice) —
  * judged in whole samples, and only when no voice of the answer ends past the unit, not even by the 20 ms let by above.
  * Nothing then stops a voice the model wrongly hears in the noise (user decision 2026-12-26).
