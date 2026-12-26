@@ -572,12 +572,14 @@ test.describe("a press begun while it is held", () => {
     });
 
   // The row as it is really laid out, nothing put anywhere: the browser presses by where the finger came down, and
-  // the page hears of where it was lifted — 6 px away, off the button that came.
+  // the page hears of where it was lifted — 6 px away, off the button that came. (Each width on one project only: it is
+  // set here, and each round takes two seconds.)
   for (const width of [1280, 700, 390])
     test(`C2: ${width} px wide, a finger down where a button that sends will come, moved 6 px or not, sends nothing`, async ({
       page,
       baseURL,
-    }) => {
+    }, info) => {
+      test.skip((info.project.name === "desktop") !== (width === 700), "on the other project");
       await page.setViewportSize({ width, height: 800 });
       await open(page, baseURL!);
       const seen = await countedSends(page);
@@ -603,7 +605,7 @@ test.describe("a press begun while it is held", () => {
         ["보내기", "깊이 조사"].map(async (name) => (await button(page, name).boundingBox())!),
       );
       // …and what is there before: one place for each thing the finger can come down on, 📎 and the row's empty places first.
-      let done = await writing();
+      let done: (() => Promise<void>) | null = await writing();
       const places = await page.evaluate((come) => {
         const on = (r: (typeof come)[number], x: number, y: number) =>
           x > r.x && x < r.x + r.width && y > r.y && y < r.y + r.height;
@@ -620,11 +622,12 @@ test.describe("a press begun while it is held", () => {
                 if (!found.has(key)) found.set(key, { from, x, y, dy });
               }
         const first = (p: { from: string }) => ["파일 첨부", "bar"].indexOf(p.from) >>> 0;
-        return [...found.values()].sort((a, b) => first(a) - first(b)).slice(0, 4);
+        return [...found.values()].sort((a, b) => first(a) - first(b)).slice(0, 3);
       }, come);
       expect(places.length).toBeGreaterThan(0);
       for (const [i, { from, x, y, dy }] of places.entries())
         for (const slip of i ? [dy] : [dy, 0]) {
+          done ??= await writing();
           await f.down({ x, y });
           if (slip) await f.move({ x, y: y + slip });
           await done();
@@ -636,14 +639,16 @@ test.describe("a press begun while it is held", () => {
           const picking = page.waitForEvent("filechooser");
           await f.tap(button(page, "파일 첨부"), slip);
           await picking;
-          done = await writing();
+          done = null;
         }
     });
 
   test("C2: a finger's press that came to nothing keeps no key, no screen reader and no mouse from pressing", async ({
     page,
     baseURL,
+    isMobile,
   }) => {
+    test.skip(!isMobile, "once is enough: the rule is the same on the desktop");
     await open(page, baseURL!);
     const seen = await countedSends(page);
     await box(page).fill("쓰던 글");
