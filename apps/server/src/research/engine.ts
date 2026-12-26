@@ -107,7 +107,7 @@ import {
  * resumes the job from there (`recover`), or ends it — past its deadline it is written up from what was verified.
  */
 
-type Limits = { -readonly [K in keyof typeof RESEARCH_LIMITS]: (typeof RESEARCH_LIMITS)[K] };
+type Limits = { -readonly [K in keyof typeof RESEARCH_LIMITS]: number };
 
 export type ResearchNotify = {
   publish(userId: string, input: PublishInput, opts?: { dedupeKey?: string }): string | undefined;
