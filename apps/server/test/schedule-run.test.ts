@@ -949,6 +949,7 @@ describe("the schedule's own settings, never more (review #116)", () => {
     // US only: the us_* tools and the chart, no Korean ones.
     const us = await toolsOf(["us-stock-skill"]);
     expect(finance(us.tools).some((x) => x.startsWith("us_"))).toBe(true);
+    expect(us.tools).toContain("finance_chart");
     expect(finance(us.tools).some((x) => x.startsWith("kr_"))).toBe(false);
     // A direct call of a tool outside the selection is refused (the MCP server checks the run's scope).
     const direct = await toolsOf(["us-stock-skill"], "call kr");
