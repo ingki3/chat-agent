@@ -30,6 +30,11 @@ let buf = "";
 let first = true;
 // `echo` (#292): asks for the document as the real shell does, and gives back what it was handed as the PDF or PNG.
 let doc = "";
+// The document's id (#216), as the real shell gives it: with the navigation and, asked for, as the page's. The modes
+// `navigate-*`, `page-*` and `both-*` give something else there; `navigate-error` and `page-unreachable` keep the id but
+// say that the document could not be opened. `*-noload`: the load event never comes.
+const DOC = "D0C";
+let captured = false;
 input.on("data", (d) => {
   buf += d.toString("utf8");
   let i;
@@ -41,6 +46,13 @@ input.on("data", (d) => {
 });
 if (mode === "orphan") setInterval(() => {}, 1000);
 else input.on("end", () => process.exit(0));
+
+/** The document's id as the stand-in tells it `at` "navigate" or "page". */
+function idAt(at) {
+  const [where, what] = mode.split("-");
+  const wrong = { none: {}, empty: { loaderId: "" }, number: { loaderId: 5 } }[what];
+  return wrong && (where === at || where === "both") ? wrong : { loaderId: DOC };
+}
 
 function handle(m) {
   if (mode === "hang" || mode === "orphan") return;
@@ -67,7 +79,15 @@ function handle(m) {
       return;
     case "Page.navigate":
       if (mode === "close-before-navigate") process.exit(0);
-      json({ id: m.id, result: { frameId: "f" } });
+      json({
+        id: m.id,
+        result: {
+          frameId: "f",
+          ...idAt("navigate"),
+          ...(mode === "navigate-error" ? { errorText: "net::ERR_FAILED" } : {}),
+        },
+      });
+      if (mode.endsWith("-noload")) return;
       if (mode === "echo")
         return json({
           method: "Fetch.requestPaused",
@@ -81,9 +101,30 @@ function handle(m) {
       return json({ method: "Page.loadEventFired", sessionId: "s1", params: { timestamp: 1 } });
     case "Page.getLayoutMetrics":
       return json({ id: m.id, result: { cssContentSize: { width: 800, height: 100 } } });
+    case "Page.getFrameTree": {
+      if (mode === "page-silent") {
+        // Tells the test (the file named by argv[3]) that it was asked: the wait that follows is for this answer.
+        if (process.argv[3]) fs.writeFileSync(process.argv[3], "asked");
+        return;
+      }
+      if (mode === "page-treeless") return json({ id: m.id, result: {} });
+      // `page-other`: another document is there once the capture is made — until then, still the one opened. The frame
+      // inside the page has the other id (never the page's own) and could not be opened (that is not the page's failure).
+      const other = mode === "page-other" && captured;
+      const unreachable = { unreachableUrl: "https://artifact.invalid/" };
+      const frame = {
+        id: "f",
+        ...(other ? { loaderId: "0THER" } : idAt("page")),
+        ...(mode === "page-unreachable" ? unreachable : {}),
+      };
+      const inner = { id: "c", parentId: "f", loaderId: other ? DOC : "0THER", ...unreachable };
+      return json({ id: m.id, result: { frameTree: { frame, childFrames: [{ frame: inner }] } } });
+    }
     case "Page.captureScreenshot":
+      captured = true;
       return json({ id: m.id, result: { data: doc } });
     case "Page.printToPDF":
+      captured = true;
       return json({
         id: m.id,
         result: { data: mode === "echo" ? doc : Buffer.from("%PDF-fake").toString("base64") },

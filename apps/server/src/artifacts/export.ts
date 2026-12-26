@@ -54,6 +54,8 @@ import { scrubKnown } from "../secrets/known.js";
  *  2. every connection goes to an egress proxy that allows CONNECT to the CDN host on 443 only (and, being the
  *     #42 proxy, never to loopback, private, link-local or metadata addresses);
  *  3. the macOS process sandbox: the process can reach only that proxy's loopback port.
+ * A refused navigation still puts the browser's empty error page in the document's place, and `about:blank`, a `blob:`
+ * page or going back ask for nothing at all: the capture is given out only if the page is still the document (#216).
  * Time, memory (RSS of the render's group — one `--single-process` browser, no fork) and reply size are limited;
  * past a limit the process group is killed. The same-uid browser runs under a watchdog outside the server
  * (`browser.ts` `WATCHDOG_PL`, #170): when the server dies — however it dies — the browser is killed and its folder
@@ -197,6 +199,14 @@ const Attached = z.object({ sessionId: z.string().min(1).max(200) });
 const Data = z.object({ data: z.string().regex(/^[A-Za-z0-9+/]*={0,2}$/) });
 const Size = z.number().finite().nonnegative();
 const Metrics = z.object({ cssContentSize: z.object({ width: Size, height: Size }) });
+/** A document's id: `Page.navigate` gives the one it opened, `Page.getFrameTree` the one the page shows (#216). */
+const LoaderId = z.string().min(1).max(200);
+// A document that could not be opened leaves an error page with the id of that navigation: the ids agree, so what
+// says so is refused by itself — `errorText` with the navigation, `unreachableUrl` on the page.
+const Navigated = z.object({ loaderId: LoaderId, errorText: z.undefined().optional() });
+const FrameTree = z.object({
+  frameTree: z.object({ frame: z.object({ loaderId: LoaderId, unreachableUrl: z.undefined().optional() }) }),
+});
 const RequestPaused = z.object({
   requestId: z.string().min(1).max(200),
   request: z.object({ url: z.string().max(1_000_000) }),
@@ -593,10 +603,18 @@ export class Renderer {
       });
       if (!job.scripts) await s.send("Emulation.setScriptExecutionDisabled", { value: true });
       // Both at once: if the browser goes away during the navigation, both reject and both are handled here.
-      await Promise.all([
+      // The reply is checked as it comes: a bad one fails the render without waiting for a load that may never be.
+      const [, { loaderId }] = await Promise.all([
         cdp.wait("Page.loadEventFired", sessionId),
-        s.send("Page.navigate", { url: DOCUMENT_URL }),
+        s.send("Page.navigate", { url: DOCUMENT_URL }).then((r) => reply(Navigated, r)),
       ]);
+      // #216: what was captured is the document only if the page still is it — asked after the capture, so a page that
+      // changed at any time before it is caught without counting on the order of the browser's events.
+      const captured = async (data: string) => {
+        const { frame } = reply(FrameTree, await s.send("Page.getFrameTree")).frameTree;
+        if (frame.loaderId !== loaderId) throw new Error("the page is not the document");
+        return Buffer.from(data, "base64");
+      };
       await s.send("Runtime.evaluate", {
         expression: "document.fonts.ready.then(() => 1)",
         awaitPromise: true,
@@ -617,7 +635,7 @@ export class Renderer {
             marginRight: 0.4,
           }),
         );
-        return Buffer.from(data, "base64");
+        return await captured(data);
       }
       const metrics = reply(Metrics, await s.send("Page.getLayoutMetrics"));
       const width = Math.min(Math.ceil(metrics.cssContentSize.width), L.width * 2);
@@ -630,7 +648,7 @@ export class Renderer {
           clip: { x: 0, y: 0, width: Math.max(width, 1), height: Math.max(height, 1), scale: 1 },
         }),
       );
-      return Buffer.from(data, "base64");
+      return await captured(data);
     } finally {
       off();
       offEvents?.();
