@@ -78,9 +78,9 @@ export type StartContext = {
   sessionStarted?: ((externalSessionId: string, exited?: () => Promise<void>) => void) | undefined;
   /**
    * A one-off session that is never resumed (#287's translation batches; #290: a conversation's summary, a 깊이 조사
-   * step, 기억 정리): a runtime that can keep no record of it does not (Claude: `persistSession: false`). Others may
-   * ignore it (Codex does). Its state is still to be forgotten: our note, and what Claude keeps apart (a very long tool
-   * result).
+   * step, 기억 정리): a runtime that can keep no record of it does not (Claude: `persistSession: false`, Codex:
+   * `ephemeral` in `thread/start`). Its state is still to be forgotten: our note, and what Claude keeps apart (a very
+   * long tool result).
    */
   ephemeral?: boolean;
   /**

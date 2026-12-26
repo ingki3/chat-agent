@@ -7,6 +7,7 @@ import { z } from "zod";
 import type { SkillResult, ToolScope } from "@agentlee/mcp-tools";
 import { PYTHON_RUN_TOOL } from "@agentlee/mcp-tools/python";
 import {
+  DOC_TOO_MANY_FILES_HINT,
   fileKindOf,
   frameExternal,
   PYTHON_LIMITS,
@@ -80,6 +81,8 @@ export type PythonRunOutput = {
   skipped: { name: string; reason: PythonSkipReason }[];
   /** The whole kept stdout as a text file, when `stdout` is only its start. */
   outputFile?: PythonFileOut;
+  /** The conversation's file places ran out: what to tell the user (the document tools' words, #351). */
+  hint?: string;
 };
 
 const SAFE_ID = /^[A-Za-z0-9_-]{1,128}$/;
@@ -430,6 +433,7 @@ export class PythonScratchpad {
       } catch (e) {
         if (e instanceof FileLimitError) {
           full = true;
+          out.hint = DOC_TOO_MANY_FILES_HINT;
           skip(path.basename(rel), "conversation_full");
           return undefined;
         }
@@ -628,8 +632,8 @@ function readOutput(
       skip(rel, "not_text");
       return undefined;
     }
-    // Empty — a BOM alone is no text — or NUL, or more than one leading BOM (#340): the content check that follows
-    // looks past one BOM only, so a second one could hide markup from it.
+    // Empty — a BOM alone is no text — or NUL, or more than one leading BOM (#340): one is what a CSV for Excel
+    // needs, more is a mistake of the code.
     if (!text || text === BOM || text.startsWith(BOM + BOM) || text.includes("\0")) {
       skip(rel, "not_text");
       return undefined;

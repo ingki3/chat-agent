@@ -81,7 +81,7 @@ PRD §7 목록에는 없고 관리자 요청으로 더했다(관리자 스킬 �
 - **비용:** 검색 한 번 = 1 크레딧(`/resolve`는 무료). 한 실행(답변 하나)에서 도구·`web_search` 제공자를 합쳐 **5번까지**(`maxCallsPerRun`). 넘으면 도구는 `skill_quota`, 제공자는 건너뛴다. 시간 한도 60초(`/resolve`의 `retryAfter` 대기 포함). 한 호출의 송신은 많아야 9번(CONNECT·머리·본문 × 검색 1 + `/resolve` 2)이고, 송신 승인의 공용 한도 `SKILL_SENDS_MAX`(16) 안이다.
 - **`web_search` 제공자 `google`:** 기본 순서의 맨 앞(`google,duckduckgo,google-news`). 스킬이 설치되고 키가 있을 때만 있고, 그 사용자가 이 스킬을 쓸 수 있을 때만(서버 스위치·사용자 목록·예약 선택) 부른다. 아니면 다음 제공자. `docs/ops.md` §17.1.
 - **사용자별:** 다른 스킬과 같다. `"all"`이면 켜져 있고(금융 아님 — 청소년 계정도), 목록 방식 사용자는 목록에 `search-google`을 넣어야 한다(§15.4).
-- **확인:** 시험은 목 서버와 합성 키만 쓴다(`apps/server/test/search-google.test.ts` — 이 Mac에 원본 스크립트가 있으면 그 사본을 목 서버로 돌린다). 실호출은 키를 넣은 뒤 `SKILLS_LIVE=1`(`docs/ops.md` §15.5).
+- **확인:** 시험은 목 서버와 합성 키만 쓴다(`apps/server/test/search-google.test.ts` — 이 Mac에 원본 스크립트가 있으면 그 사본을 목 서버로 돌린다). 실제 확인은 키를 넣은 뒤 앱에서 물어보는 것이다(`docs/ops.md` §15.5).
 
 ### `map-places-skill` (일반, #362)
 사용자 요청(2026-12-14 사용자 결정 — 앱 전용 스킬, 네이버 지역 검색)으로 #362가 PRD §7 표에 더했다. 답변의 장소 목록과 지도(`docs/ops.md` §58, 결정 기록 `docs/decisions/isolation.md` '지도 프레임 (#362)', 규약 항목 `docs/decisions/answer-components.md`).

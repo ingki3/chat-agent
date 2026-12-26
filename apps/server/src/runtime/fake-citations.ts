@@ -547,8 +547,8 @@ export function fixtureWebWorker(fallback?: WebWorker): WebWorker {
         : { ok: false, code: "web_unreachable" };
     }
     if (job.op === "search") {
-      const hits = FIXTURE_SEARCH[job.query];
-      if (hits) return { ok: true, results: hits };
+      // Own names only: "constructor" is a query, not a registered search (#315).
+      if (Object.hasOwn(FIXTURE_SEARCH, job.query)) return { ok: true, results: FIXTURE_SEARCH[job.query]! };
     }
     return fallback ? fallback(job, proxy) : { ok: false, code: "web_unreachable" };
   };

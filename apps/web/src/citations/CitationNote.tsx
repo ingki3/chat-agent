@@ -226,7 +226,8 @@ function MissingSummary({
           }
         : undefined,
     );
-    el.scrollIntoView({ block: "center", behavior: "smooth" });
+    // At once in a thread that follows (#356): a press during a smooth move would make the rest of it the user's.
+    el.scrollIntoView({ block: "center", behavior: release ? "auto" : "smooth" });
     el.focus({ preventScroll: true });
   }, [markId, release]);
   useEffect(() => {

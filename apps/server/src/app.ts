@@ -66,7 +66,6 @@ import { mcpOptionsFromConfig, registerSkillRoutes } from "./mcp/routes.js";
 import { SourceStore } from "./web/sources.js";
 import { CitationStore } from "./citations/store.js";
 import { fixtureImages, fixtureWebWorker } from "./runtime/fake-citations.js";
-import { sandboxedWorker } from "./web/service.js";
 import { ArtifactStore } from "./artifacts/store.js";
 import { registerArtifactRoutes, type AppPage } from "./artifacts/routes.js";
 import { findBrowser, onRenderReapIncomplete, startRenderSweeps } from "./artifacts/browser.js";
@@ -1272,8 +1271,9 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
         citations,
         providers: config.webSearchProviders,
         pdf: webPdf,
-        // The FakeRuntime mode (e2e, local tries) answers the citation fixture pages in-process (no network).
-        ...(config.fakeRuntime ? { worker: fixtureWebWorker(sandboxedWorker()) } : {}),
+        // The FakeRuntime mode (e2e, local tries) answers the citation fixture pages and searches in-process; any other
+        // page or search fails there, before any network (#315) — no installed search skill is asked either.
+        ...(config.fakeRuntime ? { worker: fixtureWebWorker(), providers: ["duckduckgo"] } : {}),
         // 답변 안 출처 이미지 (#307): the decoder is ffmpeg beside AUDIO_FFMPEG, sandboxed (resolved again now and
         // then: ffmpeg may be installed or removed while the server runs). Tests: none unless given; the e2e server: a
         // scripted one (no program runs).

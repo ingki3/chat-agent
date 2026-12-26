@@ -532,10 +532,10 @@ test("C4b: 답이 자라는 중 앞 답의 '출처 표시 없는 문단'으로 �
   await send(page, "/long 200");
   const reply = page.getByTestId("assistant").nth(1);
   await expect(reply).toContainText("단어10", { timeout: 15_000 });
-  // The reading place: where the jump's smooth scroll ended (the first frame at its highest point), through 50 more words.
+  // The reading place: where the jump ended (the first frame at its highest point), through 50 more words.
   const place = await readingPlace(page, await reply.getAttribute("id"));
   await place.move(() => (isMobile ? warn.tap() : warn.click()), "scrolls");
-  // The first uncited paragraph, focused and brought into view (CitationNote's jump, a smooth scroll) — the press
+  // The first uncited paragraph, focused and brought into view (CitationNote's jump, at once: #356) — the press
   // opened the marks (#391), and opening moves like the jump did, stopping the thread's following too.
   await expect(warn).toHaveAttribute("aria-expanded", "true");
   const mark = cited.getByTestId("citation-missing").first();

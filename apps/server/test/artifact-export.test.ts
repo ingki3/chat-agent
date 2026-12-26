@@ -18,6 +18,7 @@ import { loadConfig } from "../src/config.js";
 import { createTestDb } from "../src/db/client.js";
 import {
   browserArgs,
+  CdpPipe,
   findBrowser,
   killLiveRenders,
   liveRenderCount,
@@ -244,13 +245,17 @@ async function until(cond: () => boolean, ms = 25_000) {
  * asserted — or only after the capture, so the navigation the test was about never happened. Here the test calls
  * `go()` once the page is loaded and waits until the page asked for a URL ending in `suffix` (the renderer saw the
  * request: refused or let through), the main frame then showed another page (the error page, or the app when every
- * layer is off) and loaded it, and `also()` holds. The capture then takes a page that no longer changes.
+ * layer is off) and loaded it, and `also()` holds. The capture then takes a page that no longer changes — and that is
+ * not the document, so the render fails (#216); `landed()` tells that from a wait that never ended.
  */
 function selfNavigation(suffix: string, also: () => boolean = () => true) {
   let requested = false;
   let navigated = false;
   let loaded = false;
+  let landed = false;
   return {
+    /** The wait was over because all of that happened (a wait that timed out fails the render just the same, #216). */
+    landed: () => landed,
     events: (method: string, params: Record<string, unknown>) => {
       if (method === "Fetch.requestPaused") {
         const url = (params.request as { url?: unknown } | undefined)?.url;
@@ -262,13 +267,17 @@ function selfNavigation(suffix: string, also: () => boolean = () => true) {
     },
     afterLoad: async (send: (method: string, params?: Record<string, unknown>) => Promise<unknown>) => {
       // Per render (one renderer may render the document more than once).
-      requested = navigated = loaded = false;
+      requested = navigated = loaded = landed = false;
       // `go()` navigates in a task of its own, after this reply.
       await send("Runtime.evaluate", { expression: "go()" });
       await until(() => requested && loaded && also());
+      landed = true;
     },
   };
 }
+
+/** What a render of a document that left for another page must come to (#216). */
+const NOT_THE_DOCUMENT = { ok: false, code: "export_failed" };
 
 describe.skipIf(!BROWSER)("isolated renderer (real headless shell)", SLOW, () => {
   it("samples: a chart PNG and a document PDF (also table, markdown and code PDFs, and an SVG PNG)", async () => {
@@ -370,13 +379,55 @@ describe.skipIf(!BROWSER)("isolated renderer (real headless shell)", SLOW, () =>
     expect(text.split("볼린저(20,2σ)").length - 1).toBeGreaterThanOrEqual(3);
   });
 
+  it("#402 C18: a comparison of five over a year with RSI: PNG and PDF within the product's time and height", async () => {
+    const now = Date.parse("2026-11-14T10:00:00+09:00");
+    const svc = new FinanceService(
+      fixtureFinanceWorker(() => now),
+      async () => ({ url: "http://127.0.0.1:9", port: 9 }),
+      { now: () => now },
+    );
+    const symbols = ["005930", "000660", "005380", "AAPL", "NVDA"];
+    const ds = await fetchDataset(
+      { symbols, range: "1y", indicators: ["rsi14"] },
+      (tool, input) =>
+        svc.run(
+          FINANCE_TOOLS.find((t) => t.name === tool)!,
+          input,
+        ),
+      () => true,
+      now,
+    );
+    if (!ds.ok) throw new Error(ds.code);
+    const { chart } = buildFinanceArtifacts(ds.data);
+    const stored = encodeBody("chart", { chart: chart.spec }, FinanceChartSpec).content;
+    const { r } = renderer();
+    const t0 = Date.now();
+    const png = ok(await r.render(job("chart", stored, "png")));
+    expect(Date.now() - t0).toBeLessThan(RENDER_LIMITS.timeoutMs);
+    expect(pngSize(png).height).toBeLessThanOrEqual(6000);
+    const plain = { ...chart.spec };
+    delete plain.panes;
+    const without = ok(await r.render(job("chart", JSON.stringify(plain), "png")));
+    expect(pngSize(png).height - pngSize(without).height).toBeGreaterThan(200); // the panel is in the picture
+    const t1 = Date.now();
+    const text = await pdfText(ok(await r.render(job("chart", stored, "pdf"))));
+    expect(Date.now() - t1).toBeLessThan(RENDER_LIMITS.timeoutMs);
+    expect(text).toContain("수익률비교·RSI");
+    for (const symbol of symbols) expect(text).toContain(symbol);
+    // The button, the panel's own name and the note.
+    expect(text.split("RSI(14)").length - 1).toBeGreaterThanOrEqual(3);
+  });
+
   it("an artifact asking for the app (127.0.0.1:<port>/api/…), private IPs, metadata or other hosts gets nothing", async () => {
     app.hits.length = 0;
-    const { r, blocked, lookups, connects } = renderer({ test: selfNavigation("/api/nav") });
+    const wait = selfNavigation("/api/nav");
+    const { r, blocked, lookups, connects } = renderer({ test: wait });
     for (const format of ["pdf", "png"] as const) {
       const res = await r.render(job("html", attackHtml(app.port), format));
-      // The render itself still finishes — it just never reached anything.
-      expect(res).toMatchObject({ ok: true });
+      // The document asked for everything and went for the app last: it reached nothing, and what stands in its place
+      // is not saved as it (#216).
+      expect(wait.landed(), format).toBe(true);
+      expect(res, format).toEqual(NOT_THE_DOCUMENT);
     }
     expect(app.hits).toEqual([]);
     expect(lookups).toEqual([]);
@@ -396,7 +447,8 @@ describe.skipIf(!BROWSER)("isolated renderer (real headless shell)", SLOW, () =>
       const wait = selfNavigation("/api/nav", () => !reaches || app.hits.some((h) => h.url === "/api/nav"));
       const t = renderer({ ...o, test: { ...wait, ...o.test } });
       const html = attackHtml(app.port, { outside });
-      expect(await t.r.render(job("html", html, "pdf"))).toMatchObject({ ok: true });
+      expect(await t.r.render(job("html", html, "pdf"))).toEqual(NOT_THE_DOCUMENT);
+      expect(wait.landed()).toBe(true);
       return { hits: app.hits.map((h) => h.url).sort(), ...t };
     };
 
@@ -873,6 +925,8 @@ describe("the DevTools pipe is untrusted: a broken or hostile browser fails its 
       "bad-params",
       "huge",
       "hang",
+      // #216: refused on the navigation's reply, while the load event is still waited for.
+      "navigate-none-noload",
     ];
     const r = spawnSync(
       path.join(REPO_ROOT, "node_modules/.bin/tsx"),
@@ -2386,6 +2440,205 @@ describe("the browser never outlives its owner (#170)", () => {
   }, 120_000);
 });
 
+/**
+ * A page that stopped being the document (#216): the file is the document's own, or there is none. Without the check
+ * these renders "succeed" with the browser's empty error page, a blank page or the other page in the file.
+ */
+describe.skipIf(!BROWSER)("a document that leaves for another page (real headless shell, #216)", SLOW, () => {
+  const ELSEWHERE = "https://example.org/next";
+  const html = (body: string, head = "") =>
+    `<!doctype html><html><head><meta charset="utf-8">${head}</head><body><h1>ORIGINAL</h1>${body}</body></html>`;
+  /**
+   * Renders `j` and holds the capture until the page has been replaced (`left`: its main frame showed another document,
+   * by its id) and that one has loaded. `start` runs first. `ms`: how long the render took.
+   */
+  const leave = async (j: RenderJob, start?: string) => {
+    let first: unknown;
+    let left = false;
+    let loaded = false;
+    const t = renderer({
+      test: {
+        events: (method, params) => {
+          if (method === "Page.frameNavigated") {
+            const frame = params.frame as { parentId?: unknown; loaderId?: unknown };
+            if (frame.parentId !== undefined) return;
+            first ??= frame.loaderId;
+            if (frame.loaderId !== first) left = true;
+          } else if (method === "Page.loadEventFired" && left) loaded = true;
+        },
+        afterLoad: async (send) => {
+          if (start) await send("Runtime.evaluate", { expression: start });
+          await until(() => loaded);
+        },
+      },
+    });
+    const t0 = Date.now();
+    const result = await t.r.render(j);
+    return { ...t, result, left, ms: Date.now() - t0 };
+  };
+  const expectNoFile = ({ result, left, ms, lookups, connects }: Awaited<ReturnType<typeof leave>>) => {
+    // It did leave — the failure is not a wait that never ended.
+    expect(left).toBe(true);
+    expect(result).toEqual(NOT_THE_DOCUMENT);
+    // At once, not at a time limit (the render's own is wider here, #207).
+    expect(ms).toBeLessThan(RENDER_LIMITS.timeoutMs);
+    expect([lookups, connects]).toEqual([[], []]);
+  };
+
+  // `history.back()` goes to the blank page the browser opened with.
+  describe.each([
+    ["another address", `location.href = "${ELSEWHERE}"`],
+    [
+      "a blob: page",
+      `location.href = URL.createObjectURL(new Blob(["<h1>OTHER</h1>"], { type: "text/html" }))`,
+    ],
+    ["about:blank", `location.href = "about:blank"`],
+    ["history.back()", `history.back()`],
+  ])("%s", (_name, go) => {
+    it("as the renderer waits for the fonts (PNG)", async () => {
+      // The document learns of that wait by being asked for `document.fonts.ready`.
+      const doc = html(
+        `<script>Object.defineProperty(document.fonts, "ready", { get() { ${go}; return Promise.resolve(); } });</script>`,
+      );
+      expectNoFile(await leave(job("html", doc, "png")));
+    });
+
+    it("after that wait (PDF)", async () => {
+      const doc = html(`<script>window.go = () => { ${go}; };</script>`);
+      expectNoFile(await leave(job("html", doc, "pdf"), "go()"));
+    });
+  });
+
+  it.each(["png", "pdf"] as const)("by its own 50 ms timer (%s)", async (format) => {
+    const doc = html(`<script>setTimeout(() => { location.href = "${ELSEWHERE}"; }, 50);</script>`);
+    const t = await leave(job("html", doc, format));
+    expectNoFile(t);
+    expect(t.blocked).toEqual([ELSEWHERE]);
+  });
+
+  it("by a refresh tag of 0 seconds", async () => {
+    const t = await leave(
+      job("html", html("", `<meta http-equiv="refresh" content="0;url=${ELSEWHERE}">`), "png"),
+    );
+    expectNoFile(t);
+    expect(t.blocked).toEqual([ELSEWHERE]);
+  });
+
+  it("an SVG with a refresh tag", async () => {
+    // One second: past the wait for the fonts (an SVG gets no time for scripts), so the page is replaced under the
+    // capture and not under that wait, which would fail the render by itself.
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100"><rect width="200" height="100" fill="#2f6fb0"/><meta xmlns="http://www.w3.org/1999/xhtml" http-equiv="refresh" content="1;url=${ELSEWHERE}"/></svg>`;
+    const t = await leave(job("svg", svg, "png"));
+    expectNoFile(t);
+    expect(t.blocked).toEqual([ELSEWHERE]);
+  });
+
+  it.each(["png", "pdf"] as const)("a document that could not be opened at all (%s)", async (format) => {
+    // The browser's error page has the id of the navigation that failed: the ids agree, and it is not the document.
+    const realSend = CdpPipe.prototype.send;
+    let reason: unknown;
+    const spy = vi.spyOn(CdpPipe.prototype, "send").mockImplementation(function (
+      this: CdpPipe,
+      method,
+      params,
+      sessionId,
+    ) {
+      if (method === "Fetch.fulfillRequest")
+        return realSend.call(
+          this,
+          "Fetch.failRequest",
+          { requestId: params!.requestId, errorReason: "Failed" },
+          sessionId,
+        );
+      const sent = realSend.call(this, method, params, sessionId);
+      if (method === "Page.navigate") void sent.then((r) => (reason = r.errorText)).catch(() => {});
+      return sent;
+    });
+    try {
+      expect(await renderer().r.render(job("html", html(""), format))).toEqual(NOT_THE_DOCUMENT);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(reason).toBe("net::ERR_FAILED");
+  });
+
+  it("a document that only moves within itself, or rewrites itself, is still the document", async () => {
+    const { r } = renderer();
+    // Each leaves its own trace in the page: the address it moved to, read back after the move, or the new text.
+    const trace = `document.body.append(location.hash)`;
+    for (const [change, text] of [
+      [`location.hash = "s2"; ${trace}`, "ORIGINAL#s2"],
+      [`history.pushState({}, "", "#p"); ${trace}`, "ORIGINAL#p"],
+      [`document.open(); document.write("<h1>REWRITTEN</h1>"); document.close()`, "REWRITTEN"],
+    ] as const) {
+      const doc = html(`<script>onload = () => setTimeout(() => { ${change}; }, 0);</script>`);
+      expect(await pdfText(ok(await r.render(job("html", doc, "pdf")))), change).toBe(text);
+    }
+  });
+});
+
+describe("the document's id decides, asked for after the capture (stand-in browser, #216)", () => {
+  const render = async (
+    mode: string,
+    format: "png" | "pdf",
+    limits: RendererOptions["limits"] = {},
+    asked = "",
+  ) => {
+    const r = new Renderer({
+      browser: process.execPath,
+      launcher: (s) => track(unsandboxedLauncher(s)),
+      egress: spyEgress().egress,
+      limits: { timeoutMs: TEST_RENDER_MS, settleMs: 0, ...limits },
+      test: { args: () => [FAKE_JS, mode, asked], probe: async () => [{ pid: 1, rss: 1 }] },
+    });
+    closers.push(() => r.close());
+    return r.render(job("html", "<p>x</p>", format));
+  };
+
+  it.each([
+    ["the same", "ok", true],
+    ["another document's once captured", "page-other", false],
+    ["none for the page", "page-none", false],
+    ["an empty one for the page", "page-empty", false],
+    ["not a string for the page", "page-number", false],
+    ["no frame tree", "page-treeless", false],
+    ["none with the navigation", "navigate-none", false],
+    ["an empty one with the navigation", "navigate-empty", false],
+    ["not a string with the navigation", "navigate-number", false],
+    ["none on either side", "both-none", false],
+    ["an empty one on both sides", "both-empty", false],
+    ["not a string on both sides", "both-number", false],
+    ["the same, but the navigation failed", "navigate-error", false],
+    ["the same, but the page is one that could not be opened", "page-unreachable", false],
+    // At once: not after a wait for a load event that never comes (that would be `export_timeout`).
+    ["none with the navigation, and no load event", "navigate-none-noload", false],
+  ])(
+    "%s",
+    async (_name, mode, same) => {
+      for (const format of ["png", "pdf"] as const) {
+        const result = await render(mode, format);
+        if (same) expect(result, format).toMatchObject({ ok: true });
+        else expect(result, format).toEqual(NOT_THE_DOCUMENT);
+      }
+    },
+    30_000,
+  );
+
+  it("no answer: the render's own time limit ends it", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agentlee-asked-"));
+    closers.push(async () => fs.rmSync(dir, { recursive: true, force: true }));
+    const asked = path.join(dir, "asked");
+    // The limit counts from the start of the browser, which alone can use it up on a loaded machine (#207): such a
+    // render says nothing about the answer, so it is made again (at most twice). One must have got to the question.
+    for (let i = 0; i < 3 && !fs.existsSync(asked); i++)
+      expect(await render("page-silent", "pdf", { timeoutMs: 1500 }, asked)).toEqual({
+        ok: false,
+        code: "export_timeout",
+      });
+    expect(fs.existsSync(asked), "asked for the page's id").toBe(true);
+  }, 30_000);
+});
+
 describe("the production launcher's sandbox policy (checked on every platform)", () => {
   const spec = () => {
     const workDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "agentlee-policy-")));
@@ -2568,7 +2821,8 @@ describe.skipIf(!BROWSER)("more ways out: WebRTC/UDP, redirects, data:/blob:/fil
       },
     });
     const html = `<!doctype html><p>r</p><script>window.go = () => setTimeout(() => { location.href = "${redirect}"; });</script>`;
-    expect(await r.render(job("html", html, "pdf"))).toMatchObject({ ok: true });
+    expect(await r.render(job("html", html, "pdf"))).toEqual(NOT_THE_DOCUMENT);
+    expect(wait.landed()).toBe(true);
     // The allowed first hop went out (so the test does exercise a redirect); its target never did.
     expect(app.hits.map((h) => h.url)).toEqual(["/redirect-to-api"]);
     expect(blocked).toContain(`http://127.0.0.1:${app.port}/api/after-redirect`);

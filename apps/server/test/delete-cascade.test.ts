@@ -666,6 +666,59 @@ describe("deleting a conversation (#54)", () => {
     expect(b.purge!.pendingFor()).toBe(0);
   });
 
+  it("the same for Codex (#290): found by its note, and 'no such thread' is done", async () => {
+    const dataDir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "agentlee-delete-"));
+    cleanups.push(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+    const db = openDb(path.join(dataDir, "agentlee.db"));
+    runMigrations(db);
+    cleanups.push(() => db.$client.close());
+    const a = await world({ dataDir, db });
+    const userId = a.f.users.owner.id;
+    await a.app.close();
+    const dir = path.join(dataDir, "runtimes", "conn-x", userId);
+    const log = newLog();
+    const codex = new CodexAdapter({
+      connection: () => ({ id: "conn-x", dir, auth: { kind: "api_key", apiKey: "sk-test-not-real" } }),
+      spawn: replaySpawn({}, log),
+      bundledCatalog: async () => ({ models: CODEX_MODELS.map((m) => ({ slug: m.id })) }),
+      executable: "/nonexistent/codex",
+    });
+    const marker = tag("ONE-OFF-CONTEXT");
+    const session = await codex.start({
+      conversationId: "",
+      userId,
+      history: [],
+      systemPrompt: marker,
+      model: CODEX_MODELS[0]!.id,
+      tools: [],
+      ephemeral: true,
+    });
+    await session.close();
+    // The replayed app-server writes a record for every thread; the real one writes none for this one
+    // (`codex-records.test.ts`). Without it, only our note is left.
+    fs.rmSync(path.join(dir, "codex-home", "sessions"), { recursive: true });
+    expect(filesWith(dataDir, marker)).toEqual([
+      path.join("runtimes", "conn-x", `${userId}-meta`, `${session.externalSessionId}.json`),
+    ]);
+    expect(codex.storedSessions(dir)).toEqual([session.externalSessionId]);
+    const runtimes = new RuntimeRegistry();
+    runtimes.register(codex);
+    const b = await buildApp(loadConfig({ NODE_ENV: "test", DATA_DIR: dataDir }), {
+      db,
+      logger: false,
+      runtimes,
+    });
+    cleanups.push(() => b.close());
+    await b.ready();
+    await b.purge!.idle();
+    expect(log.requests.filter((r) => r.method === "thread/delete").map((r) => r.params)).toEqual([
+      { threadId: session.externalSessionId },
+    ]);
+    expect(codex.storedSessions(dir)).toEqual([]);
+    expect(filesWith(dataDir, marker)).toEqual([]);
+    expect(b.purge!.pendingFor()).toBe(0);
+  });
+
   it("reconciliation: an unreadable folder skips only itself; the pass is marked incomplete and retried until whole", async () => {
     const dataDir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "agentlee-delete-"));
     cleanups.push(() => fs.rmSync(dataDir, { recursive: true, force: true }));

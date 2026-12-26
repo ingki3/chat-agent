@@ -428,6 +428,11 @@ describe("the test configs (#377)", () => {
     expect(growth).toContain(
       "it(`${kind}: every family grows in proportion to the size`, growth[kind], () => {",
     );
+    // The chart's sentence on its indicators (#402, #407): over 20 s once, when it was one test.
+    const told =
+      read("apps/server/test/finance-chart-rsi.test.ts").match(/^.*"C10, C15: [^\n]*(?:\n[^\n]*){2}/gm) ?? [];
+    expect(told).toHaveLength(2);
+    for (const test of told) expect(test).toMatch(/",\s*\{ tags: \["slow"\], timeout: [\d_]+ \}/);
     // Spelled out in pieces: Vitest reads that pragma anywhere in a test file, so the whole of it here would tag this
     // file `browser` too.
     expect(read("apps/server/test/artifact-export.test.ts").split("\n")[0]).toBe(
@@ -455,8 +460,10 @@ describe("the test configs (#377)", () => {
       for (let n = 0; n < all; n++) tagged.push(f);
     }
     // meeting's live panel; thread-follow's C1, C2a and C3 (and its scrollbar case); optimistic-send's three that once
-    // stopped at 30 s (#325: the lost answer, the 409, r11); the map's minute of loading nothing more (#362 C2).
+    // stopped at 30 s (#325: the lost answer, the 409, r11); the map's minute of loading nothing more (#362 C2); the
+    // chart's indicator buttons (#402).
     expect(tagged.sort()).toEqual([
+      "e2e/finance-chart.spec.ts",
       "e2e/meeting.spec.ts",
       "e2e/optimistic-send.spec.ts",
       "e2e/optimistic-send.spec.ts",
@@ -467,5 +474,9 @@ describe("the test configs (#377)", () => {
       "e2e/thread-follow.spec.ts",
       "e2e/thread-follow.spec.ts",
     ]);
+    // Not over 20 s, but it loads the one server for seconds (#402 review): in the heavy shard, on a server of its own.
+    expect(read("e2e/finance-chart.spec.ts")).toMatch(
+      /"#402: five symbols over a year, compared, with RSI [^\n]*",\s*\{ tag: "@heavy" \},/,
+    );
   });
 });

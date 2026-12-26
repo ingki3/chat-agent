@@ -1968,6 +1968,15 @@ describe("review r9 (#307)", () => {
         `<svg><![CDATA[ <meta property="og:image" content="/example.png"> ]]></svg><meta property="og:image" content="/cover.png">`,
         base,
       ).map((i) => i.raw),
+    ).toEqual([]);
+    // Read on for the names to hide (#315): the same tokenizer.
+    expect(
+      pageImages(
+        `<svg><![CDATA[ <meta property="og:image" content="/example.png"> ]]></svg><meta property="og:image" content="/cover.png">`,
+        base,
+        false,
+        true,
+      ).map((i) => i.raw),
     ).toEqual(["/cover.png"]);
     expect(
       pageImages(`<script src="a.js"/><meta name="twitter:image" content="/tw.png">`, base, true).map(
@@ -2054,6 +2063,15 @@ describe("review r10 (#307)", () => {
       pageImages(
         `<template><svg><title/></svg></template><meta property="og:image" content="/cover.png">`,
         base,
+      ).map((i) => i.raw),
+    ).toEqual([]);
+    // Read on for the names to hide (#315): the same tokenizer.
+    expect(
+      pageImages(
+        `<template><svg><title/></svg></template><meta property="og:image" content="/cover.png">`,
+        base,
+        false,
+        true,
       ).map((i) => i.raw),
     ).toEqual(["/cover.png"]);
     expect(
@@ -2274,6 +2292,134 @@ describe("review r13 (#307)", () => {
     expect(pageImages(html, base).map((i) => i.raw)).toEqual(["/cover.png"]);
     // Linear: a few milliseconds; a second search to the end per comment took seconds here.
     expect(performance.now() - start).toBeLessThan(400);
+  });
+});
+
+describe("a page's declarations end at its first drawing (#315)", () => {
+  const base = new URL("https://news.test/a.html");
+  const M = `<meta property="og:image" content="/x.png">`;
+  const raws = (html: string, xhtml = false) => pageImages(html, base, xhtml).map((i) => i.raw);
+
+  it("text after a drawing's start is no declaration", () => {
+    const forms = [
+      `<svg><foreignObject><title>${M}</title></foreignObject></svg>`,
+      `<svg><foreignObject><style>${M}</style></foreignObject></svg>`,
+      `<svg><foreignObject><textarea>${M}</textarea></foreignObject></svg>`,
+      `<svg><foreignObject><script>"${M}"</script></foreignObject></svg>`,
+      `<svg><foreignObject><title></svg>${M}</title></foreignObject></svg>`,
+      `<svg><p><title></svg>${M}</title>`,
+      `<math><mtext><title>${M}</title></mtext></math>`,
+      `<SVG viewBox="0 0 1 1"><desc>${M}</desc></SVG>`,
+    ];
+    for (const f of forms) {
+      expect(raws(f), f).toEqual([]);
+      expect(raws(f, true), f).toEqual([]);
+      // The page's own declaration before it stays the only one, also against a kind that goes first.
+      const secure = f.replace("og:image", "og:image:secure_url");
+      expect(raws(`<meta property="og:image" content="/own.png">${secure}`), f).toEqual(["/own.png"]);
+    }
+  });
+
+  it("a declaration before the first drawing is read as before; an empty one or its name in a value ends nothing", () => {
+    expect(raws(`<head>${M}</head><body><svg><path d="M0 0"/></svg><p>글</p></body>`)).toEqual(["/x.png"]);
+    expect(raws(`<svg/><math />${M}`)).toEqual(["/x.png"]);
+    expect(raws(`<meta name="description" content="<svg><math>"><p title='<svg>'>${M}`)).toEqual(["/x.png"]);
+    expect(raws(`<!-- <svg> --><title><svg></title><script>"<svg>"</script>${M}`)).toEqual(["/x.png"]);
+    expect(raws(`<svgx>${M}`)).toEqual(["/x.png"]);
+  });
+
+  it("XHTML: a drawing's start with a prefix ends them too; in HTML such a name is no drawing", () => {
+    for (const [name, ns] of [
+      ["svg", "http://www.w3.org/2000/svg"],
+      ["math", "http://www.w3.org/1998/Math/MathML"],
+    ])
+      // A prefix need not start with an ASCII letter.
+      for (const p of ["s", "a-b.c", "_", "_s", "그림"]) {
+        const f = `<${p}:${name} xmlns:${p}="${ns}"><${p}:title>${M}</${p}:title></${p}:${name}>`;
+        expect(raws(f, true), f).toEqual([]);
+        expect(raws(`${f}${M}`, true), f).toEqual([]);
+        expect(raws(`<meta property="twitter:image" content="/own.png"/>${f}`, true), f).toEqual([
+          "/own.png",
+        ]);
+        // Nothing is taken off the names to hide, and HTML reads as before.
+        expect(
+          pageImages(f, base, true, true).map((i) => i.raw),
+          f,
+        ).toEqual(["/x.png"]);
+        expect(raws(f), f).toEqual(["/x.png"]);
+        // … nor put on them: a title without a prefix is read there as text, as before.
+        const own = `<${p}:${name}><title>${M.replace("/x.", "/y.")}</title></${p}:${name}>${M}`;
+        expect(
+          pageImages(own, base, true, true).map((i) => i.raw),
+          own,
+        ).toEqual(["/x.png"]);
+        // A tag by another name takes nothing with it that was passed over before: the comment stays one.
+        expect(raws(`<${p}:x <!-- >${M} -->`, true), f).toEqual(/^[a-z]/.test(p) ? ["/x.png"] : []);
+        // An empty one, and other names, end nothing.
+        expect(raws(`<${p}:${name} a="1"/>${M}`, true), f).toEqual(["/x.png"]);
+        expect(raws(`<${p}:x${name}/><${p}:g></${p}:g><${name}:p></${name}:p>${M}`, true), f).toEqual([
+          "/x.png",
+        ]);
+      }
+  });
+
+  it("XHTML: a drawing with such a prefix is a whole tag, and takes nothing else with it", () => {
+    // A `<` is in no tag of XML: neither the first one here is (it is in a comment that HTML ends early), nor does its
+    // quote reach over the drawing after it.
+    for (const start of ["<svg>", "<_:svg>", "<m:math>"])
+      expect(raws(`<!--> <_:svg a=' -->${start}${M}<p title='/>`, true), start).toEqual([]);
+    expect(raws(`<_:svg a="<b>"${M}`, true)).toEqual(["/x.png"]);
+    expect(raws(`<_:svg a=">" b='/>'>${M}`, true)).toEqual([]);
+    expect(raws(`<_:svg a=">" b='>'/>${M}`, true)).toEqual(["/x.png"]);
+  });
+
+  it("XHTML: an empty drawing with such a prefix takes nothing off what is read, nor time", () => {
+    // The last tag read (`MAX_TAGS`) is still the declaration: the drawing is not counted, as before #315.
+    expect(raws(`${"<b>".repeat(199_999)}<_:svg/><그림:math/>${M}`, true)).toEqual(["/x.png"]);
+    // Starts of drawings inside one tag: its attributes are read once, not once per start (24 s here otherwise).
+    expect(raws(`${"<_:svg ".repeat(20_000)}/>${M}`, true)).toEqual(["/x.png"]);
+  });
+
+  it("an address left out as a candidate still counts where a title or site name spells it", async () => {
+    const fx = await startWebFixture();
+    closers.push(() => fx.close());
+    const t = await start({ fixture: fx });
+    const text = `<article><p>${"글이에요. ".repeat(40)}</p></article>`;
+    const named = (shot: string) =>
+      `<meta property="og:title" content="http://public.test/pics/${shot}.png"><meta property="og:site_name" content="public.test/pics/${shot}.png">`;
+    const page = (path: string, body: string) =>
+      fx.routes.set(path, {
+        headers: { "content-type": "text/html; charset=utf-8" },
+        body: `<!doctype html><html>${body}</html>`,
+      });
+    const drawing = `<svg><path d="M0 0"/></svg>`;
+    page(
+      "/after.html",
+      `<head>${named("left-out")}</head><body>${drawing}<meta property="og:image" content="/pics/left-out.png">${text}</body>`,
+    );
+    // Six others after the drawing, of the kind that goes first: the page's own is the candidate, and counts too.
+    const six = Array.from(
+      { length: 6 },
+      (_, i) => `<meta property="og:image:secure_url" content="/pics/other-${i}.png">`,
+    ).join("");
+    page(
+      "/own.html",
+      `<head>${named("own-shot")}<meta property="og:image" content="/pics/own-shot.png"></head><body>${drawing}${six}${text}</body>`,
+    );
+    const c = t.app.conversations!.create(t.f.users.owner.id);
+    const r = await t.send(
+      c.id,
+      t.steps([
+        { call: "web_fetch", input: { url: "http://public.test/after.html" } },
+        { call: "web_fetch", input: { url: "http://public.test/own.html" } },
+        { call: "sources_list", input: {} },
+        { text: "끝" },
+      ]),
+    );
+    for (const o of r.outputs) expect(JSON.stringify(o)).not.toMatch(/left-out|own-shot/);
+    expect(r.outputs[0]).toMatchObject({ site: "public.test" });
+    expect(r.outputs[0]).not.toHaveProperty("imageHandle");
+    expect(r.outputs[1]).toMatchObject({ site: "public.test", imageHandle: "w1" });
   });
 });
 

@@ -40,7 +40,7 @@ export type ChartInput = {
   currency?: Currency;
   metric?: Metric;
   period?: "annual" | "quarterly";
-  /** Indicators on the price line or the candles of one symbol (#402): only `INDICATORS`, anything else is refused. */
+  /** Indicators (#402), only `INDICATORS`: any on one symbol's price line or candles, RSI on a comparison too. */
   indicators?: string[];
   title?: string;
 };
@@ -83,7 +83,7 @@ export type FinanceDataset =
       symbols: SymbolData[];
       /** Oldest first; present when values are converted. */
       fx: FxRow[] | undefined;
-      /** The indicators asked for (#402), one symbol's only; drawn in the order of `INDICATORS`. */
+      /** The indicators asked for (#402), computed for every symbol; drawn in the order of `INDICATORS`. */
       indicators?: readonly string[];
     }
   | {
@@ -200,15 +200,12 @@ export async function fetchDataset(
   if (!symbols.length || markets.some((m) => !m)) return fail("finance_bad_input");
   const skillOf = (m: StockMarket) => (m === "KR" ? "kr-stock-skill" : "us-stock-skill");
   if (markets.some((m) => !allows(skillOf(m!)))) return fail("finance_not_allowed");
-  // Indicators (#402): the price line or the candles of one symbol only, and only the known ones — before any
-  // provider request.
+  // Indicators (#402): only the known ones, and only where they can be drawn — every one on the price line or the
+  // candles of one symbol, on a comparison those with the RSI panel — before any provider request.
   const indicators = !!input.indicators?.length;
-  if (
-    indicators &&
-    ((kind !== "line" && kind !== "candle") ||
-      symbols.length !== 1 ||
-      !input.indicators!.every((x) => INDICATORS.some((d) => d.id === x)))
-  )
+  const single = (kind === "line" || kind === "candle") && symbols.length === 1;
+  const drawable = INDICATORS.filter((d) => single || (kind === "compare" && d.place === "rsi"));
+  if (indicators && !input.indicators!.every((x) => drawable.some((d) => d.id === x)))
     return fail("finance_bad_input");
   const get = async (tool: string, args: Record<string, unknown>) => {
     const r = await run(tool, args);
@@ -519,21 +516,17 @@ function dayIndicators(d: SymbolData, asked: readonly string[] = []): DayIndicat
 
 /**
  * What the model is told the chart has of the indicators asked for (#402): the ones drawn, in any basis — one with too
- * few closes is not, its values are null and the chart's note says so. "" when none is. A call with neither the bands
- * nor MACD keeps the words it has always had.
+ * few closes is not, its values are null and the chart's note says so. "" when none is.
  */
-export function indicatorsTold(asked: readonly string[], spec: FinanceChartSpec): string {
-  if (!asked.includes("bollinger") && !asked.includes("macd"))
-    return "moving averages over the price, RSI(14) under it";
+export function indicatorsTold(kind: ChartKind, spec: FinanceChartSpec): string {
   const lines = [spec, ...(spec.views ?? [])].flatMap((v) => v.overlays ?? []);
   const over = [
     ...(lines.some((o) => !o.band) ? ["moving averages"] : []),
     ...(lines.some((o) => o.band) ? ["Bollinger bands (20, 2σ)"] : []),
   ].join(" and ");
   const under = (spec.panes ?? []).map((p) => p.label).join(" and ");
-  return [over && `${over} over the price`, under && `${under} under ${over ? "it" : "the price"}`]
-    .filter(Boolean)
-    .join(", ");
+  const above = kind === "compare" ? "the returns, a line a symbol" : over ? "it" : "the price";
+  return [over && `${over} over the price`, under && `${under} under ${above}`].filter(Boolean).join(", ");
 }
 
 export type BuiltArtifacts = {
@@ -566,20 +559,25 @@ function buildPrices(
 ) {
   const names = ds.symbols.map((s) => s.symbol).join(", ");
   const span = RANGE_LABEL[ds.range];
-  // Indicators by day (#402): asked for one symbol's price line or candles only (`fetchDataset`).
+  const computed = ds.symbols.map((s) => ({
+    s,
+    rows: compute(s, ds.fx),
+    /** By day (#402), over the symbol's own trading days: the same ones, in the same order, for every symbol. */
+    indicators: dayIndicators(s, ds.indicators),
+  }));
+  // What is drawn over the price or in the price's unit is of one symbol only (`fetchDataset`).
   const one = ds.symbols[0]!;
-  const indicators = dayIndicators(one, ds.indicators);
+  const { indicators } = computed[0]!;
   const indicatorNames = [...new Set(indicators.map((x) => x.name))];
   const what =
     ds.kind === "compare"
-      ? "수익률 비교"
+      ? ["수익률 비교", ...indicatorNames].join("·")
       : indicatorNames.length
         ? [ds.kind === "candle" ? "캔들" : "가격", ...indicatorNames].join("·")
         : ds.kind === "candle"
           ? "캔들 차트"
           : "가격";
   const chartTitle = titleHint ?? `${names} ${span} ${what}`;
-  const computed = ds.symbols.map((s) => ({ s, rows: compute(s, ds.fx) }));
   const fx = !!ds.fx;
 
   // ---- table: one row per symbol and day, every figure with its source and as-of
@@ -609,9 +607,9 @@ function buildPrices(
   columns.push("출처", "기준 시각");
   const rows: TableData["rows"] = [];
   const all = computed
-    .flatMap(({ s, rows: cs }) => cs.map((c) => ({ s, c })))
+    .flatMap(({ s, rows: cs, indicators }) => cs.map((c) => ({ s, c, indicators })))
     .sort((a, b) => a.c.date.localeCompare(b.c.date) || ds.symbols.indexOf(a.s) - ds.symbols.indexOf(b.s));
-  for (const { s, c } of all) {
+  for (const { s, c, indicators } of all) {
     const r = c.row;
     const cells: (string | number | null)[] = [
       c.date,
@@ -725,35 +723,60 @@ function buildPrices(
   )
     notes.push("시가·고가·저가가 없는 날은 캔들 없이 종가만 있어요(툴팁에 표시).");
   // How the indicators drawn were computed (#402), and each that has days without a value (all of its values then).
-  const blanks = (x: DayIndicator) => labels.filter((d) => valueOn(x, d) === null).length;
-  const drawn = indicators.filter((x) => blanks(x) < labels.length);
+  // Counted over the symbol's own days: one that only another market traded is not a day it is short of.
+  const blanks = (x: DayIndicator) => [...x.byDate.values()].filter((v) => v[0] === null).length;
+  const some = (x: DayIndicator) => blanks(x) < x.byDate.size;
+  const drawn = indicators.filter((_, k) => computed.some((c) => some(c.indicators[k]!)));
   if (drawn.length) {
     const methods = new Map(drawn.map((x) => [x.name, x.method]));
     const how =
       methods.size === 1 ? drawn[0]!.method : [...methods].map(([name, m]) => `${name}: ${m}`).join("; ");
+    const since = ({ s }: (typeof computed)[number]) => (s.earlier?.[0] ?? s.rows[0]!).date;
+    const from =
+      ds.kind === "compare"
+        ? computed.flatMap((c) => (c.indicators.some(some) ? [`${c.s.symbol} ${since(c)}`] : [])).join(", ")
+        : since(computed[0]!);
     notes.push(
-      `${drawn.map((x) => x.label).join("·")}: 서버가 일봉 종가로 계산(${how}) — 계산에 쓴 이력 ${(one.earlier?.[0] ?? one.rows[0]!).date}부터.`,
+      `${drawn.map((x) => x.label).join("·")}: 서버가 일봉 종가로 계산(${how}) — 계산에 쓴 이력 ${from}부터.`,
     );
   }
-  for (const x of indicators) {
+  for (const [k, x] of indicators.entries()) {
     const blank = blanks(x);
     // 을 after a final consonant, 를 otherwise ("이동평균을", "RSI(14)를").
     const last = x.label.charCodeAt(x.label.length - 1) - 0xac00;
     const object = last >= 0 && last % 28 ? "을" : "를";
-    if (blank)
+    if (ds.kind === "compare") {
+      // One line for every symbol that is short.
+      const short = computed.flatMap(({ s, indicators }) => {
+        const n = blanks(indicators[k]!);
+        return n ? [`${s.symbol} ${some(indicators[k]!) ? `앞쪽 ${n}거래일` : "전체"}`] : [];
+      });
+      if (short.length)
+        notes.push(`${x.label}${object} 계산할 이력이 모자라 빈칸이 있어요: ${short.join(", ")}.`);
+    } else if (blank)
       notes.push(
         `${x.label}${object} 계산할 이력이 모자라요.${drawn.includes(x) ? ` 앞쪽 ${blank}거래일은 빈칸이에요.` : ""}`,
       );
   }
-  // The panels (#402): the table's column over the same labels, whatever the basis.
-  const asOf = seriesFor(first)[0]!.asOf;
+  // The panels (#402): the table's column over the same labels, whatever the basis. RSI has a line a symbol, in the
+  // order of the lines over it.
+  const asOf = seriesFor(first).map((s) => s.asOf);
   const panes = drawn.flatMap((x): ChartPane[] => {
     const { label, place } = x;
-    const line = (i: number) => ({
-      values: labels.map((d) => valueOn(x, d, i)),
-      ...(asOf ? { asOf } : {}),
+    const line = (i: number, of = x, si = 0) => ({
+      values: labels.map((d) => valueOn(of, d, i)),
+      ...(asOf[si] ? { asOf: asOf[si] } : {}),
     });
-    if (place === "rsi") return [{ kind: place, label, series: [{ name: one.symbol, ...line(0) }] }];
+    if (place === "rsi") {
+      const k = indicators.indexOf(x);
+      return [
+        {
+          kind: place,
+          label,
+          series: computed.map((c, si) => ({ name: c.s.symbol, ...line(0, c.indicators[k]!, si) })),
+        },
+      ];
+    }
     if (place === "macd")
       return [
         {
@@ -781,7 +804,7 @@ function buildPrices(
   };
 
   // ---- summary for the model: stamped first/last closes and returns (the checker reads these stamps)
-  const items = computed.map(({ s, rows: cs }) => {
+  const items = computed.map(({ s, rows: cs, indicators }) => {
     const a = cs[0]!;
     const z = cs.at(-1)!;
     const st = stampOf(z.row.meta);

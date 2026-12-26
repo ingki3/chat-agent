@@ -111,6 +111,7 @@
 - **서버만 쓰는 세션 정보:** CLI가 쓸 수 있는 폴더 밖의 `<연결 폴더>-meta/<세션>.json`에 둔다. 담는 것은 두 가지다.
   - 세션을 시작할 때의 시스템 프롬프트(이전 대화 포함). 이어갈 때 같은 것을 보낸다.
   - 이미 보고한 누적 비용. 이어갈 때 턴별 비용만 보고하는 데 쓴다.
+  - 쓸 때마다 그때 등록된 비밀을 가린다. 가릴 수 없으면 남기지 않고, 다음 질문은 새 세션에서 답한다. 마지막에 쓴 결과가 기준이라, 처음에 거절됐어도 답이 끝날 때 비용과 함께 쓰이면 이어 쓴다. 이미 있는 파일은 바꾸지 않는다(#290, `ops.md` 38.2).
   - 대화를 지우거나, 연결을 끊거나, 그 세션이 쓴 기억이 지워질 때까지 남는다(연결을 끊을 때의 폴더 삭제는 최선 노력). 이어 쓰지 않는 단발 세션(요약·깊이 조사·기억 정리·회의 번역)은 대화 기록 파일 없이 이 정보만 쓴다. 세션이 끝나면 삭제를 예약하고 그 작업이 성공하면 지워진다 — 요약은 같은 대화의 답이 끝날 때까지 남을 수 있다(#290, `ops.md` 38.2).
 
 ## Codex app-server를 샌드박스에서 실행 (#16)
@@ -118,7 +119,8 @@
 - **폴더:** 연결 × 사용자마다 `data/runtimes/<연결 id>/<사용자 id>/`. 안에 `codex-home`(CODEX_HOME: 우리 `config.toml`·모델 카탈로그·thread 기록·상태 DB), `home`, `work`(cwd), `tmp`.
   - **읽기:** 이 폴더와 CA 묶음(`/private/etc/ssl/cert.pem`)만.
   - **쓰기:** `codex-home`과 `tmp`만. `work`·`home`에는 쓸 수 없다(아래 "스킬 파일" 참고).
-  - 서버만 쓰는 thread 정보(시작 지시문·이전 대화)는 폴더 밖 `<연결 폴더>-meta/<thread id>.json`.
+  - 서버만 쓰는 thread 정보(시작 지시문·이전 대화)는 폴더 밖 `<연결 폴더>-meta/<thread id>.json`. Claude의 세션 정보와 같은 함수로 가려서 쓴다. 열 때 한 번만 쓰므로 그 뒤에 등록된 비밀은 가려지지 않는다(#290).
+  - 이어 쓰지 않는 단발 세션(요약·기억 정리 — 깊이 조사와 회의 번역은 Claude만 한다)은 `thread/start`에 `ephemeral: true`를 넘겨 thread 기록과 상태 DB의 행을 만들지 않고 이 정보만 쓴다. 세션이 끝나면 삭제를 예약한다(#290, `ops.md` 38.2).
 - **실행:** 바이너리 하나. 자식 프로세스는 만들 수 없다.
   - **fork 없이 동작함을 확인했다**(0.165.0, 2026-11-11). 단 기본 설정 그대로는 아니다. 내장 카탈로그는 MCP 호출을 JavaScript `exec`로만 하게 하고, `exec`는 `codex-code-mode-host`를 **자식 프로세스로** 띄운다(샌드박스에서 `Operation not permitted`).
   - 그래서 **우리 모델 카탈로그**를 쓴다(`codexModelCatalog`). 이것은 시작할 때 고정 바이너리의 `codex debug models --bundled`를 샌드박스 안(네트워크 없음)에서 실행해 만든다. 모델은 우리가 제공하는 것만 남기고 다음 값을 덮어쓴다.
@@ -342,6 +344,10 @@ MCP 도구 `web_image_attach({ image, caption })`이다(`packages/mcp-tools/src/
   - 모델에게 말하는 곳: 두 도구 설명이 같은 문구(`WEB_IMAGE_WHEN`, `packages/mcp-tools/src/skills.ts`)를 쓴다. "원했는데 넣지 못했으면 짧게 말한다"(`WEB_IMAGE_MISSED`)는 그림 도구가 있는 실행에만 둔다 — `web_image_attach` 설명, 그 실행에 등록하는 `search-google` 설명, 지침 `pictures@1`(그 도구가 있는 실행에만 들어간다). `search-google`은 그림 도구가 없는 실행에도 등록되므로 설명을 실행마다 고른다: 그 도구 목록에 `web_image_attach`가 등록됐으면 스킬 정의의 `pictureDescription`(판단 기준 + 이 안내), 아니면 판단 기준만 있는 기본 설명이다(PR #330 리뷰 1회차 — 처음에는 모든 실행에서 이 안내를 뺐다). 한 목록 안에서 등록 여부는 한 번만 정한다(`pictureTool`). MCP 패키지가 그 목록에 등록한 호스트 도구를 `skillsFor`에 넘기고, 설명은 그것을 본다(리뷰 2회차 — 두 번 판정하면 그사이 디코더 조회 캐시가 끝나 첨부 도구는 있는데 안내가 빠질 수 있었다).
   - 그대로인 것: 거절 예문 표(시험 고정), 청소년·예약 실행·디코더 제외, 답당 3장, 검색 예산, 주소·비밀·형식·크기 검사와 재인코딩, 모델용 필드에 그림 주소를 주지 않는 것(페이지 본문에 글자로 적힌 주소는 지금처럼 본문에 남을 수 있다).
   - 바뀐 위험: 요청이 없는 턴에도 후보가 생기므로 위 검사를 더 자주 거친다. 읽은 페이지의 글이 모델에게 그림을 넣으라고 유도할 수 있다 — 외부 콘텐츠는 데이터라는 공통 지침과 도구 설명의 금지 기준으로 다루고, 그림 내용의 적절성은 최선 노력이다.
+- **#315 대표 이미지 선언은 첫 그림 요소까지만 읽는다(2026-12-26)**
+  - 무엇: 작업자의 `liveMetaTags`가 비어 있지 않은 첫 `<svg>`·`<math>`에서 후보 읽기를 끝낸다. 그 안에서는 무엇이 글자인지 정하는 규칙이 HTML과 다르고 중간에 다시 바뀌어, 글자를 선언으로 잘못 읽는 경우가 있었다. 요소 안에서만 거부하는 방법은 끝을 정확히 알아야 해서 빈틈이 남고, 표준 규칙을 모두 옮기는 것은 새 상태가 많아 택하지 않았다. XHTML에서는 접두사를 뗀 이름으로 본다(접두사가 무엇을 가리키는지는 따지지 않는다. 일찍 끝나면 후보를 덜 읽을 뿐이다).
+  - 가림은 줄이지 않는다: 문서 끝까지 읽은 목록(`namedImages`, 예전 후보 목록과 같은 값)을 따로 넘기고, 서버는 후보와 이 목록을 합쳐 제목·사이트 이름을 본다. 이 목록으로 핸들을 만들거나 요청하지 않는다.
+  - 잃는 것: 선언이 그림 요소보다 뒤에만 있는 페이지는 대표 이미지가 없다. 드물 것으로 보지만 비율은 재지 않았다.
 - **범위 밖(후속):** 본문 `<img>`·여러 장 수집, 이전 답의 후보 재사용, 썸네일 대체, 기존 `image_generate` 결과의 본문 배치, 이미지 안전 분류기, 아티팩트·공개 링크·PDF 안 이미지, 깊이 조사 보고서, 대화 간 이미지 캐시.
 
 ## 금융 도구 (#30)
@@ -440,13 +446,13 @@ MCP 도구 `kr_quote`·`kr_index`·`kr_history`·`kr_search`·`kr_etf`·`fx_usdk
   - 문서는 **앱 주소로 열지 않는다.** 가짜 주소 `https://artifact.invalid/`로 탐색하고 그 요청을 DevTools `Fetch.fulfillRequest`로 채운다. 본문과 헤더는 서빙과 같다(`serveVersion` — HTML은 정책 A·B 두 CSP, 그 밖은 스크립트 없는 CSP). 그래서 렌더러 안의 문서도 불투명 출처(`self.origin === "null"`), `connect-src 'none'`, 스크립트 해시·정확한 CDN URL이다. markdown은 서빙과 같은 렌더링된 페이지(#172), 코드는 제목 + `<pre>`(이스케이프) 페이지로 인쇄한다.
   - 경로 처리기는 렌더러에 **저장된 버전(본문·제목·종류)만** 넘긴다. 요청·쿠키·세션은 넘어가지 않는다(시험: 작업 객체의 키가 `doc·format·scripts`뿐이고 세션 토큰이 없음).
 - **네트워크 — 세 겹, 각각 따로 막는다:**
-  1. **브라우저 안 요청 가로채기**(`Fetch.enable`, 모든 URL): 문서 주소는 한 번만 채우고, `CDN_ALLOW_LIST`의 **정확한 URL**만 계속 보내고, 나머지는 `BlockedByClient`로 실패시킨다. CSP가 막지 못하는 유일한 것 — **문서가 자기 프레임을 다른 주소로 탐색**하는 것(#27 "남은 위험") — 도 여기서 막힌다(시험: `location.href = "http://127.0.0.1:<port>/api/nav"`가 가로채기 목록에 있고 앱 서버에 닿지 않음).
+  1. **브라우저 안 요청 가로채기**(`Fetch.enable`, 모든 URL): 문서 주소는 한 번만 채우고, `CDN_ALLOW_LIST`의 **정확한 URL**만 계속 보내고, 나머지는 `BlockedByClient`로 실패시킨다. CSP가 막지 못하는 유일한 것 — **문서가 자기 프레임을 다른 주소로 탐색**하는 것(#27 "남은 위험") — 도 여기서 막힌다(시험: `location.href = "http://127.0.0.1:<port>/api/nav"`가 가로채기 목록에 있고 앱 서버에 닿지 않음). 다만 거절된 이동 뒤에는 문서 대신 브라우저의 빈 오류 페이지가 남고, `about:blank`·`blob:`·뒤로 가기는 요청이 없어 여기를 지나지 않는다. 그래서 **찍은 뒤에** 가장 바깥 프레임의 `loaderId`(`Page.getFrameTree`)가 처음 연 문서의 것(`Page.navigate`의 답)과 같을 때만 성공이고, 다르거나 없으면 `export_failed`다(#216). 처음 문서를 여는 일 자체가 실패하면 오류 페이지의 `loaderId`도 `Page.navigate`의 답과 같으므로, 그 답에 `errorText`가 있거나 찍은 뒤 가장 바깥 프레임에 `unreachableUrl`이 있어도 `export_failed`다. `Page.navigate`의 답은 로드 신호를 기다리지 않고 받는 즉시 확인한다. 이동 알림이 오는 순서에는 기대지 않는다. 이동을 취소하고 원래 문서를 찍는 일은 하지 않는다 — 촬영이 끝나기 전에 이동하는 문서는 PNG·PDF를 받을 수 없고 원본 내려받기는 된다. `#` 이동·`history.pushState`·`document.write`는 `loaderId`를 바꾸지 않는다(2026-12-26 macOS의 Headless Shell에서 확인, 시험이 Linux CI에서도 본다).
   2. **송신 프록시**(#42 `EgressService`, 허용 목록 = `CDN_ALLOW_LIST`의 호스트 = `cdn.jsdelivr.net`, 포트 443): 브라우저는 `--proxy-server`로 모든 요청을 여기로 보낸다. `--proxy-bypass-list=<-loopback>`으로 Chrome의 기본 루프백 예외를 없앴다(없으면 `127.0.0.1`·`localhost`는 프록시를 건너뛴다 — 변이 시험으로 확인). 프록시는 평문 HTTP 프록시 요청을 405로, 허용 목록 밖 CONNECT를 403으로 거절하고, 허용 호스트도 답이 루프백·사설·링크 로컬·메타데이터면 거부한다. WebRTC는 `--force-webrtc-ip-handling-policy=disable_non_proxied_udp`(프록시를 거치지 않는 UDP 금지).
   3. **macOS 프로세스 샌드박스**(`sandboxedLauncher` = `spawnIsolated`): 네트워크는 프록시의 루프백 포트 하나뿐. 브라우저 안의 두 겹이 다 뚫려도 커널이 거부한다(시험: CSP·가로채기·프록시 스위치를 모두 끄고 샌드박스만 남겨도 앱 서버에 요청 0).
   - CSP(#27)는 네 번째 겹이다. Chrome의 "로컬 네트워크 접근" 규칙도 공개 문서의 루프백 하위 요청을 막지만, 우리 경계로 세지 않는다.
 - **DevTools 파이프도 공격면이다(리뷰 #95 1차):** 브라우저 전체가 `--single-process --no-sandbox`로 돈다 — 아티팩트를 그리는 렌더러 코드와 파이프(fd 4)를 쓰는 코드가 **같은 프로세스**이고 Chrome 자체 샌드박스도 없다. 렌더러의 네이티브 취약점 하나면 공격자가 fd 4로 서버에 아무 바이트나 보낼 수 있다(커널 샌드박스는 그 프로세스의 파일·네트워크를 막을 뿐, 이미 열린 파이프는 막지 않는다). 그래서 서버는 파이프에서 오는 모든 것을 적대적인 입력으로 다룬다(`browser.ts` `CdpPipe`, `export.ts`):
   - 메시지마다 모양 검사(`parseMessage`): JSON 객체, `id`는 양의 정수, `method`·`sessionId`는 문자열, `params`·`result`는 객체, 응답(id)과 이벤트(method) 중 정확히 하나. 아니면 연결을 닫는다(`protocol`). 보낸 적 없는 id의 응답도 같다. 메시지 하나는 48MB까지.
-  - 쓰는 응답·이벤트는 zod로 검사한다(`Target.createTarget`·`attachToTarget`의 id, PNG·PDF의 base64 `data`, `getLayoutMetrics`의 크기, `Fetch.requestPaused`의 `requestId`·`request.url`·`resourceType`). 맞지 않으면 그 렌더만 `export_failed`.
+  - 쓰는 응답·이벤트는 zod로 검사한다(`Target.createTarget`·`attachToTarget`의 id, `Page.navigate`·`getFrameTree`의 `loaderId`, PNG·PDF의 base64 `data`, `getLayoutMetrics`의 크기, `Fetch.requestPaused`의 `requestId`·`request.url`·`resourceType`). 맞지 않으면 그 렌더만 `export_failed`.
   - 이벤트 처리기에서 난 예외도 연결을 닫는 것으로 끝난다(`dispatch`의 try). 파이프의 모든 Promise는 만들 때 처리기를 붙인다(`quiet`) — 탐색 응답 전에 브라우저가 죽어도 unhandled rejection으로 서버가 끝나지 않는다(리뷰 P1: `Page.loadEventFired` 대기와 `Page.navigate`를 `Promise.all`로 함께 기다림).
   - 프로토콜 오류·크기 초과·실패한 렌더는 브라우저에 닫으라고 묻지 않고 **바로 프로세스 그룹을 SIGKILL**한다. 렌더 폴더는 늘 지운다.
   - 시험: 별도 Node 프로세스(`test/fixtures/export/host.ts`)가 가짜 브라우저(`fake-browser.mjs`)로 탐색 응답 전 종료, 깨진 JSON, `null`, 배열, 문자열 id, 모르는 id, 객체가 아닌 `result`, 틀린 응답 모양, 잘못된 `Fetch.requestPaused` params, 48MB 넘는 응답, 무응답을 차례로 보낸다. 호스트는 끝까지 살아 있고(종료 코드 0, stderr 없음), 각 렌더는 정해진 코드로 끝나며 1초 안에(무응답은 시간 한도에서) 브라우저 프로세스가 없고 렌더 폴더가 남지 않는다.
@@ -664,7 +670,7 @@ MCP 도구 `kr_quote`·`kr_index`·`kr_history`·`kr_search`·`kr_etf`·`fx_usdk
   - PDF: 파일 맨 앞(오프셋 0)이 `%PDF-` (리뷰 #102: 앞 1024바이트 어디든 허용하면 `%PDF-`를 품은 HTML이 통과했다) · PNG: 8바이트 서명 · JPG: `FF D8 FF`
   - HWP(5.0): OLE 복합 파일이고 디렉터리(128바이트 정렬 항목)에 `FileHeader` 스트림이 있음 — Word `.doc`(OLE, `WordDocument`)는 거부
   - DOCX·XLSX·PPTX: ZIP이고 `[Content_Types].xml`과 `word/document.xml`·`xl/workbook.xml`·`ppt/presentation.xml` · HWPX: ZIP이고 `mimetype`·`Contents/content.hpf`. ZIP64·손상된 중앙 디렉터리는 거부. 그래서 DOCX라고 한 XLSX, 그냥 ZIP도 거부된다(그냥 zip은 이 업로드 경로가 아니라 `/zips` 경로가 따로 받아 푼다 — 아래 'zip 받기 (#372)').
-  - TXT·MD·CSV: 파일 어디에도 NUL이 없고(바이너리·UTF-16 거부), 알려진 바이너리 서명으로 시작하지 않고(실행 파일·압축·이미지·PDF), BOM·공백·HTML 주석(`<!-- -->`) 뒤 — 길이에 상관없이 파일 끝까지 건너뛴다(리뷰 #102: 8KB 넘는 공백이나 앞의 주석으로 숨길 수 있었다) — 가 `<!doctype`·`<html`·`<svg`·`<?xml`·`<script` 같은 마크업이 아님. 문서 중간의 HTML(마크다운의 `<b>`, 태그 설명)은 막지 않는다. 8비트 인코딩은 무엇이든 받는다(Excel의 CP949 CSV).
+  - TXT·MD·CSV: 파일 어디에도 NUL이 없고(바이너리·UTF-16 거부), 알려진 바이너리 서명으로 시작하지 않고(실행 파일·압축·이미지·PDF), BOM·공백·HTML 주석(`<!-- -->`) 뒤 — 길이에 상관없이 파일 끝까지 건너뛴다(리뷰 #102: 8KB 넘는 공백이나 앞의 주석으로 숨길 수 있었다). 앞쪽의 BOM이 몇 개든 같은 규칙으로 검사한다(#350) — 가 `<!doctype`·`<html`·`<svg`·`<?xml`·`<script` 같은 마크업이 아님. 문서 중간의 HTML(마크다운의 `<b>`, 태그 설명)은 막지 않는다. 8비트 인코딩은 무엇이든 받는다(Excel의 CP949 CSV).
   - 받는 형식 목록에 SVG·HTML·XML이 없고, 그런 내용을 다른 확장자로 위장한 파일은 위 판별로 **대부분** 걸러진다(최선). 걸러지지 않은 것도 인라인으로 나가지 않는다.
 - **경로:** `files/<사용자 id>/<대화 id>/<파일 id>`, 셋 다 서버가 만든 id(`assertSafeId`). 사용자 파일 이름은 경로·로그에 쓰지 않는다. 이름은 마지막 경로 조각만, NFC, 제어 문자와 양방향 제어 문자(`Bidi_Control` 전부 — U+061C·U+200E·U+202E·U+2066 등) 제거, 200자(확장자 유지), 알려진 비밀 값 가림(받은 원래 이름 전체에서 가리고, 다듬고 자른 뒤, 완성된 이름을 한 번 더 — #376, #406). 이름의 가림은 파일 이름 규칙 하나(`scrubName`)다: 완전한 값과, 확장자 바로 앞까지가 등록된 값의 앞부분 8자 이상(`TAIL_MIN`)으로 끝나는 그 부분 — 자른 뒤에 등록된 비밀은 자른 자리, 곧 확장자 바로 앞에 앞부분만 남기 때문이다(#376). 저장할 때의 마지막 가림, 목록과 모든 응답(`toUploadedFile`), 재가림(`files.name`)이 이 규칙을 쓴다. 저장하는 이름은 올린 파일(한 요청 올리기·큰 파일 마치기), zip에서 나온 파일, 만든 파일이 모두 저장소의 함수 하나(`maskedName`)로 쓰기 잠금 안에서 행을 넣기 직전에 만든다(#406). 만든 파일을 저장하는 도구는 원래 이름과 다듬는 함수를 나눠 넘긴다 — 순서를 아는 곳이 하나라 부르는 곳마다 달라지지 않는다.
 - **링크를 따라가지 않는다(리뷰 #102):** `O_NOFOLLOW`는 마지막 이름만 지킨다 — 사용자·대화 폴더를 바깥 폴더의 링크로 바꾸면 바깥 파일이 서빙되고, 대화 삭제가 바깥 파일을 지웠다(리뷰가 재현). 그래서 저장소의 모든 읽기·쓰기·지우기는 `FileStore.storeDir`를 거친다: `files/` → `<사용자>` → `<대화>`를 하나씩 `lstat`해 모두 링크가 아닌 진짜 폴더일 때만 쓴다(쓰기는 빠진 단계를 700으로 만들고 다시 확인). 링크면 읽기 404, 쓰기 500(아무것도 쓰지 않음), 지우기·정리는 건드리지 않고 넘어간다. 그 폴더 안의 링크(파일 자리)는 링크 자체만 지운다. 열기는 `O_NOFOLLOW | O_NONBLOCK` 뒤 fd의 `fstat`(일반 파일·행의 크기)과 이름의 `lstat`이 같은 inode인지, 폴더 검사를 다시 해도 같은지 확인한다(검사와 열기 사이 교체를 좁힌다). 저장소에 쓰는 것은 서버뿐이라(샌드박스 프로세스의 쓰기 폴더가 아님) 이것으로 충분하다고 본다. macOS `O_NOFOLLOW_ANY`는 CI(Linux)에 없어 쓰지 않았다.

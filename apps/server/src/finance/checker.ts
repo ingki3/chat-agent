@@ -248,11 +248,13 @@ function readMatches(text: string, re: RegExp) {
   }));
 }
 
-/** `text` with each of those places replaced by one space (the last first, so the others stay where they are). */
+/** As many spaces: what is taken out of a text leaves everything after it where it was. */
+const blank = (s: string) => " ".repeat(s.length);
+
+/** `text` with each of those places blanked. */
 function blankOut(text: string, places: readonly { start: number; end: number }[]): string {
   let out = text;
-  for (const p of [...places].sort((a, b) => b.start - a.start))
-    out = `${out.slice(0, p.start)} ${out.slice(p.end)}`;
+  for (const p of places) out = out.slice(0, p.start) + blank(out.slice(p.start, p.end)) + out.slice(p.end);
   return out;
 }
 
@@ -291,6 +293,44 @@ const NOT_FIGURES: RegExp[] = [
   new RegExp(String.raw`${NUM_START}0\d{5}${NUM_END}`, "g"),
 ];
 
+const ANY_MARKS = "[*_~`]*";
+/**
+ * The indicators' names as the user settled them (#369 C4), and no other spelling or setting: a wider pattern would
+ * take a real value for a name. Only unbroken, as written: a mark inside one (`RSI(1*4)`, `**20일** 이동평균`) breaks
+ * it, whatever the screen makes of the mark. What stands before a name is read through the marks around it — `1**20일
+ * 이동평균**` is 120일 — and a comma there is a list's (`RSI(14),20일 이동평균`), or after a digit the number's own.
+ */
+const INDICATOR_NAMES = new RegExp(
+  [
+    String.raw`(?=RSI|MACD)(?<![A-Za-z0-9]${ANY_MARKS})(?:RSI\(14\)|MACD\(12, ?26, ?9\))`,
+    String.raw`볼린저(?: ?밴드)?\(20, ?2σ?\)`,
+    String.raw`(?=[25])(?<!(?:[\d.$₩]|\d${ANY_MARKS},)${ANY_MARKS})(?:20·50·200|20일·50일·200|20|50|200)일 ?이동평균`,
+  ].join("|"),
+  "g",
+);
+
+/** A sign before what follows, marks between them or not. */
+const SIGNED = new RegExp(String.raw`[+-]${ANY_MARKS}$`);
+
+/**
+ * The names' places in a sentence as written, in order: a ticker spelled `RSI` is still in it. `left` is the sentence
+ * with what is no figure blanked: a name whose first number went with a date (`11월 20일·50일·200일 이동평균`) is none.
+ */
+function indicatorNames(text: string, left: string) {
+  const names: { start: number; end: number }[] = [];
+  let [at, isName] = [0, false]; // where the last match ended, and whether it was a name
+  for (const m of text.matchAll(INDICATOR_NAMES)) {
+    // A bare "+" between two whole names joins them (`RSI(14)+20일 이동평균`); any other is the number's sign, and with
+    // a mark beside it too (`RSI(14)~+20일 이동평균`, `**RSI(14)**+20일 이동평균`): marks are not paired up here.
+    const before = text.slice(at, m.index);
+    const joined = isName && before === "+";
+    isName = !/^\d/.test(m[0]) || (left[m.index] !== " " && (joined || !SIGNED.test(before)));
+    at = m.index + m[0].length;
+    if (isName) names.push({ start: m.index - (joined ? 1 : 0), end: at });
+  }
+  return names;
+}
+
 /**
  * A number and an optional magnitude (20.6만, 1.2억, 3.5조, 1.2B, 500K). Korean compound amounts (`20만 6000원`,
  * `20만6000원`, `1억 2,300만 4,000원`) are joined into one figure in `figuresOf`.
@@ -311,10 +351,13 @@ const MAGNITUDE: Record<string, number> = {
 };
 const escapeRe = (t: string) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
-/** A figure: its value (magnitude applied) and how far a value may be from it and still be the same number. */
-export type Figure = { n: number; tolerance: number };
+/**
+ * A figure: its value (magnitude applied) and how far a value may be from it and still be the same number. `inName`:
+ * it is part of an indicator's name — a figure of its sentence, but not one to check.
+ */
+export type Figure = { n: number; tolerance: number; inName?: true };
 
-/** The figures of a text, identifiers and non-figure digits taken out. */
+/** The figures of a text, identifiers and non-figure digits taken out — blanked, so each stands where it is written. */
 export function figuresOf(text: string, identifiers: readonly string[] = []): Figure[] {
   let t = text;
   // Longest first, so a code inside a longer identifier goes with it. Only as a whole token, and never when an
@@ -325,13 +368,13 @@ export function figuresOf(text: string, identifiers: readonly string[] = []): Fi
       String.raw`(?<![A-Za-z0-9,.$₩])${escapeRe(id)}(?![A-Za-z0-9]|[,.]\d|${UNIT_AFTER})`,
       "g",
     );
-    t = t.replace(re, " ");
+    t = t.replace(re, (m) => blank(m));
   }
   // The KST moment of an exchange rate's close label, "2026-11-25 종가 (11-26 07:00 KST)" (#324), as the answer reads
   // it — emphasis in it or not (review round 7): before the time pattern below takes its time and leaves "11-26" as
   // two numbers — a label quoted as a paragraph's header must stay a sentence without figures.
   t = blankOut(t, readMatches(t, FX_LABEL_MOMENT));
-  for (const re of NOT_FIGURES) t = t.replace(re, " ");
+  for (const re of NOT_FIGURES) t = t.replace(re, (m) => blank(m));
   type Part = { n: number; mult: number; korean: boolean; tolerance: number; start: number; end: number };
   const parts: Part[] = [...t.matchAll(FIGURE)].flatMap((m) => {
     const digits = /[+-]?\d[\d,]*(?:\.\d+)?/.exec(m[0])![0].replace(/,/g, "");
@@ -351,6 +394,9 @@ export function figuresOf(text: string, identifiers: readonly string[] = []): Fi
       },
     ];
   });
+  // Marked, not blanked: the other figures stay exactly as they are read without the names.
+  const names = parts.length ? indicatorNames(text, t) : [];
+  let k = 0;
   // Korean compound amounts: 조 → 억 → 만 → (천) → units, each part a smaller unit, only spaces between.
   const out: Figure[] = [];
   for (let i = 0; i < parts.length;) {
@@ -375,7 +421,9 @@ export function figuresOf(text: string, identifiers: readonly string[] = []): Fi
       j++;
     }
     // The precision is that of the last written part (20만 6000원: ±0.5).
-    out.push({ n, tolerance: last.tolerance });
+    while (k < names.length && names[k]!.end < last.end) k++;
+    const inName = k < names.length && names[k]!.start <= head.start;
+    out.push({ n, tolerance: last.tolerance, ...(inName ? { inName } : {}) });
     i = j;
   }
   return out;
@@ -487,7 +535,8 @@ export type AnswerEvidence = Pick<FinanceEvidence, "sources" | "values" | "ident
  * What an answer leaves out, figure by figure. A figure's context is its sentence plus the paragraph's sentences
  * without figures (a header such as "네이버 증권 · 11월 13일 종가 기준" or a footnote). A figure equal to a tool
  * value must name one of the sources that returned it, with that source's date (and time + zone if intraday);
- * any other figure (a sum, a conversion) one of the answer's sources with its date.
+ * any other figure (a sum, a conversion) one of the answer's sources with its date. The numbers in an indicator's
+ * name (RSI(14), 20일 이동평균) are not checked, but a sentence with one still has figures: it is no header (#369 C4).
  */
 export function checkAnswer(text: string, ev: AnswerEvidence): FinanceMissing[] {
   let noSource = false;
@@ -499,6 +548,7 @@ export function checkAnswer(text: string, ev: AnswerEvidence): FinanceMissing[] 
       if (!figs[i]!.length) return;
       const ctx = `${sentence}\n${shared}`;
       for (const f of figs[i]!) {
+        if (f.inName) continue;
         const own = ev.values.filter((v) => sameNumber(f, v.n)).map((v) => v.source);
         const candidates = own.length ? own : ev.sources;
         // The source and its as-of must be one stamp's, not one value's source and another's date.
