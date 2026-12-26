@@ -13,6 +13,8 @@ import {
   MEETING_CODE_TEXT,
   MEETING_FAILED_TEXT,
   MEETING_LANG_TEXT,
+  MEETING_PLACE_TEXT,
+  MEETING_PLACES,
   MEETING_PRIVACY_NOTICE,
   MEETING_PROVISIONAL_OFF_TEXT,
   MEETING_SOURCE_LANGS,
@@ -29,6 +31,7 @@ import {
   type ChatSettings,
   type MeetingLine,
   type MeetingLineTranslation,
+  type MeetingPlace,
   type MeetingProvisional,
   type MeetingSourceLang,
   type MeetingTargetLang,
@@ -206,6 +209,8 @@ export function MeetingStart(props: {
   // #287: the source language (fixed for the meeting) and the translation (off by default).
   const [sourceLang, setSourceLang] = useState<MeetingSourceLang>("ko");
   const [targetLang, setTargetLang] = useState<MeetingTargetLang | null>(null);
+  // #465: where it is held (fixed for the meeting).
+  const [place, setPlace] = useState<MeetingPlace>("usual");
   const busy = useRef(false);
   const s = state.data;
   if (!s?.enabled) return null;
@@ -239,6 +244,7 @@ export function MeetingStart(props: {
           meetingsApi.create(await props.settings(), {
             sourceLang,
             targetLang: noTranslation ? null : targetLang,
+            place,
           }),
         hand: (source, m) => {
           qc.setQueryData(["conversation", m.conversation.id], m.conversation);
@@ -309,6 +315,26 @@ export function MeetingStart(props: {
                 </p>
               </>
             )}
+          </fieldset>
+          <fieldset className="meeting-langs" data-testid="meeting-place" disabled={starting}>
+            <legend className="small">회의 환경</legend>
+            <label className="small">
+              장소{" "}
+              <select
+                value={place}
+                onChange={(e) => setPlace(e.target.value as MeetingPlace)}
+                data-testid="meeting-place-choice"
+              >
+                {MEETING_PLACES.map((p) => (
+                  <option key={p} value={p}>
+                    {MEETING_PLACE_TEXT[p].label}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <p className="muted small" data-testid="meeting-place-help">
+              {MEETING_PLACE_TEXT[place].help}
+            </p>
           </fieldset>
           <fieldset className="meeting-langs" data-testid="meeting-langs" disabled={starting}>
             <legend className="small">언어</legend>

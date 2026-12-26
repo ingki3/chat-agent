@@ -501,6 +501,58 @@ test("실시간 번역 (#287): chosen at the start, under each confirmed line, h
   await expect(panel.getByTestId("meeting-translation-target")).toHaveCount(0);
 });
 
+test("회의 환경 (#465): 보통 unless chosen, what each does under it on a phone's width, sent with the start, 보통 again on a new screen", async ({
+  page,
+  browser,
+  baseURL,
+}) => {
+  await setSwitch(browser, baseURL!, true);
+  await member(page, browser, baseURL!, "meeting-place");
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto("/");
+  const start = page.getByTestId("meeting-start");
+  const group = start.getByTestId("meeting-place");
+  const place = group.getByLabel("장소");
+  const help = group.getByTestId("meeting-place-help");
+  await expect(place).toHaveValue("usual");
+  await expect(help).toHaveText("대부분의 회의에 맞아요. 주변 소리보다 또렷한 목소리를 받아써요.");
+  await place.selectOption({ label: "에어컨 소리가 큰 방" });
+  await expect(help).toHaveText(
+    "소음에 묻힌 목소리까지 받아써요. 하지 않은 말이 적힐 수 있으니 카페나 식당에서는 쓰지 마세요.",
+  );
+  // Nothing wider than the phone, the group between the sound source and the languages.
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+  const boxes = await Promise.all(
+    ["meeting-source", "meeting-place", "meeting-place-choice", "meeting-place-help", "meeting-langs"].map(
+      async (id) => (await start.getByTestId(id).boundingBox())!,
+    ),
+  );
+  for (const b of boxes) {
+    expect(b.x).toBeGreaterThanOrEqual(0);
+    expect(b.x + b.width).toBeLessThanOrEqual(390);
+  }
+  expect(boxes[1]!.y).toBeGreaterThanOrEqual(boxes[0]!.y + boxes[0]!.height);
+  expect(boxes[4]!.y).toBeGreaterThanOrEqual(boxes[1]!.y + boxes[1]!.height);
+  const made = page.waitForRequest(
+    (r) => r.method() === "POST" && new URL(r.url()).pathname === "/api/meetings",
+  );
+  await start.getByRole("button", { name: "🎙️ 회의록 모드로 시작" }).click();
+  expect((await made).postDataJSON()).toMatchObject({ place: "loud_room" });
+  await expect(page).toHaveURL(/\/c\/[^/?]+$/);
+  // Stopped (one recording per server); a new screen starts from 보통.
+  const id = new URL(page.url()).pathname.split("/")[2]!;
+  const stop = await page.request.post(`/api/meetings/${id}/stop`, {
+    data: { reason: "user" },
+    headers: csrf(baseURL!),
+  });
+  expect(stop.status()).toBe(200);
+  await expect(page.getByTestId("meeting-panel").getByTestId("meeting-status")).toHaveText("멈춤", {
+    timeout: 20_000,
+  });
+  await page.goto("/");
+  await expect(place).toHaveValue("usual");
+});
+
 /**
  * The microphone: a synthetic voice-like signal (a 220 Hz tone gated three times a second) made in the page — into a
  * stream only, never to the speakers — so the provisional tap's speech check passes (the fake device only beeps).

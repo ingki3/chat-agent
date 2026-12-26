@@ -172,6 +172,10 @@ const BED_PART = 0.2;
 /** A voice that stands out is this far over the surroundings, for this many frames in a row (80 ms). */
 const CLEAR_DB = 8;
 const CLEAR_MIN_FRAMES = 4;
+/** A buried voice (`loud_room`) counts from this length on: in a steady noise the model hears shorter ones that are none. */
+const BURIED_MIN_S = 1;
+/** … or, shorter, when it goes on from the sound sent anyway: begun at most this long after it. */
+const GOES_ON_S = 0.1;
 
 /**
  * The sound the speaker model is asked about: the whole unit with its first `sure` samples — what the speech check
@@ -193,12 +197,15 @@ export function restOf(pcm: Buffer, sure: number): Buffer | undefined {
  * the last one that stands out of its surroundings and `GUARD_KEEP_SILENCE_MS` more — never less than `sure`. A voice
  * as loud as the sound around it (a crowd's murmur, a steady noise taken for one) does not count, and neither does
  * the sound before `sure`, which the model was not given. The model ends its voices inside the unit: an answer with one
- * past its end is none, and `sure` stands.
+ * past its end is none, and `sure` stands. `buried` (`loud_room`): a voice as loud as its surroundings counts too, when
+ * what is left of it after `sure` is long or goes on from the sound before `sure` (never from another buried voice).
+ * Nothing then stops a voice the model wrongly hears in the noise (user decision 2026-12-26).
  */
 export function withVoices(
   pcm: Buffer,
   sure: number,
   voices: readonly { start: number; end: number }[],
+  buried = false,
 ): number {
   const n = pcm.length >> 1;
   if (voices.some((v) => v.end * RATE > n + GUARD_FRAME)) return sure;
@@ -208,8 +215,12 @@ export function withVoices(
   let keep = sure;
   for (const v of voices) {
     let run = 0;
-    const own = db.slice(frame(Math.max(sure, v.start * RATE)), frame(v.end * RATE));
-    if (!own.some((x) => (run = x >= clear ? run + 1 : 0) >= CLEAR_MIN_FRAMES)) continue;
+    const from = Math.max(sure, v.start * RATE);
+    const left = v.end * RATE - from;
+    const goesOn = sure > 0 && left > 0 && v.start * RATE <= sure + GOES_ON_S * RATE;
+    const counts = buried && (left >= BURIED_MIN_S * RATE || goesOn);
+    const own = db.slice(frame(from), frame(v.end * RATE));
+    if (!counts && !own.some((x) => (run = x >= clear ? run + 1 : 0) >= CLEAR_MIN_FRAMES)) continue;
     keep = Math.max(keep, Math.round(v.end * RATE) + GUARD_KEEP_SILENCE_MS * SAMPLES_PER_MS);
   }
   return Math.min(n, keep);
@@ -269,7 +280,7 @@ const PHRASES = [...new Set(HALLUCINATED_PHRASES.map(normalize))].sort((a, b) =>
  * The text is made of known phrases only (any number, in any order — PR #293 r4: consumed to its end, however often a
  * phrase repeats; every match shortens it, so this ends).
  */
-function onlyPhrases(text: string): boolean {
+export function onlyPhrases(text: string): boolean {
   let left = normalize(text);
   while (left) {
     const p = PHRASES.find((x) => left.startsWith(x));
@@ -310,7 +321,8 @@ function foreignScript(text: string, language: string | null): boolean {
  *   phrases → nothing of the answer is shown;
  * - **another writing** is judged segment by segment: a segment with no letter of the source language's scripts goes
  *   (Korean: no Hangul and no Latin letter), the meeting's own sentences of the same answer stay.
- * `filtered`: nothing of it is shown. The confirmed transcript never passes through this.
+ * `filtered`: nothing of it is shown. The confirmed transcript never passes through this (its one use of the list:
+ * `heard`, meetings/service.ts).
  */
 export function filterAnswer(
   segments: readonly RawSegment[],

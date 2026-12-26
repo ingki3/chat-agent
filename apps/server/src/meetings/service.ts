@@ -19,6 +19,7 @@ import {
   type ChatSettings,
   type MeetingCode,
   type MeetingPieceStatus,
+  type MeetingPlace,
   type MeetingsState,
   type MeetingSourceLang,
   type MeetingTargetLang,
@@ -84,6 +85,7 @@ import {
   restOf,
   speechInput,
   withVoices,
+  onlyPhrases,
   type FrameResult,
   type LivePlan,
   type LiveTicket,
@@ -199,6 +201,13 @@ export type MeetingLimits = {
 
 /** #465: the second look asks for any voice — fainter and shorter ones than the speakers' labels do. */
 const RECHECK = { threshold: 0.3, minDuration: 0.1 } as const;
+
+/**
+ * #465: the answer for a unit with nothing but buried voices in it (`murmur`, `loud_room` only) is none when it is made
+ * only of known invented phrases; any other unit's stays as it is (a said "감사합니다.").
+ */
+const heard = <T extends { text: string }>(segments: readonly T[], murmur: boolean): readonly T[] =>
+  murmur && onlyPhrases(segments.map((s) => s.text).join(" ")) ? [] : segments;
 
 const DEFAULT_LIMITS: MeetingLimits = {
   pieceSeconds: MEETING_LIMITS.pieceSeconds,
@@ -575,6 +584,11 @@ export class MeetingService {
    * are never added to them. In memory, as the held words are; gone with them.
    */
   private readonly replaced = new Map<string, Map<string, Set<number>>>();
+  /**
+   * #465: the open meetings held in a `loud_room`, from their making to their end. In memory, as the held words are: only
+   * the process that made a meeting transcribes it (a restart stops it).
+   */
+  private readonly loudRooms = new Set<string>();
   private readonly offRegistered: () => void;
   /**
    * The one ledger of ends asked for (PR #278 replan 2, RE1): every path that ends a meeting — a stop (the user's, the
@@ -996,6 +1010,7 @@ export class MeetingService {
     langs: {
       sourceLang?: MeetingSourceLang | undefined;
       targetLang?: MeetingTargetLang | null | undefined;
+      place?: MeetingPlace | undefined;
     } = {},
   ): { conversation: ConversationRow; meeting: MeetingRow; token: string } {
     const no = this.refusal(userId);
@@ -1079,6 +1094,7 @@ export class MeetingService {
         return { conversation, meeting };
       })
       .immediate();
+    if (langs.place === "loud_room") this.loudRooms.add(made.conversation.id);
     if (targetLang !== null) this.translator?.activate(made.conversation.id);
     logEvent(this.o.log, "info", "meeting.started", { userId, conversationId: made.conversation.id });
     return { ...made, token };
@@ -2088,6 +2104,7 @@ export class MeetingService {
     // Its held words were stored by the stop's own transaction (committed now).
     this.held.delete(conversationId);
     this.replaced.delete(conversationId);
+    this.loudRooms.delete(conversationId);
     // #287 (T4): a stopped meeting is translated no further — its batch stopped, its answer never stored.
     this.translator?.drop(conversationId);
     if (
@@ -2380,6 +2397,7 @@ export class MeetingService {
     this.closeFollowers(c.id);
     this.held.delete(c.id);
     this.replaced.delete(c.id);
+    this.loudRooms.delete(c.id);
     this.keptPending.delete(c.id);
     this.pendingEnds.delete(c.id);
     this.liveMinutes.delete(c.id);
@@ -3397,6 +3415,7 @@ export class MeetingService {
       if (ended) {
         this.held.delete(m.conversationId);
         this.replaced.delete(m.conversationId);
+        this.loudRooms.delete(m.conversationId);
       }
       if (ended || missing.length) this.changed(m.conversationId);
       if (ended)
@@ -3644,9 +3663,10 @@ export class MeetingService {
     // 3. Whisper on this Mac — a failure is the piece's (no outside fallback for a meeting). #282: only a unit with
     //    speech is sent, up to 0.5 s after its last speech (`toSend` — cut at its end only, so Whisper's times stay
     //    the unit's); one without is done with no sentence, its length, cut and
-    //    place as they are. No list of invented phrases here: a said "감사합니다." stays.
+    //    place as they are. A said "감사합니다." stays: the list of invented phrases is only for a unit with nothing
+    //    but buried voices (`heard`, #465).
     let segments: Segment[] = [];
-    const sound = await this.toSend(unit, env, workdir, signal);
+    const { sound, murmur } = await this.toSend(meetingId, unit, env, workdir, signal);
     if (!this.stillOn(meetingId, signal)) return;
     if (sound.length) {
       // Whisper's times past the sound sent are its own invention: cut or dropped there.
@@ -3665,7 +3685,7 @@ export class MeetingService {
       if (!words.ok) return this.failPiece(row, "meeting_stt_failed", { offsetMs, durationMs });
       // #287: under 자동 감지, the language Whisper detected for this unit, on each of its segments.
       const lang = meeting.sourceLang === "auto" ? words.language : undefined;
-      segments = placeSegments(words.segments, unitStartMs, sentMs).map((s) => ({
+      segments = placeSegments(heard(words.segments, murmur), unitStartMs, sentMs).map((s) => ({
         ...s,
         text: s.text.slice(0, MEETING_LIMITS.segmentChars),
         speaker: null,
@@ -3698,18 +3718,20 @@ export class MeetingService {
    * and where there is still sound after it (#465: a faint voice, or one the noise around it hides from the check),
    * the speaker model is asked whether a voice is in it: then up to that voice. The second look only ever adds: when
    * it fails in any way, the check's part stands. A stop meanwhile is the caller's to see (`stillOn`), before anything
-   * is transcribed.
+   * is transcribed. `murmur`: the check found nothing to send and no voice stands out — only buried ones (`loud_room`).
    */
   private async toSend(
+    meetingId: string,
     unit: Buffer,
     env: Extract<AudioState, { state: "available" }>["env"],
     workdir: string,
     signal: AbortSignal,
-  ): Promise<Buffer> {
-    if (bytesMs(unit.length) < 100) return Buffer.alloc(0);
+  ): Promise<{ sound: Buffer; murmur: boolean }> {
+    if (bytesMs(unit.length) < 100) return { sound: Buffer.alloc(0), murmur: false };
     const sure = speechInput(unit, this.o.speech)?.speech.keep ?? 0;
     const rest = restOf(unit, sure);
     let keep = sure;
+    let murmur = false;
     if (rest) {
       try {
         const wav = path.join(workFolders(workdir).out, "check.wav");
@@ -3720,12 +3742,16 @@ export class MeetingService {
         );
         // Gone before its answer counts; one that cannot be removed goes with the step's folder.
         fs.rmSync(wav, { force: true });
-        if (d.ok) keep = withVoices(unit, sure, d.turns);
+        if (d.ok) {
+          const clear = withVoices(unit, sure, d.turns);
+          keep = this.loudRooms.has(meetingId) ? withVoices(unit, sure, d.turns, true) : clear;
+          murmur = keep > 0 && !clear;
+        }
       } catch {
         // The check's part stands.
       }
     }
-    return unit.subarray(0, keep * 2);
+    return { sound: unit.subarray(0, keep * 2), murmur };
   }
 
   /** The tail after a piece's quiet point, transcribed on its own (nothing came after it to carry it). */
@@ -3745,7 +3771,7 @@ export class MeetingService {
     const tail = pcm.subarray(Math.min(pcm.length, msBytes(cut)));
     let segments: Segment[] = [];
     // #282: the same rule as a piece's unit (`toSend`). None: no call — the piece keeps its words, its cut cleared below.
-    const sound = await this.toSend(tail, env, workdir, signal);
+    const { sound, murmur } = await this.toSend(meetingId, tail, env, workdir, signal);
     if (!this.stillOn(meetingId, signal)) return;
     if (sound.length) {
       const sentMs = bytesMs(sound.length);
@@ -3762,7 +3788,7 @@ export class MeetingService {
       if (!words.ok) return this.failPiece(row, "meeting_stt_failed", {});
       const live = this.get(meetingId)?.liveSpeakers ?? emptySpeakers();
       const lang = meeting.sourceLang === "auto" ? words.language : undefined;
-      segments = placeSegments(words.segments, row.at + cut, sentMs).map((s) => ({
+      segments = placeSegments(heard(words.segments, murmur), row.at + cut, sentMs).map((s) => ({
         ...s,
         text: s.text.slice(0, MEETING_LIMITS.segmentChars),
         speaker: speakerOf(live.turns, s.start, s.end),
