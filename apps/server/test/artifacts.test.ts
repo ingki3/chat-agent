@@ -505,6 +505,17 @@ describe("artifact tools over MCP (#27)", () => {
     }
     expect(joined).toBe(long);
     expect(joined.indexOf("😀")).toBe(29_999);
+    // A newer version made meanwhile changes nothing for the one asked for by its number (#478 C4b): it goes on in it.
+    const page = (at: number) =>
+      call(mine.id, f.users.owner.id, { artifactId: big.artifact.id, version: 1, offset: at });
+    const begun = await page(0);
+    app.artifacts!.update(scope, big.artifact.id, { content: "다".repeat(70_000), language: "python" });
+    const next = (begun.out.next as { offset: number }).offset;
+    const on = await page(next);
+    expect(on.out).toMatchObject({ version: 1, latestVersion: 2, chars: long.length, offset: next });
+    expect(body(on.out.content as string)).toBe(
+      long.slice(next, next + body(on.out.content as string).length),
+    );
     // Logged by fixed code only.
     const reads = lines.filter((l) => l.msg === "artifact.finished" && l.tool === "artifact_read");
     expect(reads.map((l) => [l.status, l.artifactCode])).toContainEqual(["error", "artifact_not_found"]);

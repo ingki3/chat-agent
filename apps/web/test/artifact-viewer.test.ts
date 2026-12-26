@@ -13,6 +13,7 @@ import {
   type ArtifactViewer,
   useArtifactViewer,
 } from "../src/artifacts/viewer.js";
+import { speechRequest } from "../src/artifacts/SpeechButton.js";
 import { splitBlocks } from "../src/chat/blocks.js";
 import { loadRenderer } from "../src/chat/RichText.js";
 import { AFTER_RUN_LIMITS, afterSize, clearAfter, keepAfter, takeAfter } from "../src/chat/after-run.js";
@@ -45,6 +46,75 @@ describe("the artifact page body (#29, review #117)", () => {
 
   it("still says loading while there is nothing yet", () => {
     expect(render({})).toContain("불러오는 중");
+  });
+});
+
+describe('"음성으로 만들기" (#478 C1, T1)', () => {
+  const version = (n: number, redacted?: true) => ({
+    version: n,
+    contentHash: "h",
+    bytes: 1,
+    title: "제목",
+    language: null,
+    runId: null,
+    revertedFrom: null,
+    createdAt: 1,
+    ...(redacted ? { redacted } : {}),
+  });
+  const page = (o: { kind?: string; speech?: true; confirmed?: boolean; at?: number; owner?: boolean }) => {
+    const { kind = "markdown", confirmed = true, at = 1, owner = true, speech } = o;
+    const v = viewer({
+      data: {
+        id: "a1",
+        conversationId: "c1",
+        messageId: null,
+        runId: null,
+        kind,
+        title: "제목",
+        language: null,
+        latestVersion: 2,
+        createdAt: 1,
+        updatedAt: 1,
+        versions: [version(1), version(2, true)],
+        ...(speech ? { speech } : {}),
+      },
+      version: at,
+      title: "제목",
+      owner,
+      confirmed,
+      revert: { isPending: false, isError: false },
+    } as never);
+    return renderToStaticMarkup(
+      createElement(
+        MemoryRouter,
+        null,
+        createElement(QueryClientProvider, { client: new QueryClient() }, createElement(ViewerBody, { v })),
+      ),
+    ).includes('data-testid="artifact-speech"');
+  };
+
+  it("shows for the four kinds with something to tell — not for code, SVG or a document's file", () => {
+    const shown = ["markdown", "html", "table", "chart", "code", "svg", "document"].filter((kind) =>
+      page({ kind, speech: true }),
+    );
+    expect(shown).toEqual(["markdown", "html", "table", "chart"]);
+  });
+
+  it("only from a detail confirmed for this version that says speech can be made, never on a redacted one", () => {
+    expect(page({ speech: true })).toBe(true);
+    // Not offered now — or someone else's: their detail never says it.
+    expect(page({})).toBe(false);
+    expect(page({ owner: false })).toBe(false);
+    // Being read again, or that read failed.
+    expect(page({ speech: true, confirmed: false })).toBe(false);
+    expect(page({ speech: true, at: 2 })).toBe(false);
+  });
+
+  it("T4: the request names the id and version on screen — a copy's own after a fork —, and ends for the user to go on", () => {
+    expect(speechRequest("abc-1", 3)).toBe(
+      "아티팩트 /a/abc-1?v=3 (버전 3)을 음성으로 만들어 줘. 풀어서 5분 안팎으로.\n추가 지시: ",
+    );
+    expect(speechRequest("copy-9", 1)).toContain("/a/copy-9?v=1 (버전 1)");
   });
 });
 

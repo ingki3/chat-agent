@@ -47,7 +47,7 @@ import {
 import { SCHEDULE_CREATE_TOOL } from "@agentlee/mcp-tools/schedules";
 import { MEMORY_LIST_TOOL, MEMORY_PROPOSE_TOOL, MEMORY_TOOLS } from "@agentlee/mcp-tools/memory";
 import { MEETING_TOOLS, MEETING_TRANSCRIPT_TOOL } from "@agentlee/mcp-tools/meeting";
-import { MemoryProposeInput, placeAsOf, SKILL_REDACTED } from "@agentlee/shared";
+import { MEDIA_TOOL_HINTS, MemoryProposeInput, placeAsOf, SKILL_REDACTED } from "@agentlee/shared";
 import { PlaceLists } from "../places/lists.js";
 import type { MemoryProposals } from "../memory/proposals.js";
 import type { ScheduleProposalStore } from "../schedules/proposals.js";
@@ -120,6 +120,21 @@ import type { Db } from "../db/client.js";
 import type { FileStore } from "../files/store.js";
 import { findPassages } from "../citations/passages.js";
 import { hasGapMarks, visibleIndex } from "../citations/verify.js";
+
+/**
+ * What a failed `speech_generate` tells the model (#478 C6), whatever the reason: why, as words for the user (they may
+ * say "try again"), then not to call it again by itself — a call may have been paid. `media_bad_option` stays as it is:
+ * refused before the script is sent or paid for, its hint is how the model learns the voices.
+ */
+function speechFailure(r: Extract<SkillResult, { ok: false }>): SkillResult {
+  if (r.code === "media_bad_option") return r;
+  const own = r.hint === MEDIA_TOOL_HINTS.media_failed ? undefined : r.hint;
+  const why = own ?? `음성을 만들지 못했어요.${r.code === "media_failed" ? " 비용이 나갔을 수 있어요." : ""}`;
+  return {
+    ...r,
+    hint: `사용자에게 전할 이유: "${why}" 이 답변에서는 스스로 다시 부르지 말고 사용자에게 알리세요.`,
+  };
+}
 
 /** PRD §7 finance skills (FR-7): hidden from youth accounts unless named explicitly (#30). */
 const FINANCE_SKILLS: ReadonlySet<string> = new Set(
@@ -1177,6 +1192,13 @@ export class McpService {
     );
   }
 
+  /** Whether a run of this user would have `speech_generate` now (#478, the artifact page): the tool list's own rule. */
+  offersSpeech(userId: string): boolean {
+    return this.mediaTools.some(
+      (t) => t.kind === "speech" && this.mayGenerate({ userId, skills: undefined }, t),
+    );
+  }
+
   /** Whether this user may use at least one of these skills now (`allows`). */
   allowsAny(userId: string, skills: readonly string[]): boolean {
     return skills.some((s) => this.allows(userId, s));
@@ -1566,7 +1588,12 @@ export class McpService {
         }
         const mediaTool = this.mediaTools.find((t) => t.name === name);
         if (mediaTool) {
-          const r = await this.callMediaTool(mediaTool, input, scope);
+          const speech = mediaTool.kind === "speech";
+          const r = await this.callMediaTool(mediaTool, input, scope).catch((e: unknown): SkillResult => {
+            // Unexpected: a speech call may have been paid — told like any failed one (#478).
+            if (speech) return { ok: false, code: "media_failed" };
+            throw e;
+          });
           // The guard's refusal is told to the model as an ordinary failure; the log and the error list keep why.
           const shown: SkillResult =
             !r.ok && r.code === "media_secret_blocked" ? { ok: false, code: "media_failed" } : r;
@@ -1590,7 +1617,7 @@ export class McpService {
               conversationId: scope.conversationId,
               runId: scope.runId,
             });
-          return shown;
+          return speech && !shown.ok ? speechFailure(shown) : shown;
         }
         if (name === WEB_IMAGE_ATTACH_TOOL.name) {
           // 답변 안 출처 이미지 (#307): a process slot like the other web tools (the fetch and the decode).

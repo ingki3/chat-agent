@@ -63,6 +63,7 @@ export function registerArtifactRoutes(
   store: ArtifactStore,
   appPage: AppPage,
   renderer?: Pick<Renderer, "render">,
+  offersSpeech?: (userId: string) => boolean,
 ): void {
   app.resources.register(ARTIFACT_KIND, (id) => {
     const a = store.get(id);
@@ -97,6 +98,14 @@ export function registerArtifactRoutes(
   const versionAllowed = (req: FastifyRequest, a: ArtifactRow, version: string) => {
     const p = viewOf(app, req, { artifact: a });
     return p === undefined || (!!p && p.versions.get(a.id)?.has(Number(version)) === true);
+  };
+  /** Whether the owner may have speech made now (#478). A decision that fails only leaves the button out. */
+  const speechFor = (userId: string): Pick<ArtifactDetail, "speech"> => {
+    try {
+      return offersSpeech?.(userId) ? { speech: true } : {};
+    } catch {
+      return {};
+    }
   };
   const forbidden = (reply: FastifyReply) =>
     reply.code(403).header("Cache-Control", "no-store").send({ error: "forbidden" });
@@ -152,7 +161,7 @@ export function registerArtifactRoutes(
             versions: store.versionInfos(a.id).filter((v) => visible.includes(v.version)),
           };
         })()
-      : { ...toArtifact(a), versions: store.versionInfos(a.id) };
+      : { ...toArtifact(a), versions: store.versionInfos(a.id), ...speechFor(req.ctx.user!.id) };
     return reply.header("Cache-Control", "no-store").send(detail);
   });
 
