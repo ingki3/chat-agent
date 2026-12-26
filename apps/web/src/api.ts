@@ -137,6 +137,8 @@ import {
   LiveFrameResponse,
   FILE_LIMITS,
   MEETING_SHA_HEADER,
+  DictationAccess,
+  DictationResult,
   MeetingAdmin,
   MeetingsState,
   MeetingTranscript,
@@ -412,6 +414,44 @@ async function sendLiveFrame(
   if (!p.success) throw new ApiError(res.status, "unknown", {});
   return p.data;
 }
+
+/**
+ * Speech into the composer (#477): a request of its own, apart from `ask()`, as a live frame's is — whatever refused it
+ * (the outer login ran out, the network failed, another address it was sent on to: never followed, the sound goes
+ * nowhere else) is only this request's error; no reload, no look at the outer login, so what is typed stays. The
+ * account's own rules are `ask()`'s: another account's session locks the screens, a signed-out one shows the login.
+ */
+async function askDictation<T>(
+  schema: { parse: (v: unknown) => T },
+  sent?: { sound: Blob; account: string | undefined; signal: AbortSignal },
+): Promise<T> {
+  const res = await fetch("/api/dictation", {
+    credentials: "same-origin",
+    redirect: "error",
+    headers: {
+      Accept: "application/json",
+      "X-Requested-With": "XMLHttpRequest",
+      ...(sent ? { [CSRF_HEADER]: "1", "Content-Type": "audio/webm", ...accountHeader(sent.account) } : {}),
+    },
+    ...(sent ? { method: "POST", body: sent.sound, signal: sent.signal } : {}),
+  });
+  if (!isJsonResponse(res)) {
+    void res.body?.cancel().catch(() => {});
+    throw new ApiError(res.status, "unknown", {});
+  }
+  const json: unknown = await res.json();
+  if (res.ok) return schema.parse(json);
+  const code = errorField(json) ?? "unknown";
+  if (code === "account_mismatch") onAccountMismatch(sent?.account);
+  if (code === "account_mismatch" || code === "unauthenticated") onUnauthenticated();
+  throw new ApiError(res.status, code, json);
+}
+export const dictationApi = {
+  available: async () => (await askDictation(DictationAccess)).available,
+  /** The recording's words; "" when nothing was said. */
+  write: async (sound: Blob, account: string | undefined, signal: AbortSignal) =>
+    (await askDictation(DictationResult, { sound, account, signal })).text,
+};
 
 /** A request whose answer is used as it is (or not at all): its body. */
 const call = async (...args: Parameters<typeof ask>) => (await ask(...args)).body;
