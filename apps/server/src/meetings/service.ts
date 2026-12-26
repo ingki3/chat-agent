@@ -58,8 +58,16 @@ import {
 import { isInside } from "../fs-safety.js";
 import { CLEANUP_PENDING_KEY, setKey } from "../secrets/markers.js";
 import { storagePaths } from "../storage/paths.js";
-import { maskHeldAndShown, maskMeeting, maskStream, renderHeld, type Held, type Write } from "./redact.js";
-import { bytesMs, msBytes, placeSegments, quietestCut, readWavPcm, wavHeader, wavOf } from "./pcm.js";
+import {
+  maskHeldAndShown,
+  maskMeeting,
+  maskStream,
+  mayInsert,
+  renderHeld,
+  type Held,
+  type Write,
+} from "./redact.js";
+import { bytesMs, msBytes, placeSegments, quietestCut, RATE, readWavPcm, wavHeader, wavOf } from "./pcm.js";
 import { labelSpeakers } from "../audio/merge.js";
 import { emptySpeakers, speakerOf, stitchWindow, type SpeakerState, type Turn } from "./speakers.js";
 import {
@@ -82,10 +90,14 @@ import {
   LiveGate,
   LiveTail,
   PIECE_SAMPLES_MAX,
+  aloneIn,
+  missedWords,
   restOf,
+  saidAlone,
   speechInput,
   withVoices,
   onlyPhrases,
+  type Alone,
   type FrameResult,
   type LivePlan,
   type LiveTicket,
@@ -3666,7 +3678,7 @@ export class MeetingService {
     //    place as they are. A said "감사합니다." stays: the list of invented phrases is only for a unit with nothing
     //    but buried voices (`heard`, #465).
     let segments: Segment[] = [];
-    const { sound, murmur } = await this.toSend(meetingId, unit, env, workdir, signal);
+    const { sound, murmur, alone } = await this.toSend(meetingId, unit, env, workdir, signal);
     if (!this.stillOn(meetingId, signal)) return;
     if (sound.length) {
       // Whisper's times past the sound sent are its own invention: cut or dropped there.
@@ -3675,7 +3687,14 @@ export class MeetingService {
       fs.writeFileSync(wav, wavOf(sound), { flag: "wx", mode: 0o600 });
       const words = await untilStopped(
         this.o.runner.transcribe(
-          { env, workdir, wav, language: sttLanguage(meeting), threshold: AUDIO_LIMITS.threshold.default },
+          {
+            env,
+            workdir,
+            wav,
+            language: sttLanguage(meeting),
+            threshold: AUDIO_LIMITS.threshold.default,
+            ...(alone.length ? { again: alone.map((x) => [x.from / RATE, x.to / RATE] as const) } : {}),
+          },
           signal,
         ),
         signal,
@@ -3685,9 +3704,31 @@ export class MeetingService {
       if (!words.ok) return this.failPiece(row, "meeting_stt_failed", { offsetMs, durationMs });
       // #287: under 자동 감지, the language Whisper detected for this unit, on each of its segments.
       const lang = meeting.sourceLang === "auto" ? words.language : undefined;
-      segments = placeSegments(heard(words.segments, murmur), unitStartMs, sentMs).map((s) => ({
+      const placed = (x: Parameters<typeof placeSegments>[0]) =>
+        placeSegments(x, 0, sentMs).map((s) => ({
+          ...s,
+          text: s.text.slice(0, MEETING_LIMITS.segmentChars),
+        }));
+      const own = placed(heard(words.segments, murmur));
+      // #465: the short words it left out go in where they were said; its own stay as they are, in their order. None
+      // of them when one could part a known value from itself (`mayInsert`; nothing registers before `store` below).
+      const missed = missedWords(own, alone, (words.again ?? []).map(placed));
+      const at = missed.map((x) => {
+        const i = own.findIndex((s) => s.start > x.start);
+        return i < 0 ? own.length : i;
+      });
+      const texts = own.map((s) => s.text);
+      const all =
+        missed.length && mayInsert(this.held.get(meetingId), texts, at)
+          ? [...own, undefined].flatMap((s, i) => [
+              ...missed.filter((_, k) => at[k] === i),
+              ...(s ? [s] : []),
+            ])
+          : own;
+      segments = all.map((s) => ({
         ...s,
-        text: s.text.slice(0, MEETING_LIMITS.segmentChars),
+        start: s.start + unitStartMs,
+        end: s.end + unitStartMs,
         speaker: null,
         ...(lang ? { lang } : {}),
       }));
@@ -3719,6 +3760,8 @@ export class MeetingService {
    * the speaker model is asked whether a voice is in it: then up to that voice. The second look only ever adds: when
    * it fails in any way, the check's part stands. A stop meanwhile is the caller's to see (`stillOn`), before anything
    * is transcribed. `murmur`: the check found nothing to send and no voice stands out — only buried ones (`loud_room`).
+   * `alone`: the short words standing alone in it (#465). What goes is settled before they are asked about — in a
+   * question of their own where the one above silenced them.
    */
   private async toSend(
     meetingId: string,
@@ -3726,32 +3769,43 @@ export class MeetingService {
     env: Extract<AudioState, { state: "available" }>["env"],
     workdir: string,
     signal: AbortSignal,
-  ): Promise<{ sound: Buffer; murmur: boolean }> {
-    if (bytesMs(unit.length) < 100) return { sound: Buffer.alloc(0), murmur: false };
+  ): Promise<{ sound: Buffer; murmur: boolean; alone: Alone[] }> {
+    if (bytesMs(unit.length) < 100) return { sound: Buffer.alloc(0), murmur: false, alone: [] };
     const sure = speechInput(unit, this.o.speech)?.speech.keep ?? 0;
     const rest = restOf(unit, sure);
     let keep = sure;
     let murmur = false;
-    if (rest) {
+    /** The voices in one copy of the unit; undefined: no answer, whatever failed. */
+    const voicesIn = async (copy: Buffer): Promise<Turn[] | undefined> => {
       try {
         const wav = path.join(workFolders(workdir).out, "check.wav");
-        fs.writeFileSync(wav, wavOf(rest), { flag: "wx", mode: 0o600 });
+        fs.writeFileSync(wav, wavOf(copy), { flag: "wx", mode: 0o600 });
         const d = await untilStopped(
           this.o.runner.diarize({ env, workdir, wav, language: null, ...RECHECK }, signal),
           signal,
         );
         // Gone before its answer counts; one that cannot be removed goes with the step's folder.
         fs.rmSync(wav, { force: true });
-        if (d.ok) {
-          const clear = withVoices(unit, sure, d.turns);
-          keep = this.loudRooms.has(meetingId) ? withVoices(unit, sure, d.turns, true) : clear;
-          murmur = keep > 0 && !clear;
-        }
+        return d.ok ? d.turns : undefined;
       } catch {
-        // The check's part stands.
+        return undefined;
       }
+    };
+    const turns = rest && (await voicesIn(rest));
+    if (turns) {
+      const clear = withVoices(unit, sure, turns);
+      keep = this.loudRooms.has(meetingId) ? withVoices(unit, sure, turns, true) : clear;
+      murmur = keep > 0 && !clear;
     }
-    return { sound: unit.subarray(0, keep * 2), murmur };
+    const short = aloneIn(unit).filter((a) => a.end <= keep);
+    let own = turns;
+    if (short.some((a) => !rest || a.from < sure)) {
+      if (!this.stillOn(meetingId, signal)) return { sound: Buffer.alloc(0), murmur, alone: [] };
+      const copy = restOf(unit, sure, short);
+      own = copy && (await voicesIn(copy));
+    }
+    const alone = saidAlone(unit, short, own ?? []);
+    return { sound: unit.subarray(0, keep * 2), murmur, alone };
   }
 
   /** The tail after a piece's quiet point, transcribed on its own (nothing came after it to carry it). */
