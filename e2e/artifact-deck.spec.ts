@@ -1,0 +1,175 @@
+import crypto from "node:crypto";
+import { expect, test, type FrameLocator, type Page } from "@playwright/test";
+import { deckHtml } from "../apps/server/src/artifacts/deck.js";
+import { MOM, csrf, newConversation, useAccount } from "./helpers.js";
+
+/**
+ * A slide deck on its artifact page (#478 C4) and on a public page (C8): the page the server makes of a deck's slides,
+ * paged with its buttons, keys and swipes inside the app's sandboxed frame. FakeRuntime's commands hand over a page, not
+ * slides, so the page is made here by the same function the tool uses (that the tool does: artifact-deck.test.ts).
+ */
+const LONG = Array.from({ length: 60 }, (_, i) => `- 줄 ${i + 1}`).join("\n");
+const INERT =
+  '<script>document.title="ran"</script>\n\n<img src="x" onerror="document.title=1">\n\n[눌러](javascript:alert(1))';
+const SLIDES = [
+  "# 표지\n\n한 줄",
+  '## 차트\n\n```chart\n{"type":"bar","labels":["가","나"],"series":[{"name":"값","values":[3,5]}]}\n```',
+  `## 긴 장\n\n${LONG}\n\n마지막 줄`,
+  `## 글자\n\n${INERT}`,
+  "## 출처\n\n- [기관 자료](https://example.com/report)",
+];
+
+/** Makes the deck in a conversation of its own; the artifact's id, and the console's errors from here on. */
+async function deck(page: Page, baseURL: string) {
+  const errors: string[] = [];
+  page.on("console", (m) => m.type() === "error" && errors.push(m.text()));
+  page.on("pageerror", (e) => errors.push(e.message));
+  await useAccount(page, MOM);
+  const title = `발표 ${crypto.randomUUID().slice(0, 8)}`;
+  const conv = await newConversation(page.request, baseURL, title);
+  const r = await page.request.post(`/api/conversations/${conv.id}/messages`, {
+    data: { text: `/artifact html ${title}\n${deckHtml(title, SLIDES)}` },
+    headers: csrf(baseURL),
+  });
+  expect(r.status()).toBe(201);
+  let id = "";
+  await expect
+    .poll(async () => {
+      const list = await page.request.get(`/api/conversations/${conv.id}/artifacts`);
+      return (id = ((await list.json()) as { items: { id: string }[] }).items[0]?.id ?? "");
+    })
+    .not.toBe("");
+  return { id, errors };
+}
+
+/** Which slide shows: what the deck says, and the one that fills its window. */
+const at = (f: FrameLocator) => async () => [
+  await f.locator("output").textContent(),
+  await f.locator("main").evaluate((m) => m.scrollLeft / m.clientWidth),
+];
+const slide = (n: number) => [`${n} / ${SLIDES.length}`, n - 1];
+
+test("pages with its buttons and keys, stops at both ends, keeps its slide when the window changes", async ({
+  page,
+  baseURL,
+}) => {
+  const { id, errors } = await deck(page, baseURL!);
+  await page.goto(`/a/${id}`);
+  await expect(page.getByTestId("artifact-frame")).toHaveAttribute("sandbox", "allow-scripts");
+  const f = page.frameLocator("[data-testid=artifact-frame]");
+  const shown = at(f);
+  const next = f.getByRole("button", { name: "다음 장" });
+  const back = f.getByRole("button", { name: "이전 장" });
+  await expect.poll(shown).toEqual(slide(1));
+  await expect(back).toBeDisabled();
+  await next.click();
+  await expect.poll(shown).toEqual(slide(2));
+  await expect(f.locator("section").nth(1).locator("svg:visible")).toHaveCount(1);
+  await back.click();
+  await expect.poll(shown).toEqual(slide(1));
+
+  // The frame has been touched: its keys work.
+  await f.locator("h1").click();
+  for (const [key, n] of [
+    ["ArrowRight", 2],
+    ["PageDown", 3],
+    [" ", 4],
+    ["ArrowLeft", 3],
+    ["PageUp", 2],
+    ["End", 5],
+    ["ArrowRight", 5],
+    ["Home", 1],
+    ["ArrowLeft", 1],
+  ] as const) {
+    await page.keyboard.press(key);
+    await expect.poll(shown, key).toEqual(slide(n));
+  }
+  for (let i = 0; i < 10; i++) await page.keyboard.press("ArrowRight");
+  await expect.poll(shown).toEqual(slide(5));
+  await expect(next).toBeDisabled();
+  await page.keyboard.press("ArrowLeft");
+  await expect.poll(shown).toEqual(slide(4));
+  // Tags a slide writes are its text; nothing of them runs.
+  await expect(f.locator("section").nth(3)).toContainText('<script>document.title="ran"</script>');
+  await expect(f.locator("section").nth(3)).toContainText("onerror=");
+  await expect(f.locator("section img, section script")).toHaveCount(0);
+  await expect(f.getByText("눌러")).toHaveAttribute("href", "");
+
+  // A long slide scrolls inside itself, to its last line.
+  await page.keyboard.press("ArrowLeft");
+  await expect.poll(shown).toEqual(slide(3));
+  const last = f.getByText("마지막 줄");
+  await expect(last).not.toBeInViewport();
+  await f.locator("section").nth(2).hover();
+  await page.mouse.wheel(0, 20_000);
+  await expect(last).toBeInViewport();
+  await expect.poll(shown).toEqual(slide(3));
+
+  const { width, height } = page.viewportSize()!;
+  await page.setViewportSize({ width: height, height: width });
+  await expect.poll(shown).toEqual(slide(3));
+  await page.setViewportSize({ width, height });
+  await expect.poll(shown).toEqual(slide(3));
+  expect(errors).toEqual([]);
+
+  // A link never takes the deck away: a tab of its own, which the app's frame does not open.
+  await page.keyboard.press("End");
+  await expect.poll(shown).toEqual(slide(5));
+  await f.getByText("기관 자료").click();
+  await expect.poll(() => errors.some((e) => e.includes("allow-popups"))).toBe(true);
+  expect(page.context().pages()).toHaveLength(1);
+  await expect.poll(shown).toEqual(slide(5));
+});
+
+test("pages with a swipe, one slide each", async ({ page, baseURL, isMobile }) => {
+  test.skip(!isMobile, "a touch screen's");
+  const { id } = await deck(page, baseURL!);
+  await page.goto(`/a/${id}`);
+  const shown = at(page.frameLocator("[data-testid=artifact-frame]"));
+  await expect.poll(shown).toEqual(slide(1));
+  let box = (await page.getByTestId("artifact-frame").boundingBox())!;
+  const cdp = await page.context().newCDPSession(page);
+  // Over half the frame's width: without a fling, less goes back to the slide it left.
+  const swipe = (to: 1 | -1) =>
+    cdp.send("Input.synthesizeScrollGesture", {
+      x: box.x + box.width / 2,
+      y: box.y + box.height / 2,
+      xDistance: to * box.width * 0.6,
+      yDistance: 0,
+      gestureSourceType: "touch",
+      speed: 1200,
+    });
+  await swipe(-1);
+  await expect.poll(shown).toEqual(slide(2));
+  await swipe(-1);
+  await expect.poll(shown).toEqual(slide(3));
+  await swipe(1);
+  await expect.poll(shown).toEqual(slide(2));
+  // Turned sideways: the same slide, and the next swipe goes on from it.
+  const { width, height } = page.viewportSize()!;
+  await page.setViewportSize({ width: height, height: width });
+  await expect.poll(shown).toEqual(slide(2));
+  box = (await page.getByTestId("artifact-frame").boundingBox())!;
+  await swipe(-1);
+  await expect.poll(shown).toEqual(slide(3));
+});
+
+test("pages on a public page too, for a visitor without an account", async ({ page, baseURL, browser }) => {
+  const { id } = await deck(page, baseURL!);
+  const r = await page.request.post(`/api/artifacts/${id}/public-links`, {
+    data: { version: 1, expiresInDays: 7 },
+    headers: csrf(baseURL!),
+  });
+  expect(r.status()).toBe(201);
+  const { path } = (await r.json()) as { path: string };
+  const stranger = await browser.newContext({ baseURL: baseURL! });
+  const visitor = await stranger.newPage();
+  await visitor.goto(path);
+  const f = visitor.frameLocator("[data-testid=public-frame]");
+  await expect.poll(at(f)).toEqual(slide(1));
+  await f.getByRole("button", { name: "다음 장" }).click();
+  await expect.poll(at(f)).toEqual(slide(2));
+  await visitor.keyboard.press("End");
+  await expect.poll(at(f)).toEqual(slide(5));
+  await stranger.close();
+});

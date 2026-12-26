@@ -13,6 +13,9 @@ export const ARTIFACT_LIMITS = {
   title: 200,
   /** Stored content of one version (html, svg, markdown and code text; chart, table and document JSON). */
   contentBytes: 512 * 1024,
+  /** A deck (#478): its slides, and the characters of one slide's Markdown. */
+  slides: 60,
+  slideChars: 8000,
   versionsPerArtifact: 100,
   artifactsPerConversation: 200,
   chartLabels: 500,
