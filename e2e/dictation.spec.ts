@@ -7,8 +7,9 @@ test.describe.configure({ mode: "default" });
 
 /**
  * 🎤 음성으로 입력 (#477) in a real browser: its real MediaRecorder on a microphone made in the page — a tone into a
- * stream only, never to the speakers, no real device asked for. One test goes to the server (FAKE_RUNTIME: a scripted
- * answer, no ffmpeg, no model); it takes one recording at a time, so the others answer for it here.
+ * stream only, never to the speakers, no real device asked for. Two kinds of tests are here together: some take the
+ * server's own answer (FAKE_RUNTIME: its transcriber's words are scripted, no ffmpeg, no model) — those that need its one
+ * place for a recording run on the desktop only — and others make the answer up here (`route.fulfill`).
  */
 async function voiceMic(page: Page) {
   await page.addInitScript(() => {
@@ -249,6 +250,8 @@ test("C2: Enter held down in the browser while the words come in sends nothing",
   await page.waitForTimeout(300);
   expect(seen).toEqual([]);
   await expect(box(page)).toHaveValue(/^가짜 받아쓰기/);
+  // The focus was not on a button that changed: it stays.
+  await expect(box(page)).toBeFocused();
   // Let go and pressed again: that one sends.
   await box(page).press("Enter");
   await expect.poll(() => seen.length).toBe(1);
@@ -261,11 +264,7 @@ for (const name of ["보내기", "깊이 조사"] as const)
   }, info) => {
     test.skip(info.project.name !== "desktop", "one recording at a time on the server");
     await open(page, baseURL!);
-    const seen = sends(page);
-    // Counted, never let through: no run and no research is started for it.
-    await page.route(/\/(messages|research[^/]*)$/, (route) =>
-      route.request().method() === "POST" ? route.abort() : route.continue(),
-    );
+    const seen = await countedSends(page);
     const held = await heldOnItsWay(page);
     await box(page).fill("쓰던 글");
     await listen(page);
@@ -291,11 +290,159 @@ for (const name of ["보내기", "깊이 조사"] as const)
     await page.waitForTimeout(300);
     expect(seen).toEqual([]);
     await expect(box(page)).toHaveValue(/^쓰던 글 가짜 받아쓰기/);
-    // Let go and pressed again, on the same button: that one sends.
-    await expect(button(page, name)).toBeFocused();
+    // Let go, back to the button by the keyboard and pressed again: that one sends.
+    await tabTo(page, name);
     await page.keyboard.press("Enter");
     await expect.poll(() => seen.length).toBe(1);
   });
+
+/** Counted, never let through: no run and no research is started for it. */
+async function countedSends(page: Page) {
+  const seen = sends(page);
+  await page.route(/\/(messages|research[^/]*)$/, (route) =>
+    route.request().method() === "POST" ? route.abort() : route.continue(),
+  );
+  return seen;
+}
+/**
+ * From where the focus is once the pressed button went — the composer itself: a key still held presses and types
+ * nothing there — Tab goes to the text, and on to the button.
+ */
+async function tabTo(page: Page, name: string) {
+  await expect(page.getByTestId("composer")).toBeFocused();
+  await page.keyboard.press("Tab");
+  await expect(box(page)).toBeFocused();
+  for (let i = 0; i < 8; i++) {
+    await page.keyboard.press("Tab");
+    if (await button(page, name).evaluate((b) => b === document.activeElement)) return;
+  }
+  throw new Error(`Tab does not get to ${name}`);
+}
+/** A press on `name`, its two halves: a key with the focus on it, or the mouse or a finger in the middle of it. */
+async function press(page: Page, name: string, way: string) {
+  if (way === "a space")
+    return {
+      down: async () => {
+        await button(page, name).focus();
+        await page.keyboard.down("Space");
+      },
+      again: () => page.keyboard.down("Space"),
+      up: () => page.keyboard.up("Space"),
+    };
+  const b = (await button(page, name).boundingBox())!;
+  const at = { x: b.x + b.width / 2, y: b.y + b.height / 2 };
+  const again = async () => undefined;
+  if (way === "the mouse")
+    return {
+      down: async () => {
+        await page.mouse.move(at.x, at.y);
+        await page.mouse.down();
+      },
+      again,
+      up: () => page.mouse.up(),
+    };
+  const cdp = await page.context().newCDPSession(page);
+  const touch = (type: "touchStart" | "touchEnd", touchPoints: { x: number; y: number }[]) =>
+    cdp.send("Input.dispatchTouchEvent", { type, touchPoints });
+  return { down: () => touch("touchStart", [at]), again, up: () => touch("touchEnd", []) };
+}
+/** The two buttons stay where they are, whatever is said beside them: the same place is the same button all along. */
+const pinned = (page: Page) =>
+  page.addStyleTag({
+    content: `.composer .primary, .composer .research-start { position: fixed; top: 120px; left: 20px; z-index: 9 }
+      .composer .primary { left: 160px }`,
+  });
+
+test.describe("a press begun while it is held", () => {
+  test.use({ hasTouch: true });
+  for (const name of ["보내기", "깊이 조사"] as const) {
+    for (const way of ["a space", "the mouse", "a finger", "a finger, nothing typed before,"])
+      test(`C2: ${way} held on ${name} until the words are in, then let go, sends nothing; a new press does`, async ({
+        page,
+        baseURL,
+      }, info) => {
+        test.skip(info.project.name !== "desktop", "one recording at a time on the server");
+        await open(page, baseURL!);
+        const seen = await countedSends(page);
+        // The server's answer is here already, and given at `go`: a finger held for longer would be no tap.
+        let go!: () => void;
+        const gate = new Promise<void>((r) => (go = r));
+        let answered = false;
+        await page.route("**/api/dictation", async (route) => {
+          if (route.request().method() !== "POST") return route.continue();
+          const response = await route.fetch();
+          answered = true;
+          await gate;
+          await route.fulfill({ response });
+        });
+        await pinned(page);
+        // (Nothing typed: the button is off until the words are in.)
+        const typed = way.includes("nothing typed") ? "" : "쓰던 글";
+        await box(page).fill(typed);
+        await listen(page);
+        await button(page, "끝내기").click();
+        await expect.poll(() => answered).toBe(true);
+        const it = await press(page, name, way);
+        await it.down();
+        go();
+        await page.waitForFunction((was) => document.querySelector("textarea")!.value !== was, typed);
+        await expect(button(page, "음성으로 입력")).toBeVisible({ timeout: 300 });
+        for (let i = 0; i < 5; i++) await it.again();
+        await it.up();
+        await page.waitForTimeout(300);
+        expect(seen).toEqual([]);
+        // The words and nothing after them (no space typed); 🎤 not pressed either.
+        await expect(box(page)).toHaveValue(/^(쓰던 글 )?가짜 받아쓰기 \d+의 .*문장이에요\.$/);
+        expect((await box(page).inputValue()).startsWith(typed)).toBe(true);
+        await expect(button(page, "음성으로 입력")).toBeVisible();
+        expect(await tracks(page)).toEqual(["ended"]);
+        // Pressed anew: that one sends, once.
+        if (way === "a space") await tabTo(page, name);
+        const anew = await press(page, name, way);
+        await anew.down();
+        await anew.up();
+        await expect.poll(() => seen.length).toBe(1);
+        await page.waitForTimeout(300);
+        expect(seen).toHaveLength(1);
+      });
+
+    for (const end of ["a failure", "취소"] as const)
+      test(`C2: a space held on ${name} until ${end}, then let go, sends nothing`, async ({
+        page,
+        baseURL,
+      }) => {
+        await open(page, baseURL!);
+        const seen = await countedSends(page);
+        let go!: () => void;
+        const gate = new Promise<void>((r) => (go = r));
+        await page.route("**/api/dictation", async (route) => {
+          if (route.request().method() !== "POST") return route.continue();
+          await gate;
+          await route.fulfill({ status: 500, json: { error: "dictation_failed" } }).catch(() => undefined);
+        });
+        await box(page).fill("쓰던 글");
+        await listen(page);
+        await button(page, "끝내기").click();
+        await expect(page.getByTestId("voice")).toContainText("글로 바꾸는 중");
+        const it = await press(page, name, "a space");
+        await it.down();
+        // (Clicked by the page itself: the focus stays on the pressed button.)
+        if (end === "취소") await button(page, "취소").evaluate((b: HTMLElement) => b.click());
+        else go();
+        await expect(button(page, "음성으로 입력")).toBeVisible();
+        for (let i = 0; i < 5; i++) await it.again();
+        await it.up();
+        await page.waitForTimeout(300);
+        expect(seen).toEqual([]);
+        await expect(box(page)).toHaveValue("쓰던 글");
+        expect(await tracks(page)).toEqual(["ended"]);
+        await tabTo(page, name);
+        await page.keyboard.press("Space");
+        await expect.poll(() => seen.length).toBe(1);
+        go();
+      });
+  }
+});
 
 test("C6: the permission taken away while it listens — said once, 🎤 gone, the text kept", async ({
   page,
