@@ -223,6 +223,13 @@ test("coming back to the window checks the chart again at once: a version no lon
   await expect(reply.getByTestId("finance-chart-off")).toBeVisible({ timeout: 10_000 });
   await expect(reply.getByTestId("finance-chart")).toHaveCount(0);
   await expect(reply.getByTestId("finance-chart-open")).toHaveCount(0);
+  // The table's own version is still readable (#367 T2): "표로 보기" shows it, its columns too.
+  await reply.getByTestId("finance-chart-table-toggle").click();
+  const table = reply.getByTestId("table-part");
+  await expect(table).toBeVisible();
+  for (const name of ["종가", "출처", "기준 시각"])
+    await expect(table.getByRole("columnheader", { name, exact: true })).toBeVisible();
+  await expect(reply.getByTestId("finance-chart-off")).toHaveCount(0);
 });
 
 test("offline when the tab comes back: the chart and '크게 보기' stay away until a new round's check succeeds", async ({
@@ -243,6 +250,13 @@ test("offline when the tab comes back: the chart and '크게 보기' stay away u
     timeout: 10_000,
   });
   await expect(reply.getByTestId("finance-chart-open")).toBeVisible();
+  // Online, and the read of the chart fails (#367 T2): the notice, and the table is still there.
+  await page.route(/\/api\/artifacts\/[^/?]+$/, (route) => route.abort("connectionrefused"));
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(reply.getByTestId("finance-chart-off")).toContainText("표로 보기", { timeout: 10_000 });
+  await expect(reply.getByTestId("finance-chart")).toHaveCount(0);
+  await reply.getByTestId("finance-chart-table-toggle").click();
+  await expect(reply.getByTestId("table-part")).toBeVisible();
 });
 
 test("'표로 보기' reads the table again: a table no longer readable is a notice, never the rows given before", async ({
@@ -1125,6 +1139,38 @@ test("#402: a live share of an RSI chart shows the panel; revoked, neither the c
   await expect(vpage.getByTestId("finance-chart")).toHaveCount(0, { timeout: 15_000 });
   await expect(vpage.getByTestId("table-part")).toHaveCount(0);
   await ctx.close();
+});
+
+test("#367 T4, T5: the chart in the answer — its frame named, the table by keyboard, no request to another origin", async ({
+  page,
+  baseURL,
+}) => {
+  // What may be asked for: the app's own origin — protocol, host and port, not the host alone — and a WebSocket only
+  // at that origin's own form of it (ws for http, wss for https; the app opens none today). `data:` and `blob:` are
+  // read in the browser and never go out: not counted. Any other protocol is.
+  const { origin } = new URL(baseURL!);
+  const allowed = [origin, origin.replace(/^http/, "ws")];
+  const local = ["data:", "blob:"];
+  // From before the first page: every request of the tab and its frames.
+  const requests: URL[] = [];
+  page.on("request", (r) => requests.push(new URL(r.url())));
+  page.on("websocket", (w) => requests.push(new URL(w.url())));
+  const reply = await ask(page, baseURL!, "AAPL 6개월 봉 차트에 지표 모두 원화 기준");
+  const name = await (await answerChart(reply)).locator("svg").first().getAttribute("aria-label");
+  expect(name).toMatch(/^AAPL 6개월/);
+  await expect(reply.getByTestId("finance-chart")).toHaveAttribute("title", name!);
+  const toggle = reply.getByTestId("finance-chart-table-toggle");
+  await toggle.focus();
+  await page.keyboard.press("Enter");
+  await expect(toggle).toHaveAttribute("aria-pressed", "true");
+  await expect(reply.getByTestId("table-part")).toBeVisible();
+  await expect(toggle).toBeFocused();
+  await page.keyboard.press("Enter");
+  await answerChart(reply);
+  // The record has the chart's own page (twice: drawn again after the table), and nothing outside the app.
+  expect(requests.filter((u) => /^\/a\/[^/]+\/v\/1\/raw$/.test(u.pathname)).length).toBeGreaterThanOrEqual(2);
+  const outside = requests.filter((u) => !local.includes(u.protocol) && !allowed.includes(u.origin));
+  expect(outside.map((u) => `${u.protocol}//${u.host}`)).toEqual([]);
 });
 
 test("관심 종목 is gone (#187): no sidebar shortcut, and the old address goes home", async ({ page }) => {

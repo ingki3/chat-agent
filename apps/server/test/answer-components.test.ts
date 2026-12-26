@@ -2,7 +2,14 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { ANSWER_COMPONENTS, MAP_COMPONENT, PLACE_LIMITS, type TemplateLine } from "@agentlee/shared";
+import {
+  ANSWER_COMPONENTS,
+  FINANCE_CHART_COMPONENT,
+  MAP_COMPONENT,
+  PLACE_LIMITS,
+  type TemplateLine,
+} from "@agentlee/shared";
+import { FINANCE_CHART_TOOL } from "@agentlee/mcp-tools/finance";
 import { MAP_PLACES_DESCRIPTION, MAP_PLACES_SKILL, SKILL_CATALOGUE } from "@agentlee/mcp-tools/skills";
 import { REPO_ROOT } from "../src/config.js";
 
@@ -21,7 +28,7 @@ const TEST_NAME = /\b(?:it|test)\(\s*(["'`])((?:(?!\1)[^\\]|\\.)*)\1/g;
 
 describe("the registry (#367 F9 — C12)", () => {
   it("each component names tests for T1–T6, and each named test is in its file", () => {
-    expect(ANSWER_COMPONENTS.map((c) => c.id)).toEqual(["map"]);
+    expect(ANSWER_COMPONENTS.map((c) => c.id)).toEqual(["map", "finance-chart"]);
     for (const c of ANSWER_COMPONENTS)
       for (const line of LINES) {
         expect(c.tests[line].length, `${c.id} ${line}`).toBeGreaterThan(0);
@@ -34,21 +41,55 @@ describe("the registry (#367 F9 — C12)", () => {
       }
   });
 
-  it("T2, T4 and T6 test the map's own behaviour (C12): its tests, not only shared ones", () => {
-    const own = (line: TemplateLine) =>
-      MAP_COMPONENT.tests[line].filter((t) => /places|map-frame|place-list/.test(t.file)).length;
-    expect(own("T2")).toBeGreaterThan(0);
-    expect(own("T4")).toBeGreaterThan(0);
-    expect(own("T6")).toBeGreaterThan(0);
+  it("T2, T4 and T6 test each component's own behaviour (C12): its tests, not only shared ones", () => {
+    const OWN: Record<string, RegExp> = {
+      map: /places|map-frame|place-list/,
+      "finance-chart": /finance-chart/,
+    };
+    for (const c of ANSWER_COMPONENTS)
+      for (const line of ["T2", "T4", "T6"] as const)
+        expect(
+          c.tests[line].filter((t) => OWN[c.id]!.test(t.file)).length,
+          `${c.id} ${line}`,
+        ).toBeGreaterThan(0);
+  });
+
+  it("the finance chart's policies are the ones in force: its skills, and the instructions' limit", () => {
+    const { policy, ...entry } = FINANCE_CHART_COMPONENT;
+    expect(entry).toMatchObject({
+      message: { kind: "optional-field", part: "table", field: "chart" },
+      values: "server",
+      exceptions: [],
+    });
+    // P4 and P2: offered with any of the tool's skills — the server's switches, the names a schedule selects (the
+    // run itself: `schedule-run.test.ts`, T5).
+    expect(policy.switchNames).toEqual(FINANCE_CHART_TOOL.skills);
+    expect(policy.scheduled).toBe("chosen");
+    // P1: each of them hidden from youth accounts until an admin names it.
+    expect(policy.youth).toBe("hidden");
+    for (const name of policy.switchNames)
+      expect(
+        SKILL_CATALOGUE.find((e) => e.name === name),
+        name,
+      ).toMatchObject({ youthHidden: true });
+    // P3: no limit of the server's own — the one line of the instructions says it.
+    expect(policy.enforcedBy).toBe("instructions");
+    expect(lineStarting(read("apps/server/instructions/finance.md"), "- 주식·ETF의 기간·추세")).toContain(
+      `한 답에 ${policy.maxPerAnswer}개까지다.`,
+    );
   });
 
   it("the map's limits and policies are the ones the server enforces", () => {
     // One list per answer (#429), whatever it searched: the searches have a limit of their own.
-    expect(MAP_COMPONENT.policy.maxPerAnswer).toBe(PLACE_LIMITS.perAnswer);
+    expect(MAP_COMPONENT.policy).toEqual({
+      youth: "on",
+      scheduled: "chosen",
+      maxPerAnswer: PLACE_LIMITS.perAnswer,
+      enforcedBy: "server",
+      switchNames: [MAP_PLACES_SKILL.name],
+    });
     expect(PLACE_LIMITS.perAnswer).toBe(1);
     expect(MAP_PLACES_SKILL.maxCallsPerRun).toBe(PLACE_LIMITS.searches);
-    expect(MAP_COMPONENT.policy.enforcedBy).toBe("server");
-    expect(MAP_COMPONENT.policy.switchName).toBe(MAP_PLACES_SKILL.name);
     // P1: a general skill, so youth accounts have it (finance skills are the hidden ones).
     expect(SKILL_CATALOGUE.find((e) => e.name === MAP_PLACES_SKILL.name)).toMatchObject({ finance: false });
     expect(MAP_COMPONENT.message).toEqual({ kind: "optional-field", part: "table", field: "map" });
@@ -84,35 +125,56 @@ describe("the registry (#367 F9 — C12)", () => {
     expect(body).toContain("주소·좌표 없음 — `check.ts:161-190`");
   });
 
-  it("the map entry's evidence: each `name` (`file:line`) is a file of the repository whose lines hold that name", () => {
+  /** The rows of a component's entry in the document. */
+  const entryOf = (title: string) => {
     const doc = read("docs/decisions/answer-components.md");
-    const f6 = doc
-      .slice(doc.indexOf("## 지도 항목"))
-      .split("\n")
-      .find((l) => l.startsWith("| F6 "))!;
-    const refs = [...f6.matchAll(/`([A-Za-z_][A-Za-z0-9_.]*)` \(`([^`:]+):(\d+)(?:-(\d+))?`\)/g)];
-    // Every B line with a reference of its own (B3 has none: not applicable).
-    expect(refs.length).toBeGreaterThanOrEqual(15);
-    for (const [, name, file, from, to] of refs) {
-      const lines = read(file!).split("\n");
-      const a = Number(from);
-      const b = Number(to ?? from);
-      expect(b, `${file}:${from}`).toBeLessThanOrEqual(lines.length);
-      expect(lines.slice(a - 1, b).join("\n"), `${name} at ${file}:${from}`).toContain(name!);
-    }
-  });
+    const at = doc.indexOf(`\n## ${title}`);
+    expect(at, title).toBeGreaterThan(-1);
+    return doc.slice(at + 1, doc.indexOf("\n## ", at + 1)).split("\n");
+  };
+  const ENTRIES = { map: "지도 항목", "finance-chart": "금융 차트 항목" };
 
-  it("the document has the map's entry with every field F1–F11 filled", () => {
-    const doc = read("docs/decisions/answer-components.md");
-    const entry = doc.slice(doc.indexOf("## 지도 항목"));
-    expect(entry.length).toBeGreaterThan(0);
-    for (const f of ["F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11"]) {
-      const row = entry.split("\n").find((l) => l.startsWith(`| ${f} `));
-      expect(row, f).toBeDefined();
-      const value = row!.split("|")[2]!.trim();
-      expect(value.length, f).toBeGreaterThan(0);
-    }
-  });
+  it.each([
+    [ENTRIES.map, 15],
+    [ENTRIES["finance-chart"], 12],
+  ])(
+    "the evidence of %s: every bound B1–B7 has its own, each `name` (`file:line`) a file of the repository whose lines hold that name",
+    (title, least) => {
+      const f6 = entryOf(title).find((l) => l.startsWith("| F6 "))!;
+      const REF = /`([A-Za-z_][A-Za-z0-9_.]*)` \(`([^`:]+):(\d+)(?:-(\d+))?`\)/g;
+      // Its parts, each from its bold heading (`**B1**`, `**B1 예외**`) to the next bold one: a reference of its own,
+      // or "해당 없음" with the reason in brackets.
+      const parts = f6.split(/(?=\*\*(?:B\d|원칙))/).slice(1);
+      const bound = (part: string) => /^\*\*(B\d)/.exec(part)?.[1];
+      expect(parts.map(bound).filter(Boolean)).toEqual(["B1", "B2", "B3", "B4", "B5", "B6", "B7"]);
+      for (const part of parts.filter(bound))
+        if (!/^\*\*B\d\*\* 해당 없음\([^()]{5,}\)/.test(part))
+          expect(part.match(REF)?.length ?? 0, `${title} ${bound(part)}`).toBeGreaterThan(0);
+      const refs = [...f6.matchAll(REF)];
+      expect(refs.length).toBeGreaterThanOrEqual(least);
+      for (const [, name, file, from, to] of refs) {
+        const lines = read(file!).split("\n");
+        const a = Number(from);
+        const b = Number(to ?? from);
+        expect(b, `${file}:${from}`).toBeLessThanOrEqual(lines.length);
+        expect(lines.slice(a - 1, b).join("\n"), `${name} at ${file}:${from}`).toContain(name!);
+      }
+    },
+  );
+
+  it.each(Object.entries(ENTRIES))(
+    "the document has the entry of %s with every field F1–F11 filled",
+    (id, title) => {
+      const entry = entryOf(title);
+      expect(entry.find((l) => l.startsWith("| F1 "))).toContain(`\`${id}\``);
+      for (const f of ["F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11"]) {
+        const row = entry.find((l) => l.startsWith(`| ${f} `));
+        expect(row, f).toBeDefined();
+        const value = row!.split("|")[2]!.trim();
+        expect(value.length, f).toBeGreaterThan(0);
+      }
+    },
+  );
 });
 
 /**

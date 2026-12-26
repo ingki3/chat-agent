@@ -6,12 +6,17 @@ import {
   CitationRefPart,
   DividerPart,
   FileRefPart,
+  FINANCE_DISCLAIMER,
   FinanceChartSpec,
+  FinanceKind,
+  FinanceMissing,
   FinanceNotePart,
+  ISO_WITH_OFFSET,
   Message,
   type MessagePart,
   ReasoningPart,
   ResearchPart,
+  RuntimeId,
   SharedView,
   TextPart,
   ToolCallPart,
@@ -183,6 +188,70 @@ const BeforeMessage = Message.extend({
   ),
 });
 const BeforeSharedView = SharedView.extend({ messages: z.array(BeforeMessage) });
+/**
+ * The same of the build before the chart in the answer (#306, `3624ab49`): what changed since is written out as it was
+ * there and never follows the code; the parts and the rest of `SharedView` taken from it are the same in both. Not
+ * strict, as there: a field it does not know is dropped. (That build shows the artifact cards on their own.)
+ */
+const Before306Message = z.object({
+  id: z.string(),
+  conversationId: z.string(),
+  seq: z.number().int(),
+  role: z.enum(["user", "assistant", "system"]),
+  parts: z.array(
+    z.discriminatedUnion("type", [
+      z.object({ type: z.literal("text"), text: z.string() }),
+      ToolCallPart,
+      ToolResultPart,
+      CitationRefPart,
+      z.object({
+        type: z.literal("artifact_ref"),
+        artifactId: z.string(),
+        version: z.number().int().positive().optional(),
+      }),
+      z.object({ type: z.literal("file_ref"), fileId: z.string(), name: z.string().optional() }),
+      z.object({
+        type: z.literal("table"),
+        columns: z.array(z.object({ key: z.string(), label: z.string(), unit: z.string().optional() })),
+        rows: z.array(z.record(z.string(), z.union([z.string(), z.number(), z.null()]))),
+        source: z.string().optional(),
+        asOf: z.string().optional(),
+        artifactId: z.string().optional(),
+        artifactVersion: z.number().int().positive().optional(),
+      }),
+      DividerPart,
+      z.object({
+        type: z.literal("finance_note"),
+        // A source's six fields then: no `market` (#324), no `queried` (#310).
+        sources: z
+          .array(
+            z.object({
+              source: z.string().trim().min(1).max(80),
+              asOf: z.string().regex(ISO_WITH_OFFSET),
+              timeZone: z.string().min(1).max(64),
+              delayed: z.boolean(),
+              kind: FinanceKind,
+              label: z.string().min(1).max(160),
+            }),
+          )
+          .max(12),
+        missing: z.array(FinanceMissing),
+        disclaimer: z.string(),
+      }),
+      CitationNotePart,
+      ResearchPart,
+      ReasoningPart,
+    ]),
+  ),
+  runtime: RuntimeId.nullable(),
+  model: z.string().nullable(),
+  effort: z.string().nullable(),
+  status: z.enum(["pending", "streaming", "complete", "stopped", "error"]),
+  revision: z.number().int(),
+  replaces: z.string().nullable(),
+  createdAt: z.number(),
+});
+const Before306SharedView = SharedView.extend({ messages: z.array(Before306Message) });
 
 describe("every indicator on every surface (#402 C6, C7, C14)", { timeout: 20_000 }, () => {
   async function asked(
@@ -504,13 +573,26 @@ describe("every indicator on every surface (#402 C6, C7, C14)", { timeout: 20_00
     expect((await get("shared", raw)).statusCode).toBe(403);
     expect((await get("shared", `/api/artifacts/${chart.artifactId}/versions/1`)).statusCode).toBe(403);
 
-    // A public link of the chart.
+    // A public link of the chart: what the check before it finds (#367 B6), then the link. No secret, no
+    // personal data, no address outside. (Its `coordinates` warning, a count only, takes some pairs of the chart's
+    // numbers for coordinates: not pinned here.)
+    const checked = await get("owner", `/api/artifacts/${chart.artifactId}/public-links/check?version=1`);
+    expect(checked.statusCode, checked.body).toBe(200);
+    expect(checked.json()).toMatchObject({
+      version: 1,
+      secret: false,
+      emails: 0,
+      phones: 0,
+      externalHosts: [],
+      externalHostsMore: 0,
+    });
     const link = await post("owner", `/api/artifacts/${chart.artifactId}/public-links`, {
       version: 1,
       expiresInDays: 7,
     });
     expect(link.statusCode, link.body).toBe(201);
-    const { path: open } = link.json() as { path: string };
+    const { path: open, check } = link.json() as { path: string; check: unknown };
+    expect(check).toEqual(checked.json());
     all((await app.inject({ url: `${open}/raw`, headers: { host: "localhost:3000" } })).body);
   });
 
@@ -582,6 +664,71 @@ describe("every indicator on every surface (#402 C6, C7, C14)", { timeout: 20_00
     if (p?.type !== "table") throw new Error("no table");
     const before = app.artifacts!.version(p.chart!.artifactId, 1)!.content;
     expect(BeforeChartSpec.safeParse(JSON.parse(before)).success).toBe(true);
+  });
+
+  it("#367 T3: a build from before the chart in the answer (#306) reads the message list and the shared view: the table's rows and columns, no chart", async () => {
+    const { app, c, part, get, post } = await asked();
+    // The rate's source is stored with `market` (#324). Another answer whose source was only the time asked (#310:
+    // `queried`), as the server stores it.
+    const queried: FinanceNotePart = {
+      type: "finance_note",
+      sources: [
+        {
+          source: "네이버 증권",
+          asOf: "2026-12-14T10:15:00+09:00",
+          timeZone: "Asia/Seoul",
+          delayed: true,
+          kind: "intraday",
+          queried: true,
+          label: "네이버 증권 · 2026-12-14 10:15 KST 조회 기준 장중 (지연)",
+        },
+      ],
+      missing: [],
+      disclaimer: FINANCE_DISCLAIMER,
+    };
+    app.conversations!.append(c.id, { role: "user", parts: [{ type: "text", text: "삼성전자 최근 3일" }] });
+    app.conversations!.append(c.id, {
+      role: "assistant",
+      status: "complete",
+      parts: [{ type: "text", text: "최근 3일이에요." }, queried],
+    });
+    const shared = await post("owner", `/api/conversations/${c.id}/shares`, {
+      target: { audience: "family" },
+      mode: "live",
+    });
+    expect(shared.statusCode, shared.body).toBe(201);
+    const { id } = shared.json() as { id: string };
+    const list = await get("owner", `/api/conversations/${c.id}/messages`);
+    const view = await get("shared", `/api/shares/${id}/view`);
+    for (const res of [list, view]) {
+      expect(res.statusCode, res.body).toBe(200);
+      expect(res.body).toContain(`"chart":{"artifactId":"${part.chart!.artifactId}"`); // what that build is sent
+      expect(res.body).toContain('"market":"FX"');
+      expect(res.body).toContain('"queried":true');
+    }
+    for (const messages of [
+      z.array(Before306Message).parse((list.json() as { items: unknown }).items),
+      Before306SharedView.parse(view.json()).messages,
+    ]) {
+      const tables = messages.flatMap((m) => m.parts).filter((p) => p.type === "table");
+      expect(tables).toHaveLength(1);
+      expect(tables[0]).not.toHaveProperty("chart");
+      expect(tables[0]!.columns).toEqual(part.columns);
+      expect(tables[0]!.rows).toEqual(part.rows);
+      // Its sources as that build knows them: the fields added since are dropped, the labels stay.
+      const notes = messages.flatMap((m) => m.parts).filter((p) => p.type === "finance_note");
+      expect(notes).toHaveLength(2);
+      expect(notes[1]!.sources[0]!.label).toBe(queried.sources[0]!.label);
+      for (const source of notes.flatMap((n) => n.sources))
+        expect(Object.keys(source).sort()).toEqual([
+          "asOf",
+          "delayed",
+          "kind",
+          "label",
+          "source",
+          "timeZone",
+        ]);
+    }
   });
 
   it("C7: 25 days with RSI and MACD asked are read by the build that first drew RSI (no MACD panel is stored), 40 are not; 19 and 20 days with a band likewise", () => {

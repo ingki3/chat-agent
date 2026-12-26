@@ -101,12 +101,12 @@
 <!-- #367 확정본 끝 -->
 
 ## 레지스트리 (코드)
-- `packages/shared/src/answer-components.ts`의 `ANSWER_COMPONENTS`: 규약대로 만든 구성 요소의 항목 — 메시지 형태(F2), 값의 출처(F3), 정책(F7), 합의한 예외(F6), T1~T6마다 시험(F9). 지금은 지도 하나다. 기존 넷은 다음에 손댈 때 들어온다(Q1·Q2).
+- `packages/shared/src/answer-components.ts`의 `ANSWER_COMPONENTS`: 규약대로 만든 구성 요소의 항목 — 메시지 형태(F2), 값의 출처(F3), 정책(F7), 합의한 예외(F6), T1~T6마다 시험(F9). 지금은 지도와 금융 차트 둘이다. 남은 셋(시각 블록·답변 그림·mermaid)은 다음에 손댈 때 들어온다(Q1·Q2).
 - `apps/server/test/answer-components.test.ts`가 확인한다.
   - 항목마다 T1~T6에 시험이 있고, 그 이름의 시험이 그 파일에 있는지. T2·T4·T6에는 그 구성 요소 자신의 시험이 있는지.
-  - 최대 개수가 서버의 상한과 같은지, 도구 설명에 G2 네 가지가 있는지.
-  - 이 문서: 규약 본문이 확정본 그대로인지(고정값), 지도 항목의 F1~F11이 모두 찼는지, F6의 근거 `file:line`이 있는 파일·줄이고 그 줄에 적은 이름이 있는지.
-  - 기존 넷의 지침(`common.md`의 '다이어그램'·'시각 요소', `finance.md`의 차트 두 줄, `pictures.md`)과 버전이 그대로인지(#367 C8 — 바꾸면 G3대로 버전을 올리고 시험의 고정값을 고친다).
+  - 최대 개수가 서버의 상한(금융 차트는 지침의 개수)과 같은지, 스위치 이름이 도구의 스킬과 같은지, 지도의 도구 설명에 G2 네 가지가 있는지.
+  - 이 문서: 규약 본문이 확정본 그대로인지(고정값), 지도·금융 차트 항목의 F1~F11이 모두 찼는지, F6의 B1~B7마다 근거가 하나 이상 있는지(해당 없으면 까닭), 그 `file:line`이 있는 파일·줄이고 그 줄에 적은 이름이 있는지.
+  - 기존 넷의 지침(`common.md`의 '다이어그램'·'시각 요소', `finance.md`의 차트 줄 여섯, `pictures.md`)과 버전이 그대로인지(#367 C8 — 바꾸면 G3대로 버전을 올리고 시험의 고정값을 고친다).
 
 ## 지도 항목 (#362)
 
@@ -122,6 +122,22 @@
 | F8 모델 지침 | 도구 설명 하나(`MAP_PLACES_DESCRIPTION`)에 G2 네 가지 — 언제 쓰고(장소·가게·역) 쓰지 않나(경로·거리·이동 시간), 한 답에 검색 최대 6번, 목록·지도는 서버가 보이므로 좌표·링크를 다시 쓰지 않고 번호·이름으로 가리킴, 실패·0건이면 짧게 알림 — 에 고르기 안내 넷(#429: 검색 결과는 아직 보이지 않는 후보, 답을 쓰기 전에 추천할 곳을 한 번에 고름, 답에서 말할 순서로, 찾지 못한 추천은 지도에 없다고 씀)을 더한 것 — 과 결과의 안내 문구(후보 `PLACES_FOUND`, 고른 뒤 `PLACES_SHOWN`, 이미 고름 `PLACES_FIXED`, 좌표가 가려진 검색 `PLACES_HIDDEN`). 지침 파일·버전은 바꾸지 않았다 |
 | F9 시험 | 레지스트리 `MAP_COMPONENT.tests`: T1 `e2e/places.spec.ts`(C1·C5, #429 C1), `apps/server/test/places-runs.test.ts`(C5·이전 빌드, #429 C1). T2 `places.test.ts`(거부·권한, 고르기 거절), `places-runs.test.ts`(가림), `e2e/places.spec.ts`(C4), `apps/web/test/map-frame.test.ts`. T3 `places-runs.test.ts`(#362 전과 #362 때의 빌드). T4 `apps/web/test/place-list.test.ts`, `e2e/places.spec.ts`(C3 — 키보드). T5 `e2e/places.spec.ts`(C8), `apps/server/test/map-frame.test.ts`, `public-links-location.test.ts`, `places.test.ts`. T6 `places.test.ts`, `places-runs.test.ts`, `map-frame.test.ts`, `e2e/places.spec.ts`(C9) |
 | F10 문서 | `docs/ops.md` §58(지도), §15·§42·§49·§55, `docs/decisions/isolation.md` '지도 프레임 (#362)', `docs/skills.md` `map-places-skill`, PRD FR-3.2·FR-14.8·§7·NFR 보안, `docs/traceability.md` FR-3.2·FR-5.7·FR-14.8 |
+| F11 외부 형식 대응(참고) | 없음 — #267에서 정함 |
+
+## 금융 차트 항목 (#306, #402)
+
+| 필드 | 값 |
+|---|---|
+| F1 이름·상태 | `finance-chart` · 금융 차트 · #306(답 안 차트), #402(지표·비교) · 규약대로 |
+| F2 메시지 형태 | (가) 기존 `table` 파트의 선택 필드 `chart`(차트 아티팩트 id와 정확한 버전), 참조(M3). 그림의 값은 그 아티팩트의 `FinanceChartSpec`에만 있다. 지표는 이 구성 요소의 일부다: 이동평균·볼린저 밴드는 가격 칸에 겹치는 선(`overlays`), RSI·MACD는 아래 칸(`panes`), 비교 차트의 RSI는 칸 하나에 종목마다 선, MACD는 종목마다 칸. 스키마 `packages/shared/src/chat.ts`, `packages/shared/src/artifacts.ts` |
+| F3 값의 출처 | (가) 서버가 금융 도구의 결과로 계산한 값만. 모델이 쓰는 `ChartSpec`은 지표 칸을 거절한다 |
+| F4 그리는 곳 | 서버의 차트 페이지 하나(스크립트 없는 SVG와 CSS 전환). 앱은 그 페이지를 샌드박스 프레임으로 보인다 |
+| F5 표면별 표시 | S1 차트, '표로 보기'로 표. 볼 수 없으면 안내 한 줄과 표. S2 S1과 같다(청소년 열람자도), 철회하면 안내. S3 사본의 표·차트 쌍, 쌍이 없으면 표만. S4·S5·S6 같은 서버 페이지. S7 '표로 보기'로 값을 읽고, 차트 위에서 끌면 대화가 움직인다. S8 표만. 모르는 지표가 든 차트는 안내 한 줄과 표 |
+| F6 보안 경계 | 예외 없음. **B1** 금융 키는 서버에만 있고 공급자 요청의 정해진 자리 한 곳에만 들어간다(`carriesKnownSecret` (`apps/server/src/finance/service.ts:292-324`)). 도구 결과에서 지운 뒤에 차트를 만든다(`redactValue` (`apps/server/src/finance/service.ts:237-242`)). **B2** 원본의 CSP가 바깥 자원과 연결을 막는다(`artifactCsp` (`apps/server/src/artifacts/serve.ts:133-145`)). **B3** 해당 없음(바깥 그림·글꼴·스크립트를 받아 쓰지 않는다. 공급자에게서 읽은 숫자로 서버가 그린다). **B4** 그림은 서버가 글을 이스케이프해 만든다(`chartPage` (`apps/server/src/artifacts/serve.ts:766`), `escapeHtml` (`apps/server/src/artifacts/serve.ts:808-811`)). 앱은 그 페이지를 자기 출처가 없는 샌드박스 프레임으로만 보인다(`ARTIFACT_SANDBOX` (`apps/web/src/artifacts/viewer.tsx:32`), `artifactRawPath` (`apps/web/src/chat/FinanceChart.tsx:232`)). **B5** 외부 전송: 공급자 요청에 알려진 비밀이 있으면 보내기 전에 거절한다(`carriesKnownSecret` (`apps/server/src/finance/service.ts:213-217`)). 도구 결과: 알려진 비밀을 가린 값만 돌려준다(`scrubKnownDeep` (`apps/server/src/finance/service.ts:237-242`)). 저장: 차트 아티팩트를 쓸 때 다시 가린다(`encodeScrubbed` (`apps/server/src/artifacts/store.ts:175-185`)). 읽기: 읽을 때마다 지금 아는 비밀을 가린다(`scrubStored` (`apps/server/src/artifacts/store.ts:40`), `scrubContent` (`apps/server/src/secrets/known.ts:1741`)). **B6** 공개 링크로 나갈 수 있다 — 아티팩트의 사전 검사를 그대로 거친다(`checkVersion` (`apps/server/src/public-links/routes.ts:250-253`)). 비밀이 있으면 링크를 만들지 않고(`public_link_secret` (`apps/server/src/public-links/routes.ts:320-323`)) 나머지는 경고한다. 소수 넷째 자리 이상의 차트 숫자 쌍이 좌표 경고 개수에 들어갈 수 있다. **B7** 차트 페이지에 링크를 넣지 않는다 — 출처와 메모도 글로만 쓴다(`escapeHtml` (`apps/server/src/artifacts/serve.ts:808-811`)). 차트 옆 '크게 보기'는 앱 안의 주소다(`artifactLink` (`apps/web/src/chat/FinanceChart.tsx:71`)) |
+| F7 정책 | P1 청소년 계정은 도구를 쓰는 것이 기본 숨김(금융 스킬 — 관리자가 이름으로 켬). 공유나 포크로 받은 차트를 보는 것은 막지 않는다. P2 예약은 고른 스킬일 때만. P3 한 답에 3개까지 — 지침(서버 상한 없음). P4 서버 스위치·사용자별 허용 `kr-stock-skill`·`us-stock-skill`(하나라도 켜져 있으면 도구가 보이고, 종목의 시장마다 다시 검사) |
+| F8 모델 지침 | 지침 `apps/server/instructions/finance.md`(`finance@15`)의 차트 줄 여섯, 도구 설명 `FINANCE_CHART_TOOL`(`packages/mcp-tools/src/finance.ts`), 결과의 `shown` |
+| F9 시험 | 레지스트리 `FINANCE_CHART_COMPONENT.tests` |
+| F10 문서 | `docs/ops.md` §30.1, PRD FR-7.5, `docs/traceability.md` FR-7.5 |
 | F11 외부 형식 대응(참고) | 없음 — #267에서 정함 |
 
 ## 변경 기록
@@ -140,3 +156,4 @@
   - 검색 결과를 답에 바로 붙이지 않고 후보로만 둔다. 같은 도구의 `show`로 고른 곳만 목록과 지도가 된다(F3·F5·F7·F8·F9). 저장 형식과 화면은 그대로다.
   - 좌표가 가려진 검색이 남기던 '[숨김]' 줄은 없어졌다(따로 승인). 고른 목록에 비밀이 걸릴 때의 '[숨김]' 줄은 그대로다.
   - 지도의 핀이 둘 이상이면 네 방향에 48px 여백을 두고 맞춘다(가장자리 핀이 잘리던 문제).
+- 2026-12-26 #402 조각 7 — 금융 차트를 레지스트리에 올렸다('금융 차트 항목'). 차이 표의 '차이' 두 칸이 없어졌다: P3은 '한 답에 3개까지'(지침), F9는 T1~T6의 시험. 차이 표는 확정본이라 그대로 둔다. 레지스트리의 `switchName`은 스위치가 둘인 구성 요소가 있어 `switchNames`가 됐다. 동작은 바뀌지 않았다.
