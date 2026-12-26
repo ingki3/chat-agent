@@ -104,6 +104,7 @@ import { PythonScratchpad } from "./python/service.js";
 import { audioState, type AudioState } from "./audio/packages.js";
 import { sandboxedAudioRunner, type AudioRunner } from "./audio/runner.js";
 import { AudioFallbackSwitch, AudioTranscriber } from "./audio/service.js";
+import { Dictation, registerDictationRoutes, type DictationOptions } from "./audio/dictation.js";
 import { openRouterClient, type FallbackClient } from "./audio/openrouter.js";
 import { registerAudioRoutes } from "./audio/routes.js";
 import { OpenRouterKeys } from "./media/keys.js";
@@ -413,6 +414,8 @@ export type BuildOptions = {
     state?: () => AudioState;
     fallback?: FallbackClient;
   };
+  /** Speech into the composer (#477): how it runs and what this server can run — defaults as the meetings' below. */
+  dictation?: Partial<Omit<DictationOptions, "dataDir" | "allowed" | "log">>;
   /**
    * 회의록 모드 (#273): how the steps run (default: the sandboxed ffmpeg and python of `audio_transcribe`; the
    * FAKE_RUNTIME server a scripted one), what this server can run (default: `audioState`; in tests nothing, unless
@@ -1467,6 +1470,22 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
       },
     });
     app.decorate("meetings", meetings);
+    // Speech into the composer (#477): the same local programs, a slot of its own, no way to the outside fallback.
+    const scriptedAudio = config.fakeRuntime && config.env !== "test";
+    const dictation = new Dictation({
+      dataDir: config.dataDir,
+      runner: scriptedAudio ? fixtureMeetingRunner(4) : sandboxedAudioRunner(),
+      state:
+        config.env === "test"
+          ? () => ({ state: "not_installed", reason: "tests" })
+          : scriptedAudio
+            ? fixtureAudioState
+            : () => audioState(config.skillPython, config.dataDir, config.audioFfmpeg),
+      allowed: (userId) => mcp.allows(userId, AUDIO_SKILL),
+      log: app.log,
+      ...opts.dictation,
+    });
+    app.addHook("preClose", async () => dictation.close());
     if (opts.dataLock || opts.meetings?.start) app.addHook("onReady", async () => meetings.start());
     app.addHook("preClose", async () => meetings.close());
     const deletion = new ConversationPurge(opts.db!, app.conversations!, {
@@ -1597,6 +1616,7 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
     registerErrorRoutes(app, errors!);
     registerSkillRoutes(app, mcp);
     registerAudioRoutes(app, audio, users);
+    registerDictationRoutes(app, dictation, users);
     // Codex ChatGPT device-code logins (#18): the pinned app-server, sandboxed, behind its own egress proxy.
     // Tests script it (opts.subscription.device) and never start a real process; neither does the development
     // FakeRuntime mode (no real Codex there to use the login with).

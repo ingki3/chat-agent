@@ -603,6 +603,19 @@ h2 {
   max-width: 760px;
   margin: 0 auto 6px;
 }
+/* 🎤 (#477): what it is doing, in the button's place. */
+.composer .voice {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.composer .voice-dot {
+  color: var(--error);
+}
+.composer button[aria-disabled="true"] {
+  opacity: 0.45;
+}
 /* A sent message's notices (#308): a line of their own above the buttons — never squeezed between them. */
 .composer .bar > [data-testid="send-refused"],
 .composer .bar > [data-testid="research-maybe-asked"] {
@@ -929,6 +942,13 @@ a.chip.fileref:hover {
   }
   .composer {
     padding: 6px 8px 8px;
+  }
+  /* 📎 and 🎤 (#477) beside the rest: still one row on a phone 360 px wide. */
+  .composer .bar {
+    gap: 4px;
+  }
+  .composer .bar > .ghost {
+    padding-inline: 5px;
   }
 }
 .side .more,
@@ -1823,10 +1843,20 @@ label.inline {
 }
 @media (max-width: 600px) {
   .rtchip .rt-name {
-    max-width: 120px;
+    max-width: min(120px, 100vw - 270px); /* below 390 px it gives way to the buttons beside it (#477) */
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+  /* In the composer the chip stands left of the send buttons: its window hangs on their row, not on the chip (#477). */
+  .composer .bar {
+    position: relative;
+  }
+  .composer .chipwrap {
+    position: static;
+  }
+  .composer .chipwrap .pop {
+    bottom: calc(100% + 4px);
   }
   .notice.banner {
     width: calc(100% - 16px);
