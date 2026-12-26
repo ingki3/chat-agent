@@ -1,0 +1,86 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`mermaid blocks (#183): marked for the PDF export only > the export is the served original: a report 1`] = `
+"<!doctype html><html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>글</title></head><body><article class="md report"><h1><code>제목</code></h1>
+<blockquote>
+<p>줄</p>
+</blockquote>
+<p>본문</p>
+<h2>출처</h2>
+<ol>
+<li>가</li>
+</ol>
+<h2>한계</h2>
+<ul>
+<li>나</li>
+</ul></article></body></html>"
+`;
+
+exports[`mermaid blocks (#183): marked for the PDF export only > the export is the served original: code 1`] = `
+"<!doctype html><html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>글</title></head><body><h1>글</h1><pre>\`\`\`mermaid
+flowchart LR
+  A[&quot;&lt;가&gt;&quot;] --&gt; B
+
+  B --&gt; C
+\`\`\`</pre></body></html>"
+`;
+
+exports[`mermaid blocks (#183): marked for the PDF export only > the export is the served original: html 1`] = `
+"<pre data-diagram><code class="language-mermaid">x
+</code></pre>"
+`;
+
+exports[`mermaid blocks (#183): marked for the PDF export only > the export is the served original: no block 1`] = `
+"<!doctype html><html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>글</title></head><body><article class="md"><h1>제목</h1>
+<p>글 <code>&lt;pre data-diagram&gt;</code></p></article></body></html>"
+`;
+
+exports[`mermaid blocks (#183): marked for the PDF export only > the export is the served original: only a block still open 1`] = `
+"<!doctype html><html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>글</title></head><body><article class="md"><p>앞</p>
+<pre><code class="language-mermaid">flowchart LR
+  A[&quot;&lt;가&gt;&quot;] --&gt; B
+
+  B --&gt; C
+</code></pre>
+</article></body></html>"
+`;
+
+exports[`mermaid blocks (#183): marked for the PDF export only > the export is the served original: table 1`] = `"<!doctype html><html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>글</title></head><body><h1>글</h1><table><thead><tr><th scope="col">가</th></tr></thead><tbody><tr><td>&lt;pre data-diagram&gt;</td></tr></tbody></table></body></html>"`;
+
+exports[`mermaid blocks (#183): marked for the PDF export only > the served original is as it was 1`] = `
+"<article class="md"><pre><code class="language-mermaid">flowchart LR
+  A[&quot;&lt;가&gt;&quot;] --&gt; B
+
+  B --&gt; C
+</code></pre>
+<ul>
+<li>하나</li>
+<li>둘
+<pre><code class="language-mermaid">flowchart LR  A[&quot;&lt;가&gt;&quot;] --&gt; B  B --&gt; C
+</code></pre></li>
+</ul>
+<blockquote>
+<pre><code class="language-mermaid">flowchart LR
+  A[&quot;&lt;가&gt;&quot;] --&gt; B
+
+  B --&gt; C
+</code></pre>
+</blockquote>
+<pre><code class="language-mermaid"></code></pre>
+<pre><code class="language-Mermaid">flowchart LR
+  A[&quot;&lt;가&gt;&quot;] --&gt; B
+
+  B --&gt; C
+</code></pre>
+<pre><code class="language-js">flowchart LR
+  A[&quot;&lt;가&gt;&quot;] --&gt; B
+
+  B --&gt; C
+</code></pre>
+<pre><code class="language-mermaid">flowchart LR
+  A[&quot;&lt;가&gt;&quot;] --&gt; B
+
+  B --&gt; C
+</code></pre>
+</article>"
+`;

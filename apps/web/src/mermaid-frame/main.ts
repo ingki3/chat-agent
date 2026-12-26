@@ -6,8 +6,12 @@ import {
   FRAME_RENDER,
   FRAME_RESULT,
   MAX_SOURCE,
+  MAX_SVG,
   mermaidConfig,
+  prepareSource,
+  svgForImage,
   type FrameResult,
+  type SvgImage,
 } from "../chat/mermaid-config.js";
 
 /**
@@ -50,3 +54,29 @@ window.addEventListener("message", (e: MessageEvent) => {
 });
 
 if (appOrigin) parent.postMessage({ type: FRAME_READY }, appOrigin);
+
+/**
+ * PDF export (#183): one diagram, drawn in the drawing page of the export's own browser and asked for over DevTools
+ * (apps/server/src/artifacts/diagrams.ts) — the app's cleaning, limits and config, the light theme. `text` is the source
+ * as it was drawn. Null: the block stays code.
+ */
+export async function drawForExport(
+  source: string,
+  id: number,
+): Promise<(SvgImage & { text: string }) | null> {
+  const p = prepareSource(source);
+  if (!p.ok || !p.text) return null;
+  try {
+    mermaid.initialize(mermaidConfig(false));
+    const parsed = await mermaid.parse(p.text);
+    if (parsed && Object.keys(parsed.config ?? {}).length) return null;
+    const { svg } = await mermaid.render(`mmd-${id}`, p.text, host);
+    const image = svg.length > MAX_SVG ? null : svgForImage(svg);
+    return image && { ...image, text: p.text };
+  } catch {
+    return null;
+  } finally {
+    host.replaceChildren();
+    document.getElementById(`dmmd-${id}`)?.remove();
+  }
+}

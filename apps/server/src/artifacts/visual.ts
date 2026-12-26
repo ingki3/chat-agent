@@ -24,6 +24,7 @@ import {
   type VisualBlock,
 } from "@agentlee/shared";
 import type { Options } from "micromark";
+import { diagramBlock } from "./diagrams.js";
 
 /**
  * Charts, cards and callouts in the server's markdown pages (#265): the served original of a markdown artifact
@@ -163,17 +164,27 @@ const calloutOpen = (type: CalloutType) =>
  * do exactly what micromark's own do (micromark 4.0.3 `lib/compile.js`), plus:
  * - fenced code: compiled into a buffer of its own while its language, fence lines and code values are collected from the
  *   tokens; at its end, a visual block that is closed and valid is written in place of the code, any other visual
- *   block as the code plus its reason, everything else unchanged;
+ *   block as the code plus its reason, everything else unchanged; with `diagrams` (the PDF export, #183) a closed
+ *   mermaid block is marked for the renderer (`diagramBlock`), its code from the tokens too;
  * - block quote: compiled into a buffer; one whose own source (`markdown`, by the token's offsets) starts with a
  *   callout marker line (`calloutType`) and whose first paragraph starts at that marker is written as an `<aside>`
  *   with icon and title, the text of that paragraph up to its first line ending (the marker) dropped — the whole
  *   paragraph when the marker is all it holds. Anything else stays a `<blockquote>`.
  */
-export function visualHtmlExtension(markdown: string): HtmlExtension {
+export function visualHtmlExtension(markdown: string, diagrams = false): HtmlExtension {
   type Fence = { lang: string; values: { line: number; text: string }[]; fences: number[] };
   let fence: Fence | null = null;
   /** Each open block quote: a callout's type and where its marker is, whether it turned out to be one. */
   const quotes: { type: CalloutType | null; markerAt: number; callout: boolean; skipping: boolean }[] = [];
+
+  /** Every line between the two fences, blank ones too (#265 review): the same code the app and the citation check
+   *  parse — the same error line, the same length. (In a tight list the HTML has lost the line breaks.) */
+  const codeOf = (f: Fence) => {
+    const [open, close] = f.fences as [number, number];
+    const lines: string[] = Array.from({ length: Math.max(0, close - open - 1) }, () => "");
+    for (const v of f.values) if (v.line > open && v.line < close) lines[v.line - open - 1] = v.text;
+    return lines.join("\n");
+  };
 
   const tight = (ctx: Ctx) => {
     const stack = ctx.getData("tightStack");
@@ -273,6 +284,8 @@ export function visualHtmlExtension(markdown: string): HtmlExtension {
         const html = this.resume();
         const f = fence;
         fence = null;
+        if (diagrams && f?.lang === "mermaid" && f.fences.length > 1)
+          return this.raw(diagramBlock(esc(codeOf(f))));
         if (!f || !isVisualLang(f.lang)) return this.raw(html);
         const lang = f.lang;
         const failed = (reason: string) =>
@@ -280,12 +293,7 @@ export function visualHtmlExtension(markdown: string): HtmlExtension {
             `<div class="vz-failed">${html}<p class="vz-reason">${esc(visualFailText(lang, reason))}</p></div>`,
           );
         if (count === undefined || count < 2) return failed(UNCLOSED_REASON);
-        // Every line between the two fences, blank ones too (#265 review): the same code the app and the citation
-        // check parse — the same error line, the same length.
-        const [open, close] = f.fences as [number, number];
-        const lines: string[] = Array.from({ length: Math.max(0, close - open - 1) }, () => "");
-        for (const v of f.values) if (v.line > open && v.line < close) lines[v.line - open - 1] = v.text;
-        const r = parseVisualBlock(lang, lines.join("\n"));
+        const r = parseVisualBlock(lang, codeOf(f));
         if (!r.ok) return failed(r.reason);
         this.raw(visualBlockHtml(r.block));
       },

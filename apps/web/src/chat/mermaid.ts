@@ -7,7 +7,9 @@ import {
   MAX_FIX_ERROR,
   MAX_SOURCE,
   MAX_SVG,
+  svgForImage,
   type FrameRender,
+  type SvgImage,
 } from "./mermaid-config.js";
 
 export {
@@ -21,8 +23,10 @@ export {
   MAX_SVG,
   mermaidConfig,
   prepareSource,
+  svgForImage,
   type DiagramPalette,
   type Prepared,
+  type SvgImage,
 } from "./mermaid-config.js";
 
 /**
@@ -53,32 +57,6 @@ export const START_TIMEOUT_MS = 30_000;
 
 /** Whether a fenced code block is finished (moved to `@agentlee/shared` for #265: the server and the citation check use it). */
 export { fenceClosed } from "@agentlee/shared";
-
-export type SvgImage = { svg: string; width: number; height: number };
-
-/**
- * mermaid's SVG made fit for an `<img>`: a fixed width and height from its viewBox (mermaid writes
- * `width="100%"` + a max-width style, which an image has no use for) and the SVG namespace.
- */
-export function svgForImage(svg: string): SvgImage | null {
-  const open = /<svg\b[^>]*>/i.exec(svg);
-  if (!open) return null;
-  let tag = open[0];
-  const vb = /\sviewBox\s*=\s*["']\s*([-\d.e]+)[\s,]+([-\d.e]+)[\s,]+([\d.e]+)[\s,]+([\d.e]+)\s*["']/i.exec(
-    tag,
-  );
-  const w = vb ? Math.ceil(Number(vb[3])) : 0;
-  const h = vb ? Math.ceil(Number(vb[4])) : 0;
-  if (!(w > 0 && h > 0) || !Number.isFinite(w) || !Number.isFinite(h)) return null;
-  tag = tag.replace(/\s(?:width|height|style)\s*=\s*("[^"]*"|'[^']*')/gi, "");
-  if (!/\sxmlns\s*=/.test(tag)) tag = tag.replace(/^<svg\b/i, '<svg xmlns="http://www.w3.org/2000/svg"');
-  tag = tag.replace(/^<svg\b/i, `<svg width="${w}" height="${h}"`);
-  return {
-    svg: svg.slice(0, open.index) + tag + svg.slice(open.index + open[0].length),
-    width: w,
-    height: h,
-  };
-}
 
 /**
  * The SVG as a file of its own (#200 review): mermaid leaves its background transparent, so a dark-theme diagram

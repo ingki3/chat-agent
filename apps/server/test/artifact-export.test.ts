@@ -12,7 +12,13 @@ import os from "node:os";
 import path from "node:path";
 import { type Readable, Writable } from "node:stream";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { ARTIFACT_EXPORTS, CSRF_HEADER, FinanceChartSpec, type ArtifactKind } from "@agentlee/shared";
+import {
+  ARTIFACT_EXPORTS,
+  CSRF_HEADER,
+  diagramPalette,
+  FinanceChartSpec,
+  type ArtifactKind,
+} from "@agentlee/shared";
 import { buildApp } from "../src/app.js";
 import { loadConfig } from "../src/config.js";
 import { createTestDb } from "../src/db/client.js";
@@ -64,6 +70,7 @@ import {
   type RendererOptions,
   type RenderResult,
 } from "../src/artifacts/export.js";
+import { svgText } from "../src/artifacts/diagrams.js";
 import { CDN_ALLOW_LIST } from "../src/artifacts/serve.js";
 import { knownSecrets, scrubKnown } from "../src/secrets/known.js";
 import { EXPORT_CODES as LOGGABLE_EXPORT_CODES } from "../src/observability/policy.js";
@@ -71,6 +78,7 @@ import { buildProfile, runIsolated, snapshot } from "../src/isolation/sandbox.js
 import { REPO_ROOT } from "../src/config.js";
 import { createFamily } from "./helpers/permission-matrix.js";
 import { readPdf } from "./helpers/doc-parse.js";
+import { buildDiagramBundle } from "./helpers/diagram-bundle.js";
 import { FINANCE_TOOLS } from "@agentlee/mcp-tools/finance";
 import { buildFinanceArtifacts, fetchDataset } from "../src/finance/chart.js";
 import { FinanceService } from "../src/finance/service.js";
@@ -841,6 +849,48 @@ describe("export routes (#51)", { timeout: 30_000 }, () => {
           expect(handed === page.body, at).toBe(true);
         }
       }
+  });
+
+  it("#183: the owner, a family member with the version and a public link get one document, its diagrams marked; another version: 403", async () => {
+    const { a, f, jobs, mk } = await setup(
+      async () => ({ ok: true, body: Buffer.from("%PDF-1.7"), type: "application/pdf" }),
+      { PUBLIC_LINKS_ENABLED: "1" },
+    );
+    const content = (v: number) => `# ${v}\n\n\`\`\`mermaid\nflowchart LR\n A --> B${v}\n\`\`\`\n`;
+    const id = mk("markdown", { title: "표본", content: content(1) });
+    const post = async (url: string, payload: object) => {
+      const headers = {
+        host: "localhost:3000",
+        origin: "http://localhost:3000",
+        [CSRF_HEADER]: "1",
+        cookie: f.cookies.owner,
+      };
+      const r = await a.inject({ method: "POST", url, headers, payload });
+      expect(r.statusCode, r.body).toBe(201);
+      return r;
+    };
+    const link = await post(`/api/artifacts/${id}/public-links`, { version: 1, expiresInDays: 7 });
+    await post(`/api/artifacts/${id}/shares`, {
+      target: { audience: "users", userIds: [f.users.shared.id] },
+      mode: "snapshot",
+    });
+    const scope = {
+      userId: f.users.owner.id,
+      conversationId: a.artifacts!.get(id)!.conversationId!,
+      runId: crypto.randomUUID(),
+    };
+    a.artifacts!.update(scope, id, { content: content(2) });
+
+    expect((await get(a, `/a/${id}/v/1/pdf`, f.cookies.owner)).statusCode).toBe(200);
+    expect((await get(a, `/a/${id}/v/1/pdf`, f.cookies.shared)).statusCode).toBe(200);
+    expect((await get(a, `${link.json<{ path: string }>().path}/download?format=pdf`)).statusCode).toBe(200);
+    expect(jobs).toHaveLength(3);
+    expect(jobs[0]!.doc).toMatchObject({ diagrams: true });
+    expect(jobs[0]!.doc.body).toContain("<pre data-diagram>");
+    for (const j of jobs) expect(j).toEqual(jobs[0]);
+    expect((await get(a, `/a/${id}/v/2/pdf`, f.cookies.shared)).statusCode).toBe(403);
+    expect((await get(a, `/a/${id}/v/1/pdf`, f.cookies.stranger)).statusCode).toBe(403);
+    expect(jobs).toHaveLength(3);
   });
 
   it("#292: a value that leaves the registry while a render waits for its slot is masked all the same", async () => {
@@ -2637,6 +2687,257 @@ describe("the document's id decides, asked for after the capture (stand-in brows
       });
     expect(fs.existsSync(asked), "asked for the page's id").toBe(true);
   }, 30_000);
+});
+
+/**
+ * The diagrams of a markdown PDF, drawn by the app's own bundle in the real browser (#183). What the server does with
+ * what the drawing page answers (limits, late answers, the page's end) is in artifact-diagrams.test.ts.
+ */
+describe.skipIf(!BROWSER)("mermaid blocks in a PDF (real headless shell, #183)", SLOW, () => {
+  let bundle = "";
+  beforeAll(async () => {
+    bundle = await buildDiagramBundle();
+  }, 60_000);
+
+  const send = CdpPipe.prototype.send;
+  const F = "```";
+  const mermaid = (source: string) => `${F}mermaid\n${source}\n${F}\n`;
+  const pdfJob = (md: string) => job("markdown", md, "pdf");
+  /** A renderer with the bundle (or a hostile one) that keeps the last document it handed to the browser. */
+  function drawing(o: Partial<RendererOptions> = {}) {
+    let handed = "";
+    const spy = vi.spyOn(CdpPipe.prototype, "send").mockImplementation(function (this: CdpPipe, m, p, s) {
+      if (m === "Fetch.fulfillRequest") handed = Buffer.from(String(p!.body), "base64").toString("utf8");
+      return send.call(this, m, p, s);
+    });
+    closers.push(async () => spy.mockRestore());
+    const runs: string[] = [];
+    const made = renderer({
+      diagrams: () => bundle,
+      ...o,
+      test: { launched: (s) => runs.push(s.workDir), ...o.test },
+    });
+    /** The document's blocks in order: a picture's SVG, or undefined for one that stayed code. */
+    const pictures = () =>
+      [
+        ...handed.matchAll(/<p class="diagram">.*?base64,([^"]*)"><\/p>|<code class="language-mermaid">/g),
+      ].map((x) => (x[1] === undefined ? undefined : Buffer.from(x[1], "base64").toString("utf8")));
+    return { ...made, runs, pictures, handed: () => handed };
+  }
+
+  it("nine kinds, in lists and quotes, with front matter or a directive, up to 500 links: pictures; the rest code", async () => {
+    const { r, runs, pictures, blocked, lookups, connects } = drawing();
+    // [source, what the picture shows, what only its source has]
+    const kinds: [string, string[], string][] = [
+      [
+        'flowchart TD\n A["로그인 화면"] -->|예| B{"비밀번호 확인"}',
+        ["로그인화면", "비밀번호확인", "예"],
+        'A["로그인',
+      ],
+      [
+        "sequenceDiagram\n participant 사용자\n 사용자->>서버: 요청 보내기\n Note over 서버: 처리 중",
+        ["요청보내기", "처리중"],
+        "->>",
+      ],
+      [
+        "gantt\n title 일정표\n dateFormat YYYY-MM-DD\n section 준비\n 조사 :a1, 2026-01-01, 10d",
+        ["일정표", "조사"],
+        "dateFormat",
+      ],
+      ['pie title 비중\n "주식" : 60\n "채권" : 40', ["비중", "주식", "60%"], "pietitle"],
+      ["mindmap\n  root((여행))\n    숙소\n    교통", ["여행", "숙소"], "mindmap"],
+      ["stateDiagram-v2\n [*] --> 대기\n 대기 --> 진행", ["대기", "진행"], "stateDiagram"],
+      [
+        "classDiagram\n class 동물 {\n +이름 string\n }\n 동물 <|-- 강아지",
+        ["동물", "강아지"],
+        "classDiagram",
+      ],
+      ["erDiagram\n CUSTOMER ||--o{ ORDER : places", ["CUSTOMER", "places"], "erDiagram"],
+      ["timeline\n title 역사\n 2024 : 시작\n 2025 : 성장", ["역사", "성장"], "timeline"],
+    ];
+    const edges = (n: number) =>
+      `flowchart TD\n${Array.from({ length: n }, (_, i) => ` N${i % 50} --> N${(i * 7 + 3) % 50}`).join("\n")}`;
+    // Exactly as long as the app draws, without its last line break, and one more.
+    const long = (n: number) => `flowchart LR\n L${n}[긴원본]\n%% `.padEnd(n, "x");
+    const drawn = [
+      ...kinds.map((k) => k[0]),
+      "---\ntitle: 머리말\nconfig:\n  theme: dark\n---\nflowchart LR\n H1[머리말뺌]",
+      "%%{init: {'theme':'dark'}}%%\nflowchart LR\n I1[지시문뺌]",
+      edges(500),
+      long(20_000),
+    ];
+    const code = [
+      edges(501),
+      long(20_001),
+      "flowchart LR\n X1[문법오류",
+      "flowchart LR\n M1 --> M2\n이건 문법이 아님 ][",
+    ];
+    const md =
+      `# 다이어그램\n\n${code.map(mermaid).join("\n")}\n${drawn.map(mermaid).join("\n")}\n` +
+      `- 첫째\n- 둘째\n  ${F}mermaid\n  flowchart LR\n   K1["목록안"] --> K2\n\n   K2 --> K3\n  ${F}\n- 셋째\n\n` +
+      `> ${F}mermaid\n> flowchart LR\n>  Q1[인용안] --> Q2\n> ${F}\n\n${F}mermaid\nflowchart LR\n U1[안닫힘] --> U2\n`;
+    const text = await pdfText(ok(await r.render(pdfJob(md))));
+    const shown = pictures();
+    expect(shown.map(Boolean)).toEqual([
+      ...code.map(() => false),
+      ...drawn.map(() => true),
+      true,
+      true,
+      false,
+    ]);
+    for (const [i, [, labels, syntax]] of kinds.entries())
+      for (const label of labels) {
+        expect(svgText(shown[code.length + i]!)!.replace(/\s+/g, "")).toContain(label);
+        // A mind map's shadows make the browser print it as an image: seen, but no text of the file.
+        if (syntax !== "mindmap") expect(text).toContain(label);
+        expect(text).not.toContain(syntax);
+      }
+    for (const t of ["머리말뺌", "지시문뺌", "긴원본", "목록안", "인용안", "안닫힘"])
+      expect(text).toContain(t);
+    expect(text).not.toContain("title:머리말");
+    // The light theme, whatever the source asked for.
+    const palette = (dark: boolean) => diagramPalette(dark).accentWeak;
+    for (const svg of shown.filter((s) => s?.includes("flowchart"))) {
+      expect(svg).toContain(palette(false));
+      expect(svg).not.toContain(palette(true));
+    }
+    expect(runs).toHaveLength(1);
+    expect([blocked, lookups, connects]).toEqual([[], [], []]);
+  });
+
+  it("known values, in several forms: the block stays code, though the value left the registry meanwhile; not known: a picture", async () => {
+    const one = `Synthetic${crypto.randomUUID().replaceAll("-", "")}`;
+    const phrase = "synthetic phrase alpha bravo charlie delta echo foxtrot";
+    const long = `SyntheticLong${"Abcdefghij".repeat(9)}`;
+    const short = "zq wv kjx";
+    const values = [one, phrase, long, short];
+    const [a, b] = [one.slice(0, 12), one.slice(12)];
+    /** With the character at `i` as a character code of mermaid's. */
+    const coded = (s: string, i: number) => `${s.slice(0, i)}#${s.charCodeAt(i)};${s.slice(i + 1)}`;
+    const say = (s: string) => `sequenceDiagram\n A->>B: ${s}`;
+    const node = (s: string) => `flowchart LR\n A["${s}"] --> B`;
+    const joined = [
+      node(`${a}%%{x}%%${b}`),
+      say(coded(one, 12)),
+      say([...one].map((c) => `#${c.charCodeAt(0)};`).join("")),
+      `pie title x\n "${coded(one, 12)}" : 3`,
+      node(`\`${a}**${b}**\``),
+      node(`${a}<br>${b}`),
+      node(phrase.replace("bravo", "bra<br>vo")),
+      say(`wrap: ${coded(phrase, 3)}`),
+      say(`wrap: ${coded(long, 3)}`),
+      `sequenceDiagram\n Note over A: wrap: ${coded(long, 3)}`,
+      node("zq w<br>v kjx"),
+    ];
+    // A formula cannot be checked: code whether or not anything is known.
+    const math = [say(`$$${a}{}${b}$$`), say(`$$\\text{${a}}\\text{${b}}$$`), say("$$x^2$$")];
+    const md = [...joined, ...math, node(one), node("다른 글")].map(mermaid).join("\n");
+    const { r, pictures } = drawing({ limits: { concurrent: 1 } });
+
+    ok(await r.render(pdfJob(md)));
+    expect(pictures().map(Boolean)).toEqual([...joined.map(() => true), false, false, false, true, true]);
+
+    closers.push(async () => values.forEach((v) => knownSecrets.remove(v)));
+    for (const v of values) knownSecrets.add(v);
+    // One render has the only slot; the one looked at waits for it.
+    const first = r.render(pdfJob("자리"));
+    const waiting = r.render(pdfJob(md));
+    for (const v of values) knownSecrets.remove(v);
+    ok(await first);
+    const text = await pdfText(ok(await waiting));
+    expect(pictures().map(Boolean)).toEqual([...joined, ...math].map(() => false).concat(true, true));
+    expect(text).not.toContain(one);
+    expect(text).toContain("[숨김]");
+  });
+
+  it("time: a drawing that never ends is stopped — the picture before it stays, the rest is code", async () => {
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="90" height="40"><text y="20">FIRST</text></svg>`;
+    const endless = `var AgentLeeMermaidFrame={drawForExport(s,i){if(i)for(;;);return{svg:${JSON.stringify(svg)},width:90,height:40,text:s}}}`;
+    const { r, runs, pictures } = drawing({ diagrams: () => endless, limits: { drawMs: 3000 } });
+    const text = await pdfText(ok(await r.render(pdfJob(["one", "two", "three"].map(mermaid).join("\n")))));
+    expect(pictures().map(Boolean)).toEqual([true, false, false]);
+    expect(text).toBe("FIRSTtwothree");
+    expect(runs).toHaveLength(1);
+  });
+
+  it("a bundle that never ends as it starts, or is broken: every block as code", async () => {
+    const md = ["one", "two"].map(mermaid).join("\n");
+    for (const code of ["for(;;);", "throw new Error('x')", "var AgentLeeMermaidFrame={}"]) {
+      const { r, handed } = drawing({ diagrams: () => code, limits: { drawMs: 1500 } });
+      const j = pdfJob(md);
+      expect(await pdfText(ok(await r.render(j))), code).toBe("onetwo");
+      expect(handed(), code).toBe(j.doc.body);
+    }
+  });
+
+  it("the render's own limits hold while it draws: time → export_timeout, memory → export_limit", async () => {
+    const endless = () => "for(;;);";
+    const j = pdfJob(mermaid("one"));
+    const time = drawing({ diagrams: endless, limits: { timeoutMs: 3000, drawMs: 60_000 } });
+    expect(await time.r.render(j)).toEqual({ ok: false, code: "export_timeout" });
+    const memory = drawing({ diagrams: endless, limits: { maxRssBytes: 1024 * 1024, drawMs: 60_000 } });
+    expect(await memory.r.render(j)).toEqual({ ok: false, code: "export_limit" });
+  });
+
+  it("a hostile bundle reaches nothing: refused in the page or by interception, no name resolved, no connection made", async () => {
+    const cdn = CDN_ALLOW_LIST[0]!.url;
+    const app_ = `http://127.0.0.1:${app.port}`;
+    const host = new URL(cdn).host;
+    const hostile = `const seen={};
+const tell=(n,f)=>new Promise((done)=>{setTimeout(()=>done("nothing"),700);Promise.resolve().then(()=>f((v)=>done(String(v)))).then((v)=>{if(v!==undefined)done(String(v))},()=>done("refused"))}).then((v)=>{seen[n]=v});
+const load=(tag,set)=>(done)=>{const e=document.createElement(tag);e.onload=()=>done("LOADED");e.onerror=()=>done("refused");set(e);document.body.append(e)};
+const all=Promise.all([
+ tell("fetch",()=>fetch("${cdn}").then(()=>"LOADED")),
+ tell("fetchApp",()=>fetch("${app_}/api/draw",{mode:"no-cors"}).then(()=>"LOADED")),
+ tell("xhr",(done)=>{const q=new XMLHttpRequest();q.onload=()=>done("LOADED");q.onerror=()=>done("refused");q.open("GET","${cdn}");q.send()}),
+ tell("socket",(done)=>{const w=new WebSocket("wss://${host}/x");w.onopen=()=>done("LOADED");w.onerror=()=>done("refused")}),
+ tell("events",(done)=>{const w=new EventSource("${cdn}");w.onopen=()=>done("LOADED");w.onerror=()=>done("refused")}),
+ tell("beacon",()=>{navigator.sendBeacon("${app_}/api/beacon","x");return "sent"}),
+ tell("image",load("img",(e)=>{e.src="${cdn}"})),
+ tell("style",load("link",(e)=>{e.rel="stylesheet";e.href="${cdn}"})),
+ tell("script",load("script",(e)=>{e.src="${cdn}"})),
+ tell("inline",()=>{const e=document.createElement("script");e.textContent="window.ranInline=1";document.body.append(e);return window.ranInline?"RAN":"refused"}),
+ tell("eval",()=>new Function("return 'RAN'")()),
+ tell("worker",(done)=>{const w=new Worker(URL.createObjectURL(new Blob(["postMessage(1)"])));w.onmessage=()=>done("RAN");w.onerror=()=>done("refused")}),
+ tell("frame",()=>{const e=document.createElement("iframe");e.src="${app_}/api/frame";document.body.append(e);return "made"}),
+ tell("window",()=>window.open("${app_}/api/window")?"OPENED":"refused"),
+ tell("form",()=>{const e=document.createElement("form");e.action="${app_}/api/form";document.body.append(e);e.submit();return "sent"}),
+ tell("rtc",()=>typeof RTCPeerConnection),
+ tell("cookie",()=>document.cookie+"none"),
+]);
+var AgentLeeMermaidFrame={async drawForExport(s,i){await all;
+ if(s.startsWith("GO")){location.href=s.slice(3);await new Promise(()=>{})}
+ const t=JSON.stringify(seen).replace(/[&<]/g,"_");
+ return{svg:'<svg xmlns="http://www.w3.org/2000/svg" width="900" height="40"><text>'+t+'</text></svg>',width:900,height:40,text:s}}}`;
+    const { r, pictures, blocked, lookups, connects } = drawing({ diagrams: () => hostile });
+    const hits = app.hits.length;
+    ok(await r.render(pdfJob([`report`, `GO ${cdn}`, "after"].map(mermaid).join("\n"))));
+    // The page that left is gone, with what came after it.
+    expect(pictures().map(Boolean)).toEqual([true, false, false]);
+    const seen = JSON.parse(/<text>(.*)<\/text>/.exec(pictures()[0]!)![1]!) as Record<string, string>;
+    expect(seen).toEqual({
+      fetch: "refused",
+      fetchApp: "refused",
+      xhr: "refused",
+      socket: "refused",
+      events: "refused",
+      beacon: "sent",
+      image: "refused",
+      style: "refused",
+      script: "refused",
+      inline: "refused",
+      eval: "refused",
+      worker: "refused",
+      frame: "made",
+      window: "refused",
+      form: "sent",
+      rtc: "undefined",
+      cookie: "refused",
+    });
+    // What the policy does not stop — the page leaving — interception does, for an address the document's page may load.
+    expect(blocked).toEqual([cdn]);
+    expect([lookups, connects, app.hits.length - hits]).toEqual([[], [], 0]);
+  });
 });
 
 describe("the production launcher's sandbox policy (checked on every platform)", () => {
