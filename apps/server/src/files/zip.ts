@@ -14,12 +14,10 @@ import {
 import { runIsolated, type RunIsolatedOptions, type RunResult } from "../isolation/sandbox.js";
 import { makeScratchDir, sweepScratch } from "../media/speech-audio.js";
 import { removeTree } from "../python/service.js";
-import { scrubKnown } from "../secrets/known.js";
 import { storagePaths } from "../storage/paths.js";
 import { contentMatches } from "./detect.js";
 import { EXTRACT_LIMITS, EXTRACT_WORKER_DIR } from "./extract.js";
 import {
-  cleanName,
   maskedName,
   FileLimitError,
   scrubName,
@@ -305,9 +303,6 @@ function numbered(base: string, n: number): string {
   return stem.slice(0, Math.max(1, room)).join("") + suffix + ext;
 }
 
-/** A name left out, as the server shows names (masked before and after it is cut, as `zipFileNames`). */
-const skippedName = (raw: string) => scrubKnown(cleanName(scrubKnown(raw))) || "file";
-
 /**
  * A written entry, checked like an upload: a regular file of the size the run said (one link, not followed), its
  * content what its extension claims. Its SHA-256 as read. "bad": not what the run said it wrote.
@@ -435,7 +430,7 @@ export class ZipIntake {
         else wanted.push({ ...e, kind: verdict.kind });
       }
       /**
-       * What was left out, in zip order, by the names the server shows (cleaned, known secrets masked) — made
+       * What was left out, in zip order, by the rule of a stored file's name (`maskedName`, #473) — made
        * before any outcome is decided or anything stored, its 60 seconds looked at for each name and once more at
        * the end (#372 review 2). Undefined: the time is over.
        */
@@ -444,7 +439,7 @@ export class ZipIntake {
         for (const x of [...skipped].sort((a, b) => a.i - b.i)) {
           if (late()) return undefined;
           this.o.onLeftOutName?.();
-          out.push({ name: skippedName(x.name), reason: x.reason });
+          out.push({ name: maskedName(x.name), reason: x.reason });
         }
         return late() ? undefined : out;
       };

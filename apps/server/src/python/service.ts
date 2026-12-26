@@ -19,7 +19,7 @@ import {
 import type { Db } from "../db/client.js";
 import { conversations, messages, runs } from "../db/schema.js";
 import { contentMatches } from "../files/detect.js";
-import { cleanName, FileLimitError, type FileRow, type FileStore } from "../files/store.js";
+import { cleanName, FileLimitError, maskedName, type FileRow, type FileStore } from "../files/store.js";
 import { scrubKnown, scrubKnownDeep } from "../secrets/known.js";
 import { scratchEntries, storagePaths } from "../storage/paths.js";
 import { SCRATCHPAD_DIR, type ScratchpadState } from "./packages.js";
@@ -140,6 +140,18 @@ export function removeTree(dir: string): boolean {
     return false;
   }
 }
+
+/**
+ * The path of an output left out, as the result gives it (#473): masked whole, each part by the rule of a stored
+ * file's name (`maskedName`; a part with nothing left stays empty), and masked once more put together.
+ */
+const leftOutPath = (rel: string) =>
+  scrubKnown(
+    scrubKnown(rel)
+      .split("/")
+      .map((part) => maskedName(part, ""))
+      .join("/"),
+  );
 
 /** A local name for an input copy: the file's name made safe as one path segment, unique in the folder. */
 function localName(name: string, taken: Set<string>): string {
@@ -388,9 +400,11 @@ export class PythonScratchpad {
       };
 
     let full = false;
-    const skip = (name: string, reason: PythonSkipReason) => {
-      if (out.skipped.length < PYTHON_LIMITS.skippedListed)
-        out.skipped.push({ name: scrubKnown(name.split("/").map(cleanName).join("/")) || "file", reason });
+    // `rel`: the output's path in the work folder, always whole; `lastOnly`: only its last part is shown.
+    const skip = (rel: string, reason: PythonSkipReason, lastOnly = false) => {
+      if (out.skipped.length >= PYTHON_LIMITS.skippedListed) return;
+      const shown = leftOutPath(rel);
+      out.skipped.push({ name: (lastOnly ? shown.split("/").pop() : shown) || "file", reason });
     };
     // `rel`: the output's path in the work folder, whole — the store masks it before it takes the last segment (#406).
     const register = async (
@@ -403,7 +417,7 @@ export class PythonScratchpad {
       try {
         fs.writeFileSync(tmp, data, { flag: "wx", mode: 0o600 });
         if (!contentMatches(tmp, kind)) {
-          skip(path.basename(rel), "not_text");
+          skip(rel, "not_text", true);
           return undefined;
         }
         const row = await store.addGenerated({
@@ -427,7 +441,7 @@ export class PythonScratchpad {
         if (e instanceof FileLimitError) {
           full = true;
           out.hint = DOC_TOO_MANY_FILES_HINT;
-          skip(path.basename(rel), "conversation_full");
+          skip(rel, "conversation_full", true);
           return undefined;
         }
         // The reply or the conversation went while the code ran (their foreign keys).
