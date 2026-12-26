@@ -55,7 +55,6 @@ import {
 import type { UsageAttempt, UsagePurpose } from "../usage/store.js";
 import { logEvent, type EventLogger } from "../logging.js";
 import {
-  KNOWN_PLACEHOLDER,
   knownSecrets,
   scrubEventSequence,
   scrubKnown,
@@ -77,6 +76,7 @@ import { EVENT_RETENTION_MS } from "./retention.js";
 import { classifyError, runFailureCategory, type ErrorLog } from "../observability/errors.js";
 import { registerToolNames, toolLabel } from "../observability/policy.js";
 import { OUR_TOOL_PREFIX } from "./lockdown.js";
+import { createShown, withoutDocument } from "../artifacts/shown.js";
 import {
   assembleInstructions,
   defaultTemplates,
@@ -88,7 +88,7 @@ import { financeNote } from "../finance/checker.js";
 import { citationNote, ownsNumbers, type CitationCarry } from "../citations/checker.js";
 import { CitationStore } from "../citations/store.js";
 import { ArtifactStore } from "../artifacts/store.js";
-import { ARTIFACT_CREATE_TOOL, ARTIFACT_UPDATE_TOOL } from "@agentlee/mcp-tools/artifacts";
+import { ARTIFACT_UPDATE_TOOL } from "@agentlee/mcp-tools/artifacts";
 import { FINANCE_CHART_TOOL } from "@agentlee/mcp-tools/finance";
 import { SummaryStore } from "../conversations/summaries.js";
 import { MEETING_NOTE_MAX } from "../meetings/live.js";
@@ -1003,6 +1003,8 @@ export class RunManager {
     const shown = this.placeListsShown();
     return scrubEventSequence(all)
       .map((e, k) => {
+        if (e.data.type === "tool_start")
+          return { ...e, data: { ...e.data, input: createShown(e.data.name, e.data.input) } };
         const stored = all[k]!.data;
         const part = stored.type === "part_update" ? shown(stored) : undefined;
         return part ? { ...e, data: { ...e.data, part } as StreamEvent } : e;
@@ -1228,13 +1230,9 @@ export class RunManager {
   /** A tool call's input as recorded: a document that would show a known value (#423) leaves its text out. */
   private withoutShown(run: RunRow, name: string, input: unknown): unknown {
     const tool = name.replace(OUR_TOOL_PREFIX, "");
-    if (tool !== ARTIFACT_CREATE_TOOL.name && tool !== ARTIFACT_UPDATE_TOOL.name) return input;
+    if (tool !== ARTIFACT_UPDATE_TOOL.name) return createShown(name, input);
     if (!input || typeof input !== "object" || !this.artifacts.callShowsKnown(run, input)) return input;
-    return {
-      ...input,
-      ...("content" in input ? { content: KNOWN_PLACEHOLDER } : {}),
-      ...("slides" in input ? { slides: [KNOWN_PLACEHOLDER] } : {}),
-    };
+    return withoutDocument(input);
   }
 
   /**

@@ -12,6 +12,7 @@ import {
 } from "@agentlee/shared";
 import type { Db } from "../db/client.js";
 import { conversations, messages, runtimeSessions } from "../db/schema.js";
+import { createShown } from "../artifacts/shown.js";
 import {
   knownSecrets,
   PartsScrubCache,
@@ -217,7 +218,11 @@ export class ConversationStore {
           look: this.unsettled(),
         })
       : scrubParts(publicParts(parts));
-    return { ...shell.before, parts: served, ...shell.after } as Message;
+    // A call that made a document shows what the document may (#533).
+    const shown = served.map((p) =>
+      p.type === "tool_call" ? { ...p, input: createShown(p.name, p.input) } : p,
+    );
+    return { ...shell.before, parts: shown, ...shell.after } as Message;
   }
 
   onDelete(hook: DeleteHook): void {

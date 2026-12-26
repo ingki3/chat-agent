@@ -2,20 +2,21 @@ import crypto from "node:crypto";
 import type { AddressInfo } from "node:net";
 import { Writable } from "node:stream";
 import { afterEach, describe, expect, it } from "vitest";
-import { CSRF_HEADER, type Message, type MessagePart, type Run } from "@agentlee/shared";
+import { ARTIFACT_LIMITS, CSRF_HEADER, type Message, type MessagePart, type Run } from "@agentlee/shared";
 import { buildApp } from "../src/app.js";
 import { loadConfig } from "../src/config.js";
 import { createTestDb } from "../src/db/client.js";
 import { RuntimeRegistry, type RuntimeSession, type StartContext } from "../src/runtime/adapter.js";
 import { renderPriorContext } from "../src/runtime/context.js";
-import { FakeRuntime, type FakeStep } from "../src/runtime/fake.js";
+import { FakeRuntime, releaseGate, type FakeStep } from "../src/runtime/fake.js";
 import { isRedactedContent, KNOWN_PLACEHOLDER, knownSecrets } from "../src/secrets/known.js";
 import { createFamily } from "./helpers/permission-matrix.js";
 
 /**
  * #423: a document tool call whose document shows a registered value written with character references (Markdown: with
  * backslashes too) is refused, and its text is in nothing the app keeps or sends — whichever comes first, the record of
- * the call or the call itself. Every value here is made up for the test.
+ * the call or the call itself. #533: a call that makes a document is recorded and sent without the text whatever it is
+ * refused for. Every value here is made up for the test.
  */
 const closers: (() => Promise<unknown>)[] = [];
 afterEach(async () => {
@@ -86,8 +87,8 @@ async function world(callsFirst = false) {
     (await app.inject({ url, headers: { ...LOCAL, cookie: who } })).body;
   const post = (url: string, payload: object) =>
     app.inject({ method: "POST", url, headers: { ...WRITE, cookie }, payload });
-  const stream = async (url: string, who = cookie) =>
-    (await fetch(base + url, { headers: { ...LOCAL, cookie: who } })).text();
+  const watch = (url: string, who = cookie) => fetch(base + url, { headers: { ...LOCAL, cookie: who } });
+  const stream = async (url: string, who = cookie) => (await watch(url, who)).text();
   const c = app.conversations!.create(f.users.owner.id);
   /** One turn: its steps, watched live (the owner), then its answer. */
   const turn = async (now: FakeStep[]) => {
@@ -118,7 +119,8 @@ async function world(callsFirst = false) {
         }
     return hits;
   };
-  return { app, db, f, c, turn, held, get, post, stream, runtime, logs: () => logged };
+  const script = (now: FakeStep[]) => void (steps = now);
+  return { app, db, f, c, turn, script, held, get, post, watch, stream, runtime, logs: () => logged };
 }
 
 describe.each([
@@ -262,5 +264,140 @@ describe("other calls of the document tools (#423)", () => {
     knownSecrets.remove(secret);
     expect(store.version(artifact.id, 1)!.content).toBe(content);
     expect(isRedactedContent(store.version(copy.id, 1)!.content)).toBe(true);
+  });
+});
+
+type Refused = [why: string, input: Record<string, unknown>, error: RegExp];
+const at = refs(secret);
+const page = `<p>${at}</p>`;
+const max = ARTIFACT_LIMITS.contentBytes;
+const fill = (text: string, n: number) => text.repeat(Math.ceil(n / text.length));
+const html = fill("<p>text &amp; more</p>\n", max);
+const slide = (body: string) => `${at} ${body}`.slice(0, ARTIFACT_LIMITS.slideChars);
+const deck = Array<string>(70).fill(slide(fill("text ", ARTIFACT_LIMITS.slideChars)));
+const forItsForm: Refused[] = [
+  ["no such kind", { kind: "HTML", content: page }, /-32602.* at kind$/],
+  ["no kind", { content: `키 ${slashes(secret)}` }, /-32602.* at kind$/],
+  ["no kind, svg", { content: svg(at) }, /-32602.* at kind$/],
+  ["a kind without text", { kind: "chart", content: page }, /^artifact_bad_input$/],
+  [
+    "a table with text",
+    { kind: "table", table: { columns: ["가"], rows: [["나"]] }, content: page },
+    /^artifact_bad_input$/,
+  ],
+  ["a title", { kind: "html", title: "", content: page }, /-32602.* at title/s],
+  ["a list for a text", { kind: "html", content: [page] }, /-32602.* at content$/],
+  ["an object for a text", { kind: "markdown", content: { a: [{ b: at }] } }, /-32602.* at content$/],
+  ["a key for a text", { kind: "html", content: { [page]: 1 } }, /-32602.* at content$/],
+  ["one text for the slides", { kind: "html", slides: `# 표지 ${at}` }, /-32602.* at slides$/],
+  ["objects for the slides", { kind: "html", slides: [{ text: at }] }, /-32602.* at slides\[0\]$/],
+  ["slides and text", { kind: "markdown", slides: ["# 표지"], content: `글 ${at}` }, /^artifact_redacted$/],
+];
+const forItsLength: Refused[] = [
+  [
+    "over the characters, at its start",
+    { kind: "markdown", content: `${at}\n\n${fill("text \\* more\n", max)}` },
+    /-32602.* at content$/,
+  ],
+  ["over the characters, at its end", { kind: "html", content: html + page }, /-32602.* at content$/],
+  ["over the characters, svg", { kind: "svg", content: svg(html + at) }, /-32602.* at content$/],
+  [
+    "over the bytes only",
+    { kind: "html", content: `${page}${fill("<p>가나다라마바사 &amp;</p>", 200_000)}${page}` },
+    /^artifact_redacted$/,
+  ],
+  ["too many slides, over the characters", { kind: "html", slides: deck }, /-32602.* at slides$/],
+  [
+    "a call too long to send",
+    { kind: "html", content: fill("<p>가나다라 &amp;</p>", 2 * max) + page },
+    /^mcp_unreachable$/,
+  ],
+];
+
+describe.each([
+  ["the record first", false],
+  ["the call first", true],
+])("a call that makes a document, whatever it is refused for, %s (#533)", (_order, callsFirst) => {
+  // One test each: together they came near the time limit in CI.
+  it.each([
+    ...forItsForm.map((x) => ["its form", ...x] as const),
+    ...forItsLength.map((x) => ["its length", ...x] as const),
+  ])(
+    "is recorded and sent, live and again, without the text, its answer as before: %s — %s",
+    async (_what, _why, given, error) => {
+      const w = await world(callsFirst);
+      const share = await w.post(`/api/conversations/${w.c.id}/shares`, {
+        target: { audience: "users", userIds: [w.f.users.shared.id] },
+        mode: "live",
+      });
+      expect(share.statusCode).toBe(201);
+      const texts = [at, slashes(secret), secret];
+      const input = { title: "글", ...given };
+      // Both watch from before the call: what is sent live.
+      const gate = `533-${crypto.randomUUID()}`;
+      w.script([{ gate }, { call: "artifact_create", input }, { text: "못 했어요" }]);
+      const r = await w.post(`/api/conversations/${w.c.id}/messages`, { text: "문서" });
+      expect(r.statusCode).toBe(201);
+      const { run } = r.json<{ run: Run }>();
+      const url = `/api/runs/${run.id}/events`;
+      const people = [w.f.cookies.owner, w.f.cookies.shared];
+      const live = await Promise.all(people.map((who) => w.watch(url, who)));
+      expect(w.app.runs!.get(run.id)!.endedAt).toBeNull();
+      releaseGate(gate);
+      const sent = [
+        ...(await Promise.all(live.map((x) => x.text()))),
+        ...(await Promise.all(people.map((who) => w.stream(url, who)))),
+      ];
+      const { items } = JSON.parse(await w.get(`/api/conversations/${w.c.id}/messages`)) as {
+        items: Message[];
+      };
+      const { parts } = items.at(-1)!;
+      const result = parts.find((p) => p.type === "tool_result")!;
+      expect(result.isError).toBe(true);
+      expect((result.output as { error: string }).error).toMatch(error);
+      const recorded = {
+        ...input,
+        ...("content" in input ? { content: KNOWN_PLACEHOLDER } : {}),
+        ...("slides" in input ? { slides: [KNOWN_PLACEHOLDER] } : {}),
+      };
+      // Their starts: no failure prints a long text.
+      const start = (x: unknown) => JSON.stringify(x).slice(0, 500);
+      expect(start(parts.find((p) => p.type === "tool_call")!.input)).toBe(start(recorded));
+      for (const text of sent) {
+        const line = text.split("\n").find((l) => l.startsWith("data: ") && l.includes('"tool_start"'))!;
+        expect(start((JSON.parse(line.slice(6)) as { input: unknown }).input)).toBe(start(recorded));
+        for (const t of [...texts, ...texts.map((x) => JSON.stringify(x).slice(1, -1))])
+          expect(text.includes(t)).toBe(false);
+      }
+      expect(w.app.artifacts!.list(w.c.id)).toEqual([]);
+      expect(w.held(...texts)).toEqual([]);
+    },
+  );
+});
+
+describe("other calls while a value is known (#533)", () => {
+  // 별도 이슈(#543)에서 바꿀 기대값.
+  it.each<Refused>([
+    ["not found", { artifactId: "none-1", content: page }, /^artifact_not_found$/],
+    ["too long a text", { content: fill("<p>text</p>", max + 1) + page }, /-32602.* at content$/],
+    ["too many slides", { slides: deck }, /-32602.* at slides$/],
+  ])("a call that changes a document is recorded as before: %s", async (_why, given, error) => {
+    const w = await world();
+    const scope = { userId: w.f.users.owner.id, conversationId: w.c.id, runId: "made" };
+    const own = w.app.artifacts!.create(scope, { kind: "html", title: "글", content: "<p>글</p>" }).artifact;
+    const input = { artifactId: own.id, ...given };
+    const r = await w.turn([{ call: "artifact_update", input }]);
+    expect((r.result.output as { error: string }).error).toMatch(error);
+    expect(JSON.stringify(r.call.input) === JSON.stringify(input)).toBe(true);
+  });
+
+  it("another tool's input and what a tool answers are recorded and read as before (#545)", async () => {
+    const w = await world();
+    const body = { kind: "html", title: "글", content: `<p>${refs(secret)}</p>`, slides: [refs(secret)] };
+    for (const tool of ["artifact_read", "artifact_created", "doc_create", "mcp__other__artifact_create"]) {
+      const r = await w.turn([{ tool, ms: 0, input: body, output: body }]);
+      expect(r.call.input, tool).toEqual(body);
+      expect(r.result.output, tool).toEqual(body);
+    }
   });
 });

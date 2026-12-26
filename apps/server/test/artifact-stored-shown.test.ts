@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { MAP_PLACES_SKILL, SELFTEST_SKILL } from "@agentlee/mcp-tools/skills";
 import {
   ARTIFACT_EXPORTS,
   ARTIFACT_HTML_DOWNLOAD,
@@ -21,7 +22,9 @@ import { openDb, runMigrations } from "../src/db/client.js";
 import { SettingsStore } from "../src/db/settings-store.js";
 import { TURN_MARK } from "../src/research/prompts.js";
 import { RuntimeRegistry } from "../src/runtime/adapter.js";
+import { OUR_TOOL_PREFIX } from "../src/runtime/lockdown.js";
 import { FakeRuntime, type FakeStep } from "../src/runtime/fake.js";
+import { fixturePlacesSkill } from "../src/runtime/fake-places.js";
 import { researchSteps } from "../src/runtime/fake-research.js";
 import { KNOWN_PLACEHOLDER, knownSecrets, REDACTED_CONTENT } from "../src/secrets/known.js";
 import { createFamily } from "./helpers/permission-matrix.js";
@@ -30,7 +33,8 @@ import { begin, closers, scripted, start, statusIs } from "./helpers/research.js
 /**
  * #423, stored documents: a version whose page would show a registered value is given to nobody — by the app, a file, a
  * share or its copy, or a public link — from the next request on, whenever the value was registered; its row stays as
- * it is, and a new version can be written without the value. Every value here is made up for the test.
+ * it is, and a new version can be written without the value. #533: the stored call that made a document is read by the
+ * same judgement. Every value here is made up for the test.
  */
 afterEach(() => knownSecrets.clear());
 
@@ -59,6 +63,8 @@ async function boot(file = dbFile(), env: Record<string, string> = {}) {
   let steps: FakeStep[] = [];
   const runtimes = new RuntimeRegistry();
   runtimes.register(new FakeRuntime({ runTools: true, canResume: false, script: () => steps }));
+  // The scripted place search (#362): no key, no network.
+  const places = fixturePlacesSkill();
   const app = await buildApp(loadConfig({ NODE_ENV: "test", PUBLIC_LINKS_ENABLED: "1", ...env }), {
     db,
     masterKey,
@@ -66,6 +72,10 @@ async function boot(file = dbFile(), env: Record<string, string> = {}) {
     runtimes,
     runs: { flushMs: 0 },
     rescrub: { delayMs: 0 },
+    mcp: {
+      skills: [SELFTEST_SKILL, places.skill],
+      fixtureSkills: { names: new Set([places.skill.name]), run: places.run },
+    },
     // Files as they would be made, without a browser.
     renderer: {
       render: async (job) => ({ ok: true, type: "image/png", body: Buffer.from(JSON.stringify(job.doc)) }),
@@ -566,5 +576,283 @@ describe("a 깊이 조사 report that shows a registered value (#423)", () => {
     expect(now).toMatchObject({ version: 2 });
     for (const k of ["redacted", "rewritable", "report"]) expect(now).not.toHaveProperty(k);
     expect((await get(`/a/${id}/v/2/raw`)).body).toContain('<article class="md">');
+  });
+});
+
+/** The calls that make a document (#533): the texts of each kind that is read, and a deck's slides. */
+const slashes = (s: string) => s.replace(/[^A-Za-z0-9]/g, "\\$&");
+const MADE = (secret: string): Record<string, unknown>[] => [
+  ...KINDS.map(([kind, text]) => ({ kind, title: "문서", content: text(refs(secret)) })),
+  { kind: "markdown", title: "문서", content: `| 값 |\n|---|\n| ${slashes(secret)} |` },
+  { kind: "html", title: "발표", slides: ["# 하나", `## 둘\n\n${refs(secret)}`] },
+  // A slide is read by itself: the one before it leaves its code open.
+  { kind: "html", title: "발표", slides: ["```\n글", `값 ${slashes(secret)}`] },
+];
+const withheld = (input: object) => ({
+  ...input,
+  ...("content" in input ? { content: KNOWN_PLACEHOLDER } : {}),
+  ...("slides" in input ? { slides: [KNOWN_PLACEHOLDER] } : {}),
+});
+
+/** A conversation's answers, shared live with another person, and every way their calls' inputs are read. */
+async function calls() {
+  const w = await world();
+  const answered: { run: string; message: string; replaced?: boolean }[] = [];
+  const done = async (r: { statusCode: number; body: string; json: <T>() => T }, code: number) => {
+    expect(r.statusCode, r.body).toBe(code);
+    const { run } = r.json<{ run: Run }>();
+    await expect.poll(() => w.app.runs!.get(run.id)!.endedAt, { timeout: 10_000 }).not.toBeNull();
+    answered.push({ run: run.id, message: run.assistantMessageId });
+  };
+  const messages = `/api/conversations/${w.c.id}/messages`;
+  const say = async (steps: FakeStep[]) => {
+    w.script(steps);
+    await done(await w.owner.post(messages, { text: "문서" }), 201);
+  };
+  /** The last answer again: what it was is one of its versions from now on. */
+  const again = async (steps: FakeStep[]) => {
+    w.script(steps);
+    const was = answered.at(-1)!;
+    await done(await w.owner.post(`${messages}/${was.message}/regenerate`), 200);
+    was.replaced = true;
+    return was.message;
+  };
+  const share = async () => {
+    const r = await w.owner.post(`/api/conversations/${w.c.id}/shares`, {
+      target: { audience: "users", userIds: [w.f.users.shared.id] },
+      mode: "live",
+    });
+    expect(r.statusCode, r.body).toBe(201);
+    return r.json<{ id: string }>().id;
+  };
+  const copy = async (id: string) => {
+    const r = await w.viewer.post(`/api/shares/${id}/fork`);
+    expect(r.statusCode, r.body).toBe(201);
+    return r.json<{ conversation: { id: string } }>().conversation.id;
+  };
+  const read = async (who: World["owner"], url: string) => {
+    const r = await who.get(url);
+    expect(r.statusCode, url).toBe(200);
+    return r.body;
+  };
+  const versions = (message: string) => `${messages}/${message}/versions`;
+  /** By who and url, what each of them gets: the conversation, every answer's versions, a replay of every run. */
+  const everywhere = async (id: string) => {
+    const out: Record<string, string> = {};
+    const get = async (name: string, who: World["owner"], urls: string[]) => {
+      for (const url of urls) out[`${name} ${url}`] = await read(who, url);
+    };
+    const of = (list: typeof answered) =>
+      list.flatMap((a) => [versions(a.message), `/api/runs/${a.run}/events`]);
+    await get("owner", w.owner, [messages, ...of(answered)]);
+    // An answer that was replaced is not in the share.
+    const shared = answered.filter((a) => !a.replaced);
+    await get("other", w.viewer, [`/api/shares/${id}/view`, messages, ...of(shared)]);
+    return out;
+  };
+  /** The document tools' inputs. */
+  const inputs = (parts: MessagePart[]) =>
+    parts.flatMap((p) => (p.type === "tool_call" && p.name.includes("artifact_") ? [p.input] : []));
+  const partsOf = (body: string) => JSON.parse(body) as { items: { parts: MessagePart[] }[] };
+  const inputsOf = (body: string) => partsOf(body).items.flatMap((m) => inputs(m.parts));
+  const rows = (conversationId = w.c.id) => [
+    ...(w.db.$client
+      .prepare("select parts from messages where conversation_id = ? order by seq")
+      .pluck()
+      .all(conversationId) as string[]),
+    ...(w.db.$client
+      .prepare(
+        "select data from run_events e join runs r on r.id = e.run_id where r.conversation_id = ? order by run_id, e.seq",
+      )
+      .pluck()
+      .all(conversationId) as string[]),
+  ];
+  const own = async () => inputsOf(await read(w.owner, messages));
+  return {
+    ...w,
+    messages,
+    versions,
+    say,
+    again,
+    share,
+    copy,
+    read,
+    everywhere,
+    inputsOf,
+    partsOf,
+    own,
+    rows,
+  };
+}
+/** Those of `texts` that hold `secret`, in any way it is written here. */
+const holding = (texts: string[] | Record<string, string>, secret: string) =>
+  Object.values(texts).filter((t) =>
+    [secret, refs(secret), slashes(secret)].some(
+      (v) => t.includes(v) || t.includes(JSON.stringify(v).slice(1, -1)),
+    ),
+  );
+
+describe.each<[string, FakeStep[]]>([
+  ["an answer", []],
+  [
+    "an answer with a list of places",
+    [{ call: `skill_${MAP_PLACES_SKILL.name}`, input: { query: "서울역 근처 카페" } }, { showPlaces: "all" }],
+  ],
+])("a stored call that made a document, in %s (#533)", (_what, before) => {
+  it("is read without the text from the next request on: its owner, a version of the answer, a share, a replay, a copy", async () => {
+    const w = await calls();
+    const secret = synthetic();
+    const made = MADE(secret);
+    for (const input of made) await w.say([...before, { call: "artifact_create", input }]);
+    // The last one answered again: the answer it was stays readable as its version.
+    const last = made.at(-1)!;
+    const replaced = await w.again([...before, { call: "artifact_create", input: made[0]! }]);
+    const all = [...made.slice(0, -1), made[0]!];
+    const id = await w.share();
+    const early = await w.copy(id);
+    const copied = (c: string) => w.read(w.viewer, `/api/conversations/${c}/messages`);
+    const open = await w.everywhere(id);
+    const [mine, theirs] = [`owner ${w.messages}`, `other ${w.messages}`];
+    expect(holding(open, secret)).toHaveLength(Object.keys(open).length);
+    expect(w.inputsOf(open[mine]!)).toEqual(all);
+    const lists = w.partsOf(open[mine]!).items.flatMap((m) => m.parts.filter((p) => p.type === "table"));
+    expect(lists).toHaveLength(before.length ? all.length : 0);
+    const kept = [...w.rows(), ...w.rows(early)];
+
+    knownSecrets.add(secret);
+    for (const settled of [false, true]) {
+      if (settled) await w.app.storedRescrub!.idle();
+      const now = await w.everywhere(id);
+      expect(holding(now, secret)).toEqual([]);
+      for (const who of [mine, theirs]) expect(w.inputsOf(now[who]!)).toEqual(all.map(withheld));
+      expect(w.inputsOf(now[`owner ${w.versions(replaced)}`]!)).toEqual([last, made[0]!].map(withheld));
+      const body = await copied(early);
+      expect(holding([body], secret)).toEqual([]);
+      expect(w.inputsOf(body)).toEqual(all.map(withheld));
+    }
+    // Reading them, and the rescrub, changed no row.
+    expect([...w.rows(), ...w.rows(early)]).toEqual(kept);
+    // A copy made now has the text in no row.
+    const late = await w.copy(id);
+    expect(holding(w.rows(late), secret)).toEqual([]);
+    expect(w.inputsOf(await copied(late))).toEqual(all.map(withheld));
+
+    // Forgotten: all is as it was, but in the copy made meanwhile.
+    knownSecrets.remove(secret);
+    expect(await w.everywhere(id)).toEqual(open);
+    expect(w.inputsOf(await copied(early))).toEqual(all);
+    expect(w.inputsOf(await copied(late))).toEqual(all.map(withheld));
+
+    // Known again, and the conversation it was copied from gone.
+    knownSecrets.add(secret);
+    const gone = await w.app.inject({
+      method: "DELETE",
+      url: `/api/conversations/${w.c.id}`,
+      headers: { ...WRITE, cookie: w.f.cookies.owner },
+    });
+    expect(gone.statusCode).toBeLessThan(300);
+    expect((await w.owner.get(w.messages)).statusCode).toBe(404);
+    for (const c of [early, late]) {
+      const body = await copied(c);
+      expect(holding([body], secret)).toEqual([]);
+      expect(w.inputsOf(body)).toEqual(all.map(withheld));
+    }
+  });
+});
+
+describe("the stored calls of the document tools (#533)", () => {
+  it("are judged under the tool's name with the runtime's prefix and without it", async () => {
+    const w = await calls();
+    const secret = synthetic();
+    const made = MADE(secret);
+    const steps = made.flatMap((input): FakeStep[] =>
+      ["artifact_create", `${OUR_TOOL_PREFIX}artifact_create`].map((tool) => ({ tool, ms: 0, input })),
+    );
+    await w.say(steps);
+    const twice = made.flatMap((x) => [x, x]);
+    expect(await w.own()).toEqual(twice);
+    knownSecrets.add(secret);
+    expect(await w.own()).toEqual(twice.map(withheld));
+    await w.say(steps);
+    expect(await w.own()).toEqual([...twice, ...twice].map(withheld));
+  });
+
+  it("are judged under those two names only: a name that merely holds them is another tool's", async () => {
+    const w = await calls();
+    const secret = synthetic();
+    const made = MADE(secret);
+    const names = [
+      `artifact_create${OUR_TOOL_PREFIX}`,
+      `artifact_${OUR_TOOL_PREFIX}create`,
+      `x${OUR_TOOL_PREFIX}artifact_create`,
+      "artifact_create_2",
+    ];
+    const steps = made.flatMap((input): FakeStep[] => names.map((tool) => ({ tool, ms: 0, input })));
+    await w.say(steps);
+    knownSecrets.add(secret);
+    expect(await w.own()).toEqual(made.flatMap((x) => names.map(() => x)));
+  });
+
+  it("are read and recorded byte for byte where no whole value would show", async () => {
+    const w = await calls();
+    const secret = synthetic();
+    const at = refs(secret);
+    const cut = refs(secret.slice(0, 8));
+    const rest = refs(secret.slice(8));
+    const inputs: Record<string, unknown>[] = [
+      { kind: "html", content: `<p>${refs(secret.slice(0, -1))} 끝 &copy; &lt;b&gt;</p>` },
+      { kind: "html", content: `<p>${cut}<b>${rest}</b></p><i a="${cut}" b="${rest}">가</i>` },
+      {
+        kind: "html",
+        content: `<script>const a = "${at}";</script><style>/* ${at} */</style><!-- ${at} -->`,
+      },
+      { kind: "html", content: `<p>${at.replaceAll("&", "&amp;")}</p>` },
+      { kind: "svg", content: svg(`<![CDATA[${at}]]>&amp;<!-- ${at} -->`) },
+      { kind: "markdown", content: `\`${at}\` &amp;\n\n\`\`\`\n${at}\n\`\`\`\n\n1 \\* 2` },
+      { kind: "code", language: "html", content: `<p>${at}</p>` },
+      { kind: "table", table: { columns: ["키"], rows: [[at]] } },
+      { kind: "html", slides: ["# 표지 &amp; 차례", `## 코드\n\n\`${at}\``, `${cut}`, `${rest} 1 \\* 2`] },
+    ].map((x) => ({ title: "문서", ...x }));
+    for (const input of inputs) await w.say([{ call: "artifact_create", input }]);
+    const id = await w.share();
+    const open = await w.everywhere(id);
+    expect(await w.own()).toEqual(inputs);
+    knownSecrets.add(secret);
+    expect(await w.everywhere(id)).toEqual(open);
+    await w.app.storedRescrub!.idle();
+    expect(await w.everywhere(id)).toEqual(open);
+    for (const input of inputs) await w.say([{ call: "artifact_create", input }]);
+    expect(await w.own()).toEqual([...inputs, ...inputs]);
+  });
+
+  it("are so as well when refused for their length alone", async () => {
+    const w = await calls();
+    const secret = synthetic();
+    const long = "<p>text &amp; more</p>\n".repeat(24_000);
+    expect(long.length).toBeGreaterThan(ARTIFACT_LIMITS.contentBytes);
+    const stored = { kind: "html", title: "문서", content: long };
+    const now = { kind: "code", title: "문서", content: `${long}<p>${refs(secret)}</p>` };
+    await w.say([{ call: "artifact_create", input: stored }]);
+    knownSecrets.add(secret);
+    await w.say([{ call: "artifact_create", input: now }]);
+    expect(JSON.stringify(await w.own()) === JSON.stringify([stored, now])).toBe(true);
+  });
+
+  // 별도 이슈(#543)에서 바꿀 기대값.
+  it("that change a document are read as before", async () => {
+    const w = await calls();
+    const secret = synthetic();
+    const artifactId = w.make("html", "<p>처음</p>");
+    const inputs = [
+      { artifactId, content: `<p>${refs(secret)}</p>` },
+      { artifactId, slides: ["# 표지", refs(secret)] },
+    ];
+    for (const input of inputs) await w.say([{ call: "artifact_update", input }]);
+    const id = await w.share();
+    const open = await w.everywhere(id);
+    knownSecrets.add(secret);
+    await w.app.storedRescrub!.idle();
+    expect(await w.everywhere(id)).toEqual(open);
+    expect(await w.own()).toEqual(inputs);
   });
 });
