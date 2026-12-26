@@ -257,7 +257,7 @@ export type Artifact = z.infer<typeof Artifact>;
 
 export const ArtifactVersionInfo = z.object({
   version: z.number().int().positive(),
-  /** SHA-256 (hex) of the stored content. */
+  /** SHA-256 (hex) of the content as given out: of the placeholder, on a redacted version. */
   contentHash: z.string(),
   bytes: z.number().int().nonnegative(),
   title: z.string(),
@@ -268,8 +268,8 @@ export const ArtifactVersionInfo = z.object({
   revertedFrom: z.number().int().positive().nullable(),
   createdAt: z.number(),
   /**
-   * This version's content cannot be read (#53 review): a known secret spans its JSON, so every content path answers
-   * 409 `artifact_redacted`. Absent otherwise.
+   * This version's content cannot be read, so every content path answers 409 `artifact_redacted`: a known secret spans
+   * its JSON (#53 review), or its page would show one (#423). Absent otherwise.
    */
   redacted: z.literal(true).optional(),
   /** Its owner's own detail, on a redacted version whose text is kept (#423): a new version can be written from it. */
