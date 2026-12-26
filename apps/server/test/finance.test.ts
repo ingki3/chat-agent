@@ -23,6 +23,7 @@ import {
 } from "@agentlee/mcp-tools/finance";
 import { SELFTEST_SKILL, SKILL_CATALOGUE } from "@agentlee/mcp-tools/skills";
 import { UserStore } from "../src/auth/users.js";
+import { AppEvents } from "../src/events.js";
 import { createTestDb } from "../src/db/client.js";
 import {
   closeInstant,
@@ -491,7 +492,7 @@ describe("finance tools replay their recorded answers (#30)", () => {
 describe("finance egress (#30)", () => {
   it("each tool gets its own proxy with exactly its hosts", async () => {
     const db = createTestDb();
-    const users = new UserStore(db);
+    const users = new UserStore(db, new AppEvents());
     const mom = users.create({ email: "mom@example.com", name: "엄마", role: "member", passwordHash: "x" });
     const allowLists = new Map<string, readonly string[]>();
     const tokens = new McpTokens();
@@ -665,7 +666,7 @@ describe("finance egress (#30)", () => {
 describe("who gets the finance tools (#30, FR-1.6)", () => {
   function setup() {
     const db = createTestDb();
-    const users = new UserStore(db);
+    const users = new UserStore(db, new AppEvents());
     const mom = users.create({ email: "mom@example.com", name: "엄마", role: "member", passwordHash: "x" });
     const son = users.create({
       email: "son@example.com",

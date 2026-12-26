@@ -444,6 +444,7 @@ function stuckRuntime(mode: "turn" | "start"): RuntimeAdapter {
       models: [{ id: "stuck", label: "Stuck", efforts: [] }],
       canSwitchModelInSession: false,
       canResume: false,
+      usesTools: false,
     }),
     start: () => (mode === "start" ? new Promise(() => {}) : Promise.resolve(session)),
     resume: () => Promise.reject(new Error("no")),
@@ -622,6 +623,7 @@ function controlledRuntime(o: {
       models: [{ id: "c", label: "C", efforts: [] }],
       canSwitchModelInSession: false,
       canResume: false,
+      usesTools: false,
     }),
     resume: () => Promise.reject(new Error("no")),
     start: async () => {
@@ -692,6 +694,7 @@ describe("runs: robustness, round 2 (review #74)", () => {
         models: [{ id: "c", label: "C", efforts: [] }],
         canSwitchModelInSession: false,
         canResume: false,
+        usesTools: false,
       }),
       resume: () => Promise.reject(new Error("no")),
       start: async (ctx) => {
@@ -736,6 +739,7 @@ describe("runs: robustness, round 2 (review #74)", () => {
         models: [{ id: "c", label: "C", efforts: [] }],
         canSwitchModelInSession: false,
         canResume: false,
+        usesTools: false,
       }),
       resume: () => Promise.reject(new Error("no")),
       start: async (ctx) => {
@@ -762,6 +766,7 @@ describe("runs: robustness, round 2 (review #74)", () => {
         models: [{ id: "c", label: "C", efforts: [] }],
         canSwitchModelInSession: false,
         canResume: false,
+        usesTools: false,
       }),
       resume: () => Promise.reject(new Error("no")),
       start: async () => ({
@@ -856,6 +861,7 @@ describe("runs: robustness, round 3 (review #74)", () => {
         models: [{ id: "c", label: "C", efforts: [] }],
         canSwitchModelInSession: false,
         canResume: false,
+        usesTools: false,
       }),
       resume: () => Promise.reject(new Error("no")),
       start: async () => {
@@ -907,6 +913,7 @@ describe("runs: robustness, round 4 (review #74)", () => {
         models: [{ id: "c", label: "C", efforts: [] }],
         canSwitchModelInSession: false,
         canResume: true,
+        usesTools: false,
       }),
       start: async () => session(`s-${++stats.starts}`),
       // Slow, then "the runtime lost it" — the run ends meanwhile.

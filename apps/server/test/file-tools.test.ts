@@ -687,7 +687,7 @@ describe("scrubSegment and approximate units (review #107)", () => {
 
   it("an approximate run of lines claims no line; an approximate page keeps its page only", async () => {
     const { locate } = await import("../src/files/text.js");
-    const file = { id: "f", sha256: "a".repeat(64) };
+    const file = { id: "f", sha256: "a".repeat(64), kind: "txt" as const };
     const row = (locator: object) => ({
       fileId: "f",
       seq: 0,
@@ -696,6 +696,8 @@ describe("scrubSegment and approximate units (review #107)", () => {
       text: "첫 줄\n둘\n셋째 줄",
       marks: null,
       approximate: true,
+      cut: false,
+      endsEarly: false,
     });
     expect(locate(file, row({ kind: "line", line: 1 }), 6, 10)).toBeUndefined();
     expect(locate(file, row({ kind: "page", page: 3 }), 6, 10)).toEqual({
@@ -1743,8 +1745,8 @@ describe("review #107 7차: the document ends at a truncation; capped files' pie
   }, 120_000);
 
   it("[P1] the collector is closed after a truncation: no add, every loop stops", async () => {
-    const { Segments } = await import("../extract/segments.mjs");
-    const out = new Segments({ maxChars: 10, maxSegments: 100 });
+    const { Segments, SEGMENT_LIMITS } = await import("../extract/segments.mjs");
+    const out = new Segments({ ...SEGMENT_LIMITS, maxChars: 10, maxSegments: 100 });
     out.add(1, { kind: "line", line: 1 }, "abcdefghi😀");
     expect([out.truncated, out.items[0]!.text]).toEqual([true, "abcdefghi"]);
     // One character of room is left (the pair was kept back) — and still nothing more is taken.

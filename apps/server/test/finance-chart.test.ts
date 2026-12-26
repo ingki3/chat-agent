@@ -491,7 +491,7 @@ describe("the finance note checks finance_chart's own numbers (review #111)", ()
     ];
     return parts;
   }
-  const missing = (parts: MessagePart[]) => financeNote(parts, undefined)?.missing;
+  const missing = (parts: MessagePart[]) => financeNote(parts)?.missing;
 
   it("a close or a return with its own source and date passes; the wrong source or date is flagged", async () => {
     expect(financeEvidence(await chartParts("x")).values.length).toBeGreaterThan(10);
@@ -2282,9 +2282,11 @@ describe("indicators on the price line and the candles (#402)", () => {
     expect(one).toContain(`class="line rsi" points="${cx!},${cy!}"`);
     // Masked numbers leave gaps: the one between two of them is drawn too, its neighbours' line as it was.
     const spec = buildFinanceArtifacts(lineOf([...closes, 101, 105, 103, 104])).chart.spec;
-    const s = spec.panes![0]!.series[0]!;
+    const pane = spec.panes![0]!;
+    if (pane.kind !== "rsi") throw new Error(pane.kind);
+    const s = pane.series[0]!;
     const values = s.values.map((v, i) => (i === 15 || i === 17 ? null : v));
-    const svg = chartSvg({ ...spec, panes: [{ ...spec.panes![0]!, series: [{ ...s, values }] }] });
+    const svg = chartSvg({ ...spec, panes: [{ ...pane, series: [{ ...s, values }] }] });
     expect(svg.match(/<circle class="dot rsi"/g)).toHaveLength(2); // the 15th (a gap after it) and the 17th day
   });
 
@@ -2712,14 +2714,11 @@ describe("indicators on the price line and the candles (#402)", () => {
     const label = "Yahoo Finance (Agent Lee 계산) · 2026-11-13 16:00 ET 계산값";
     expect((output.sources as { label: string }[]).filter((s) => s.label === label)).toHaveLength(1);
     const note = (text: string) =>
-      financeNote(
-        [
-          { type: "tool_call", id: "c1", name: "mcp__agentlee__finance_chart", input: {} },
-          { type: "tool_result", callId: "c1", output },
-          { type: "text", text },
-        ] as MessagePart[],
-        undefined,
-      );
+      financeNote([
+        { type: "tool_call", id: "c1", name: "mcp__agentlee__finance_chart", input: {} },
+        { type: "tool_result", callId: "c1", output },
+        { type: "text", text },
+      ] as MessagePart[]);
     const item = (
       b.summary as {
         items: Record<

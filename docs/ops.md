@@ -3209,7 +3209,7 @@ Enter(또는 보내기)를 누르면 입력창이 **바로** 비고, 메시지�
 |---|---|
 | `changes` | 첫 단계: 더한 줄에 식별 정보의 모양이 있으면 실패(§57.11). 그다음: dev 대상의 문서만 바꾼 PR인지 |
 | `lint` | 지금과 같음 |
-| `typecheck` | `pnpm typecheck`. 제품 코드와 함께 서버 시험과 도우미(`apps/server/test`, 하위 폴더 포함)도 `apps/server/tsconfig.test.json`으로, 공용 패키지의 시험(`packages/shared/test`)도 루트 `tsconfig.json`으로 검사한다(#349). 처음부터 오류가 있던 시험 파일만 그 설정의 `exclude`에 있다 — 고치면 지우고, 새 파일은 넣지 않는다. 이름이 점으로 시작하는 파일·폴더와 외부 패키지용 폴더(`node_modules` 등)는 검사하지 않는다. 파일 이름에 `.d.`가 든 시험(예: `scenario.d.test.ts`)은 TypeScript가 선언 파일로 읽어 검사를 건너뛰므로, `ci-rules.test.ts`가 두 시험 폴더와 `scripts/test`·`e2e`에서 그런 이름을 거절하고 이름을 바꾸라고 알린다 |
+| `typecheck` | `pnpm typecheck`. 제품 코드와 함께 서버 시험과 도우미(`apps/server/test`, 하위 폴더 포함)도 `apps/server/tsconfig.test.json`으로, 공용 패키지의 시험(`packages/shared/test`)도 루트 `tsconfig.json`으로 검사한다(#349). 그 설정의 `exclude`에는 `claude.test.ts` 하나만 있다 — #517에서 정한 뒤 고치고 지우며, 새 파일은 넣지 않는다. 이름이 점으로 시작하는 파일·폴더와 외부 패키지용 폴더(`node_modules` 등)는 검사하지 않는다. 파일 이름에 `.d.`가 든 시험(예: `scenario.d.test.ts`)은 TypeScript가 선언 파일로 읽어 검사를 건너뛰므로, `ci-rules.test.ts`가 두 시험 폴더와 `scripts/test`·`e2e`에서 그런 이름을 거절하고 이름을 바꾸라고 알린다 |
 | `build` | `pnpm build` 한 번. 산출물 `e2e-build`(30일 — GitHub가 실패한 작업을 다시 돌릴 수 있는 기간)에 실행 번호와 커밋(`build-info.txt`)을 함께 둠 |
 | `test shard 1-of-4`~`4-of-4` | 태그 없는 vitest 시험(`--tags-filter '!slow && !browser'`), 파일 단위 4등분. 경로로 빼는 파일: `artifact-export.test.ts`(CI에서는 셸 없이 불러오기도 못 함 — tagged에서 돎), 아래 두 묶음의 파일(T5) |
 | `test shard file-tools` | `apps/server/test/file-tools.test.ts` 하나(태그 없는 시험 — 혼자 4~6분) |

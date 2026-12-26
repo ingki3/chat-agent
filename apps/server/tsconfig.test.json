@@ -13,13 +13,6 @@
     "checkJs": false
   },
   "include": ["test"],
-  // Files with type errors from before #349: fix a file and take it out. No new file goes in here.
-  "exclude": [
-    "test/backup.test.ts",
-    "test/claude.test.ts",
-    "test/file-tools.test.ts",
-    "test/finance-chart.test.ts",
-    "test/finance.test.ts",
-    "test/runs.test.ts"
-  ]
+  // The last file with type errors from before #349: it leaves once #517 is decided. No new file goes in here.
+  "exclude": ["test/claude.test.ts"]
 }
