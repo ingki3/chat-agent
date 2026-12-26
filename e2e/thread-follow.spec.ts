@@ -403,6 +403,60 @@ test("C3 (움직임 없는 입력): 답이 자라는 중의 Tab·여백 누름·
   await noise;
 });
 
+/** px from the end at each ↓, before and after the page handled it (the thread moves in the key's own event). */
+type Downs = { before: number; after: number }[];
+
+test("#356 C4: 스레드 밖에서 ↑를 누르는 동안 답이 자랐으면, 이어 누른 첫 ↓에서 바로 맨 아래로 간다", async ({
+  page,
+  baseURL,
+}, info) => {
+  test.skip(info.project.name !== "desktop", "a keyboard: the desktop project");
+  test.setTimeout(60_000);
+  const c = await seeded(page, baseURL!, "밀린 변화 따라잡기");
+  await page.evaluate(() => {
+    const el = document.querySelector('[data-testid="thread"]')!;
+    const gap = () => el.scrollHeight - el.scrollTop - el.clientHeight;
+    const downs: Downs = [];
+    (window as unknown as { __downs: Downs }).__downs = downs;
+    // The window hears a key before the page's own listeners (capture), and after them (bubble).
+    const on = (capture: boolean, note: () => void) =>
+      window.addEventListener("keydown", (e) => e.key === "ArrowDown" && note(), { capture });
+    on(true, () => downs.push({ before: gap(), after: Number.NaN }));
+    on(false, () => (downs.at(-1)!.after = gap()));
+  });
+  await send(page, "/long 60");
+  const reply = page.getByTestId("assistant").nth(3);
+  await expect(reply).toContainText("단어5", { timeout: 15_000 });
+  // The focus outside the thread, not in a field: arrows scroll nothing there.
+  const outside = page.getByRole("button", { name: "파일 첨부" });
+  await outside.focus();
+  await expect(outside).toBeFocused();
+  // ↑ held down (a key repeats) until the answer is over: nothing grows after it, so nothing else brings the thread down.
+  const stop = page.getByRole("button", { name: "■ 중지" });
+  await expect(async () => {
+    await page.keyboard.press("ArrowUp");
+    expect(await reply.getAttribute("data-status")).toBe("complete");
+    expect(await stop.count()).toBe(0);
+  }).toPass({ intervals: [40], timeout: 20_000 });
+  // The rest of what the end changes (the buttons) is drawn under it too.
+  for (let i = 0; i < 5; i++) {
+    await page.keyboard.press("ArrowUp");
+    await page.waitForTimeout(40);
+  }
+  await page.keyboard.press("ArrowUp");
+  for (let i = 0; i < 6; i++) {
+    await page.keyboard.press("ArrowDown");
+    await page.waitForTimeout(240);
+  }
+  const downs = await page.evaluate(() => (window as unknown as { __downs: Downs }).__downs);
+  info.annotations.push({ type: "downs", description: JSON.stringify(downs) });
+  expect(downs).toHaveLength(6);
+  expect(downs[0]!.before, "the growth ↑ kept back").toBeGreaterThan(20);
+  expect(Math.max(...downs.map((d) => d.after)), "px from the end after each ↓").toBeLessThanOrEqual(2);
+  await expect(jumpButton(page)).toHaveCount(0);
+  await settled(page, c.id);
+});
+
 /** A schedule's result in a conversation of its own, with its notification's link (FR-8.4). */
 async function scheduleResult(page: Page, baseURL: string) {
   const s = (await (

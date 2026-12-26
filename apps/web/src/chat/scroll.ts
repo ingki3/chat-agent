@@ -93,8 +93,8 @@ type Phase = "idle" | "loose" | "gesture";
  * GESTURE_MS: an input that says "up" has not moved anything yet (a key's or a wheel's scroll starts a frame later), or
  * a press is down (a mouse button, a finger on the thread — and CLICK_MS after it is let go: a click or a tap lands
  * where it was pressed). Inputs that move nothing — or move it down — never hold it longer, nor does a smaller loose
- * move (the browser's clamp when a send's buttons go). When the hold is over, the thread catches up with the changes
- * of size it kept back — only those: a scroll with nothing changing size is never undone (the browser's find, a screen
+ * move (the browser's clamp when a send's buttons go). When the hold is over — at once when an input that says "down"
+ * ends it (#356) — the thread catches up with the changes of size it kept back — only those: a scroll with nothing changing size is never undone (the browser's find, a screen
  * reader: back down at the next change).
  */
 export class Follower {
@@ -180,6 +180,8 @@ export class Follower {
     this.hold(GESTURE_MS);
     this.look("input");
     this.graceEnds();
+    // The "up" it dropped may have kept changes of size back: caught up with now, not once the downs are over (#356).
+    if (way === "down") this.catchUp();
   }
 
   /**
