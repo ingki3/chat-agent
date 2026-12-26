@@ -3182,7 +3182,7 @@ Enter(또는 보내기)를 누르면 입력창이 **바로** 비고, 메시지�
 |---|---|
 | `changes` | 첫 단계: 더한 줄에 식별 정보의 모양이 있으면 실패(§57.11). 그다음: dev 대상의 문서만 바꾼 PR인지 |
 | `lint` | 지금과 같음 |
-| `typecheck` | `pnpm typecheck`. 제품 코드와 함께 서버 시험과 도우미(`apps/server/test`, 하위 폴더 포함)도 `apps/server/tsconfig.test.json`으로 검사한다(#349). 처음부터 오류가 있던 시험 파일만 그 설정의 `exclude`에 있다 — 고치면 지우고, 새 파일은 넣지 않는다. 이름이 점으로 시작하는 파일·폴더와 외부 패키지용 폴더(`node_modules` 등)는 검사하지 않는다 |
+| `typecheck` | `pnpm typecheck`. 제품 코드와 함께 서버 시험과 도우미(`apps/server/test`, 하위 폴더 포함)도 `apps/server/tsconfig.test.json`으로 검사한다(#349). 처음부터 오류가 있던 시험 파일만 그 설정의 `exclude`에 있다 — 고치면 지우고, 새 파일은 넣지 않는다. 이름이 점으로 시작하는 파일·폴더와 외부 패키지용 폴더(`node_modules` 등)는 검사하지 않는다. 파일 이름에 `.d.`가 든 시험(예: `scenario.d.test.ts`)은 TypeScript가 선언 파일로 읽어 검사를 건너뛰므로, `ci-rules.test.ts`가 그런 이름을 거절하고 이름을 바꾸라고 알린다 |
 | `build` | `pnpm build` 한 번. 산출물 `e2e-build`(30일 — GitHub가 실패한 작업을 다시 돌릴 수 있는 기간)에 실행 번호와 커밋(`build-info.txt`)을 함께 둠 |
 | `test shard 1-of-4`~`4-of-4` | 태그 없는 vitest 시험(`--tags-filter '!slow && !browser'`), 파일 단위 4등분. 경로로 빼는 파일: `artifact-export.test.ts`(CI에서는 셸 없이 불러오기도 못 함 — tagged에서 돎), 아래 두 묶음의 파일(T5) |
 | `test shard file-tools` | `apps/server/test/file-tools.test.ts` 하나(태그 없는 시험 — 혼자 4~6분) |
@@ -3241,7 +3241,7 @@ Enter(또는 보내기)를 누르면 입력창이 **바로** 비고, 메시지�
 - 모든 action을 나온 지 2주 지난 판의 커밋 SHA로 고정했다(지금의 `v4` 태그가 가리키는 커밋과 같음): `actions/checkout` v4.4.0, `pnpm/action-setup` v4.3.0, `actions/setup-node` v4.4.0, `actions/cache` v4.3.0, `actions/upload-artifact` v4.6.2, `actions/download-artifact` v4.3.0. 2주 규칙의 예외는 없다.
 
 ### 57.9 시험
-- `scripts/test/ci-timing.test.ts`(시간 표·경계 6:59·7:00·7:01·9:59·10:00·10:01, 20초 넘은 시험, 시험 수, 다시 돌린 시도(#394 — 실제 실행 5개의 고정 자료 `fixtures/ci-reruns.json`, 세 번째 시도·취소 뒤·모든 작업 다시 돌리기, 시작 시각을 못 읽음, 요약 작업만 다시 돎)), `ci-rules.test.ts`(워크플로·설정의 규칙: push 없음, 필수 검사 이름, 최소 권한(`summary`의 `actions: read`만 더함), 같은 트리 재사용 경로 없음(#390), SHA 고정, 빌드 한 번, vitest 묶음의 분할·경로·태그(설정을 틀리게 바꾼 꼴마다 걸리는지도), `@slow` e2e 시험마다 제한, 재시도 0, `summary`가 이번 시도의 기록을 읽어 넘기는 배선, 캐시 수동 실행의 첫 단계를 `main`·`Main`·`MAIN`·`dev`·태그로 실행, 필수 검사 판정 `aggregate.sh`), `docs-only.test.ts`(dev 대상 문서만 PR은 건너뜀, 같은 diff의 릴리즈 PR은 건너뛰지 않음), `identity-shapes.test.ts`(§57.11 — 규칙마다 걸리는 꼴과 빼는 꼴, 더한 줄만 보는지, 출력 전체, Git 오류, `changes`의 첫 단계인지).
+- `scripts/test/ci-timing.test.ts`(시간 표·경계 6:59·7:00·7:01·9:59·10:00·10:01, 20초 넘은 시험, 시험 수, 다시 돌린 시도(#394 — 실제 실행 5개의 고정 자료 `fixtures/ci-reruns.json`, 세 번째 시도·취소 뒤·모든 작업 다시 돌리기, 시작 시각을 못 읽음, 요약 작업만 다시 돎)), `ci-rules.test.ts`(워크플로·설정의 규칙: push 없음, 필수 검사 이름, 최소 권한(`summary`의 `actions: read`만 더함), 같은 트리 재사용 경로 없음(#390), SHA 고정, 빌드 한 번, vitest 묶음의 분할·경로·태그(설정을 틀리게 바꾼 꼴마다 걸리는지도), `@slow` e2e 시험마다 제한, 재시도 0, 서버 시험의 이름에 `.d.`가 없음(#349), `summary`가 이번 시도의 기록을 읽어 넘기는 배선, 캐시 수동 실행의 첫 단계를 `main`·`Main`·`MAIN`·`dev`·태그로 실행, 필수 검사 판정 `aggregate.sh`), `docs-only.test.ts`(dev 대상 문서만 PR은 건너뜀, 같은 diff의 릴리즈 PR은 건너뛰지 않음), `identity-shapes.test.ts`(§57.11 — 규칙마다 걸리는 꼴과 빼는 꼴, 더한 줄만 보는지, 출력 전체, Git 오류, `changes`의 첫 단계인지).
 
 ### 57.10 묶음 수의 근거 (2026-12-18, #377의 PR 실행)
 - 첫 측정(재시도 없음, e2e 5등분·vitest 4등분): e2e 일반 묶음 4:45~6:37, vitest 4-of-4 6:25(`file-tools.test.ts` 한 파일이 355초). 20초 넘은 e2e 시험은 회의 라이브 패널(52초)과 스레드 따라가기 C1·C2a·C3·스크롤바(20~25초)였다.
