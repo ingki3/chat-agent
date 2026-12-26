@@ -664,12 +664,14 @@ describe("renderer without a browser or a sandbox", () => {
 
   it("finds the newest complete headless shell in a Playwright cache; EXPORT_BROWSER wins", () => {
     const cache = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "agentlee-pw-")));
-    const dir = {
-      "darwin-arm64": "chrome-headless-shell-mac-arm64",
-      "darwin-x64": "chrome-headless-shell-mac-x64",
-      "linux-x64": "chrome-headless-shell-linux64",
-      "linux-arm64": "chrome-headless-shell-linux-arm64",
-    }[`${process.platform}-${process.arch}`];
+    const dir = (
+      {
+        "darwin-arm64": "chrome-headless-shell-mac-arm64",
+        "darwin-x64": "chrome-headless-shell-mac-x64",
+        "linux-x64": "chrome-headless-shell-linux64",
+        "linux-arm64": "chrome-headless-shell-linux-arm64",
+      } as Record<string, string | undefined>
+    )[`${process.platform}-${process.arch}`];
     if (!dir) return;
     const mk = (rev: number, complete: boolean) => {
       const d = path.join(cache, `chromium_headless_shell-${rev}`, dir);

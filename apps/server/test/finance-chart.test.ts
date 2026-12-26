@@ -23,9 +23,10 @@ import {
   rangeStart,
   type BuiltArtifacts,
   type ChartInput,
+  type SymbolData,
   type FinanceDataset,
 } from "../src/finance/chart.js";
-import { deviation } from "../src/finance/providers.js";
+import { deviation, type FinanceCode } from "../src/finance/providers.js";
 import { FinanceService, splitJobs } from "../src/finance/service.js";
 import { fakeBars, fixtureFinanceWorker } from "../src/runtime/fake-finance.js";
 import {
@@ -490,7 +491,7 @@ describe("the finance note checks finance_chart's own numbers (review #111)", ()
     ];
     return parts;
   }
-  const missing = (parts: MessagePart[]) => financeNote(parts, undefined)?.missing;
+  const missing = (parts: MessagePart[]) => financeNote(parts)?.missing;
 
   it("a close or a return with its own source and date passes; the wrong source or date is flagged", async () => {
     expect(financeEvidence(await chartParts("x")).values.length).toBeGreaterThan(10);
@@ -1813,6 +1814,8 @@ describe("indicators on the price line and the candles (#402)", () => {
    * a number is an answer of that status, a text an answer with that body.
    */
   type NaverRow = { localTradedAt: string; closePrice: string | null };
+  /** The stock's rows and its RSI, or the code the request failed with. */
+  type KrAnswer = Partial<SymbolData & { rsi: (number | null)[]; code: FinanceCode }>;
   const krAll: NaverRow[] = [];
   const krFrom = (pages: (all: NaverRow[]) => (NaverRow[] | number | string)[]) => {
     const fixture = fixtureFinanceWorker(() => SATURDAY);
@@ -1848,7 +1851,7 @@ describe("indicators on the price line and the candles (#402)", () => {
       async () => ({ url: "http://127.0.0.1:9", port: 9 }),
       { now: () => SATURDAY },
     );
-    return async (input: Partial<ChartInput>) => {
+    return async (input: Partial<ChartInput>): Promise<KrAnswer> => {
       const r = await fetchDataset({ symbols: ["005930"], ...input }, run(svc), () => true, SATURDAY);
       if (!r.ok) return { code: r.code };
       if (r.data.kind === "financials") throw new Error("kind");
@@ -2279,9 +2282,11 @@ describe("indicators on the price line and the candles (#402)", () => {
     expect(one).toContain(`class="line rsi" points="${cx!},${cy!}"`);
     // Masked numbers leave gaps: the one between two of them is drawn too, its neighbours' line as it was.
     const spec = buildFinanceArtifacts(lineOf([...closes, 101, 105, 103, 104])).chart.spec;
-    const s = spec.panes![0]!.series[0]!;
+    const pane = spec.panes![0]!;
+    if (pane.kind !== "rsi") throw new Error(pane.kind);
+    const s = pane.series[0]!;
     const values = s.values.map((v, i) => (i === 15 || i === 17 ? null : v));
-    const svg = chartSvg({ ...spec, panes: [{ ...spec.panes![0]!, series: [{ ...s, values }] }] });
+    const svg = chartSvg({ ...spec, panes: [{ ...pane, series: [{ ...s, values }] }] });
     expect(svg.match(/<circle class="dot rsi"/g)).toHaveLength(2); // the 15th (a gap after it) and the 17th day
   });
 
@@ -2709,14 +2714,11 @@ describe("indicators on the price line and the candles (#402)", () => {
     const label = "Yahoo Finance (Agent Lee 계산) · 2026-11-13 16:00 ET 계산값";
     expect((output.sources as { label: string }[]).filter((s) => s.label === label)).toHaveLength(1);
     const note = (text: string) =>
-      financeNote(
-        [
-          { type: "tool_call", id: "c1", name: "mcp__agentlee__finance_chart", input: {} },
-          { type: "tool_result", callId: "c1", output },
-          { type: "text", text },
-        ] as MessagePart[],
-        undefined,
-      );
+      financeNote([
+        { type: "tool_call", id: "c1", name: "mcp__agentlee__finance_chart", input: {} },
+        { type: "tool_result", callId: "c1", output },
+        { type: "text", text },
+      ] as MessagePart[]);
     const item = (
       b.summary as {
         items: Record<
