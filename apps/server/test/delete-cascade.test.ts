@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { CSRF_HEADER, type Message, type Run, type Share } from "@agentlee/shared";
 import { buildApp, type BuildOptions } from "../src/app.js";
 import { loadConfig } from "../src/config.js";
@@ -20,7 +20,9 @@ import { ConversationStore } from "../src/conversations/store.js";
 import { noteStarted } from "../src/runtime/forget.js";
 import { readKey } from "../src/secrets/markers.js";
 import { CODEX_MODELS, CodexAdapter } from "../src/runtime/codex.js";
+import { replayQuery, sdk, type ReplayLog } from "./helpers/claude-replay.js";
 import { newLog, replaySpawn } from "./helpers/codex-replay.js";
+import { CLAUDE_KEY } from "./helpers/context-harness.js";
 import { findSnippet, verifyStats } from "../src/citations/verify.js";
 
 /**
@@ -169,7 +171,7 @@ async function world(
       .run(crypto.randomUUID(), conversationId, id);
     return { id, file: path.join(project, `${id}.jsonl`), meta: path.join(`${dir}-meta`, `${id}.json`) };
   };
-  return { app, db, f, dataDir, owner, viewer, say, upload, cite, session, waitRun };
+  return { fake, app, db, f, dataDir, owner, viewer, say, upload, cite, session, waitRun };
 }
 
 /** Every row of every table, as text. */
@@ -1023,5 +1025,306 @@ describe("deleting a conversation (#54)", () => {
       expect(x.deletes()).toBe(1);
       expect(x.files(s.externalSessionId)).toEqual([]);
     });
+  });
+});
+
+describe("runtime sessions past 48 hours (#470)", () => {
+  const H48 = 48 * 60 * 60_000;
+  const TICK = 10 * 60_000;
+  /** The server's intervals, moved by hand (`vi.advanceTimersByTime`); everything else runs in real time. */
+  const handIntervals = () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    cleanups.push(() => vi.useRealTimers());
+  };
+  const until = async (done: () => boolean) => {
+    for (let i = 0; i < 500 && !done(); i++) await new Promise((r) => setTimeout(r, 10));
+    expect(done()).toBe(true);
+  };
+  const rows = (db: Db) =>
+    (
+      db.$client.prepare("SELECT external_session_id AS id FROM runtime_sessions").all() as { id: string }[]
+    ).map((r) => r.id);
+  /** When the session (or, without an id, every one) was started. */
+  const startedAt = (db: Db, at: number, id?: string) =>
+    db.$client
+      .prepare("UPDATE runtime_sessions SET created_at = ? WHERE ? IS NULL OR external_session_id = ?")
+      .run(at, id ?? null, id ?? null);
+  type Planted = { id: string; file: string; meta: string };
+  const there = (s: Planted) => [s.file, s.meta].filter((f) => fs.existsSync(f)).length;
+  const conversation = (w: World) => w.app.conversations!.create(w.f.users.owner.id).id;
+  /** What a conversation keeps besides its sessions, row for row. */
+  const kept = (db: Db, id: string) =>
+    ["messages", "files", "sources", "citations", "usage_records", "runs"].map((t) => ({
+      t,
+      rows: db.$client.prepare(`SELECT * FROM ${t} WHERE conversation_id = ? ORDER BY id`).all(id),
+    }));
+  /** A server started on what an earlier one left (its runtime keeps Claude's layout, like `world`'s). */
+  const restart = async (dataDir: string, db: Db) => {
+    const runtimes = new RuntimeRegistry();
+    const fake = new FakeRuntime();
+    const claude = new ClaudeAdapter({ connection: () => undefined });
+    fake.forget = (id: string, dir?: string) => claude.forget(id, dir!);
+    runtimes.register(fake);
+    const app = await buildApp(loadConfig({ NODE_ENV: "test", DATA_DIR: dataDir }), {
+      db,
+      logger: false,
+      runtimes,
+    });
+    cleanups.push(() => app.close());
+    await app.ready();
+    return app;
+  };
+  const folder = (file: string) => {
+    const dataDir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "agentlee-retire-"));
+    cleanups.push(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+    const db = openDb(path.join(dataDir, file));
+    runMigrations(db);
+    cleanups.push(() => db.$client.close());
+    return { dataDir, db };
+  };
+
+  it("the timer alone clears them, the oldest first and 20 a time; everything else stays as it was", async () => {
+    handIntervals();
+    const T0 = Date.now();
+    let clock = T0;
+    const w = await world({
+      script: { script: () => [{ text: "답" }, { usage: { inputTokens: 10, outputTokens: 5 } }] },
+      extra: { purge: { retryMs: 20, maxRetryMs: 40, now: () => clock } },
+    });
+    const c = conversation(w);
+    const file = await w.upload(c, "본문");
+    const { run } = await w.say(c, "첫 질문", [file]);
+    w.cite(c, run.id, "https://example.com/a", "근거 문장입니다. 근거 문장입니다. 근거 문장입니다.");
+    const other = conversation(w);
+    await w.say(other, "다른 대화");
+    await w.app.fileExtracts!.idle();
+    // Planted in the reverse of their age, so the order they were written in is not the order they go in.
+    const olds = Array.from({ length: 21 }, (_, i) => w.session(c, `old ${i}`));
+    olds.forEach((s, i) => startedAt(w.db, T0 - H48 - 1000 * (i + 1), s.id));
+    // One minute left at the first tick (T0 + 10 min), so over at the second; one minute left at the second.
+    const [first, second] = [w.session(c, "first"), w.session(other, "second")];
+    startedAt(w.db, T0 + TICK - H48 + 60_000, first.id);
+    startedAt(w.db, T0 + 2 * TICK - H48 + 60_000, second.id);
+    const before = [kept(w.db, c), kept(w.db, other)];
+    for (const t of before[0]!) expect(t.rows.length, t.t).toBeGreaterThan(0);
+
+    clock = T0 + TICK;
+    vi.advanceTimersByTime(TICK);
+    await until(() => olds.slice(1).every((s) => there(s) === 0) && w.app.purge!.pendingFor() === 0);
+    expect([olds[0]!, first, second].map(there)).toEqual([2, 2, 2]); // the youngest of the 21, and those inside it
+    expect(rows(w.db)).toEqual(expect.arrayContaining([olds[0]!.id, first.id, second.id]));
+
+    clock = T0 + 2 * TICK;
+    vi.advanceTimersByTime(TICK);
+    await until(() => there(olds[0]!) + there(first) === 0 && w.app.purge!.pendingFor() === 0);
+    expect(there(second)).toBe(2);
+    expect(rows(w.db)).toContain(second.id);
+    expect([kept(w.db, c), kept(w.db, other)]).toEqual(before);
+    expect((await w.say(c, "다음 질문")).run.id).not.toBe(run.id);
+  });
+
+  it("a server clears them as it starts — never on another folder's database", async () => {
+    handIntervals();
+    for (const [file, left] of [
+      ["agentlee.db", 0],
+      ["other.db", 2],
+    ] as const) {
+      const { dataDir, db } = folder(file);
+      const a = await world({ dataDir, db });
+      const s = a.session(conversation(a), "x");
+      startedAt(db, Date.now() - H48);
+      await a.app.close();
+      expect(there(s)).toBe(2);
+      const b = await restart(dataDir, db);
+      await b.purge!.idle();
+      if (left) vi.advanceTimersByTime(TICK);
+      await b.purge!.idle();
+      expect([there(s), rows(db).length, b.purge!.pendingFor()], file).toEqual([left, left / 2, 0]);
+    }
+  });
+
+  it("at one instant a session is either resumed or cleared: the limit itself is over", async () => {
+    const t = Date.now();
+    const now = () => t;
+    const w = await world({ extra: { purge: { now }, runs: { flushMs: 0, now } } });
+    const c = conversation(w);
+    await w.say(c, "1");
+    startedAt(w.db, t - H48 + 1);
+    expect(w.app.purge!.retire()).toBe(0);
+    await w.say(c, "2");
+    expect([w.fake.opened, w.fake.resumed]).toEqual([2, 1]);
+    const [old] = rows(w.db);
+    startedAt(w.db, t - H48);
+    await w.say(c, "3"); // the limit alone: nothing has cleared it yet
+    expect([w.fake.opened, w.fake.resumed]).toEqual([3, 1]);
+    startedAt(
+      w.db,
+      t - H48 + 1,
+      rows(w.db).find((id) => id !== old),
+    );
+    expect(w.app.purge!.retire()).toBe(1);
+    expect(rows(w.db)).not.toContain(old);
+    // Nothing handed over: the jobs are not even looked at.
+    const schedule = vi.spyOn(w.app.purge! as unknown as { schedule: () => void }, "schedule");
+    expect(w.app.purge!.retire()).toBe(0);
+    expect(schedule).not.toHaveBeenCalled();
+  });
+
+  it("an answer going on ends as usual on its own session; its records go after it, and its cost counts once", async () => {
+    const { dataDir, db } = folder("agentlee.db");
+    const log: ReplayLog = { options: [], prompts: [], interrupts: 0, closes: 0 };
+    // What the CLI reports: the session's cost so far (the last question starts a new session, from 0).
+    const costs = { q1: 1, q2: 1.25, q3: 1.5, q4: 0.5 };
+    const replay = replayQuery(
+      Object.fromEntries(
+        Object.entries(costs).map(([q, total]) => [
+          q,
+          sdk
+            .answer("s", `답 ${q}`)
+            .map((m) => (m.type === "result" ? ({ ...m, total_cost_usd: total } as typeof m) : m)),
+        ]),
+      ),
+      log,
+      1,
+    );
+    let hold: Promise<void> | undefined; // after its first message, the answer waits for this
+    const runtimes = new RuntimeRegistry();
+    runtimes.register(
+      new ClaudeAdapter({
+        connection: (r) => ({
+          id: r.connectionId!,
+          dir: path.join(dataDir, "runtimes", r.connectionId!, r.userId),
+          auth: { kind: "api_key", apiKey: CLAUDE_KEY },
+        }),
+        query: ((p: Parameters<typeof replay>[0]) => {
+          const q = replay(p);
+          const next = q.next.bind(q);
+          let n = 0;
+          q.next = async () => {
+            if (n++) await hold;
+            return next();
+          };
+          return q;
+        }) as typeof replay,
+      }),
+    );
+    const w = await world({ dataDir, db, extra: { runtimes } });
+    const conn = w.app.connections!.store.create({
+      runtime: "claude-code",
+      authType: "api_key",
+      scope: "personal",
+      owner: w.f.users.owner,
+      createdBy: w.f.users.owner.id,
+      secret: CLAUDE_KEY,
+    });
+    w.app.connections!.store.setTestResult(conn.id, "passed", "ok", 1);
+    const c = conversation(w);
+    const ask = async (text: string, during?: () => void) => {
+      let release!: () => void;
+      hold = during && new Promise<void>((r) => (release = r));
+      const res = await w.owner.send("POST", `/api/conversations/${c}/messages`, { text });
+      expect(res.statusCode, res.body).toBe(201);
+      const { run } = res.json<{ run: Run }>();
+      if (during) {
+        await until(() => log.prompts.includes(text));
+        during();
+        await new Promise((r) => setTimeout(r, 100)); // the job had its chance
+        expect(there(session())).toBe(2);
+        expect((await w.owner.get(`/api/runs/${run.id}`)).json<Run>().endedAt).toBeNull();
+        release();
+      }
+      expect((await w.waitRun(run.id)).status).toBe("done");
+      return (
+        db.$client.prepare("SELECT cost_usd AS usd FROM usage_records WHERE run_id = ?").all(run.id) as {
+          usd: number;
+        }[]
+      ).map((r) => r.usd);
+    };
+    const session = (): Planted => {
+      const id = log.options[0]!.sessionId!;
+      const dir = path.join(dataDir, "runtimes", conn.id, w.f.users.owner.id);
+      return {
+        id,
+        file: path.join(dir, "config", "projects", "replay", `${id}.jsonl`),
+        meta: path.join(`${dir}-meta`, `${id}.json`),
+      };
+    };
+    expect(await ask("q1")).toEqual([1]);
+    // Inside its limit: clearing takes nothing, the session goes on and only what the answer added is counted.
+    expect(await ask("q2", () => expect(w.app.purge!.retire()).toBe(0))).toEqual([0.25]);
+    // Its limit passes while it answers: the row goes at once, the records only after the answer.
+    const cleared = () => {
+      startedAt(db, Date.now() - H48);
+      expect(w.app.purge!.retire()).toBe(1);
+      expect(rows(db)).toEqual([]);
+    };
+    expect(await ask("q3", cleared)).toEqual([0.25]);
+    await until(() => there(session()) === 0 && w.app.purge!.pendingFor() === 0);
+    expect(await ask("q4")).toEqual([0.5]);
+    expect(log.options.map((o) => o.resume ?? "new")).toEqual(["new", session().id, session().id, "new"]);
+    const answers = w.app.conversations!.messages(c, { limit: 100 }).filter((m) => m.role === "assistant");
+    expect(answers.map((m) => [m.status, JSON.stringify(m.parts).includes("답 q")])).toEqual(
+      Array(4).fill(["complete", true]),
+    );
+  });
+
+  it("the records wait for the process itself, not only for the answer's end", async () => {
+    const w = await world();
+    const c = conversation(w);
+    let exit!: () => void;
+    const exited = new Promise<void>((r) => (exit = r));
+    const start = w.fake.start.bind(w.fake);
+    w.fake.start = async (ctx) => Object.assign(await start(ctx), { exited: () => exited });
+    const s = w.session(c, "x");
+    await w.say(c, "질문"); // answered; its process has not exited
+    startedAt(w.db, Date.now() - H48);
+    expect(w.app.purge!.retire()).toBe(2);
+    expect(rows(w.db)).toEqual([]);
+    await new Promise((r) => setTimeout(r, 100));
+    expect([there(s), w.app.purge!.pendingFor(c)]).toEqual([2, 2]);
+    exit();
+    await until(() => there(s) === 0 && w.app.purge!.pendingFor() === 0);
+  });
+
+  it("a hand-over that fails keeps the row and leaves no job; the next tick does it", async () => {
+    handIntervals();
+    const w = await world();
+    const s = w.session(conversation(w), "x");
+    startedAt(w.db, Date.now() - H48);
+    for (const on of ["INSERT ON deletion_jobs", "DELETE ON runtime_sessions"]) {
+      w.db.$client.exec(`CREATE TRIGGER no BEFORE ${on} BEGIN SELECT RAISE(ABORT, 'no'); END;`);
+      vi.advanceTimersByTime(TICK);
+      expect([rows(w.db), w.app.purge!.pendingFor(), there(s)], on).toEqual([[s.id], 0, 2]);
+      w.db.$client.exec("DROP TRIGGER no");
+    }
+    vi.advanceTimersByTime(TICK);
+    expect(rows(w.db)).toEqual([]);
+    await until(() => there(s) === 0 && w.app.purge!.pendingFor() === 0);
+  });
+
+  it("records that cannot be removed yet stay a job: tried again, over a deleted conversation and a restart", async () => {
+    const { dataDir, db } = folder("agentlee.db");
+    let tries = 0;
+    const a = await world({
+      dataDir,
+      db,
+      forget: async () => {
+        tries++;
+        throw new Error("busy");
+      },
+    });
+    const c = conversation(a);
+    const s = a.session(c, "x");
+    startedAt(db, Date.now() - H48);
+    expect(a.app.purge!.retire()).toBe(1);
+    await until(() => tries >= 2);
+    expect([rows(db), there(s)]).toEqual([[], 2]);
+    expect((await a.owner.send("DELETE", `/api/conversations/${c}`)).statusCode).toBe(200);
+    await until(() => a.app.purge!.pendingFor() === 1); // its folder is done; the session is not
+    await a.app.close();
+    expect(there(s)).toBe(2);
+    db.$client.prepare("UPDATE deletion_jobs SET next_at = 0").run(); // the backoff has run out
+    const b = await restart(dataDir, db);
+    await until(() => there(s) === 0 && b.purge!.pendingFor() === 0);
   });
 });

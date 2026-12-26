@@ -32,6 +32,7 @@ import {
   type ConversationStore,
   type MessageRow,
   type SessionRow,
+  sessionCutoff,
 } from "../conversations/store.js";
 import type { StartSettings } from "../users/defaults.js";
 import type { Db } from "../db/client.js";
@@ -2114,6 +2115,7 @@ export class RunManager {
       : this.conversations.sessions(run.conversationId).find(
           (s) =>
             s.runtime === run.runtime &&
+            s.createdAt > sessionCutoff(this.now()) && // past its limit it is being forgotten (#470, `retire`)
             (s.connectionId ?? null) === (run.connectionId ?? null) &&
             s.conversationRevision === conv.revision &&
             s.lastMessageId === lastSeen &&

@@ -250,6 +250,7 @@ export const LOG_EVENTS = [
   "conversation.deleted",
   "conversation.session_forgotten",
   "conversation.sessions_reconciled",
+  "conversation.sessions_retired",
   "conversation.forget_failed",
   "schedule.proposed",
   // 내 지침 deletion linkage (#144): how many items went and how many sessions are to be forgotten — never the text.

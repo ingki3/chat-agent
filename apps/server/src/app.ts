@@ -1524,7 +1524,22 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
     const which = databaseOf(opts.db!, config.dataDir);
     // Session state no conversation owns (a crash between a runtime writing it and its row, #54): found now, before
     // anything can open a session, and forgotten by the jobs — only on this folder's own database, like the sweep.
-    if (which === "own") deletion.reconcile();
+    if (which === "own") {
+      deletion.reconcile();
+      // Sessions no question can resume any more (#470): a few at a time, so a backlog never holds up a chat.
+      const retire = () => {
+        try {
+          const count = deletion.retire();
+          if (count) logEvent(app.log, "info", "conversation.sessions_retired", { count });
+        } catch {
+          // tried again at the next tick
+        }
+      };
+      app.addHook("onReady", async () => retire());
+      const retiring = setInterval(retire, 10 * 60_000);
+      retiring.unref();
+      app.addHook("onClose", async () => clearInterval(retiring));
+    }
     if (which === "own")
       app.addHook("onReady", async () => {
         // Big uploads cut off by the last stop (#376 Q3 A): counted before the sweep below empties `uploads-tmp/`.

@@ -28,6 +28,11 @@ export type ConversationRow = typeof conversations.$inferSelect;
 export type MessageRow = typeof messages.$inferSelect;
 export type SessionRow = typeof runtimeSessions.$inferSelect;
 
+/** How long after its start a runtime session is kept — and resumed (#470): 48 hours, one limit for both. */
+export const SESSION_KEEP_MS = 48 * 60 * 60_000;
+/** A session started at this instant or before is over: never resumed (`openSession`), and retired (`retire`). */
+export const sessionCutoff = (now: number): number => now - SESSION_KEEP_MS;
+
 export const DEFAULT_TITLE = "새 대화";
 
 /** Called inside the delete transaction, before rows go — files, artifacts and shares hook in here (#54). */

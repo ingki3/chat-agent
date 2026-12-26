@@ -10,7 +10,7 @@ import { plainDir, startedHere } from "../runtime/forget.js";
 import type { SessionRef } from "../runtime/runs.js";
 import { CLEANUP_PENDING_KEY, deleteKey, setKey } from "../secrets/markers.js";
 import { storagePaths } from "../storage/paths.js";
-import type { ConversationStore } from "./store.js";
+import { sessionCutoff, type ConversationStore } from "./store.js";
 
 const SAFE_ID = /^[A-Za-z0-9_-]{1,128}$/;
 
@@ -260,6 +260,42 @@ export class ConversationPurge {
       );
     }
     this.schedule(0);
+  }
+
+  /**
+   * Sessions past their limit (#470, `sessionCutoff` — `openSession` resumes none of them): each row becomes a job, in
+   * one transaction; what the runtime keeps of it is forgotten once the conversation's runs have stopped (a turn still
+   * running on it ends first). At most `limit` at a time, the oldest first. Returns how many.
+   */
+  retire(limit = 20): number {
+    const sql = this.db.$client;
+    const t = this.now();
+    const claim = sql.prepare(CLAIM_JOB);
+    const drop = sql.prepare("DELETE FROM runtime_sessions WHERE id = ?");
+    const count = sql.transaction(() => {
+      const old = sql
+        .prepare(
+          `SELECT s.id, s.conversation_id AS conv, c.owner_id AS owner, s.runtime, s.connection_id AS conn,
+                  s.external_session_id AS ext
+             FROM runtime_sessions s JOIN conversations c ON c.id = s.conversation_id
+            WHERE s.created_at <= ? ORDER BY s.created_at LIMIT ?`,
+        )
+        .all(sessionCutoff(t), limit) as {
+        id: string;
+        conv: string;
+        owner: string;
+        runtime: string;
+        conn: string | null;
+        ext: string;
+      }[];
+      for (const s of old) {
+        claim.run(crypto.randomUUID(), "runtime_session", s.conv, s.owner, s.runtime, s.conn, s.ext, t, t);
+        drop.run(s.id);
+      }
+      return old.length;
+    })();
+    if (count) this.schedule(0);
+    return count;
   }
 
   /**
