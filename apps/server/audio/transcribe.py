@@ -6,11 +6,13 @@
 # its own — this process never parses the uploaded container.
 #
 # stdin: one JSON object {packages, models: {stt, diarizer}, wav, language, diarize, threshold, minDuration,
-# mergeGap, fileBytes} — `language` null: Whisper detects it (회의록 모드's 자동 감지, #287). stdout: one JSON object (the
-# report; `stt.language` — the language Whisper used, an additive field). File descriptors 1 and 2 point at /dev/null while the
+# mergeGap, fileBytes, again?} — `language` null: Whisper detects it (회의록 모드's 자동 감지, #287). stdout: one JSON object (the
+# report; `stt.language` — the language Whisper used, an additive field; `stt.again` — one list of segments for each
+# `[start, end]` of `again`, #465, absent when that failed). File descriptors 1 and 2 point at /dev/null while the
 # models run (libraries print progress and warnings), so nothing they write can mix with the report — or reach a
 # log: the report carries exception type names only, never messages (they may quote the audio's words).
 import json
+import math
 import os
 import sys
 import time
@@ -46,24 +48,52 @@ def diarize(job):
     ]
 
 
+def sure_enough(s):
+    # Where Whisper itself would guess again (its own -1.0), or a score or time that is no number: not taken — and never
+    # in the report, which would then be no JSON.
+    try:
+        score, start, end = (float(s[k]) for k in ("avg_logprob", "start", "end"))
+    except (KeyError, TypeError, ValueError):
+        return False
+    return all(math.isfinite(x) for x in (score, start, end)) and score >= -1.0
+
+
 def transcribe(job):
     from mlx_audio.stt import load
 
     model = load(job["models"]["stt"])
-    out = model.generate(
-        job["wav"],
-        language=job["language"],
-        task="transcribe",
-        verbose=None,
-        # Long recordings: conditioning on the previous window is what makes Whisper loop on one sentence.
-        condition_on_previous_text=False,
-    )
-    segments = []
-    for s in out.segments or []:
-        text = str(s.get("text", "")).strip()
-        if text:
-            segments.append({"start": float(s["start"]), "end": float(s["end"]), "text": text})
-    return segments, language_of(out, job.get("language"))
+
+    def generate(language, sure=lambda s: True, **more):
+        out = model.generate(
+            job["wav"],
+            language=language,
+            task="transcribe",
+            verbose=None,
+            # Long recordings: conditioning on the previous window is what makes Whisper loop on one sentence.
+            condition_on_previous_text=False,
+            **more,
+        )
+        segments = []
+        for s in out.segments or []:
+            text = str(s.get("text", "")).strip()
+            if text and sure(s):
+                segments.append({"start": float(s["start"]), "end": float(s["end"]), "text": text})
+        return segments, language_of(out, language)
+
+    segments, language = generate(job["language"])
+    answer = {"segments": segments, "language": language}
+    try:
+        # #465: each part once more by itself, its times the WAV's. One call per part: given several clips, the pinned
+        # package runs on from one's end and never skips to the next one's start. Whisper's first answer only
+        # (temperature 0), and only one it is sure enough of (`sure_enough`).
+        if job.get("again"):
+            answer["again"] = [
+                generate(language, sure_enough, clip_timestamps=list(part), temperature=0.0)[0]
+                for part in job["again"]
+            ]
+    except Exception:
+        pass  # the whole WAV's words stand
+    return answer
 
 
 def language_of(out, asked):
@@ -94,8 +124,7 @@ def main():
     t1 = time.monotonic()
     if job.get("stt", True):
         try:
-            segments, language = transcribe(job)
-            report["stt"] = {"ok": True, "segments": segments, "language": language}
+            report["stt"] = {"ok": True, **transcribe(job)}
         except BaseException as e:  # noqa: BLE001 — the server decides on the fallback
             report["stt"] = {"ok": False, "error": error_name(e)}
     report["seconds"] = {"diarization": round(t1 - t0, 3), "stt": round(time.monotonic() - t1, 3)}
