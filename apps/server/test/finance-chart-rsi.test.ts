@@ -213,6 +213,188 @@ describe("every indicator on every surface (#402 C6, C7, C14)", { timeout: 20_00
     expect(html).toContain(">MACD(12, 26, 9) · USD</text>");
   };
 
+  // First in the file: each test's app leaves its registered secrets behind, and this one stores the most (#407).
+  it("C9 (C6, C7, C17): a comparison with RSI: the original, a share, a fork, a public link, the SVG and the CSV; the builds since the first RSI panel read it — and one stored with a MACD panel a symbol", async () => {
+    const { app, db, f, c, r, get, post, send } = await asked("005930, AAPL 1개월 비교 차트에 RSI");
+    const part = r.parts.find((p) => p.type === "table")!;
+    const chart = part.chart!;
+    const content = JSON.parse(app.artifacts!.version(chart.artifactId, 1)!.content) as FinanceChartSpec;
+    for (const schema of [FirstRsiChartSpec, SecondChartSpec, ThirdChartSpec])
+      expect(schema.parse(content)).toEqual(content);
+    expect(BeforeChartSpec.safeParse(content).success).toBe(false);
+    expect(content.panes!.map((p) => p.series.map((s) => s.name))).toEqual([["005930", "AAPL"]]);
+    const drawnHere = (html: string) => {
+      const lines = (cls: string) =>
+        [...html.matchAll(new RegExp(`<polyline class="${cls}" points="\\d[^>]* stroke="([^"]*)"`, "g"))].map(
+          (m) => m[1],
+        );
+      expect(lines("line rsi").length).toBeGreaterThanOrEqual(2);
+      expect(lines("line rsi")).toEqual(lines("line"));
+      expect(html).toContain(">RSI(14)</text>");
+    };
+    const page = (html: string) => {
+      expect(html.match(/<input type="checkbox"[^>]*>/g)).toEqual([
+        expect.stringMatching(/aria-label="RSI\(14\)".* checked>$/),
+      ]);
+      drawnHere(html);
+    };
+    const raw = `/a/${chart.artifactId}/v/1/raw`;
+    page((await get("owner", raw)).body);
+    const svg = (await get("owner", raw.replace("/raw", "/download"))).body;
+    drawnHere(svg);
+    expect(svg).not.toMatch(/<input|<label/);
+    const csv = (await get("owner", `/a/${part.artifactId}/v/1/download`)).body.split("\r\n");
+    expect(csv[0]!.split(",").slice(-3)).toEqual(["RSI(14)", "출처", "기준 시각"]);
+    expect(csv.slice(-3, -1).map((l) => /,(\d+\.?\d*),(네이버 증권|Yahoo Finance),/.exec(l)?.[2])).toEqual([
+      "네이버 증권",
+      "Yahoo Finance",
+    ]);
+    const shared = await post("owner", `/api/conversations/${c.id}/shares`, {
+      target: { audience: "family" },
+      mode: "live",
+    });
+    const { id } = shared.json() as { id: string };
+    page((await get("shared", raw)).body);
+    const fork = await post("shared", `/api/shares/${id}/fork`);
+    const copyId = (fork.json() as { conversation: { id: string } }).conversation.id;
+    const copy = app
+      .conversations!.messages(copyId, { limit: 50 })
+      .flatMap((m) => m.parts as MessagePart[])
+      .filter((p) => p.type === "table")
+      .at(-1)!;
+    expect(copy.chart!.artifactId).not.toBe(chart.artifactId);
+    page((await get("shared", `/a/${copy.chart!.artifactId}/v/${copy.chart!.version}/raw`)).body);
+    expect((await post("owner", `/api/shares/${id}`, {}, "DELETE")).statusCode).toBeLessThan(300);
+    expect((await get("shared", raw)).statusCode).toBe(403);
+    const link = await post("owner", `/api/artifacts/${chart.artifactId}/public-links`, {
+      version: 1,
+      expiresInDays: 7,
+    });
+    const { path: open } = link.json() as { path: string };
+    page((await app.inject({ url: `${open}/raw`, headers: { host: "localhost:3000" } })).body);
+
+    // A panel a symbol, each with its symbol's name: nothing here writes it yet (a later build will), so one answer's
+    // chart is given such panels on the way into the store — five symbols under RSI, two alone, and one of two (the
+    // other's history too short for a panel). `names`: the symbols with a panel.
+    const forms = [
+      { symbols: ["005930", "000660", "005380", "AAPL", "NVDA"], rsi: true },
+      { symbols: ["005930", "AAPL"], rsi: false },
+      { symbols: ["005930", "AAPL"], rsi: false, names: ["AAPL"] },
+    ].map((x) => ({ names: x.symbols, ...x }));
+    const store = app.artifacts!;
+    const create = store.createFinanceSet.bind(store);
+    store.createFinanceSet = (scope, table, chart, inline) => {
+      const spec = chart.chart as FinanceChartSpec;
+      const sets = forms.map(({ symbols, rsi, names }) => {
+        const series = spec.series.filter((s) => symbols.includes(s.name));
+        const macd = series
+          .filter((s) => names.includes(s.name))
+          .map((s) => ({
+            kind: "macd",
+            label: "MACD(12, 26, 9)",
+            symbol: s.name,
+            unit: /^\d/.test(s.name) ? "KRW" : "USD",
+            series: ["solid", "dash", "bar"].map((style, i) => ({
+              name: ["선", "신호선", "막대"][i],
+              style,
+              values: s.values.map((v) => v && v / (i + 1)),
+            })),
+          }));
+        const panes = [...(rsi ? spec.panes! : []), ...macd];
+        return create(scope, table, { ...chart, chart: { ...spec, series, panes } }, inline);
+      });
+      return sets[0]!;
+    };
+    /** The row itself: the store masks a known secret on every read, stored or not. */
+    const row = (id: string) =>
+      (
+        db.$client.prepare("select content from artifact_versions where artifact_id = ?").get(id) as {
+          content: string;
+        }
+      ).content;
+    const talk = app.conversations!.create(f.users.owner.id);
+    const five = await send(
+      f.cookies.owner,
+      talk.id,
+      `${forms[0]!.symbols.join(", ")} 1개월 비교 차트에 RSI`,
+    );
+    store.createFinanceSet = create;
+    const charts = five.parts
+      .flatMap((p) => (p.type === "table" ? [p.chart!.artifactId] : []))
+      .map((id, i) => ({
+        id,
+        names: forms[i]!.names,
+        spec: JSON.parse(row(id)) as FinanceChartSpec,
+      }));
+    expect(
+      charts.map(({ spec }) => spec.panes!.map((p) => (p.kind === "macd" ? p.symbol : p.label))),
+    ).toEqual([["RSI(14)", "005930", "000660", "005380", "AAPL", "NVDA"], ["005930", "AAPL"], ["AAPL"]]);
+    const named = (html: string, names: string[]) => {
+      const titles = names.map((s) => `${s} MACD(12, 26, 9)`);
+      const heads = [...html.matchAll(/<text[^>]*>([^<]*MACD\([^)]*\) · [A-Z]{3})<\/text>/g)].map(
+        (m) => m[1]!,
+      );
+      expect([...new Set(heads)]).toEqual(titles.map((t) => `${t} · ${/^\d/.test(t) ? "KRW" : "USD"}`));
+      const day = [...html.matchAll(/<title>(\d{4}-[^<]*)<\/title>/g)].at(-1)![1]!.split("\n");
+      expect(day.filter((l) => l.includes("MACD")).map((l) => l.split(":")[0])).toEqual(titles);
+    };
+    /** Every surface but the answer's frame (`apps/web/test/finance-chart.test.ts`), without `secret`. */
+    const everywhere = async (secret?: string) => {
+      const read = async (res: ReturnType<typeof get>, names: string[]) => {
+        const { statusCode, body } = await res;
+        expect(statusCode, body.slice(0, 200)).toBe(200);
+        named(body, names);
+        if (secret) expect(body).not.toContain(secret);
+      };
+      const share = await post("owner", `/api/conversations/${talk.id}/shares`, {
+        target: { audience: "family" },
+        mode: "live",
+      });
+      const { id: shareId } = share.json() as { id: string };
+      const fork = await post("shared", `/api/shares/${shareId}/fork`);
+      const forked = app
+        .conversations!.messages((fork.json() as { conversation: { id: string } }).conversation.id, {
+          limit: 50,
+        })
+        .flatMap((m) => m.parts as MessagePart[])
+        .flatMap((p) => (p.type === "table" ? [p.chart!.artifactId] : []));
+      expect(forked).toHaveLength(charts.length);
+      for (const [i, { id, names, spec }] of charts.entries()) {
+        await read(get("owner", `/a/${id}/v/1/raw`), names);
+        await read(get("owner", `/a/${id}/v/1/download`), names);
+        await read(get("shared", `/a/${id}/v/1/raw`), names);
+        await read(get("shared", `/a/${forked[i]!}/v/1/raw`), names);
+        const link = await post("owner", `/api/artifacts/${id}/public-links`, {
+          version: 1,
+          expiresInDays: 7,
+        });
+        expect(link.statusCode, link.body).toBe(201);
+        const { path } = link.json() as { path: string };
+        await read(app.inject({ url: `${path}/raw`, headers: { host: "localhost:3000" } }), names);
+        for (const stored of [row(id), row(forked[i]!)])
+          expect((JSON.parse(stored) as FinanceChartSpec).panes).toEqual(spec.panes);
+      }
+    };
+    await everywhere();
+    // A secret known only later: the stored rows lose it and nothing else.
+    const secret = charts[0]!.spec.sources!.find((s) => s.startsWith("AAPL"))!;
+    for (const { id } of charts) expect(row(id)).toContain(secret);
+    knownSecrets.add(secret);
+    try {
+      await app.storedRescrub!.idle();
+      for (const { id, spec } of charts) {
+        expect(row(id)).not.toContain(secret);
+        expect(JSON.parse(row(id))).toEqual({
+          ...spec,
+          sources: spec.sources!.map((s) => s.replace(secret, "[숨김]")),
+        });
+      }
+      await everywhere(secret);
+    } finally {
+      knownSecrets.remove(secret);
+    }
+  });
+
   it("the original, the public link, a share, a fork copy, the SVG and the CSV all have the six; a revoke takes it back", async () => {
     const { app, c, part, get, post } = await asked();
     const chart = part.chart!;
@@ -684,65 +866,5 @@ describe("every indicator on every surface (#402 C6, C7, C14)", { timeout: 20_00
     expect(await drawn("rsi14")).toBe(" in the chart (RSI(14) under the returns, a line a symbol)");
     const none = await teller(14, both);
     expect(await none("rsi14")).toBe("");
-  });
-
-  it("C9 (C6, C7, C17): a comparison with RSI: the original, a share, a fork, a public link, the SVG and the CSV; the builds since the first RSI panel read it", async () => {
-    const { app, c, r, get, post } = await asked("005930, AAPL 1개월 비교 차트에 RSI");
-    const part = r.parts.find((p) => p.type === "table")!;
-    const chart = part.chart!;
-    const content = JSON.parse(app.artifacts!.version(chart.artifactId, 1)!.content) as FinanceChartSpec;
-    for (const schema of [FirstRsiChartSpec, SecondChartSpec, ThirdChartSpec])
-      expect(schema.parse(content)).toEqual(content);
-    expect(BeforeChartSpec.safeParse(content).success).toBe(false);
-    expect(content.panes!.map((p) => p.series.map((s) => s.name))).toEqual([["005930", "AAPL"]]);
-    const drawnHere = (html: string) => {
-      const lines = (cls: string) =>
-        [...html.matchAll(new RegExp(`<polyline class="${cls}" points="\\d[^>]* stroke="([^"]*)"`, "g"))].map(
-          (m) => m[1],
-        );
-      expect(lines("line rsi").length).toBeGreaterThanOrEqual(2);
-      expect(lines("line rsi")).toEqual(lines("line"));
-      expect(html).toContain(">RSI(14)</text>");
-    };
-    const page = (html: string) => {
-      expect(html.match(/<input type="checkbox"[^>]*>/g)).toEqual([
-        expect.stringMatching(/aria-label="RSI\(14\)".* checked>$/),
-      ]);
-      drawnHere(html);
-    };
-    const raw = `/a/${chart.artifactId}/v/1/raw`;
-    page((await get("owner", raw)).body);
-    const svg = (await get("owner", raw.replace("/raw", "/download"))).body;
-    drawnHere(svg);
-    expect(svg).not.toMatch(/<input|<label/);
-    const csv = (await get("owner", `/a/${part.artifactId}/v/1/download`)).body.split("\r\n");
-    expect(csv[0]!.split(",").slice(-3)).toEqual(["RSI(14)", "출처", "기준 시각"]);
-    expect(csv.slice(-3, -1).map((l) => /,(\d+\.?\d*),(네이버 증권|Yahoo Finance),/.exec(l)?.[2])).toEqual([
-      "네이버 증권",
-      "Yahoo Finance",
-    ]);
-    const shared = await post("owner", `/api/conversations/${c.id}/shares`, {
-      target: { audience: "family" },
-      mode: "live",
-    });
-    const { id } = shared.json() as { id: string };
-    page((await get("shared", raw)).body);
-    const fork = await post("shared", `/api/shares/${id}/fork`);
-    const copyId = (fork.json() as { conversation: { id: string } }).conversation.id;
-    const copy = app
-      .conversations!.messages(copyId, { limit: 50 })
-      .flatMap((m) => m.parts as MessagePart[])
-      .filter((p) => p.type === "table")
-      .at(-1)!;
-    expect(copy.chart!.artifactId).not.toBe(chart.artifactId);
-    page((await get("shared", `/a/${copy.chart!.artifactId}/v/${copy.chart!.version}/raw`)).body);
-    expect((await post("owner", `/api/shares/${id}`, {}, "DELETE")).statusCode).toBeLessThan(300);
-    expect((await get("shared", raw)).statusCode).toBe(403);
-    const link = await post("owner", `/api/artifacts/${chart.artifactId}/public-links`, {
-      version: 1,
-      expiresInDays: 7,
-    });
-    const { path: open } = link.json() as { path: string };
-    page((await app.inject({ url: `${open}/raw`, headers: { host: "localhost:3000" } })).body);
   });
 });

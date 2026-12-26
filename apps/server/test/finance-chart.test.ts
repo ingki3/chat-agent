@@ -2506,7 +2506,13 @@ describe("indicators on the price line and the candles (#402)", () => {
       bad([{ ...macd, series: macd.series.map(change) }]);
     expect(bad([macd])).not.toThrow();
     expect(bad([pane, macd])).not.toThrow();
-    expect(bad([pane, macd, macd])).toThrow();
+    // A panel a symbol where several are compared: RSI's and five, each with its symbol's name — or none.
+    const of = (symbol: unknown) => ({ ...macd, symbol });
+    expect(bad([pane, ...["A", "B", "C", "D", "E"].map(of)])).not.toThrow();
+    expect(bad([pane, ...["A", "B", "C", "D", "E", "F"].map(of)])).toThrow();
+    expect(bad([of("A".repeat(100))])).not.toThrow();
+    for (const symbol of ["", "A".repeat(101), 5930, null]) expect(bad([of(symbol)])).toThrow();
+    expect(bad([{ ...pane, symbol: "A" }])).toThrow();
     expect(bad([{ ...pane, kind: "macd" }])).toThrow();
     expect(bad([{ ...macd, kind: "rsi" }])).toThrow();
     expect(bad([{ ...macd, unit: undefined }])).toThrow();
@@ -2515,7 +2521,43 @@ describe("indicators on the price line and the candles (#402)", () => {
     expect(three((x, i) => (i === 2 ? { ...x, values: [1] } : x))).toThrow();
     expect(three((x, i) => (i === 1 ? { ...x, asOf: [null] } : x))).toThrow();
     expect(three((x) => ({ ...x, values: closes.map(() => null) }))).not.toThrow();
-    expect(ChartSpec.safeParse({ ...spec, panes: [macd] }).success).toBe(false);
+    for (const panes of [[macd], [of("A")]]) {
+      const { success } = ChartSpec.safeParse({ ...spec, panes });
+      expect(success).toBe(false);
+      expect(() => encodeBody("chart", { chart: { ...spec, panes } })).toThrow("artifact_bad_input");
+    }
+  });
+
+  it("#402 (C7): a MACD panel with a symbol has its name before the indicator's, over the panel and in a day's words, escaped; one button for all; without one as before", () => {
+    const spec = buildFinanceArtifacts(
+      lineOf(
+        [...Array(40)].map((_, i) => 100 + (i % 7)),
+        0,
+        ["macd"],
+      ),
+    ).chart.spec;
+    const macd = spec.panes![0]!;
+    const named = { ...spec, panes: [HOSTILE, "AAPL"].map((symbol) => ({ ...macd, symbol })) };
+    const label = "MACD(12, 26, 9)";
+    const heads = (svg: string) =>
+      [...svg.matchAll(/<text[^>]*>([^<]*MACD\([^)]*\) · [A-Z]{3})<\/text>/g)].map((m) => m[1]!);
+    const said = (svg: string) =>
+      [...svg.matchAll(/<title>(\d{4}-[^<]*)<\/title>/g)]
+        .at(-1)![1]!
+        .split("\n")
+        .filter((l) => l.includes("MACD"));
+    const hostile = "&lt;script&gt;alert(1)&lt;/script&gt;&quot;&#39;&gt;&lt;img src=x onerror=alert(1)&gt;";
+    const one = chartSvg(spec);
+    expect(heads(one)).toEqual([`${label} · USD`]);
+    expect(said(one)).toEqual([expect.stringMatching(/^MACD\(12, 26, 9\): 선 /)]);
+    const two = chartSvg(named);
+    expect(heads(two)).toEqual([`${hostile} ${label} · USD`, `AAPL ${label} · USD`]);
+    expect(said(two)).toEqual([`${hostile} ${said(one)[0]}`, `AAPL ${said(one)[0]}`]);
+    const page = chartPage("t", named);
+    expect(page).not.toContain("<script>alert");
+    expect(page.match(/<input type="checkbox"[^>]*>/g)).toEqual([
+      expect.stringContaining(`aria-label="${label}"`),
+    ]);
   });
 
   it("C1, C6: the band: a pale area between two thin lines, a thinner one in the middle, a small band in the legend — the price axis holds it", () => {
