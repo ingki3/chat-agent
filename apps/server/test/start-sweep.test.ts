@@ -32,12 +32,16 @@ const KINDS = ["link", "file", "unreadable"] as const;
 
 /** Every `sudo` the server would run, as [launcher, operation, job id]: counted, never run. */
 const sudo: string[][] = [];
+/** What the fake launcher does for a call (a test may set it). */
+let launched: (call: string[]) => void = () => {};
 const closers: (() => void)[] = [];
 beforeEach(() => {
   const real = childProcess.spawnSync;
   const fake = ((command: string, args: string[], options: object) => {
     if (command !== "/usr/bin/sudo") return real(command, args, options);
-    sudo.push(args.slice(args.indexOf("--") + 1));
+    const call = args.slice(args.indexOf("--") + 1);
+    sudo.push(call);
+    launched(call);
     return { status: 0, stdout: "", stderr: "" };
   }) as typeof real;
   // The server's modules are loaded already (the setup file): their imports are switched, not mocked.
@@ -46,6 +50,7 @@ beforeEach(() => {
   if (!vi.isMockFunction(spawnSync)) throw new Error("the fake sudo is not in place");
 });
 afterEach(() => {
+  launched = () => {};
   vi.restoreAllMocks();
   syncBuiltinESMExports();
   while (closers.length) closers.pop()!();
@@ -59,7 +64,18 @@ function job(root: string): string {
   return dir;
 }
 const whole = (dir: string) => fs.readFileSync(path.join(dir, "in", "f"), "utf8") === "synthetic";
-const left = (dirs: string[]) => dirs.filter((d) => fs.existsSync(d));
+/** Which of them are there still — the entry itself, so a link to nothing counts. */
+const left = (at: string[]) => at.filter((p) => fs.lstatSync(p, { throwIfNoEntry: false }));
+
+/** Removing `stays` fails until the returned function is called. */
+function refuse(stays: string): () => void {
+  const rm = fs.rmSync;
+  const spy = vi.spyOn(fs, "rmSync").mockImplementation((p, o) => {
+    if (String(p).endsWith(path.basename(stays))) throw Object.assign(new Error("busy"), { code: "EBUSY" });
+    rm(p, o);
+  });
+  return () => spy.mockRestore();
+}
 
 function scene() {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), "agentlee-sweep-"));
@@ -155,16 +171,43 @@ describe("the sweeps at the server's start (#518)", () => {
       const s = scene();
       const root = path.join(s.dataDir, dir);
       const [first, stays, last] = [job(root), job(root), job(root)];
-      const rm = fs.rmSync;
-      vi.spyOn(fs, "rmSync").mockImplementation((p, o) => {
-        if (String(p).endsWith(path.basename(stays)))
-          throw Object.assign(new Error("busy"), { code: "EBUSY" });
-        rm(p, o);
-      });
+      refuse(stays);
       const r = await s.start();
       expect(r.said.map((l) => l.msg)).toEqual([warning]);
       expect(left([first, stays, last])).toEqual([stays]);
     });
+
+    it(`${name}: a left-over link to nothing — removed, nothing said`, async () => {
+      const s = scene();
+      const root = path.join(s.dataDir, dir);
+      const all = [job(root), path.join(root, "link")];
+      fs.symlinkSync(path.join(s.dataDir, "nowhere"), all[1]!);
+      expect(left(all)).toEqual(all);
+      expect((await s.start()).said).toEqual([]);
+      expect(left(all)).toEqual([]);
+    });
+
+    it.skipIf(process.getuid?.() === 0)(
+      `${name}: a left-over link to nothing cannot be removed — said once, removed once it can be`,
+      async () => {
+        const s = scene();
+        const root = path.join(s.dataDir, dir);
+        const link = path.join(root, "link");
+        fs.mkdirSync(root, { mode: 0o700 });
+        fs.symlinkSync(path.join(s.dataDir, "nowhere"), link);
+        const rest = s.others(dir);
+        // Listed, but nothing in it can be removed.
+        fs.chmodSync(root, 0o500);
+        closers.push(() => fs.chmodSync(root, 0o700));
+        const r = await s.start();
+        expect(r.status).toBe(200);
+        expect(r.said.map((l) => l.msg)).toEqual([warning]);
+        expect(left([link, ...rest])).toEqual([link]);
+        fs.chmodSync(root, 0o700);
+        expect((await s.start()).said).toEqual([]);
+        expect(left([link])).toEqual([]);
+      },
+    );
   }
 
   for (const [name, dir, warning, launcher] of WITH_CTL) {
@@ -204,6 +247,33 @@ describe("the sweeps at the server's start (#518)", () => {
       expect((await s.start(true)).said.map((l) => l.msg)).toEqual([warning]);
       expect(cleaned()).toEqual([]);
       expect(whole(kept)).toBe(true);
+    });
+
+    it(`${name}: the launcher removed the left-overs itself — nothing said`, async () => {
+      const s = scene();
+      const root = path.join(s.dataDir, dir);
+      const jobs = [job(root), job(root)];
+      launched = ([l, op, id]) => {
+        if (l === launcher && op === "clean") fs.rmSync(path.join(root, id!), { recursive: true });
+      };
+      expect((await s.start(true)).said).toEqual([]);
+      expect(cleaned().sort()).toEqual(jobs.map((d) => path.basename(d)).sort());
+      expect(left(jobs)).toEqual([]);
+    });
+
+    const silent = name === "python";
+    it(`${name}: a record in .ctl cannot be removed — ${silent ? "nothing said" : "said once"}, the rest gone`, async () => {
+      const s = scene();
+      const root = path.join(s.dataDir, dir);
+      const ctl = path.join(root, ".ctl");
+      const [first, stays, last] = [job(ctl), job(ctl), job(ctl)];
+      const folder = job(root);
+      const allow = refuse(stays);
+      expect((await s.start()).said.map((l) => l.msg)).toEqual(silent ? [] : [warning]);
+      expect(left([first, stays, last, folder])).toEqual([stays]);
+      allow();
+      expect((await s.start()).said).toEqual([]);
+      expect(fs.readdirSync(ctl)).toEqual([]);
     });
 
     // The permissions of an install (docs/ops.md §35.2, §41.2): mode 070 and an inherited ACL on the folder.

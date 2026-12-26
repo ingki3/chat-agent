@@ -36,7 +36,7 @@ import type { PythonJob, PythonReport, PythonRunner } from "./runner.js";
  * - Inputs: files of the same conversation and user only, sent with a message still in the history (uploads, or
  *   files a reply made — `isActiveAttachment`), read through the store's checked open and checked against their
  *   stored hash. Never a path or a URL.
- * - Working folder: `scratch/<user>/<conversation>/<call>`, fresh per call, the only folder the process may read or
+ * - Working folder: `scratch/<job id>` (a UUID), fresh per call, the only folder the process may read or
  *   write besides its program folders; removed when the call ends (and every left-over at server start). Nothing is
  *   kept between calls — a later call passes the stored files again.
  * - Known secrets (round 23–27) leave everything that comes back: stdout, stderr and the traceback are scrubbed whole
@@ -200,7 +200,7 @@ export class PythonScratchpad {
         continue;
       }
       if (account && JOB_ID.test(n)) runLauncherCleanSync(account, n);
-      if (fs.existsSync(path.join(root, n)) && !removeTree(path.join(root, n))) ok = false;
+      if (!removeTree(path.join(root, n))) ok = false;
     }
     return ok;
   }

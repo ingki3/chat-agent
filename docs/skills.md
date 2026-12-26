@@ -150,7 +150,7 @@ PRD §7 목록에는 없고 관리자 요청으로 더했다(관리자 스킬 �
 ## 계산 도구 `python_run` (#47, 스킬이 아님)
 `python-scratchpad`는 스킬 스크립트를 돌리지 않고 우리 MCP 서버의 서버 도구 `python_run {code, files?}`로 만들었다(`skill_` 접두사 없음). 사용자별 허용은 스킬 이름 `python-scratchpad`로 한다(금융 스킬이 아니므로 `"all"`이면 청소년 계정도 쓴다). 정의는 `packages/mcp-tools/src/python.ts`, 실행은 `apps/server/src/python/`, 운영은 `docs/ops.md` §35, 근거는 `docs/decisions/isolation.md` "계산 도구 python_run (#47)".
 - 원래 스킬의 `scripts/python_scratchpad.py`(자체 AST 검사)는 쓰지 않는다. 막는 것은 AST 검사가 아니라 샌드박스다(네트워크·자식 프로세스·작업 폴더 밖 읽기/쓰기 금지, 시간·메모리·디스크 한도).
-- 호출마다 새 작업 폴더(`<DATA_DIR>/scratch/<사용자>/<대화>/<호출>`). 넘긴 대화 파일을 복사해 넣고, 코드가 쓴 `.csv`·`.txt`·`.md`를 대화 파일로 저장한다(답에 연결 — 내려받기 칩). 호출 사이에 남는 것은 없다.
+- 호출마다 새 작업 폴더(`<DATA_DIR>/scratch/<작업 id>`). 넘긴 대화 파일을 복사해 넣고, 코드가 쓴 `.csv`·`.txt`·`.md`를 대화 파일로 저장한다(답에 연결 — 내려받기 칩). 호출 사이에 남는 것은 없다.
 
 ## 화자별 전사 `audio_transcribe` (#173, 스킬이 아님)
 PRD §7에 없던 기능이라 카탈로그에 `audio-transcription`을 더했다(서버 허용 목록·사용자별 허용·청소년 계정 규칙은 다른 스킬과 같다 — 금융 스킬이 아니므로 `"all"`이면 청소년 계정도 쓴다). 우리 MCP 서버의 서버 도구 `audio_transcribe {fileId, language?, diarize?, maxSpeakers?, threshold?}`다. 정의는 `packages/mcp-tools/src/audio.ts`, 실행은 `apps/server/src/audio/`, 운영은 `docs/ops.md` §46, 근거는 `docs/decisions/isolation.md` "음성 전사 (#173)".

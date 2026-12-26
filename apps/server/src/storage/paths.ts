@@ -33,8 +33,8 @@ export function storagePaths(dataDir: string) {
      */
     ocrLang: path.join(root, "ocr-lang"),
     /**
-     * `python_run` working folders (#47): `scratch/<user>/<conversation>/<call>`, one per call, removed when the
-     * call ends (and the whole folder at server start). Outside every backup root.
+     * `python_run` working folders (#47): `scratch/<job id>` (a UUID), one per call, removed when the call ends and
+     * every left-over at server start (the folder itself and its `.ctl` stay: the ACL). Outside every backup root.
      */
     scratch: path.join(root, "scratch"),
     /**
