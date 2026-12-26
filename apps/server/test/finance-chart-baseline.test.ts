@@ -124,7 +124,7 @@ describe("the finance charts of before #402 are unchanged (C5, C7)", () => {
     }
   });
 
-  it("four kinds over six months (zoom windows, the served page): the same bytes by hash", async () => {
+  it("four kinds over six months (zoom windows, the served page), and comparisons with RSI: the same bytes by hash", async () => {
     const make = await charts();
     const hashes: Record<string, Record<string, string>> = {};
     for (const [kind, input] of Object.entries(KINDS))
@@ -136,6 +136,21 @@ describe("the finance charts of before #402 are unchanged (C5, C7)", () => {
       );
     await expect(JSON.stringify(hashes, null, 1) + "\n").toMatchFileSnapshot(
       `${DIR}/before-402-6mo-hashes.json`,
+    );
+    // #402's comparisons with RSI, from the code before a comparison's MACD could be read; never regenerated for it.
+    const compared: Record<string, Record<string, string>> = {};
+    for (const [name, input] of Object.entries({
+      "two 1mo": { symbols: ["AAPL", "005930"], range: "1mo" },
+      "two 6mo krw": { symbols: ["005930", "AAPL"], range: "6mo", currency: "KRW" },
+      "five 6mo": { symbols: ["005930", "000660", "005380", "AAPL", "NVDA"], range: "6mo" },
+    }))
+      compared[name] = Object.fromEntries(
+        Object.entries(await make({ ...input, chart: "compare", indicators: ["rsi14"] })).map(
+          ([file, text]) => [file, crypto.createHash("sha256").update(text).digest("hex")],
+        ),
+      );
+    await expect(JSON.stringify(compared, null, 1) + "\n").toMatchFileSnapshot(
+      `${DIR}/before-compare-macd-hashes.json`,
     );
   });
 
