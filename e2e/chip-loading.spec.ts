@@ -16,8 +16,10 @@ const chip = (page: Page) => page.locator("#runtime-chip");
 const popover = (page: Page) => page.getByRole("dialog", { name: "런타임·모델 선택" });
 /** What the chip shows, and what a screen reader reads: each on its own. */
 async function says(page: Page, text: string) {
-  await expect(chip(page).locator(".rt-name")).toHaveText(text, { timeout: 10_000 });
-  await expect(chip(page)).toHaveAttribute("aria-label", `런타임·모델: ${text}`);
+  const name = chip(page).locator(".rt-name");
+  await expect(name).toHaveText(text, { timeout: 10_000 });
+  await expect(name).toBeVisible();
+  await expect(chip(page)).toHaveAccessibleName(`런타임·모델: ${text}`);
 }
 function gate() {
   let open!: () => void;
@@ -38,6 +40,11 @@ async function lookAgain(page: Page) {
   await page.clock.fastForward(6_000);
   await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange", { bubbles: true })));
 }
+/** Two frames on: what the page was last answered is on the screen. */
+const drawn = (page: Page) =>
+  page.evaluate(
+    () => new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done()))),
+  );
 async function member(page: Page, browser: Browser, baseURL: string, label: string) {
   await signIn(page, baseURL, await newMember(browser, baseURL, label));
 }
@@ -142,19 +149,21 @@ test("what was read stays on the chip while it is read again and when that fails
     await page.goto(url);
     await says(page, OPUS);
     const held = gate();
-    let failures = 0;
     await page.route(read, async (route) => {
       await held.p;
       await unavailable(route);
-      failures++;
     });
+    let failures = 0;
+    const givenUp = page.waitForResponse((r) => r.status() === 503 && ++failures === 2);
     const asked = page.waitForRequest(read);
     await lookAgain(page);
     await asked;
     await says(page, OPUS);
     held.open();
-    // Read again once by itself, then given up.
-    await expect.poll(() => failures, { timeout: 10_000 }).toBe(2);
+    // Read again once by itself, then given up: looked at once the page has taken the second failure and drawn again —
+    // the name is the same before and after.
+    await (await givenUp).finished();
+    await drawn(page);
     if (url === chat.url) {
       await expect(page.getByRole("heading", { name: "대화를 열 수 없어요" })).toBeVisible();
       await expect(chip(page)).toHaveCount(0);
