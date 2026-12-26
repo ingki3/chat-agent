@@ -1,6 +1,6 @@
 import http from "node:http";
 import { expect, test, type Page } from "@playwright/test";
-import { SON, csrf, newConversation, useAccount } from "./helpers.js";
+import { ADMIN, SON, csrf, newConversation, newMember, signIn, useAccount } from "./helpers.js";
 
 // One after another: the server works on one recording at a time.
 test.describe.configure({ mode: "default" });
@@ -252,6 +252,84 @@ test("C2: Enter held down in the browser while the words come in sends nothing",
   // Let go and pressed again: that one sends.
   await box(page).press("Enter");
   await expect.poll(() => seen.length).toBe(1);
+});
+
+for (const name of ["보내기", "깊이 조사"] as const)
+  test(`C2: Enter held down on ${name} while the words come in sends nothing`, async ({
+    page,
+    baseURL,
+  }, info) => {
+    test.skip(info.project.name !== "desktop", "one recording at a time on the server");
+    await open(page, baseURL!);
+    const seen = sends(page);
+    // Counted, never let through: no run and no research is started for it.
+    await page.route(/\/(messages|research[^/]*)$/, (route) =>
+      route.request().method() === "POST" ? route.abort() : route.continue(),
+    );
+    const held = await heldOnItsWay(page);
+    await box(page).fill("쓰던 글");
+    await listen(page);
+    await button(page, "끝내기").click();
+    await held.sent;
+    await button(page, name).focus();
+    await page.keyboard.down("Enter");
+    await expect(page.getByTestId("voice-held")).toBeVisible();
+    for (let i = 0; i < 10; i++) await page.keyboard.down("Enter");
+    expect(seen).toEqual([]);
+    held.go();
+    let after = 0;
+    await expect
+      .poll(
+        async () => {
+          await page.keyboard.down("Enter");
+          return (await box(page).inputValue()) === "쓰던 글" ? 0 : ++after;
+        },
+        { intervals: [10] },
+      )
+      .toBeGreaterThan(15);
+    await page.keyboard.up("Enter");
+    await page.waitForTimeout(300);
+    expect(seen).toEqual([]);
+    await expect(box(page)).toHaveValue(/^쓰던 글 가짜 받아쓰기/);
+    // Let go and pressed again, on the same button: that one sends.
+    await expect(button(page, name)).toBeFocused();
+    await page.keyboard.press("Enter");
+    await expect.poll(() => seen.length).toBe(1);
+  });
+
+test("C6: the permission taken away while it listens — said once, 🎤 gone, the text kept", async ({
+  page,
+  baseURL,
+  browser,
+}) => {
+  const me = await newMember(browser, baseURL!, "voice-revoked");
+  await signIn(page, baseURL!, me);
+  await voiceMic(page);
+  const c = await newConversation(page.request, baseURL!, "권한이 없어지는 대화");
+  await page.goto(`/c/${c.id}`);
+  await box(page).fill("쓰던 글");
+  await listen(page);
+  const ctx = await browser.newContext({ baseURL: baseURL! });
+  const adminPage = await ctx.newPage();
+  await useAccount(adminPage, ADMIN);
+  const off = await adminPage.request.put(`/api/admin/users/${me.id}/skills/audio-transcription`, {
+    data: { enabled: false },
+    headers: csrf(baseURL!),
+  });
+  expect(off.status()).toBe(200);
+  await ctx.close();
+  await button(page, "끝내기").click();
+  // The server's own refusal.
+  await expect(page.getByTestId("voice-note")).toHaveText(
+    "이제 이 계정에서는 음성 입력을 쓸 수 없어요. 쓰던 글은 그대로 있어요.",
+  );
+  await expect(button(page, "음성으로 입력")).toHaveCount(0);
+  expect(await tracks(page)).toEqual(["ended"]);
+  await expect(box(page)).toHaveValue("쓰던 글");
+  // Said once: gone with the next edit, and 🎤 does not come back.
+  await box(page).pressSequentially("!");
+  await expect(page.getByTestId("voice-note")).toHaveCount(0);
+  await expect(button(page, "음성으로 입력")).toHaveCount(0);
 });
 
 /** Another device's recording that never ends: it has the server's one slot until `end`. */

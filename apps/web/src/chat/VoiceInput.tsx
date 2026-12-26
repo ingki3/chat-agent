@@ -2,7 +2,7 @@ import { useEffect, useState, useSyncExternalStore } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { dictationApi } from "../api.js";
 import { recorder, unsupportedReason } from "../meeting/recorder.js";
-import { DICTATION_TEXT, type Dictation } from "./dictation.js";
+import { DICTATION_KEY, DICTATION_TEXT, type Dictation } from "./dictation.js";
 
 const elapsed = (ms: number) => {
   const s = Math.max(0, Math.floor(ms / 1000));
@@ -28,7 +28,7 @@ export function VoiceInput(props: { voice: Dictation; start: () => void; disable
   const s = useSyncExternalStore(voice.subscribe, voice.snapshot);
   const meeting = useSyncExternalStore(recorder.subscribe, () => recorder.active());
   const access = useQuery({
-    queryKey: ["dictation"],
+    queryKey: DICTATION_KEY,
     queryFn: dictationApi.available,
     enabled: unsupportedReason() === null,
     retry: false,

@@ -68,7 +68,7 @@ import {
 import { IDLE, enter, free, type Deferred, type Queued } from "../chat/deferred-send.js";
 import { DividerView, FileRef, Parts, RUNTIME_LABEL, textOf } from "../chat/Parts.js";
 import { RuntimeChip } from "../chat/RuntimeChip.js";
-import { appendSaid, Dictation } from "../chat/dictation.js";
+import { appendSaid, Dictation, DICTATION_KEY } from "../chat/dictation.js";
 import { VoiceInput } from "../chat/VoiceInput.js";
 import { ThreadFollow, useStickToBottom } from "../chat/scroll.js";
 import { useFirstDisplay } from "../chat/first-display.js";
@@ -1637,6 +1637,14 @@ const AssistantMessage = memo(function AssistantMessage({
   );
 });
 
+/**
+ * On every button that sends the composer (#477): a held Enter's repeats press nothing, as in its text (`onKey`) — else
+ * they would send the words said the moment those are in and the button works again.
+ */
+const noHeldEnter = (e: KeyboardEvent<HTMLButtonElement>) => {
+  if (e.key === "Enter" && e.repeat) e.preventDefault();
+};
+
 function Composer(props: {
   busy: boolean;
   /** Busy only until the ended run is confirmed (#141): an Enter is queued instead of ignored. */
@@ -1717,11 +1725,20 @@ function Composer(props: {
   const out = props.outgoing;
   // What the new chat's screen held when it moved here (#308): this conversation's composer starts with it.
   const [text, setText] = useState(() => props.initial?.text ?? "");
+  const qc = useQueryClient();
   /** 🎤 (#477): this composer's own. While it is busy nothing is sent, and what is typed stays as it is. */
   const [voice] = useState(
     () =>
       new Dictation({
-        send: dictationApi.write,
+        send: (...recording) =>
+          dictationApi.write(...recording).catch((e: unknown) => {
+            // The permission is gone: 🎤 goes now, in every composer, and whether it may be used is asked again.
+            if (errorCode(e) === "dictation_not_allowed") {
+              qc.setQueryData(DICTATION_KEY, false);
+              void qc.invalidateQueries({ queryKey: DICTATION_KEY });
+            }
+            throw e;
+          }),
         put: (said) => flushSync(() => setText((cur) => appendSaid(cur, said))),
         locked: () => outbox.locked,
       }),
@@ -2362,6 +2379,7 @@ function Composer(props: {
               }
               aria-disabled={talking || undefined}
               aria-label={props.research.disabled ? `깊이 조사 — ${props.research.disabled}` : "깊이 조사"}
+              onKeyDown={noHeldEnter}
               onClick={() => void startResearch()}
             >
               <span aria-hidden>🔬</span>
@@ -2379,6 +2397,7 @@ function Composer(props: {
               disabled={!text.trim() || sending || checking || props.busy || attach.uploading}
               aria-disabled={talking || undefined}
               title={attach.uploading ? "파일을 다 올린 뒤에 보낼 수 있어요" : undefined}
+              onKeyDown={noHeldEnter}
               onClick={submit}
             >
               보내기

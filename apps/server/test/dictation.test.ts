@@ -217,7 +217,33 @@ describe("a recording into words (#477)", () => {
   });
 
   it("T11: nothing is stored — the same rows in every table — and neither a word nor the sound is logged", async () => {
-    const t = await app(programs({ words: said("산호빛 자전거를", "찾아 줘") }));
+    // A recording that can be told by its bytes, in whatever form they would be written out.
+    const MARK = "SOUND-MARK-477-heron";
+    const marked = Buffer.concat([SPOKEN, Buffer.from(MARK)]);
+    const forms = (b: Buffer) => {
+      const list = [...b];
+      const hex = b.toString("hex");
+      const base64 = [0, 1, 2].map((n) => {
+        // Behind n other bytes, without the characters it would share with its neighbours.
+        const whole = Buffer.concat([Buffer.alloc(n), b])
+          .toString("base64")
+          .replace(/=+$/, "");
+        return whole.slice(n && n + 1, -1);
+      });
+      return [b.toString(), hex, hex.match(/../g)!.join(" "), list.join(","), list.join(", "), ...base64];
+    };
+    const found = (log: string) =>
+      forms(Buffer.from(MARK)).filter((f) => log.toLowerCase().includes(f.toLowerCase()));
+    // The search itself: each form is found in a text that has the recording in that form.
+    for (const f of forms(marked)) expect(found(f)).not.toEqual([]);
+    const p = programs({ words: said("산호빛 자전거를", "찾아 줘") });
+    const { convert } = p.runner;
+    let given = Buffer.alloc(0);
+    p.runner.convert = (job, signal) => {
+      given = fs.readFileSync(job.input);
+      return convert(job, signal);
+    };
+    const t = await app(p);
     const db = t.db.$client;
     const tables = (
       db.prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").all() as {
@@ -226,11 +252,17 @@ describe("a recording into words (#477)", () => {
     ).map((x) => x.name);
     const rows = () => tables.map((n) => [n, db.prepare(`SELECT count(*) c FROM "${n}"`).get()]);
     const before = rows();
-    expect(answerOf(await t.post())).toEqual([200, { text: "산호빛 자전거를 찾아 줘" }]);
+    expect(answerOf(await t.post(webm(marked)))).toEqual([200, { text: "산호빛 자전거를 찾아 줘" }]);
     expect(rows()).toEqual(before);
     expect(t.codes()).toEqual(["dictation_ok"]);
     for (const w of ["산호빛", "자전거", "input.webm", t.scratch]) expect(t.log()).not.toContain(w);
     for (const c of [...DICTATION_CODES, "dictation_ok"]) expect(isDictationCode(c), c).toBe(true);
+    // The marked recording did go through, and nothing of it is in the log — nor when a step fails on it.
+    expect(given.includes(MARK)).toBe(true);
+    expect(found(t.log())).toEqual([]);
+    const bad = await app(programs({ throws: "convert" }));
+    expect(answerOf(await bad.post(webm(marked)))).toEqual(refusal(500, "dictation_failed"));
+    expect(found(bad.log())).toEqual([]);
   });
 });
 

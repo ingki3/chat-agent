@@ -3346,7 +3346,7 @@ Enter(또는 보내기)를 누르면 입력창이 **바로** 비고, 메시지�
 - **경로:** 브라우저가 녹음을 메모리에 모아 `POST /api/dictation`(WebM 본문)으로 한 번 보내고, 같은 답으로 `{ text }`를 받는다. 소리는 맨 앞의 구성(Cloudflare)대로 이 Mac에 온 뒤 `audio_transcribe`와 같은 격리된 프로그램(§46)으로만 받아쓴다. OpenRouter 대체 스위치(§46.2)가 켜져 있어도 이 길은 밖으로 보내지 않는다. DB·파일·로그에 소리와 글이 남지 않는다.
 - **쓸 수 있는 사람:** `audio-transcription` 스킬(§15.4)이 켜진 계정. 설치(§46.1)가 안 됐거나, https가 아니거나, WebM 녹음을 못 하는 브라우저(예: iOS 18.4 전의 Safari)에는 단추가 없다. 확인은 `GET /api/dictation`의 `available`.
 - **한도:** 한 번에 2분(서버는 125초까지), 본문 8MB, 서버 60초(본문 받기 포함), 서버 전체에서 한 번에 하나이고 기다리는 줄은 없다(두 번째는 409 `dictation_busy`). 회의·`audio_transcribe`의 자리와는 따로다.
-- **임시 폴더:** `DATA_DIR/audio-scratch/`. 성공·실패·취소·종료 뒤 바로 지우고, 지우지 못하면 `dictation.cleanup_failed`를 남기고 다음 시작 때 다시 지운다(`audio.sweep_failed`가 없으면 지워진 것).
+- **임시 폴더:** `DATA_DIR/audio-scratch/`. 성공·실패·취소·종료 뒤 바로 지우고, 지우지 못하면 `dictation.cleanup_failed`를 남기고 다음 시작 때 다시 지운다. 그때 남은 폴더를 못 지우면 `audio.sweep_failed`가 남는다. 다만 시작 정리가 폴더 목록을 읽지 못한 때에는 이 경고도 없으므로, 경고가 없다는 것만으로 지워졌다고 보지 않는다 — `dictation.cleanup_failed`가 있었으면 서버가 쉬는 때 이 폴더가 비었는지 직접 본다.
 - **로그:** `dictation.finished` — 사용자 id, `dictationCode`(`dictation_ok` 또는 고정 코드), `durationMs`만. `jq -c 'select(.msg|startswith("dictation."))'`로 본다.
 - **밖의 로그인(Access)이 끝났을 때:** 🎤의 요청은 화면을 새로 고치지 않고 실패만 알린다. 대화 목록 같은 다른 요청은 전처럼 화면을 새로 고친다.
 - **설치 뒤 손 확인(휴대폰):** iPhone Safari·홈 화면 앱·Android Chrome에서 ① 5초쯤 말하고 끝내기 → 쓰던 글 뒤에 붙음 ② 듣는 중 취소 → 글 그대로, 마이크 표시가 꺼짐 ③ 듣는 중 다른 대화로 이동 → 마이크 표시가 꺼지고 어느 입력창에도 글이 들어오지 않음.

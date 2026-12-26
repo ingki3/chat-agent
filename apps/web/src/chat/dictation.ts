@@ -30,8 +30,12 @@ export const DICTATION_TEXT = {
   lost: "마이크가 끊겼어요. 다시 말해 주세요.",
   busy: "다른 받아쓰기를 처리하고 있어요. 잠시 뒤 다시 말해 주세요.",
   failed: "글로 바꾸지 못했어요. 다시 말해 주세요.",
+  denied: "이제 이 계정에서는 음성 입력을 쓸 수 없어요. 쓰던 글은 그대로 있어요.",
   meeting: "회의를 녹음하는 동안에는 쓸 수 없어요",
 } as const;
+
+/** Whether this account may use it on this server (`dictationApi.available`): 🎤 is shown only then. */
+export const DICTATION_KEY = ["dictation"] as const;
 
 /** What was said, after what the composer holds: not a character of that changes; one space between, if none is there. */
 export const appendSaid = (text: string, said: string): string =>
@@ -136,7 +140,15 @@ export class Dictation {
         else lost();
       };
       rec.onerror = lost;
-      for (const t of stream.getAudioTracks()) t.addEventListener("ended", lost);
+      // Silenced by the system (`mute`: a call, another app) is lost too, at once: the words said meanwhile would be
+      // missing from a text that looks whole. Only while listening — after 끝내기 the microphone is not needed.
+      const muted = () => {
+        if (this.#state.phase === "listening") lost();
+      };
+      for (const t of stream.getAudioTracks()) {
+        t.addEventListener("ended", lost);
+        t.addEventListener("mute", muted);
+      }
       rec.start();
     } catch {
       return this.#end(run, failure(DICTATION_TEXT.lost));
@@ -173,8 +185,14 @@ export class Dictation {
     try {
       said = await this.o.send(new Blob(run.parts, { type: "audio/webm" }), run.account, run.request.signal);
     } catch (e) {
-      const busy = errorCode(e) === "dictation_busy";
-      return this.#end(run, failure(busy ? DICTATION_TEXT.busy : DICTATION_TEXT.failed));
+      const code = errorCode(e);
+      const text =
+        code === "dictation_busy"
+          ? DICTATION_TEXT.busy
+          : code === "dictation_not_allowed"
+            ? DICTATION_TEXT.denied
+            : DICTATION_TEXT.failed;
+      return this.#end(run, failure(text));
     }
     if (this.#run !== run) return;
     if (this.o.locked()) return this.#end(run, null);
