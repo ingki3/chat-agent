@@ -13,7 +13,8 @@ import { readPdf } from "./helpers/doc-parse.js";
  * page; the slides one under the other in the picture, up to its height limit. Synthetic slides only.
  */
 const BROWSER = findBrowser();
-if (!BROWSER && process.env.CI) it("CI has the headless shell", () => expect(BROWSER).toBeDefined());
+// Defined in every CI shard, so that the one with the browser runs it.
+if (process.env.CI) it("CI has the headless shell", () => expect(BROWSER).toBeDefined());
 /** Each render's charts as they are laid out when it is captured, CSS px: how high, and how high its smallest letters. */
 const measured: { chart: number; letters: number }[] = [];
 const MEASURE = `JSON.stringify([...document.querySelectorAll(".vz-n svg")].map((s) => ({
