@@ -286,7 +286,10 @@ describe("every indicator on every surface (#402 C6, C7, C14)", { timeout: 20_00
     store.createFinanceSet = (scope, table, chart, inline) => {
       const spec = chart.chart as FinanceChartSpec;
       const sets = forms.map(({ symbols, rsi, names }) => {
-        const series = spec.series.filter((s) => symbols.includes(s.name));
+        const own = (all: FinanceChartSpec["series"]) => all.filter((s) => symbols.includes(s.name));
+        const series = own(spec.series);
+        const views = spec.views?.map((v) => ({ ...v, series: own(v.series) }));
+        const sources = spec.sources!.filter((s) => symbols.some((name) => s.startsWith(name)));
         const macd = series
           .filter((s) => names.includes(s.name))
           .map((s) => ({
@@ -301,7 +304,8 @@ describe("every indicator on every surface (#402 C6, C7, C14)", { timeout: 20_00
             })),
           }));
         const panes = [...(rsi ? spec.panes! : []), ...macd];
-        return create(scope, table, { ...chart, chart: { ...spec, series, panes } }, inline);
+        const kept = { ...spec, series, panes, sources, ...(views && { views }) };
+        return create(scope, table, { ...chart, chart: kept }, inline);
       });
       return sets[0]!;
     };
@@ -338,6 +342,8 @@ describe("every indicator on every surface (#402 C6, C7, C14)", { timeout: 20_00
       const day = [...html.matchAll(/<title>(\d{4}-[^<]*)<\/title>/g)].at(-1)![1]!.split("\n");
       expect(day.filter((l) => l.includes("MACD")).map((l) => l.split(":")[0])).toEqual(titles);
     };
+    /** The forks and the public links made so far: a later call reads the earlier ones again. */
+    const made: { copy: string; open: string }[][] = charts.map(() => []);
     /** Every surface but the answer's frame (`apps/web/test/finance-chart.test.ts`), without `secret`. */
     const everywhere = async (secret?: string) => {
       const read = async (res: ReturnType<typeof get>, names: string[]) => {
@@ -363,16 +369,20 @@ describe("every indicator on every surface (#402 C6, C7, C14)", { timeout: 20_00
         await read(get("owner", `/a/${id}/v/1/raw`), names);
         await read(get("owner", `/a/${id}/v/1/download`), names);
         await read(get("shared", `/a/${id}/v/1/raw`), names);
-        await read(get("shared", `/a/${forked[i]!}/v/1/raw`), names);
         const link = await post("owner", `/api/artifacts/${id}/public-links`, {
           version: 1,
           expiresInDays: 7,
         });
         expect(link.statusCode, link.body).toBe(201);
-        const { path } = link.json() as { path: string };
-        await read(app.inject({ url: `${path}/raw`, headers: { host: "localhost:3000" } }), names);
-        for (const stored of [row(id), row(forked[i]!)])
+        made[i]!.push({ copy: forked[i]!, open: (link.json() as { path: string }).path });
+        for (const { copy, open } of made[i]!) {
+          await read(get("shared", `/a/${copy}/v/1/raw`), names);
+          await read(app.inject({ url: `${open}/raw`, headers: { host: "localhost:3000" } }), names);
+        }
+        for (const stored of [id, ...made[i]!.map((m) => m.copy)].map(row)) {
           expect((JSON.parse(stored) as FinanceChartSpec).panes).toEqual(spec.panes);
+          if (secret) expect(stored).not.toContain(secret);
+        }
       }
     };
     await everywhere();
@@ -390,6 +400,7 @@ describe("every indicator on every surface (#402 C6, C7, C14)", { timeout: 20_00
         });
       }
       await everywhere(secret);
+      expect(made.map((m) => m.length)).toEqual([2, 2, 2]);
     } finally {
       knownSecrets.remove(secret);
     }
