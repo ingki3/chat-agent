@@ -1,7 +1,16 @@
 import { expect, test, type Browser, type Page } from "@playwright/test";
 import { ADMIN, csrf, newConversation, newMember, sendMessage, signIn, useAccount } from "./helpers.js";
 import { dropOn, fileCount, filesTransfer } from "./file-drop-helpers.js";
-import { followed, instrument, jumpButton, settled, still, wheelUp } from "./thread-follow-helpers.js";
+import {
+  citationPressedTwice,
+  expectParagraphKept,
+  followed,
+  instrument,
+  jumpButton,
+  settled,
+  still,
+  wheelUp,
+} from "./thread-follow-helpers.js";
 
 /**
  * 회의록 모드 (#273 stages ②, ③ and ④) in desktop Chromium with a fake microphone (`--use-fake-device-for-media-stream`: a
@@ -386,6 +395,12 @@ test(
       },
       { ref: "send", text: "/long 150", words: [50, 100] },
     );
+    // A paragraph without a source moved to, and a second press right after (#356 C2): it stays here too.
+    await sendMessage(d, "/cite partial");
+    await settled(d, id);
+    expectParagraphKept(
+      await citationPressedTwice(d, id, { entry: "next", second: "margin", mobile: false }),
+    );
     await direct.close();
 
     // At 390 px from the start: the list folded, the bar, the notice and the composer shown — and a question works.
@@ -416,6 +431,12 @@ test(
         await box3.press("Enter");
       },
       { ref: "send", text: "/long 150", words: [50, 100] },
+    );
+    // A paragraph without a source moved to, and a second press right after (#356 C2): it stays here too.
+    await sendMessage(page, "/cite partial");
+    await settled(page, id);
+    expectParagraphKept(
+      await citationPressedTwice(page, id, { entry: "next", second: "margin", mobile: false }),
     );
   },
 );
