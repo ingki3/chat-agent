@@ -66,6 +66,18 @@ function render(v: MeetingView) {
 const status = (html: string) => html.match(/data-testid="meeting-status">([^<]+)/)?.[1];
 const head = (html: string) => html.match(/data-testid="meeting-transcript-head">([^<]+)/)?.[1];
 
+it("#301 T9: back at a meeting this page has no recorder of (reloaded) — said, 녹음 중단 the way out, never 회의 종료 or a level", () => {
+  const html = render(view({ status: "recording", endedAt: null, recordingEndedAt: null }));
+  expect(status(html)).toBe("녹음 중");
+  expect(html).toContain("이 창에서는 녹음하고 있지 않아요.");
+  expect(html).toMatch(/data-testid="meeting-stop">녹음 중단</);
+  for (const none of ["meeting-finish", "meeting-level", "meeting-tab-lost"])
+    expect(html).not.toContain(none);
+  // Once it is over: neither said nor offered.
+  const over = render(view({}));
+  for (const none of ["meeting-elsewhere", "meeting-stop"]) expect(over).not.toContain(none);
+});
+
 it("the bar names each step of the end: the speakers, waiting for a reply, writing, done, failed", () => {
   expect(meetingStatusText(view({}))).toBe("화자 정리 중");
   expect(meetingStatusText(view({ finalPass: "final" }))).toBe(

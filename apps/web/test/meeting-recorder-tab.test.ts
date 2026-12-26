@@ -125,69 +125,82 @@ async function waitForUpload(n: number): Promise<void> {
 }
 const seqs = () => calls.upload.mock.calls.map((x) => x[1]);
 
-it("tab + microphone: the tab's end is noted once and the recording goes on; the microphone's end finishes; closed once", async () => {
-  fake();
-  recorders();
-  const { recorder } = await import("../src/meeting/recorder.js");
-  const f = capture("tab_mic");
-  recorder.begin(f.cap, opts("tm"));
-  const started = recorder.snapshot()!.startedAt;
-  expect(recorder.snapshot()).toMatchObject({ source: "tab_mic", tabLostAt: null, phase: "recording" });
-  await vi.advanceTimersByTimeAsync(10_000);
-  f.tab.end();
-  expect(recorder.snapshot()!.tabLostAt! - started).toBe(10_000);
-  // The same end again: still the first moment, and the recording goes on.
-  await vi.advanceTimersByTimeAsync(5_000);
-  f.tab.end();
-  expect(recorder.snapshot()!.tabLostAt! - started).toBe(10_000);
-  expect(recorder.snapshot()!.phase).toBe("recording");
-  expect(f.close).not.toHaveBeenCalled();
-  // The next piece is still cut and sent (with the microphone alone in it).
-  await vi.advanceTimersByTimeAsync(16_000);
-  await waitFor(() => calls.upload.mock.calls.length === 1, "piece 1 sent");
-  expect(recorder.snapshot()!.pieces).toBe(2);
-  // Then the microphone ends: the meeting stops as it always did — the capture closed once, at the very end.
-  f.mic.end();
-  expect(recorder.snapshot()).toMatchObject({ phase: "finishing", endCode: "meeting_mic_lost" });
-  await vi.advanceTimersByTimeAsync(100);
-  await waitFor(() => recorder.snapshot()?.phase === "done", "done");
-  expect(calls.finish).toHaveBeenCalledTimes(1);
-  expect(calls.finish).toHaveBeenCalledWith("tm", 2, "s");
-  expect(calls.stop).not.toHaveBeenCalled();
-  expect(f.close).toHaveBeenCalledTimes(1);
-  expect(f.mix.stop).toHaveBeenCalled();
-  // The note stays once the recording is over.
-  expect(recorder.snapshot()!.tabLostAt! - started).toBe(10_000);
-});
+it.each([
+  ["tab_mic", "tm"],
+  ["system_mic", "sm"], // #301 T5
+] as const)(
+  "%s: the share's end is noted once and the recording goes on; the microphone's end finishes; closed once",
+  async (mode, id) => {
+    fake();
+    recorders();
+    const { recorder } = await import("../src/meeting/recorder.js");
+    const f = capture(mode);
+    recorder.begin(f.cap, opts(id));
+    const started = recorder.snapshot()!.startedAt;
+    expect(recorder.snapshot()).toMatchObject({ source: mode, tabLostAt: null, phase: "recording" });
+    await vi.advanceTimersByTimeAsync(10_000);
+    f.tab.end();
+    expect(recorder.snapshot()!.tabLostAt! - started).toBe(10_000);
+    // The same end again: still the first moment, and the recording goes on.
+    await vi.advanceTimersByTimeAsync(5_000);
+    f.tab.end();
+    expect(recorder.snapshot()!.tabLostAt! - started).toBe(10_000);
+    expect(recorder.snapshot()).toMatchObject({ phase: "recording", endCode: null });
+    expect(f.close).not.toHaveBeenCalled();
+    // The next piece is still cut and sent (with the microphone alone in it).
+    await vi.advanceTimersByTimeAsync(16_000);
+    await waitFor(() => calls.upload.mock.calls.length === 1, "piece 1 sent");
+    expect(recorder.snapshot()!.pieces).toBe(2);
+    // Then the microphone ends: the meeting stops as it always did — the capture closed once, at the very end.
+    f.mic.end();
+    expect(recorder.snapshot()).toMatchObject({ phase: "finishing", endCode: "meeting_mic_lost" });
+    await vi.advanceTimersByTimeAsync(100);
+    await waitFor(() => recorder.snapshot()?.phase === "done", "done");
+    expect(calls.finish).toHaveBeenCalledTimes(1);
+    expect(calls.finish).toHaveBeenCalledWith(id, 2, "s");
+    expect(calls.stop).not.toHaveBeenCalled();
+    expect(f.close).toHaveBeenCalledTimes(1);
+    expect(f.mix.stop).toHaveBeenCalled();
+    // The note stays once the recording is over.
+    expect(recorder.snapshot()!.tabLostAt! - started).toBe(10_000);
+  },
+);
 
-it("the tab alone: its end finishes normally — once, nothing sent after it, never stopped", async () => {
-  fake();
-  const r = recorders();
-  const { recorder } = await import("../src/meeting/recorder.js");
-  const f = capture("tab");
-  recorder.begin(f.cap, opts("t"));
-  await vi.advanceTimersByTimeAsync(35_000);
-  await waitFor(() => calls.upload.mock.calls.length === 1, "piece 1 sent");
-  f.tab.end();
-  f.tab.end();
-  expect(recorder.snapshot()).toMatchObject({
-    phase: "finishing",
-    endCode: "meeting_tab_lost",
-    tabLostAt: null,
-  });
-  await vi.advanceTimersByTimeAsync(100);
-  await waitFor(() => recorder.snapshot()?.phase === "done", "done");
-  const made = r.made.length;
-  // A long while after: no other piece, no other request.
-  await vi.advanceTimersByTimeAsync(120_000);
-  expect(seqs()).toEqual([1, 2]);
-  expect(r.made.length).toBe(made);
-  expect(calls.finish).toHaveBeenCalledTimes(1);
-  expect(calls.finish).toHaveBeenCalledWith("t", 2, "s");
-  expect(calls.stop).not.toHaveBeenCalled();
-  expect(f.close).toHaveBeenCalledTimes(1);
-  expect(recorder.snapshot()).toMatchObject({ phase: "done", endCode: "meeting_tab_lost" });
-});
+it.each([
+  ["tab", "t", "meeting_tab_lost"],
+  ["system", "s", "meeting_system_lost"], // #301 T5
+] as const)(
+  "%s alone: its end finishes normally — once, nothing sent after it, never stopped",
+  async (mode, id, endCode) => {
+    fake();
+    const r = recorders();
+    const { recorder } = await import("../src/meeting/recorder.js");
+    const f = capture(mode);
+    recorder.begin(f.cap, opts(id));
+    await vi.advanceTimersByTimeAsync(35_000);
+    await waitFor(() => calls.upload.mock.calls.length === 1, "piece 1 sent");
+    f.tab.end();
+    f.tab.end();
+    expect(recorder.snapshot()).toMatchObject({
+      source: mode,
+      phase: "finishing",
+      endCode,
+      tabLostAt: null,
+    });
+    await vi.advanceTimersByTimeAsync(100);
+    await waitFor(() => recorder.snapshot()?.phase === "done", "done");
+    const made = r.made.length;
+    // A long while after: no other piece, no other request.
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(seqs()).toEqual([1, 2]);
+    expect(r.made.length).toBe(made);
+    expect(calls.finish).toHaveBeenCalledTimes(1);
+    expect(calls.finish).toHaveBeenCalledWith(id, 2, "s");
+    expect(calls.stop).not.toHaveBeenCalled();
+    expect(f.close).toHaveBeenCalledTimes(1);
+    expect(recorder.snapshot()).toMatchObject({ phase: "done", endCode });
+  },
+);
 
 it("ends after the end began, and those of a replaced recording, change nothing", async () => {
   fake();
@@ -503,28 +516,18 @@ it("review R4: the tab modes' levels come from the capture (no meter of the reco
   expect(recorder.snapshot()).toMatchObject({ source: "mic", tabLostAt: null });
 });
 
-it("#301 T5, T6: the system's sound alone — its end finishes normally, once; ended already at the handover: nothing recorded", async () => {
+it("#301 T5, T6: the system's sound alone — 회의 종료 pressed as its share ends: one finish; ended already at the handover: nothing recorded", async () => {
   fake();
   const r = recorders();
   const { recorder } = await import("../src/meeting/recorder.js");
   const f = capture("system");
   recorder.begin(f.cap, opts("s"));
-  await vi.advanceTimersByTimeAsync(35_000);
-  await waitFor(() => calls.upload.mock.calls.length === 1, "piece 1 sent");
-  f.tab.end();
   f.tab.end();
   void recorder.finish();
-  expect(recorder.snapshot()).toMatchObject({
-    source: "system",
-    phase: "finishing",
-    endCode: "meeting_system_lost",
-    tabLostAt: null,
-  });
   await vi.advanceTimersByTimeAsync(100);
   await waitFor(() => recorder.snapshot()?.phase === "done", "done");
-  await vi.advanceTimersByTimeAsync(120_000);
-  expect(seqs()).toEqual([1, 2]);
-  expect(calls.finish.mock.calls).toEqual([["s", 2, "s"]]);
+  expect(recorder.snapshot()).toMatchObject({ endCode: "meeting_system_lost" });
+  expect(calls.finish.mock.calls).toEqual([["s", 1, "s"]]);
   expect(calls.stop).not.toHaveBeenCalled();
   expect(f.close).toHaveBeenCalledTimes(1);
   // The share ended while the meeting was being made: no recorder made, finished with number 0.
@@ -540,43 +543,24 @@ it("#301 T5, T6: the system's sound alone — its end finishes normally, once; e
   expect(g.close).toHaveBeenCalledTimes(1);
 });
 
-it("#301 T5, T6: the system's sound with the microphone — its end noted once and the recording goes on; the microphone's end finishes; a replaced one changes nothing", async () => {
+it("#301 T5, T6: the system's sound with the microphone — ended already at the handover: lost at 00:00, the microphone records; a replaced one changes nothing", async () => {
   fake();
   recorders();
   const { recorder } = await import("../src/meeting/recorder.js");
-  const f = capture("system_mic");
-  recorder.begin(f.cap, opts("sm"));
-  const started = recorder.snapshot()!.startedAt;
-  await vi.advanceTimersByTimeAsync(10_000);
-  f.tab.end();
-  await vi.advanceTimersByTimeAsync(5_000);
-  f.tab.end();
-  expect(recorder.snapshot()).toMatchObject({ phase: "recording", endCode: null, source: "system_mic" });
-  expect(recorder.snapshot()!.tabLostAt! - started).toBe(10_000);
-  expect(f.close).not.toHaveBeenCalled();
-  await vi.advanceTimersByTimeAsync(16_000);
-  await waitFor(() => calls.upload.mock.calls.length === 1, "piece 1 sent");
-  f.mic.end();
-  expect(recorder.snapshot()).toMatchObject({ phase: "finishing", endCode: "meeting_mic_lost" });
-  await vi.advanceTimersByTimeAsync(100);
-  await waitFor(() => recorder.snapshot()?.phase === "done", "done");
-  expect(calls.finish.mock.calls).toEqual([["sm", 2, "s"]]);
-  expect(calls.stop).not.toHaveBeenCalled();
-  expect(f.close).toHaveBeenCalledTimes(1);
-  // Ended already at the handover: lost at 00:00, the microphone records. Then replaced: its late ends do nothing.
   const g = capture("system_mic");
   g.tab.readyState = "ended";
   recorder.begin(g.cap, opts("sm0"));
   const s = recorder.snapshot()!;
   expect(s).toMatchObject({ phase: "recording", pieces: 1, endCode: null });
   expect(s.tabLostAt).toBe(s.startedAt);
+  // Then replaced: its late ends do nothing.
   const next = capture("system");
   recorder.begin(next.cap, opts("sn"));
   g.tab.end();
   g.mic.end();
   expect(g.close).toHaveBeenCalledTimes(1);
   expect(recorder.snapshot()).toMatchObject({ conversationId: "sn", phase: "recording", tabLostAt: null });
-  expect(calls.finish).toHaveBeenCalledTimes(1);
+  expect(calls.finish).not.toHaveBeenCalled();
 });
 
 it("#301 T9: a piece's answer lost — the same piece again; four in a row, or a refusal (403, 409): failed, stopped, closed", async () => {

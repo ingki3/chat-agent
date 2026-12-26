@@ -72,6 +72,16 @@ export function signedInAs(client: QueryClient, account: string): boolean {
   return !!s && !s.isInvalidated && s.data?.user?.id === account;
 }
 
+/**
+ * The answer of a sign-in or settings request (a changed password): shown at once. While the sign-in was marked to be
+ * read again it may be an older account's, late — it does not confirm anything: the sign-in is read again after it.
+ */
+export function applyAuth(client: QueryClient, s: AuthState): void {
+  const unsure = client.getQueryState(AUTH_KEY)?.isInvalidated;
+  client.setQueryData(AUTH_KEY, s);
+  if (unsure) void client.invalidateQueries({ queryKey: AUTH_KEY });
+}
+
 /** Other tabs of this browser learn about logins and logouts at once (no stale account on screen). */
 const authChannel =
   typeof BroadcastChannel === "undefined" ? undefined : new BroadcastChannel("agentlee-auth");
@@ -96,7 +106,7 @@ function AuthGate() {
   const { data, isError, error, dataUpdatedAt } = useQuery({ queryKey: AUTH_KEY, queryFn: auth.state });
   useNotificationOpen();
   const set = (s: AuthState) => {
-    qc.setQueryData(AUTH_KEY, s);
+    applyAuth(qc, s);
     authChannel?.postMessage("changed");
   };
   useEffect(() => {

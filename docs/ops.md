@@ -2953,7 +2953,7 @@ stopped: 최종 정비·회의록·다시 만들기 없음. ended: 더는 쓰지
 
 ### 53.3 소리 출처 — 회의 탭 소리 (#277)·시스템 소리 (#301)
 
-시작 화면에서 **소리 출처**를 고른다. 기본값은 **마이크**이고, 선택은 기억하지 않는다. 서버·DB·API·공용 스키마는 바뀌지 않는다. 서버에는 지금과 같은 요청만 간다. 녹음은 WebM 조각으로 올리고, 정상 종료는 기존 `/finish`를 쓴다. 실패로 멈출 때는 기존 `/stop`(`upload_failed`·`mic_lost`)을 쓴다. 코드: 웹 `apps/web/src/meeting/capture.ts`(지원 판정·열기·섞기), `recorder.ts`(끝 판정), `Meeting.tsx`(선택·패널).
+시작 화면에서 **소리 출처**를 고른다. 기본값은 **마이크**이고, 선택은 기억하지 않는다. 서버·DB·API·공용 스키마는 바뀌지 않는다. 서버에 가는 요청도 지금과 같고, 회의 만들기에 이미 있던 계정 머리말(`x-agentlee-account`)을 더하는 것만 다르다(#301, 아래 '시작할 때의 계정 확인'). 녹음은 WebM 조각으로 올리고, 정상 종료는 기존 `/finish`를 쓴다. 실패로 멈출 때는 기존 `/stop`(`upload_failed`·`mic_lost`)을 쓴다. 코드: 웹 `apps/web/src/meeting/capture.ts`(지원 판정·열기·섞기), `recorder.ts`(끝 판정), `Meeting.tsx`(선택·패널).
 
 - **마이크:** 지금과 같은 경로다(원시 마이크 스트림 → 녹음기). 마이크 제약만 `{audio:{echoCancellation:true}}`로 명시했다(기준 Chrome의 기본값과 같음). Chrome 탭 회의를 스피커로 들으면서 이 모드로 녹음하면 에코 제거가 상대 목소리를 지운다. 그래서 상대 목소리는 '회의 탭 + 마이크'로 받으라고 안내한다.
 - **회의 탭 + 마이크 / 회의 탭만:** 데스크톱 Chrome(Chromium)에서만 쓸 수 있다. 판정은 표준 기능으로만 한다: `getDisplayMedia`가 있고, `getSupportedConstraints().suppressLocalAudioPlayback`가 참이고, `AudioContext`가 있어야 한다. 아니면 두 선택지를 끄고 "데스크톱 Chrome에서만 회의 탭 소리를 받을 수 있어요"를 보인다. Safari·Firefox에서 꺼지는 것은 실행해 보지 않은 추정이다.

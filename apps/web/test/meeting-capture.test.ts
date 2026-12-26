@@ -474,7 +474,7 @@ async function renderStart() {
 const radio = (html: string, mode: string) =>
   html.match(new RegExp(`<input[^>]*data-testid="meeting-source-${mode}"[^>]*>`))?.[0] ?? "";
 
-it("the start screen: three sources, the microphone chosen; the tab ones off where unsupported, with the reason", async () => {
+it("the start screen: the microphone chosen; the tab ones off where unsupported, with the reason", async () => {
   let html = await renderStart();
   expect(html).toContain("🎙️ 회의록 모드로 시작");
   expect(radio(html, "mic")).toContain('checked=""');

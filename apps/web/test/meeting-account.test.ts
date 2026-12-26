@@ -3,8 +3,8 @@ import { MemoryRouter } from "react-router";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { ACCOUNT_HEADER } from "@agentlee/shared";
-import { AUTH_KEY, signedInAs } from "../src/App.js";
-import { ApiError, meetingsApi } from "../src/api.js";
+import { App, applyAuth, AUTH_KEY, signedInAs } from "../src/App.js";
+import { ApiError, auth as authApi, meetingsApi } from "../src/api.js";
 import { Outbox, OutboxContext } from "../src/chat/outbox.js";
 import { MeetingStart } from "../src/meeting/Meeting.js";
 import { recorder } from "../src/meeting/recorder.js";
@@ -105,12 +105,34 @@ const streamOf = (...t: ReturnType<typeof track>[]) => ({
   getVideoTracks: () => t.filter((x) => x.kind === "video"),
 });
 
+/** Every element of the page, and what React gave it. */
+const nodes = () => {
+  const all = (n: Node): Node[] => [n, ...n.kids.flatMap(all)];
+  return all(page!.box as unknown as Node);
+};
+const props = (n: Node) =>
+  (n as unknown as Record<string, Record<string, (e?: unknown) => void>>)[
+    Object.keys(n).find((k) => k.startsWith("__reactProps"))!
+  ]!;
+const tick = async () => {
+  await page!.caughtUp();
+  await turns();
+  await page!.caughtUp();
+};
+/** React DOM's text nodes, which the fake page does not make itself. */
+const withText = () => {
+  const doc = page!.win.document as unknown as { createTextNode: (s: string) => unknown };
+  doc.createTextNode = (text: string) =>
+    Object.assign(new FakeElement("span", page!.win.document as never), { nodeType: 3, nodeValue: text });
+};
+
 /** The start screen of account A, the system's sound chosen; `click()` starts. */
 async function scene() {
   const s = await signIn();
   const shared = track("audio");
   const mix = track("audio");
   const closed = vi.fn(async () => {});
+  const share = vi.fn(async () => streamOf(track("video", { displaySurface: "monitor" }), shared));
   const node = { connect: (x: unknown) => x, gain: { value: 0 } };
   page = stage(() =>
     h(
@@ -131,7 +153,7 @@ async function scene() {
     mediaDevices: {
       getUserMedia: vi.fn(),
       getSupportedConstraints: () => ({}),
-      getDisplayMedia: async () => streamOf(track("video", { displaySurface: "monitor" }), shared),
+      getDisplayMedia: share,
     },
   });
   Object.assign(page.win, {
@@ -147,9 +169,7 @@ async function scene() {
       createAnalyser = () => ({ ...node, fftSize: 0 });
     },
   });
-  const doc = page.win.document as unknown as { createTextNode: (s: string) => unknown };
-  doc.createTextNode = (text: string) =>
-    Object.assign(new FakeElement("span", page!.win.document as never), { nodeType: 3, nodeValue: text });
+  withText();
   const state = vi.spyOn(meetingsApi, "state").mockResolvedValue({
     enabled: true,
     open: null,
@@ -159,17 +179,6 @@ async function scene() {
   const made = held<unknown>();
   const create = vi.spyOn(meetingsApi, "create").mockImplementation(() => made.promise as never);
   const begin = vi.spyOn(recorder, "begin").mockImplementation(() => {});
-  const all = (n: Node): Node[] => [n, ...n.kids.flatMap(all)];
-  const nodes = () => all(page!.box as unknown as Node);
-  const props = (n: Node) =>
-    (n as unknown as Record<string, Record<string, () => void>>)[
-      Object.keys(n).find((k) => k.startsWith("__reactProps"))!
-    ]!;
-  const tick = async () => {
-    await page!.caughtUp();
-    await turns();
-    await page!.caughtUp();
-  };
   const words = () =>
     nodes()
       .map((n) => n.textContent || (n as unknown as { nodeValue?: string }).nodeValue || "")
@@ -183,14 +192,16 @@ async function scene() {
     await tick();
   };
   const closes = () => [shared.stop.mock.calls.length, mix.stop.mock.calls.length, closed.mock.calls.length];
-  return { ...s, settings, state, made, create, begin, words, tick, click, closes };
+  return { ...s, share, settings, state, made, create, begin, words, tick, click, closes };
 }
 const MADE = { conversation: { id: "c1" }, meeting: {}, recorderSession: "s" };
 
 it("control: sure all along — made for this account, handed over once, nothing closed", async () => {
   const t = await scene();
   await t.click();
-  expect(t.create.mock.calls).toEqual([[undefined, { sourceLang: "ko", targetLang: null, place: "usual" }, "A"]]);
+  expect(t.create.mock.calls).toEqual([
+    [undefined, { sourceLang: "ko", targetLang: null, place: "usual" }, "A"],
+  ]);
   t.made.resolve(MADE);
   await t.tick();
   expect(t.begin).toHaveBeenCalledTimes(1);
@@ -225,6 +236,75 @@ it("the notice while the meeting is being made: never handed over, the share clo
   expect(t.begin).not.toHaveBeenCalled();
   expect(t.closes()).toEqual([1, 1, 1]);
   expect(t.words()).toContain(UNSURE);
+});
+
+it("review r1: an older account's late answer (a changed password) after the notice confirms nothing — never handed over", async () => {
+  const t = await scene();
+  await t.click();
+  const next = held<unknown>();
+  t.answers.push(next.promise);
+  const read = t.auth.invalidateQueries({ queryKey: AUTH_KEY, refetchType: "all" });
+  await turns();
+  applyAuth(t.auth, user("A"));
+  expect(t.outbox.sure).toBe(false);
+  t.made.resolve(MADE);
+  await t.tick();
+  expect(t.begin).not.toHaveBeenCalled();
+  expect(t.closes()).toEqual([1, 1, 1]);
+  expect(t.words()).toContain(UNSURE);
+  next.resolve(user("B"));
+  await read;
+  expect(t.outbox.sure).toBe(false);
+});
+
+it("review r1: such an answer with no notice before it is taken as it is: sure at once, nothing read again", async () => {
+  const { auth, outbox } = await signIn();
+  const again = vi.spyOn(auth, "invalidateQueries");
+  applyAuth(auth, { user: { id: "A", name: "new" } } as never);
+  expect(outbox.sure).toBe(true);
+  expect(auth.getQueryData(AUTH_KEY)).toEqual({ user: { id: "A", name: "new" } });
+  expect(again).not.toHaveBeenCalled();
+});
+
+it("review r1: the page's own password form — its answer after the notice has the sign-in read again, once", async () => {
+  const me = { user: { id: "A", mustChangePassword: true } } as never;
+  const state = vi.spyOn(authApi, "state").mockResolvedValue(me);
+  const changed = held<never>();
+  vi.spyOn(authApi, "changePassword").mockImplementation(() => changed.promise);
+  page = stage(() => h(App));
+  withText();
+  const location = { pathname: "/", search: "", hash: "", origin: "http://x", href: "http://x/" };
+  Object.assign(page.win, { location, history: { state: null, replaceState() {}, pushState() {} } });
+  await tick();
+  await tick();
+  expect(state).toHaveBeenCalledTimes(1);
+  props(nodes().find((n) => n.nodeName === "FORM")!).onSubmit!({ preventDefault() {} });
+  await tick();
+  // The notice, as another tab sends it; its read stays on its way.
+  state.mockImplementation(() => new Promise(() => {}));
+  const other = new BroadcastChannel("agentlee-auth");
+  other.postMessage("changed");
+  await vi.waitFor(() => expect(state).toHaveBeenCalledTimes(2));
+  changed.resolve(me);
+  await tick();
+  expect(state).toHaveBeenCalledTimes(3);
+  other.close();
+});
+
+it("review r1: the share cancelled — said, the button free again on the same screen, and the next click starts", async () => {
+  const t = await scene();
+  t.share.mockRejectedValueOnce(new DOMException("no", "NotAllowedError"));
+  await t.click();
+  expect(t.words()).toContain("화면 및 시스템 오디오 녹음");
+  expect([t.create.mock.calls.length, t.begin.mock.calls.length]).toEqual([0, 0]);
+  expect(props(nodes().find((n) => n.nodeName === "BUTTON")!).disabled).toBe(false);
+  await t.click();
+  t.made.resolve(MADE);
+  await t.tick();
+  expect(t.share).toHaveBeenCalledTimes(2);
+  expect(t.create).toHaveBeenCalledTimes(1);
+  expect(t.begin).toHaveBeenCalledTimes(1);
+  expect(t.closes()).toEqual([0, 0, 0]);
 });
 
 it("T3: the meeting made but its answer lost — closed, the failure said, and the way to that meeting shown", async () => {
