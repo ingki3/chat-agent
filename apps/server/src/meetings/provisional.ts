@@ -70,11 +70,13 @@ const GUARD_FRAME = 320;
  *   unit's end is still sent whole while it stops less than `GUARD_KEEP_SILENCE_MS` after a frame that counted.
  * Chosen by the synthetic tests (meetings-provisional.test.ts, meetings-silence.test.ts): silence or a quiet room ×
  * white noise of 0.3–5 s × −55/−45/−35 dBFS is never sent; quiet syllables (−45 dBFS), speech over −35 dBFS noise and a
- * short last word are. One rule for both paths: `speechInput`.
+ * short last word are. One rule for both paths: `speechInput` — a confirmed unit is then looked at once more (#465).
  * - Provisional: **a saving only** (PR #293 replan RT5) — a low hum or a steady tone may pass and be sent; what is never
  *   shown is the output filter's (`hallucinated`).
- * - Confirmed (#282): the only rule against sentences made of silence — no output filter there (a said "감사합니다."
- *   stays); a low hum or a steady tone may still pass and be sent (best effort).
+ * - Confirmed (#282): what it finds is always sent, and there is no output filter (a said "감사합니다." stays); a low
+ *   hum or a steady tone may still pass and be sent (best effort). Speech it misses — faint, or with no 12 dB dips
+ *   because of the noise around it — is looked for by the speaker model in the rest of the unit (`restOf`,
+ *   `withVoices`), which only ever lengthens what is sent.
  */
 const GUARD_ABS_DB = -50;
 const GUARD_MAX_ZCR = 0.25;
@@ -146,7 +148,7 @@ export function speechIn(pcm: Buffer): Speech {
 
 /**
  * The speech check's one rule, for a provisional call and a confirmed unit alike (P3; #282): less speech than
- * `GUARD_MIN_VOICED_MS` — nothing to send; else the speech found and the input — the PCM up to its last speech and
+ * `GUARD_MIN_VOICED_MS` — nothing to send by it; else the speech found and the input — the PCM up to its last speech and
  * `GUARD_KEEP_SILENCE_MS` more, cut at its end only (times in it stay the PCM's own). `detect` is `speechIn` (the meeting
  * tests' scripted pieces give a stand-in: their constant runs are no sound to judge).
  */
@@ -157,6 +159,54 @@ export function speechInput(
   const speech = detect(pcm);
   if (speech.voicedMs < GUARD_MIN_VOICED_MS) return undefined;
   return { speech, input: pcm.subarray(0, speech.keep * 2) };
+}
+
+// ---- the second look at a confirmed unit (#465): the sound after what the speech check sends ----
+
+/** Sound at or above this level is heard; a quiet room's own floor is lower. */
+const HEARD_ABS_DB = -65;
+/** Less heard sound than this after the check's part: nothing to look at again. */
+const HEARD_MIN_MS = 100;
+/** The unit's surroundings: the level a fifth of its frames stay under. */
+const BED_PART = 0.2;
+/** A voice that stands out is this far over the surroundings, for this many frames in a row (80 ms). */
+const CLEAR_DB = 8;
+const CLEAR_MIN_FRAMES = 4;
+
+/**
+ * The sound the speaker model is asked about: the whole unit with its first `sure` samples — what the speech check
+ * sends anyway — silenced, so a faint voice is not judged beside a loud one and times stay the unit's. Undefined when
+ * there is nothing to hear after them.
+ */
+export function restOf(pcm: Buffer, sure: number): Buffer | undefined {
+  const rest = Buffer.from(pcm);
+  rest.fill(0, 0, sure * 2);
+  const heard = frameFeatures(rest).filter((f) => f.db >= HEARD_ABS_DB).length;
+  return heard * (GUARD_FRAME / SAMPLES_PER_MS) >= HEARD_MIN_MS ? rest : undefined;
+}
+
+/**
+ * How many samples of a confirmed unit to send, given the voices (seconds) the speaker model heard in `restOf`: up to
+ * the last one that stands out of its surroundings and `GUARD_KEEP_SILENCE_MS` more — never less than `sure`. A voice
+ * as loud as the sound around it (a crowd's murmur, a steady noise taken for one) does not count, and neither does
+ * the sound before `sure`, which the model was not given.
+ */
+export function withVoices(
+  pcm: Buffer,
+  sure: number,
+  voices: readonly { start: number; end: number }[],
+): number {
+  const db = frameFeatures(pcm).map((f) => f.db);
+  const clear = [...db].sort((a, b) => a - b)[Math.floor(db.length * BED_PART)]! + CLEAR_DB;
+  const frame = (samples: number) => Math.floor(samples / GUARD_FRAME);
+  let keep = sure;
+  for (const v of voices) {
+    let run = 0;
+    const own = db.slice(frame(Math.max(sure, v.start * RATE)), frame(v.end * RATE));
+    if (!own.some((x) => (run = x >= clear ? run + 1 : 0) >= CLEAR_MIN_FRAMES)) continue;
+    keep = Math.max(keep, Math.round(v.end * RATE) + GUARD_KEEP_SILENCE_MS * SAMPLES_PER_MS);
+  }
+  return Math.min(pcm.length >> 1, keep);
 }
 
 export type RawSegment = { start: number; end: number; text: string };

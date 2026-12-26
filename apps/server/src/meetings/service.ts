@@ -81,7 +81,9 @@ import {
   LiveGate,
   LiveTail,
   PIECE_SAMPLES_MAX,
+  restOf,
   speechInput,
+  withVoices,
   type FrameResult,
   type LivePlan,
   type LiveTicket,
@@ -194,6 +196,9 @@ export type MeetingLimits = {
   /** #286: how often a provisional line is tried (never queued). */
   liveTickMs: number;
 };
+
+/** #465: the second look asks for any voice — fainter and shorter ones than the speakers' labels do. */
+const RECHECK = { threshold: 0.3, minDuration: 0.1 } as const;
 
 const DEFAULT_LIMITS: MeetingLimits = {
   pieceSeconds: MEETING_LIMITS.pieceSeconds,
@@ -3635,19 +3640,19 @@ export class MeetingService {
       pcm.subarray(0, cutMs === undefined ? pcm.length : msBytes(cutMs)),
     ]);
     const unitStartMs = carryPcm && prev ? prev.at + prev.cutMs! : offsetMs;
-    const unitMs = bytesMs(unit.length);
 
     // 3. Whisper on this Mac — a failure is the piece's (no outside fallback for a meeting). #282: only a unit with
-    //    speech is sent, up to 0.5 s after its last speech (`speechInput`, the provisional path's one check — cut at
-    //    its end only, so Whisper's times stay the unit's); one without is done with no sentence, its length, cut and
+    //    speech is sent, up to 0.5 s after its last speech (`toSend` — cut at its end only, so Whisper's times stay
+    //    the unit's); one without is done with no sentence, its length, cut and
     //    place as they are. No list of invented phrases here: a said "감사합니다." stays.
     let segments: Segment[] = [];
-    const said = unitMs >= 100 ? speechInput(unit, this.o.speech) : undefined;
-    if (said) {
+    const sound = await this.toSend(unit, env, workdir, signal);
+    if (!this.stillOn(meetingId, signal)) return;
+    if (sound.length) {
       // Whisper's times past the sound sent are its own invention: cut or dropped there.
-      const sentMs = bytesMs(said.input.length);
+      const sentMs = bytesMs(sound.length);
       const wav = path.join(f.out, "unit.wav");
-      fs.writeFileSync(wav, wavOf(said.input), { flag: "wx", mode: 0o600 });
+      fs.writeFileSync(wav, wavOf(sound), { flag: "wx", mode: 0o600 });
       const words = await untilStopped(
         this.o.runner.transcribe(
           { env, workdir, wav, language: sttLanguage(meeting), threshold: AUDIO_LIMITS.threshold.default },
@@ -3688,6 +3693,41 @@ export class MeetingService {
     });
   }
 
+  /**
+   * What of a confirmed unit goes to Whisper — nothing: an empty buffer. The speech check's part (`speechInput`, #282),
+   * and where there is still sound after it (#465: a faint voice, or one the noise around it hides from the check),
+   * the speaker model is asked whether a voice is in it: then up to that voice. The second look only ever adds: when
+   * it fails in any way, the check's part stands. A stop meanwhile is the caller's to see (`stillOn`), before anything
+   * is transcribed.
+   */
+  private async toSend(
+    unit: Buffer,
+    env: Extract<AudioState, { state: "available" }>["env"],
+    workdir: string,
+    signal: AbortSignal,
+  ): Promise<Buffer> {
+    if (bytesMs(unit.length) < 100) return Buffer.alloc(0);
+    const sure = speechInput(unit, this.o.speech)?.speech.keep ?? 0;
+    const rest = restOf(unit, sure);
+    let keep = sure;
+    if (rest) {
+      try {
+        const wav = path.join(workFolders(workdir).out, "check.wav");
+        fs.writeFileSync(wav, wavOf(rest), { flag: "wx", mode: 0o600 });
+        const d = await untilStopped(
+          this.o.runner.diarize({ env, workdir, wav, language: null, ...RECHECK }, signal),
+          signal,
+        );
+        // Gone before its answer counts; one that cannot be removed goes with the step's folder.
+        fs.rmSync(wav, { force: true });
+        if (d.ok) keep = withVoices(unit, sure, d.turns);
+      } catch {
+        // The check's part stands.
+      }
+    }
+    return unit.subarray(0, keep * 2);
+  }
+
   /** The tail after a piece's quiet point, transcribed on its own (nothing came after it to carry it). */
   private async flush(
     job: Extract<Job, { kind: "flush" }>,
@@ -3703,14 +3743,14 @@ export class MeetingService {
     if (!pcm) return this.failPiece(row, "meeting_decode_failed", {});
     const cut = row.cutMs!;
     const tail = pcm.subarray(Math.min(pcm.length, msBytes(cut)));
-    const unitMs = bytesMs(tail.length);
     let segments: Segment[] = [];
-    // #282: the same speech check as a piece's unit. None: no call — the piece keeps its words, its cut cleared below.
-    const said = unitMs >= 100 ? speechInput(tail, this.o.speech) : undefined;
-    if (said) {
-      const sentMs = bytesMs(said.input.length);
+    // #282: the same rule as a piece's unit (`toSend`). None: no call — the piece keeps its words, its cut cleared below.
+    const sound = await this.toSend(tail, env, workdir, signal);
+    if (!this.stillOn(meetingId, signal)) return;
+    if (sound.length) {
+      const sentMs = bytesMs(sound.length);
       const wav = path.join(workFolders(workdir).out, "unit.wav");
-      fs.writeFileSync(wav, wavOf(said.input), { flag: "wx", mode: 0o600 });
+      fs.writeFileSync(wav, wavOf(sound), { flag: "wx", mode: 0o600 });
       const words = await untilStopped(
         this.o.runner.transcribe(
           { env, workdir, wav, language: sttLanguage(meeting), threshold: AUDIO_LIMITS.threshold.default },
