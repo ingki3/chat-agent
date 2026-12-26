@@ -259,6 +259,27 @@ describe("an upload taken back while its cancel and its answer are on their way 
     expect(statuses()).toEqual(["uploading"]);
     expect(calls.posts, "uploads sent").toBe(2);
   });
+
+  it("a list read before its cancel comes back after it, its 201 not yet: its place stays free (#374)", async () => {
+    sentBefore(19);
+    open();
+    await settle();
+    now.add([file("뺀.txt")]);
+    await settle();
+    const readBefore = [...stored];
+    expect(readBefore).toHaveLength(20);
+    now.remove(now.items[0]!.key);
+    await settle();
+    cancels[0]!();
+    await settle();
+    // The late list: as the server had it before the cancel. The upload's own answer is still not back.
+    listed = readBefore;
+    await settle();
+    now.add([file("다음.txt")]);
+    await settle();
+    expect(statuses()).toEqual(["uploading"]);
+    expect(calls.posts, "uploads sent").toBe(2);
+  });
 });
 
 describe("an answer lost after the file left the latest list: nothing comes back (#361 review 3)", () => {
