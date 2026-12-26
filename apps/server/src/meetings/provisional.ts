@@ -289,14 +289,15 @@ export function aloneIn(pcm: Buffer): Alone[] {
 
 /**
  * Of `alone`, the ones the model heard a voice in: for `HEARD_MIN_MS` of the clear sound itself — a voice only beside it,
- * in the span transcribed around it, is another's. An answer past the unit's end is none (`withVoices`).
+ * in the span transcribed around it, is another's. An answer more than 20 ms past the unit's end is none, as in
+ * `withVoices`; here in whole samples, so exactly 20 ms counts at any time (what is sent is not decided here).
  */
 export function saidAlone(
   pcm: Buffer,
   alone: readonly Alone[],
   voices: readonly { start: number; end: number }[],
 ): Alone[] {
-  if (voices.some((v) => v.end * RATE > (pcm.length >> 1) + GUARD_FRAME)) return [];
+  if (voices.some((v) => sample(v.end) > (pcm.length >> 1) + GUARD_FRAME)) return [];
   const least = HEARD_MIN_MS * SAMPLES_PER_MS;
   return alone
     .filter((a) =>

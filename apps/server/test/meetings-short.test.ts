@@ -279,6 +279,30 @@ describe("#465 saidAlone: 0.1 s of the clear sound, in whole samples", () => {
     // Times whose product with the rate is not a whole number are among them.
     expect(inexact).toBeGreaterThan(400);
   });
+
+  it("C5-1: an answer that ends 20 ms past the unit's end counts whatever the unit's length; 21 ms past it does not", () => {
+    const pcm = Buffer.alloc(35 * RATE * 2);
+    const a = { start: RATE, end: 2 * RATE, from: 0, to: 3 * RATE, after: 0, before: 4 * RATE };
+    const wrong: string[] = [];
+    const inexact = [0, 0];
+    // Units of 4–35 s, every 0.01 s; the times as numbers written so and as the model counts them up (k × 0.01).
+    for (const [i, time] of [(k: number) => k / 100, (k: number) => k * 0.01].entries())
+      for (let k = 400; k <= 3500; k++) {
+        const unit = pcm.subarray(0, k * 160 * 2);
+        for (const [past, n] of [
+          [-0.001, 1],
+          [0, 1],
+          [0.001, 0],
+        ] as const)
+          if (saidAlone(unit, [a], [{ start: 1, end: time(k + 2) + past }]).length !== n)
+            wrong.push(`${20 + past * 1000} ms past ${k}`);
+        if (time(k + 2) * RATE > k * 160 + 320) inexact[i]!++;
+      }
+    expect(wrong).toEqual([]);
+    // Times that as real numbers lie past the 20 ms are among them, in both ways of writing.
+    expect(inexact[0]).toBeGreaterThan(20);
+    expect(inexact[1]).toBeGreaterThan(400);
+  });
 });
 
 describe("#465 what a unit's words lack", () => {
@@ -896,6 +920,32 @@ describe("#465 a short word, through the service", () => {
       look: (n) => (n === 1 ? LOOK(1, undefined, 26) : { ok: true, turns: turns([11, 11.6], [20, 26.02]) }),
     });
     expect(r.texts).toEqual([OWN[0]!.text, "네.", OWN[1]!.text]);
+  });
+
+  it("C5-1: exactly 20 ms past the unit's end is let by where the time in samples is no whole number; the sound sent stays", async () => {
+    // Talk to 8 s, a word at 11–11.6 s, faint sound the first question is about at 13.6–15.6 s, quiet to 16.26 s.
+    const pcm = mix(
+      noise(16_260, -75, 4),
+      cat(talk(8000, -20), silence(3000), talk(600, -25), silence(2000), talk(2000, -60), silence(660)),
+    );
+    // The case itself: as a real number the time is past the 20 ms.
+    expect(16.28 * RATE).toBeGreaterThan(s16(pcm).length / 2 + 320);
+    const own = [OWN[0]!];
+    const sounds: Buffer[] = [];
+    for (const [end, heard] of [
+      [16.279, true],
+      [16.28, true],
+      [16.281, false],
+    ] as const) {
+      const look: Look = (n) => ({ ok: true, turns: n === 1 ? [] : turns([11, 11.6], [15, end]) });
+      const r = await run({ pcm, own, again: NE, look });
+      expect(r.asked).toHaveLength(2);
+      expect("again" in r.jobs[0]!, `${end}`).toBe(heard);
+      expect(r.texts, `${end}`).toEqual([own[0]!.text, ...(heard ? ["네."] : [])]);
+      expect(rows(r.t, r.id), `${end}`).toEqual([["done", null]]);
+      sounds.push(r.sent[0]!);
+    }
+    expect(sounds.every((x) => x.equals(sounds[0]!))).toBe(true);
   });
 });
 
