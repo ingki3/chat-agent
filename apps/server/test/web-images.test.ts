@@ -2363,6 +2363,16 @@ describe("a page's declarations end at its first drawing (#315)", () => {
       }
   });
 
+  it("XHTML: a drawing with such a prefix is a whole tag, and takes nothing else with it", () => {
+    // A `<` is in no tag of XML: neither the first one here is (it is in a comment that HTML ends early), nor does its
+    // quote reach over the drawing after it.
+    for (const start of ["<svg>", "<_:svg>", "<m:math>"])
+      expect(raws(`<!--> <_:svg a=' -->${start}${M}<p title='/>`, true), start).toEqual([]);
+    expect(raws(`<_:svg a="<b>"${M}`, true)).toEqual(["/x.png"]);
+    expect(raws(`<_:svg a=">" b='/>'>${M}`, true)).toEqual([]);
+    expect(raws(`<_:svg a=">" b='>'/>${M}`, true)).toEqual(["/x.png"]);
+  });
+
   it("XHTML: an empty drawing with such a prefix takes nothing off what is read, nor time", () => {
     // The last tag read (`MAX_TAGS`) is still the declaration: the drawing is not counted, as before #315.
     expect(raws(`${"<b>".repeat(199_999)}<_:svg/><그림:math/>${M}`, true)).toEqual(["/x.png"]);

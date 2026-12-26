@@ -636,6 +636,23 @@ function scriptEnd(html, i) {
 
 /** `_s:svg`, `그림:math` — a drawing's name with a prefix that does not start with an ASCII letter. */
 const ODD_PREFIX_DRAWING = /[_\u0080-\uffff][^\t\n\f\r <>/:]*:(?:svg|math)(?=[\t\n\f\r />])/iy;
+/**
+ * Whether a drawing that is not empty starts at `j` by such a name. XML lets no `<` into a tag, quoted or not: what
+ * does not end before the next one is no tag — and no part of the page is looked at twice.
+ */
+function oddDrawingStarts(html, j) {
+  ODD_PREFIX_DRAWING.lastIndex = j;
+  if (!ODD_PREFIX_DRAWING.test(html)) return false;
+  let quote = "";
+  for (let k = j; k < html.length && html[k] !== "<"; k++) {
+    const c = html[k];
+    if (quote) {
+      if (c === quote) quote = "";
+    } else if (c === '"' || c === "'") quote = c;
+    else if (c === ">") return html[k - 1] !== "/";
+  }
+  return false;
+}
 
 /**
  * The live `<meta>` elements of an HTML page (#307 review r8), each as its attributes (names lower case, exact —
@@ -658,8 +675,6 @@ export function liveMetaTags(html, xhtml = false, whole = false) {
   let tags = 0;
   const isSpace = isHtmlSpace;
   const prefixes = xhtml && !whole;
-  /** Where the last empty drawing passed over ends: a `<` before that is in its attributes, no drawing of its own. */
-  let passed = 0;
   while (i < n && tags < MAX_TAGS) {
     const lt = html.indexOf("<", i);
     if (lt < 0) break;
@@ -680,10 +695,9 @@ export function liveMetaTags(html, xhtml = false, whole = false) {
     }
     const end = html[i + 1] === "/";
     let j = i + (end ? 2 : 1);
-    // An XML prefix may also start with "_" or a letter that is not ASCII: only a drawing by such a name is looked at.
-    ODD_PREFIX_DRAWING.lastIndex = j;
-    const odd = prefixes && !end && i >= passed && ODD_PREFIX_DRAWING.test(html);
-    if (!odd && !/[A-Za-z]/.test(html[j] ?? "")) {
+    if (!/[A-Za-z]/.test(html[j] ?? "")) {
+      // An XML prefix may also start with "_" or a letter that is not ASCII: only a drawing by such a name matters.
+      if (prefixes && !end && oddDrawingStarts(html, j)) break;
       i += 1;
       continue;
     }
@@ -733,14 +747,6 @@ export function liveMetaTags(html, xhtml = false, whole = false) {
     if ((local === "svg" || local === "math") && !selfClosing) {
       if (!whole) break;
       foreign++;
-    }
-    // Empty: passed over like every other tag that does not start with a letter, and not counted either — what follows
-    // is read as before #315.
-    if (odd) {
-      tags--;
-      passed = i;
-      i = lt + 1;
-      continue;
     }
     // XHTML: `<script …/>` is an empty element — nothing after it is its text.
     if (name === "script" && !inForeign && !xhtml) {
