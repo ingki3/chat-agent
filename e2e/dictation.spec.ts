@@ -350,8 +350,11 @@ type At = { x: number; y: number; radiusX?: number; radiusY?: number };
 /** Fingers on the screen, as the browser itself takes them (a tap, a long press and a scroll are its own doing). */
 async function finger(page: Page) {
   const cdp = await page.context().newCDPSession(page);
-  const touch = (type: "touchStart" | "touchMove" | "touchEnd", touchPoints: At[]) =>
-    cdp.send("Input.dispatchTouchEvent", { type, touchPoints });
+  /** `when`: the time it is made at, on the page's own clock (`performance.now()`), whenever it is really sent. */
+  const touch = async (type: "touchStart" | "touchMove" | "touchEnd", touchPoints: At[], when?: number) => {
+    const timestamp = when && ((await page.evaluate(() => performance.timeOrigin)) + when) / 1000;
+    await cdp.send("Input.dispatchTouchEvent", { type, touchPoints, ...(timestamp && { timestamp }) });
+  };
   const down = (...at: At[]) => touch("touchStart", at);
   const move = (...at: At[]) => touch("touchMove", at);
   const up = () => touch("touchEnd", []);
@@ -362,8 +365,14 @@ async function finger(page: Page) {
     if (slip) await move({ ...at, y: at.y + slip });
     await up();
   };
-  return { down, move, up, tap };
+  const tapAt = async (at: At, when: number) => {
+    await touch("touchStart", [at], when);
+    await touch("touchEnd", [], when + 20);
+  };
+  return { down, move, up, tap, tapAt };
 }
+/** Nothing sent by a finger, and by now a new press of one is taken: it is not within half a second of the end. */
+const past = (page: Page) => page.waitForTimeout(600);
 async function middle(on: Locator): Promise<At> {
   const b = (await on.boundingBox())!;
   return { x: b.x + b.width / 2, y: b.y + b.height / 2 };
@@ -426,7 +435,7 @@ test.describe("a press begun while it is held", () => {
         await expect(button(page, "음성으로 입력")).toBeVisible({ timeout: 300 });
         for (let i = 0; i < 5; i++) await it.again();
         await it.up();
-        await page.waitForTimeout(300);
+        await past(page);
         expect(seen).toEqual([]);
         // The words and nothing after them (no space typed); 🎤 not pressed either.
         await expect(box(page)).toHaveValue(/^(쓰던 글 )?가짜 받아쓰기 \d+의 .*문장이에요\.$/);
@@ -480,43 +489,10 @@ test.describe("a press begun while it is held", () => {
       });
   }
 
-  for (const name of ["보내기", "깊이 조사"] as const)
-    test(`C2: a finger held on 취소, let go once the words are in and ${name} is there, sends nothing`, async ({
-      page,
-      baseURL,
-    }, info) => {
-      test.skip(info.project.name !== "desktop", "one recording at a time on the server");
-      await open(page, baseURL!);
-      const seen = await countedSends(page);
-      const answer = await heldAnswer(page);
-      await pinned(page);
-      // On a wide screen a part of 취소 is where the row's last buttons come: here all of it, over the one named.
-      await page.addStyleTag({
-        content: `.composer .voice button:last-of-type { position: fixed; top: 120px; left: ${name === "보내기" ? 160 : 20}px; z-index: 10 }`,
-      });
-      await box(page).fill("쓰던 글");
-      await listen(page);
-      await button(page, "끝내기").click();
-      await expect.poll(answer.here).toBe(true);
-      const it = await press(page, "취소", "a finger");
-      await it.down();
-      answer.go();
-      await expect(button(page, "음성으로 입력")).toBeVisible();
-      await it.up();
-      await page.waitForTimeout(300);
-      expect(seen).toEqual([]);
-      await expect(box(page)).toHaveValue(/^쓰던 글 가짜 받아쓰기 .*문장이에요\.$/);
-      // Tapped anew, at the same place: that one sends, once.
-      const anew = await press(page, name, "a finger");
-      await anew.down();
-      await anew.up();
-      await expect.poll(() => seen.length).toBe(1);
-      await page.waitForTimeout(300);
-      expect(seen).toHaveLength(1);
-    });
-
-  // Nothing the finger is on goes away here: the row is laid out anew, and a button that sends comes under it.
+  // The row is laid out anew, and a button that sends comes under the finger; of these only 취소 itself goes away.
   for (const [from, name] of [
+    ["취소", "보내기"],
+    ["취소", "깊이 조사"],
     ["파일 첨부", "깊이 조사"],
     ["the runtime chip", "보내기"],
     ["the text", "보내기"],
@@ -559,7 +535,7 @@ test.describe("a press begun while it is held", () => {
       answer.go();
       await expect(box(page)).toHaveValue("쓰던 글 말한 글");
       await f.up();
-      await page.waitForTimeout(300);
+      await past(page);
       expect(seen).toEqual([]);
       expect(picking).toBe(0);
       await expect(page.getByRole("dialog", { name: "런타임·모델 선택" })).toHaveCount(0);
@@ -570,6 +546,123 @@ test.describe("a press begun while it is held", () => {
       await page.waitForTimeout(300);
       expect(seen).toHaveLength(1);
     });
+
+  // The page is kept busy, and hears of the finger only once the words are in — the order a busy phone may have.
+  for (const [name, after] of [
+    ["보내기", 0],
+    ["깊이 조사", 0],
+    ["보내기", 700],
+  ] as const)
+    test(`C2: a finger down before the words, heard of ${after} ms after them, does not press ${name}; one down 0.4 s after them neither, 0.6 s does`, async ({
+      page,
+      baseURL,
+    }) => {
+      await open(page, baseURL!);
+      const seen = await countedSends(page);
+      // The answer is given within the page, in the very task that keeps it busy: nothing comes between.
+      await page.evaluate(() => {
+        const real = window.fetch;
+        const json = { ok: true, status: 200, headers: new Headers({ "content-type": "application/json" }) };
+        window.fetch = (...a) =>
+          a[0] === "/api/dictation" && a[1]?.method === "POST"
+            ? new Promise((r) => {
+                const answer = () => r({ ...json, json: async () => ({ text: "말한 글" }) } as Response);
+                Object.assign(window, { answer });
+              })
+            : real(...a);
+      });
+      await box(page).fill("쓰던 글");
+      await listen(page);
+      await button(page, "끝내기").click();
+      await page.waitForFunction(() => "answer" in window);
+      const at = await middle(box(page));
+      await page.addStyleTag({
+        content: `.composer .bar:not(:has(.voice)) ${name === "보내기" ? ".primary" : ".research-start"} {
+          position: fixed; left: ${at.x - 30}px; top: ${at.y - 15}px; width: 60px; height: 30px; z-index: 40 }`,
+      });
+      const f = await finger(page);
+      await page.evaluate((after) => {
+        const w = window as unknown as { answer: () => void; downs: object[]; over: number };
+        const busy = (ms: number) => {
+          for (const until = performance.now() + ms; performance.now() < until;);
+        };
+        w.downs = [];
+        window.addEventListener("pointerdown", (e) =>
+          w.downs.push({ made: e.timeStamp, heard: performance.now() }),
+        );
+        // As soon as the words are in and the buttons are there, before anything else is heard of.
+        new MutationObserver((_, o) => {
+          if (document.querySelector(".composer .voice")) return;
+          o.disconnect();
+          w.over = performance.now();
+          busy(after);
+        }).observe(document.querySelector(".composer")!, { childList: true, subtree: true });
+        setTimeout(() => {
+          busy(400);
+          w.answer();
+        }, 50);
+      }, after);
+      // (Not `page.waitForTimeout`: it may wait for the page.) Two taps: their clicks come after the second is down.
+      await new Promise((r) => setTimeout(r, 200));
+      await Promise.all([f.down(at), f.up(), f.down(at), f.up()]);
+      await expect(box(page)).toHaveValue("쓰던 글 말한 글");
+      await page.waitForTimeout(700);
+      const { downs, over } = await page.evaluate(() => {
+        const w = window as unknown as { downs: { made: number; heard: number }[]; over: number };
+        return { downs: w.downs, over: w.over };
+      });
+      // It was so: down before the words were in, heard of after.
+      expect(downs).toHaveLength(2);
+      for (const d of downs) {
+        expect(d.made).toBeLessThan(over);
+        expect(d.heard).toBeGreaterThanOrEqual(over + after);
+      }
+      expect(seen).toEqual([]);
+
+      await f.tapAt(at, over + 400);
+      await page.waitForTimeout(300);
+      expect(seen).toEqual([]);
+      await f.tapAt(at, over + 600);
+      await expect.poll(() => seen.length).toBe(1);
+      const made = await page.evaluate(() =>
+        (window as unknown as { downs: { made: number }[] }).downs.map((d) => d.made),
+      );
+      expect(made.slice(2).map((m) => Math.round((m - over) / 20) * 20)).toEqual([400, 600]);
+    });
+
+  test("C3: a finger on 취소 as the last of the sound comes in and goes to be written gives it up", async ({
+    page,
+    baseURL,
+  }) => {
+    await page.addInitScript(() => {
+      const w = window as unknown as { last: () => void };
+      const come = new Promise<void>((r) => (w.last = r));
+      Object.defineProperty(MediaRecorder.prototype, "onstop", {
+        set(this: MediaRecorder, told: (e: Event) => void) {
+          this.addEventListener("stop", (e) => void come.then(() => told(e)));
+        },
+      });
+    });
+    await open(page, baseURL!);
+    const seen = await countedSends(page);
+    const held = await heldOnItsWay(page);
+    await box(page).fill("쓰던 글");
+    await listen(page);
+    await button(page, "끝내기").click();
+    await expect(page.getByTestId("voice")).toContainText("글로 바꾸는 중");
+    const f = await finger(page);
+    await f.down(await middle(button(page, "취소")));
+    await page.evaluate(() => (window as unknown as { last: () => void }).last());
+    await held.sent;
+    await f.up();
+    await expect(button(page, "음성으로 입력")).toBeVisible();
+    held.go();
+    await page.waitForTimeout(300);
+    await expect(box(page)).toHaveValue("쓰던 글");
+    await expect(page.getByTestId("voice-note")).toHaveCount(0);
+    expect(await tracks(page)).toEqual(["ended"]);
+    expect(seen).toEqual([]);
+  });
 
   // The row as it is really laid out, nothing put anywhere: the browser presses by where the finger came down, and
   // the page hears of where it was lifted — 6 px away, off the button that came. (Each width on one project only: it is
@@ -681,11 +774,17 @@ test.describe("a press begun while it is held", () => {
     await page.keyboard.press("Enter");
     await sent(1);
     await nothing();
-    await send.evaluate((b: HTMLElement) => b.click());
+    // As screen readers press: a click by itself, told as the first of its kind or as none.
+    await send.evaluate((b) =>
+      b.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, detail: 1 })),
+    );
     await sent(2);
     await nothing();
-    await send.click();
+    await send.evaluate((b: HTMLElement) => b.click());
     await sent(3);
+    await nothing();
+    await send.click();
+    await sent(4);
   });
 
   test("C2: a finger's press is kept from pressing once, not the click after it", async ({
@@ -703,6 +802,8 @@ test.describe("a press begun while it is held", () => {
     await it.down();
     answer.go();
     await expect(button(page, "음성으로 입력")).toBeVisible();
+    // The mouse's other button, pressed meanwhile, is not the finger's.
+    await page.mouse.click(5, 5, { button: "right" });
     // A second finger, put down after that, does not make the first one's press a new one. (Told by the page itself:
     // this browser takes two fingers for no tap at all.)
     await page.evaluate(() =>
@@ -768,7 +869,7 @@ test.describe("a press begun while it is held", () => {
       answer.go();
       await expect(box(page)).toHaveValue("쓰던 글 말한 글");
       await f.up();
-      await page.waitForTimeout(300);
+      await past(page);
       expect(seen).toEqual([]);
       await f.down(await beside());
       await f.up();
@@ -836,7 +937,7 @@ test.describe("a press begun while it is held", () => {
         );
         for (let i = 0; i < 5; i++) await it.again();
         await it.up();
-        await page.waitForTimeout(300);
+        await past(page);
         expect(seen).toEqual([]);
         await expect(box(page)).toHaveValue(said ? /^쓰던 글 가짜 받아쓰기 .*문장이에요\.$/ : "쓰던 글");
         // Pressed anew: that one sends, once.
@@ -904,6 +1005,7 @@ test.describe("what a finger does in the composer otherwise", () => {
         await expect(button(page, "음성으로 입력")).toBeVisible();
         await expect(box(page)).toHaveValue(end === "취소" ? "쓰던 글" : "쓰던 글 말한 글");
       }
+      await past(page);
       expect(seen).toEqual([]);
       await tap(button(page, "보내기"));
       await expect.poll(() => seen.length).toBe(1);

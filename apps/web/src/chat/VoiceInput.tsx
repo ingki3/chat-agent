@@ -9,7 +9,7 @@ import {
 import { useQuery } from "@tanstack/react-query";
 import { dictationApi } from "../api.js";
 import { recorder, unsupportedReason } from "../meeting/recorder.js";
-import { DICTATION_KEY, DICTATION_TEXT, type Dictation, type DictationState } from "./dictation.js";
+import { DICTATION_KEY, DICTATION_TEXT, type Dictation } from "./dictation.js";
 
 const elapsed = (ms: number) => {
   const s = Math.max(0, Math.floor(ms / 1000));
@@ -30,7 +30,7 @@ function Elapsed({ since }: { since: number }) {
  * A button of the composer in whose place one that sends may stand next (#477): ■ 중지, 취소, and the ones that only say
  * why nothing is sent while it is dictated into. It goes with the press begun on it — a key or the mouse, let go only
  * after that — and nothing is sent: the one that comes is another element (another type or `key`). (A finger:
- * `useBoxPresses`.) If this has the focus as it goes, the composer's box takes it: a key still held would press the new
+ * `useSendPresses`.) If this has the focus as it goes, the composer's box takes it: a key still held would press the new
  * button or 🎤, or type a space into the text — there it does nothing, and Tab goes on to the text.
  */
 export function GoingButton(look: ComponentProps<"button">) {
@@ -44,38 +44,47 @@ export function GoingButton(look: ComponentProps<"button">) {
   return <button {...look} ref={self} type="button" />;
 }
 
+/** How long after the end of a dictation a finger that comes down sends nothing yet (ms): its words are to be seen. */
+const SEEN_MS = 500;
+
 /**
- * The composer's box (its `ref`): a finger's press during which the dictation changed presses nothing in it (#477). The
- * browser gives a tap to whatever is there by then — a button that sends, once the words came in and the row was laid
- * out anew — and by a place of its own choosing: so no place is asked, only whether `voice.snapshot()` (another object
- * at each change) is still the one the press began with. Begun anywhere: the box grows as it is written into. Nor does
- * one whose own button went meanwhile (■ 중지, the reply over). A click without a finger — a key, a screen reader
- * (`detail` 0), the mouse — is let through.
+ * The two buttons that send what the composer holds (`data-sends`: 보내기, 깊이 조사) are not pressed by a finger that
+ * came down before a dictation was over, or within `SEEN_MS` after (#477): the browser gives a tap to whatever is there
+ * by then, and that button came under it with the words. Nor by one whose own button went meanwhile (■ 중지, the reply
+ * over). When it came down is the event's own time, and which one it was its `pointerId`: a busy page hears of both
+ * later, and of two taps' clicks after the second came down. Every other button is pressed as ever, and so are these by
+ * the mouse, a key and a screen reader. (A tap's click calls itself the mouse's in Safari: not asked.)
  */
-export function useBoxPresses(voice: Dictation) {
-  const box = useRef<HTMLDivElement>(null);
+export function useSendPresses(talking: boolean) {
+  const over = useRef(-Infinity);
+  // Over as the buttons that send are put there.
+  useLayoutEffect(() => {
+    if (talking) return () => void (over.current = performance.now());
+  }, [talking]);
   useEffect(() => {
-    let began: { state: DictationState; on: Node } | null = null;
+    const fingers = new Map<number, PointerEvent>();
     const down = (e: PointerEvent) => {
-      if (e.isPrimary)
-        began = e.pointerType === "mouse" ? null : { state: voice.snapshot(), on: e.target as Node };
+      if (e.pointerType !== "mouse") fingers.set(e.pointerId, e);
     };
+    const gone = (e: PointerEvent) => void fingers.delete(e.pointerId);
     const click = (e: MouseEvent) => {
-      if (!e.detail) return;
-      const stale = began && (began.state !== voice.snapshot() || !began.on.isConnected);
-      began = null;
-      if (!stale || !box.current?.contains(e.target as Node)) return;
+      const { pointerId } = e as PointerEvent;
+      const by = fingers.get(pointerId);
+      fingers.delete(pointerId);
+      if (!by || !(e.target as Element).closest("[data-sends]")) return;
+      if (by.timeStamp >= over.current + SEEN_MS && (by.target as Node).isConnected) return;
       e.preventDefault();
       e.stopPropagation();
     };
     window.addEventListener("pointerdown", down, true);
+    window.addEventListener("pointercancel", gone, true);
     window.addEventListener("click", click, true);
     return () => {
       window.removeEventListener("pointerdown", down, true);
+      window.removeEventListener("pointercancel", gone, true);
       window.removeEventListener("click", click, true);
     };
-  }, [voice]);
-  return box;
+  }, []);
 }
 
 /**
