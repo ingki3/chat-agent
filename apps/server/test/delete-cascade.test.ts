@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { CSRF_HEADER, type Message, type Run, type Share } from "@agentlee/shared";
 import { buildApp, type BuildOptions } from "../src/app.js";
 import { loadConfig } from "../src/config.js";
-import { openDb, runMigrations, type Db } from "../src/db/client.js";
+import { createTestDb, openDb, runMigrations, type Db } from "../src/db/client.js";
 import { RuntimeRegistry } from "../src/runtime/adapter.js";
 import { ClaudeAdapter } from "../src/runtime/claude.js";
 import { FakeRuntime } from "../src/runtime/fake.js";
@@ -22,7 +22,7 @@ import { noteStarted } from "../src/runtime/forget.js";
 import { readKey } from "../src/secrets/markers.js";
 import { CODEX_MODELS, CodexAdapter } from "../src/runtime/codex.js";
 import { replayQuery, sdk, type ReplayLog } from "./helpers/claude-replay.js";
-import { cx, newLog, replaySpawn } from "./helpers/codex-replay.js";
+import { cx, neverCreated, newLog, replaySpawn } from "./helpers/codex-replay.js";
 import { CLAUDE_KEY, CODEX_KEY } from "./helpers/context-harness.js";
 import { findSnippet, verifyStats } from "../src/citations/verify.js";
 
@@ -1288,11 +1288,13 @@ describe("runtime sessions past 48 hours (#470)", () => {
     await until(() => there(s) === 0 && w.app.purge!.pendingFor() === 0);
   });
 
-  it("Codex: a resume that failed counts until its process has exited — the records stay, then go", async () => {
+  /** A Codex conversation (recorded app-server) with one question answered, its process gone. */
+  const codexConversation = async () => {
     const { dataDir, db } = folder("agentlee.db");
     const log = newLog();
     const replay: NonNullable<Parameters<typeof replaySpawn>[2]> = { delayMs: 1 };
-    const play = replaySpawn({ q1: cx.answer("답"), q2: cx.answer("답") }, log, replay);
+    const play = replaySpawn({ q1: cx.answer("답"), q2: cx.answer("답"), q3: cx.answer("답") }, log, replay);
+    const uncreated = { next: false };
     const running = new Set<number>(); // by the order they started in
     const runtimes = new RuntimeRegistry();
     runtimes.register(
@@ -1303,6 +1305,7 @@ describe("runtime sessions past 48 hours (#470)", () => {
           auth: { kind: "api_key", apiKey: CODEX_KEY },
         }),
         spawn: (o) => {
+          if (uncreated.next) return neverCreated();
           const child = play(o);
           const n = log.spawns.length;
           running.add(n);
@@ -1311,6 +1314,7 @@ describe("runtime sessions past 48 hours (#470)", () => {
         },
         bundledCatalog: async () => ({ models: CODEX_MODELS.map((m) => ({ slug: m.id })) }),
         executable: "/nonexistent/codex",
+        requestTimeoutMs: 1000,
       }),
     );
     const w = await world({ dataDir, db, extra: { runtimes } });
@@ -1335,6 +1339,12 @@ describe("runtime sessions past 48 hours (#470)", () => {
     const deletes = () => log.requests.filter((r) => r.method === "thread/delete").length;
     await until(() => running.size === 0);
     expect(left()).toBe(2);
+    const gone = () => until(() => left() === 0 && w.app.purge!.pendingFor() === 0);
+    return { w, db, c, log, replay, running, uncreated, left, deletes, gone };
+  };
+
+  it("Codex: a resume that failed counts until its process has exited — the records stay, then go", async () => {
+    const { w, db, c, log, replay, running, left, deletes, gone } = await codexConversation();
     // The next question resumes it: refused (another thread shows up), and its process takes 3.4 s to go — longer than
     // the failed resume waits for it.
     const other = "01a1c86a-0000-7000-8000-00000000beef";
@@ -1351,8 +1361,22 @@ describe("runtime sessions past 48 hours (#470)", () => {
       expect([left(), deletes()]).toEqual([2, 0]);
       await new Promise((r) => setTimeout(r, 10));
     }
-    await until(() => left() === 0 && w.app.purge!.pendingFor() === 0);
+    await gone();
     expect(deletes()).toBe(1);
+  });
+
+  it("Codex: a resume whose process was never created holds nothing up — the records go once the session is over", async () => {
+    const { w, db, c, uncreated, left, deletes, gone } = await codexConversation();
+    uncreated.next = true;
+    expect((await w.waitRun((await w.say(c, "q2")).run.id)).status).toBe("failed");
+    uncreated.next = false;
+    expect((await w.waitRun((await w.say(c, "q3")).run.id)).status).toBe("done");
+    expect([rows(db).length, left()]).toEqual([2, 2]); // answered on a new session; the first is still here
+    expect(await w.app.runs!.quiet(c, 1000)).toBe(true);
+    startedAt(db, Date.now() - H48);
+    expect(w.app.purge!.retire()).toBe(2);
+    await gone();
+    expect(deletes()).toBe(2);
   });
 
   it("a resumed session whose model cannot be switched counts the same", async () => {
@@ -1419,6 +1443,32 @@ describe("runtime sessions past 48 hours (#470)", () => {
     await b.purge!.idle();
     await new Promise((r) => setTimeout(r, 100)); // they had their chance
     expect([there(s), fs.existsSync(upload), b.purge!.pendingFor()]).toEqual([2, true, 2]);
+  });
+
+  it("nor are those of a database in memory: a folder whose own database still has the session keeps it", async () => {
+    const db = createTestDb();
+    cleanups.push(() => db.$client.close());
+    const a = await world({ db });
+    const c = conversation(a);
+    const s = a.session(c, "x");
+    // Another folder with the same records and a database of its own, where the session is valid.
+    const second = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "agentlee-retire-"));
+    cleanups.push(() => fs.rmSync(second, { recursive: true, force: true }));
+    fs.cpSync(path.join(a.dataDir, "runtimes"), path.join(second, "runtimes"), { recursive: true });
+    db.$client.prepare("VACUUM INTO ?").run(path.join(second, "agentlee.db"));
+    const own = openDb(path.join(second, "agentlee.db"));
+    cleanups.push(() => own.$client.close());
+    const at = (f: string) => path.join(second, path.relative(a.dataDir, f));
+    const copy: Planted = { id: s.id, file: at(s.file), meta: at(s.meta) };
+    a.app.purge!.close(); // it stops before its jobs are done
+    expect((await a.owner.send("DELETE", `/api/conversations/${c}`)).statusCode).toBe(200);
+    expect(a.app.purge!.pendingFor()).toBe(2);
+    await a.app.close();
+    const b = await restart(second, db);
+    b.purge!.resume();
+    await b.purge!.idle();
+    await new Promise((r) => setTimeout(r, 100)); // they had their chance
+    expect([there(copy), rows(own), b.purge!.pendingFor()]).toEqual([2, [s.id], 2]);
   });
 
   it("a hand-over that fails keeps the row and leaves no job, and says so; the next tick does it", async () => {

@@ -128,6 +128,7 @@ export type CodexChild = {
   readonly stdout: NodeJS.ReadableStream;
   readonly pid?: number | undefined;
   once(event: "exit", listener: (code: number | null, signal: NodeJS.Signals | null) => void): unknown;
+  once(event: "error", listener: (e: Error) => void): unknown;
   kill(signal?: NodeJS.Signals): boolean;
 };
 
@@ -802,8 +803,13 @@ export class CodexAdapter implements RuntimeAdapter {
         child.kill("SIGKILL");
       }
     };
-    /** Resolves when the process has exited (or after `ms` — it was SIGKILLed, so it is going). */
-    const exitedP = new Promise<void>((resolve) => child.once("exit", () => resolve()));
+    /** Resolves when the process has exited. One that was never created has no `exit`: its error is the end (#470). */
+    const exitedP = new Promise<void>((resolve) => {
+      child.once("exit", () => resolve());
+      child.once("error", () => {
+        if (child.pid === undefined) resolve(); // with a pid it started: an error is not its end
+      });
+    });
     // A resumed thread is live from its process's start until that process has exited, like a new one (#54 r4).
     if (resumeId !== undefined) {
       noteStarted(resumeId);

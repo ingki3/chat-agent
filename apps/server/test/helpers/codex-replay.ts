@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import path from "node:path";
@@ -413,6 +414,14 @@ export function replaySpawn(
       },
     }) as unknown as CodexChild;
   };
+}
+
+/** The system refuses to create the process (#470): Node reports `error` and `close`, never `exit`. */
+export function neverCreated(): CodexChild {
+  const child = spawn("/nonexistent/codex", [], { stdio: "pipe" });
+  child.on("error", () => {}); // as spawnIsolated: an error does not take the server with it
+  child.stdin.on("error", () => {});
+  return child;
 }
 
 /**

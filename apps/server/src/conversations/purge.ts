@@ -19,7 +19,7 @@ export const RECONCILE_PENDING_KEY = "deletion.reconcile_incomplete";
 
 export type PurgeOptions = {
   dataDir: string;
-  /** The database is not this folder's own (another file): its jobs stay, none is run on this folder (#470). */
+  /** The database is not this folder's own: its jobs stay, none is run on this folder (#470). */
   foreign?: boolean;
   runtimes: RuntimeRegistry;
   /** The run manager: a deleted conversation's jobs wait until its dropped runs have really stopped. */

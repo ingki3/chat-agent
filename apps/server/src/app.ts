@@ -1471,12 +1471,12 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
     app.addHook("preClose", async () => meetings.close());
     // Left-overs of the last run (cut-off uploads, files whose row never came) — only on the data folder's own
     // database: an app on another database (tests on the default folder) must not judge this folder's files.
-    // Its deletion jobs neither: another database's may name sessions this folder still uses (#470). One in memory is
-    // new with this server, so its jobs are this server's own.
+    // Its deletion jobs neither: another database's may name sessions this folder still uses (#470). So with a database
+    // in memory (tests) a deleted conversation's runtime records stay; the real server always opens the folder's file.
     const which = databaseOf(opts.db!, config.dataDir);
     const deletion = new ConversationPurge(opts.db!, app.conversations!, {
       dataDir: config.dataDir,
-      foreign: which === "other",
+      foreign: which !== "own",
       runtimes,
       runs: runManager,
       // The conversation's uploads (inside the file-write lock) and a meeting's own folder (#273).

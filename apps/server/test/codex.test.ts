@@ -5,6 +5,7 @@ import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it } from "vitest";
 import {
@@ -23,6 +24,7 @@ import {
   RpcError,
   threadNotFound,
   type CodexAdapterOptions,
+  type CodexChild,
 } from "../src/runtime/codex.js";
 import { LinkedFolderError, startedHere } from "../src/runtime/forget.js";
 import crypto from "node:crypto";
@@ -39,6 +41,7 @@ import { McpTokens } from "../src/isolation/tokens.js";
 import { McpService } from "../src/mcp/service.js";
 import {
   cx,
+  neverCreated,
   newLog,
   recordingSpawn,
   replaySpawn,
@@ -962,6 +965,40 @@ describe("Codex adapter (#16): settings it hands to the app-server", () => {
     // A process that exits in time: close resolves.
     const quick = await adapter({ x: cx.answer("ok") }).a.start(ctx());
     await expect(quick.close()).resolves.toBeUndefined();
+  }, 10_000);
+
+  it("a resume (#470) whose process was never created has no exit to wait for; one that started and failed has", async () => {
+    const { a, root } = adapter({ x: cx.answer("ok") });
+    const s = await a.start(ctx());
+    await s.close();
+    const resume = async (spawn: (o: SpawnIsolatedOptions) => CodexChild) => {
+      const b = new CodexAdapter({
+        connection: () => ({
+          id: "c1",
+          dir: path.join(root, "conn"),
+          auth: { kind: "api_key", apiKey: KEY },
+        }),
+        spawn,
+        bundledCatalog: async () => CATALOG,
+        executable: "/nonexistent/codex",
+        requestTimeoutMs: 100,
+      });
+      let exited: (() => Promise<void>) | undefined;
+      const sessionStarted = (_id: string, done?: () => Promise<void>) => void (exited = done);
+      await expect(b.resume(s.externalSessionId, { ...ctx(), sessionStarted })).rejects.toThrow();
+      return exited!();
+    };
+    await resume(neverCreated);
+    expect(startedHere(s.externalSessionId)).toBe(false);
+    // It runs, and reports an error (a signal that could not be sent): over only once it has exited.
+    const log = newLog();
+    const play = replaySpawn({}, log, { initializeGate: new Promise(() => {}), exitDelayMs: 2300 });
+    await resume((o) => {
+      const child = Object.assign(play(o), { pid: 999_999_999 }); // no such process group
+      setImmediate(() => (child as unknown as EventEmitter).emit("error", new Error("kill EPERM")));
+      return child;
+    });
+    expect(log.exits).toBe(1);
   }, 10_000);
 
   it("closing the session kills the process", async () => {
