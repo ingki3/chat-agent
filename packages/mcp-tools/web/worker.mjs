@@ -640,8 +640,9 @@ function scriptEnd(html, i) {
  * dependency: comments, doctype and processing instructions are skipped; raw-text elements (`script`, `style`,
  * `textarea`, `title` …) end only at their own end tag, so a `<!--` or a `<meta` inside them is text; `template` and
  * `noscript` count their nesting and nothing inside them is live. Reading ends at the first `svg` or `math` that is
- * not empty (#315): from there on other rules decide what is text, and they turn back to HTML's in places. `whole`
- * reads on as well as it can — for names to hide only, never for a candidate.
+ * not empty (#315): from there on other rules decide what is text, and they turn back to HTML's in places. In XHTML
+ * also with a prefix (`s:svg`), whatever it stands for: ending early only leaves candidates out. `whole` reads on as
+ * well as it can, and as it did before #315 — for names to hide only, never for a candidate.
  * @param {string} html @returns {Record<string,string>[]}
  */
 export function liveMetaTags(html, xhtml = false, whole = false) {
@@ -653,6 +654,9 @@ export function liveMetaTags(html, xhtml = false, whole = false) {
   let foreign = 0;
   let tags = 0;
   const isSpace = isHtmlSpace;
+  // XML names, and so prefixes, may also start with "_" or a letter that is not ASCII.
+  const prefixes = xhtml && !whole;
+  const nameStart = prefixes ? /[A-Za-z_\u0080-\uffff]/ : /[A-Za-z]/;
   while (i < n && tags < MAX_TAGS) {
     const lt = html.indexOf("<", i);
     if (lt < 0) break;
@@ -673,7 +677,7 @@ export function liveMetaTags(html, xhtml = false, whole = false) {
     }
     const end = html[i + 1] === "/";
     let j = i + (end ? 2 : 1);
-    if (!/[A-Za-z]/.test(html[j] ?? "")) {
+    if (!nameStart.test(html[j] ?? "")) {
       i += 1;
       continue;
     }
@@ -719,7 +723,8 @@ export function liveMetaTags(html, xhtml = false, whole = false) {
     // Inside SVG/MathML an element is foreign: `title`, `style`, `script` there are no raw-text elements, and a
     // self-closing one (`<title/>`) is empty (review r10).
     const inForeign = foreign > 0;
-    if ((name === "svg" || name === "math") && !selfClosing) {
+    const local = prefixes ? name.slice(name.lastIndexOf(":") + 1) : name;
+    if ((local === "svg" || local === "math") && !selfClosing) {
       if (!whole) break;
       foreign++;
     }
@@ -851,7 +856,8 @@ export function extractHtml(html, url, xhtml = false) {
   // A page whose chrome-free text is nearly empty (an app shell): fall back to everything visible.
   if (text.length < 200 && main === undefined) text = htmlToText(body);
   const images = pageImages(html, url, xhtml);
-  // Every address read as a declaration, a candidate or not (#315): the server keeps them out of the title and site.
+  // The addresses read as declarations to the end of the page, candidates or not, within the same limits as the
+  // candidates (`MAX_PAGE_IMAGES`, `MAX_PICTURE_SPELLINGS`; #315): the server keeps them out of the title and site.
   const namedImages = pageImages(html, url, xhtml, true);
   return {
     title: title || undefined,

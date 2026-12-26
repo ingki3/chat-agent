@@ -2295,13 +2295,6 @@ describe("review r13 (#307)", () => {
   });
 });
 
-// ---------------------------------------------------------------------------------------------------- #328
-
-/**
- * 답변 그림 조건 완화 (#328): whether to add a picture is the model's call; the server refuses only a turn whose user
- * message says no (`refusesPictures`), besides the exclusions it had — a youth account, a scheduled run, no decoder
- * (web/images.ts `denial`, the one decision of candidates, image search and the attach).
- */
 describe("a page's declarations end at its first drawing (#315)", () => {
   const base = new URL("https://news.test/a.html");
   const M = `<meta property="og:image" content="/x.png">`;
@@ -2333,6 +2326,39 @@ describe("a page's declarations end at its first drawing (#315)", () => {
     expect(raws(`<meta name="description" content="<svg><math>"><p title='<svg>'>${M}`)).toEqual(["/x.png"]);
     expect(raws(`<!-- <svg> --><title><svg></title><script>"<svg>"</script>${M}`)).toEqual(["/x.png"]);
     expect(raws(`<svgx>${M}`)).toEqual(["/x.png"]);
+  });
+
+  it("XHTML: a drawing's start with a prefix ends them too; in HTML such a name is no drawing", () => {
+    for (const [name, ns] of [
+      ["svg", "http://www.w3.org/2000/svg"],
+      ["math", "http://www.w3.org/1998/Math/MathML"],
+    ])
+      // A prefix need not start with an ASCII letter.
+      for (const p of ["s", "a-b.c", "_", "_s", "그림"]) {
+        const f = `<${p}:${name} xmlns:${p}="${ns}"><${p}:title>${M}</${p}:title></${p}:${name}>`;
+        expect(raws(f, true), f).toEqual([]);
+        expect(raws(`${f}${M}`, true), f).toEqual([]);
+        expect(raws(`<meta property="twitter:image" content="/own.png"/>${f}`, true), f).toEqual([
+          "/own.png",
+        ]);
+        // Nothing is taken off the names to hide, and HTML reads as before.
+        expect(
+          pageImages(f, base, true, true).map((i) => i.raw),
+          f,
+        ).toEqual(["/x.png"]);
+        expect(raws(f), f).toEqual(["/x.png"]);
+        // … nor put on them: a title without a prefix is read there as text, as before.
+        const own = `<${p}:${name}><title>${M.replace("/x.", "/y.")}</title></${p}:${name}>${M}`;
+        expect(
+          pageImages(own, base, true, true).map((i) => i.raw),
+          own,
+        ).toEqual(["/x.png"]);
+        // An empty one, and other names, end nothing.
+        expect(raws(`<${p}:${name} a="1"/>${M}`, true), f).toEqual(["/x.png"]);
+        expect(raws(`<${p}:x${name}/><${p}:g></${p}:g><${name}:p></${name}:p>${M}`, true), f).toEqual([
+          "/x.png",
+        ]);
+      }
   });
 
   it("an address left out as a candidate still counts where a title or site name spells it", async () => {
@@ -2378,6 +2404,13 @@ describe("a page's declarations end at its first drawing (#315)", () => {
   });
 });
 
+// ---------------------------------------------------------------------------------------------------- #328
+
+/**
+ * 답변 그림 조건 완화 (#328): whether to add a picture is the model's call; the server refuses only a turn whose user
+ * message says no (`refusesPictures`), besides the exclusions it had — a youth account, a scheduled run, no decoder
+ * (web/images.ts `denial`, the one decision of candidates, image search and the attach).
+ */
 describe("#328: pictures unless the turn refuses them", () => {
   const html = (head: string) =>
     `<!doctype html><html><head><meta charset="utf-8"><title>글</title>${head}</head><body><article><p>${"산은 높고 물은 깊다. ".repeat(20)}</p></article></body></html>`;
