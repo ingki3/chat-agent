@@ -1831,6 +1831,10 @@ label.inline {
   .notice.banner {
     width: calc(100% - 16px);
   }
+  /* The room a runtime's name takes once read (#326): with less, the row is not wrapped and the popover cut off more. */
+  .rtchip .rt-name.reading {
+    width: 120px;
+  }
 }
 .md.plain {
   white-space: pre-wrap;
@@ -1943,6 +1947,11 @@ a.btnlink:focus-visible,
   display: inline-flex;
   padding: 0;
   gap: 0;
+}
+/* The chip starts its line here: its popover opens to the right — to the left it was cut off, out of reach (#326). */
+.sched-form .chipwrap .pop {
+  right: auto;
+  left: 0;
 }
 .sched-form legend {
   font-size: 14px;
