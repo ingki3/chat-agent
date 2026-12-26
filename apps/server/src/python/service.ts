@@ -628,8 +628,8 @@ function readOutput(
       skip(rel, "not_text");
       return undefined;
     }
-    // Empty — a BOM alone is no text — or NUL, or more than one leading BOM (#340): the content check that follows
-    // looks past one BOM only, so a second one could hide markup from it.
+    // Empty — a BOM alone is no text — or NUL, or more than one leading BOM (#340): one is what a CSV for Excel
+    // needs, more is a mistake of the code.
     if (!text || text === BOM || text.startsWith(BOM + BOM) || text.includes("\0")) {
       skip(rel, "not_text");
       return undefined;

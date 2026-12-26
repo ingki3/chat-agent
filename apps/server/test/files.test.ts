@@ -1027,6 +1027,35 @@ describe("review #102: links, the database check, a failing fsync, detection gap
     expect(check("<!-- hi --><!---->\n  <svg onload='x'/>", "md")).toBe(false);
     expect(check("<html><!-- %PDF- --></html>", "pdf")).toBe(false);
     expect(check(" %PDF-1.7", "pdf")).toBe(false);
+    // Any number of BOMs, wherever they stand before the content (#350): the same answer as without them — markup is
+    // refused, text passes, and text that starts as a tag does is refused as it always was.
+    const bom = "\ufeff";
+    const bodies: [string, boolean][] = [
+      ["<script>alert(1)</script>", false],
+      ["<!DOCTYPE html><p>x</p>", false],
+      ["<headcount>,금액\r\n", false],
+      ["이름,금액\r\n김철수,1000\r\n", true],
+      ["<b>굵게</b> 메모", true],
+    ];
+    for (const lead of [
+      "",
+      bom,
+      bom.repeat(2),
+      bom.repeat(5),
+      `${bom}\n${bom}`,
+      ` \t${bom}`,
+      `<!-- a -->${bom}`,
+    ])
+      for (const kind of ["txt", "md", "csv"] as const)
+        for (const [body, passes] of bodies)
+          expect(check(lead + body, kind), JSON.stringify([lead, body, kind])).toBe(passes);
+    // Across the 1 MiB read (a BOM's three bytes in two chunks), and a file of BOMs that ends in the middle of one.
+    for (const pad of [1, 2, 3])
+      for (const [body, passes] of bodies)
+        expect(check(" ".repeat(1024 * 1024 - pad) + bom + body, "txt"), `${pad} ${body}`).toBe(passes);
+    const cut = path.join(dir, "cut");
+    fs.writeFileSync(cut, Buffer.from(bom.repeat(3)).subarray(0, 8));
+    expect(contentMatches(cut, "txt")).toBe(true);
     // Markdown that opens with a comment and then is markdown still passes; so does HTML later in a document.
     expect(check("<!-- toc -->\n# 제목\n<b>굵게</b>", "md")).toBe(true);
     expect(check("# 제목\n\n<html> 태그 설명", "md")).toBe(true);
