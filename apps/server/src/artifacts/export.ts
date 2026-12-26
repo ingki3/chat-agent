@@ -130,7 +130,7 @@ export const RENDER_LIMITS = {
   maxHeight: 6000,
   /** The diagrams of a document (#183): all of their drawing, and the characters of their SVGs together. */
   drawMs: 8000,
-  maxDrawnChars: 8_000_000,
+  maxDrawnChars: 4_000_000,
 };
 
 export type RenderJob = { format: ExportFormat; doc: Served; scripts: boolean };
