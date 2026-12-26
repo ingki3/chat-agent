@@ -64,7 +64,9 @@ function adapter(rec: Recording, o: { auth?: ClaudeAuth; noConnection?: boolean;
   return { a, log, spawns, root };
 }
 
-const ctx = (over: Partial<StartContext> = {}): StartContext => ({
+const ctx = (
+  over: Partial<Omit<StartContext, "mcp">> & { mcp?: StartContext["mcp"] | undefined } = {},
+): StartContext => ({
   conversationId: "c-1",
   userId: "u-mom",
   history: [],
@@ -72,7 +74,7 @@ const ctx = (over: Partial<StartContext> = {}): StartContext => ({
   model: "claude-haiku-5-5",
   tools: ["echo_time"],
   mcp: { url: "http://127.0.0.1:45678/mcp", token: "run-token-abc" },
-  ...over,
+  ...(over as Partial<StartContext>),
 });
 
 async function collect(events: AsyncIterable<RuntimeEvent>) {
@@ -370,7 +372,11 @@ describe("Claude adapter (#15): settings it hands to the SDK", () => {
       x: [
         sdk.init({ session: "s" }),
         sdk.delta("ok"),
-        { ...(sdk.result() as object), usage: { output_tokens: 3 }, total_cost_usd: undefined } as SDKMessage,
+        {
+          ...(sdk.result() as object),
+          usage: { output_tokens: 3 },
+          total_cost_usd: undefined,
+        } as unknown as SDKMessage,
       ],
     });
     const s = await a.start(ctx());
@@ -515,9 +521,15 @@ const realBin = (() => {
     return undefined;
   }
 })();
-// Needs to reach api.anthropic.com (an invalid key is enough: the API answers 401).
+/**
+ * Tests that reach Anthropic's real services run only when asked for (`CLAUDE_ONLINE=1`) — the default suite never
+ * touches the network — and when the host is reachable. An invalid key is enough: the API answers 401.
+ */
 const online =
-  isMac && realBin && spawnSync("/usr/bin/nc", ["-z", "-G", "3", "api.anthropic.com", "443"]).status === 0;
+  process.env.CLAUDE_ONLINE === "1" &&
+  isMac &&
+  !!realBin &&
+  spawnSync("/usr/bin/nc", ["-z", "-G", "3", "api.anthropic.com", "443"]).status === 0;
 
 describe.skipIf(!isMac || !realBin)("Claude adapter (#15): real CLI in the sandbox (macOS)", () => {
   it.skipIf(!online)(

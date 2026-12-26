@@ -61,6 +61,12 @@ describe("the chip's label and choices (#19)", () => {
     expect(chipLabel({ runtime: "codex", model: "x" }, options)).toBe("Codex · x");
     expect(chipLabel(null)).toBe("쓸 수 있는 런타임 없음");
   });
+  it("#326 with none to show: 불러오는 중… while it is being read, else that there is none; a value is shown either way", () => {
+    expect(chipLabel(null, options, true)).toBe("불러오는 중…");
+    expect(chipLabel(null, options, false)).toBe("쓸 수 있는 런타임 없음");
+    for (const reading of [true, false])
+      expect(chipLabel(opus, options, reading)).toBe("Claude Code · Opus 5.5");
+  });
   it("offers 공용으로 쓰기 only with both a personal and a shared connection", () => {
     expect(canChooseShared(options[0])).toBe(true);
     expect(canChooseShared({ ...options[0]!, connections: [conn("shared")] })).toBe(false);

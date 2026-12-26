@@ -23,6 +23,7 @@ import {
 } from "@agentlee/mcp-tools/finance";
 import { SELFTEST_SKILL, SKILL_CATALOGUE } from "@agentlee/mcp-tools/skills";
 import { UserStore } from "../src/auth/users.js";
+import { AppEvents } from "../src/events.js";
 import { createTestDb } from "../src/db/client.js";
 import {
   closeInstant,
@@ -491,7 +492,7 @@ describe("finance tools replay their recorded answers (#30)", () => {
 describe("finance egress (#30)", () => {
   it("each tool gets its own proxy with exactly its hosts", async () => {
     const db = createTestDb();
-    const users = new UserStore(db);
+    const users = new UserStore(db, new AppEvents());
     const mom = users.create({ email: "mom@example.com", name: "엄마", role: "member", passwordHash: "x" });
     const allowLists = new Map<string, readonly string[]>();
     const tokens = new McpTokens();
@@ -665,7 +666,7 @@ describe("finance egress (#30)", () => {
 describe("who gets the finance tools (#30, FR-1.6)", () => {
   function setup() {
     const db = createTestDb();
-    const users = new UserStore(db);
+    const users = new UserStore(db, new AppEvents());
     const mom = users.create({ email: "mom@example.com", name: "엄마", role: "member", passwordHash: "x" });
     const son = users.create({
       email: "son@example.com",
@@ -1655,7 +1656,7 @@ describe("#324·#310(1): exchange-rate labels in KST, the latest trading day's h
     expect(t.rows.at(-1)![t.columns.indexOf("출처")]).toBe("Yahoo Finance");
     expect(b.chart.spec.series[0]!.asOf?.at(-1)).toBe("2026-12-11 15:56 ET 장중 (지연)");
     const summary = finalize("finance_chart", b.summary);
-    const items = summary.items as { lastClose: unknown }[];
+    const items = (summary as Record<string, unknown>).items as { lastClose: unknown }[];
     expect(fields(items[0]!.lastClose)).toEqual(want);
     expect(labelsOf(summary)).toContain(label);
     expect(JSON.stringify([quote, hist, b, summary])).not.toContain("2026-12-11 16:00 ET 종가");

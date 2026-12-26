@@ -927,7 +927,7 @@ describe(
       fs.writeFileSync(attachment, "ATTACHED", { mode: 0o600 });
       const id = await backupNow(one.app, f.cookies.admin);
       // The live data folder the restore replaces: recognisable old content (a 5th user, a marker file).
-      one.app.users!.create({ email: "old-only@x", name: "old", role: "member", passwordHash: null });
+      one.app.users!.create({ email: "old-only@x", name: "old", role: "member", passwordHash: "x" });
       await one.close();
       fs.writeFileSync(path.join(L.dataDir, "marker"), "old");
       return { ...L, backup: path.join(L.backupDir, id), key: loadMasterKey(L.keyPath) };

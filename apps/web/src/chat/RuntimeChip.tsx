@@ -14,6 +14,8 @@ const dotClass = (r: string | null | undefined) =>
  */
 export function RuntimeChip(props: {
   settings: ChatSettings | null;
+  /** What `settings` come from is being read, with nothing read yet (#326). */
+  reading: boolean;
   options: RuntimeOption[] | undefined;
   onChange: (change: ChangeSettingsRequest) => Promise<void>;
   notice?: string | null | undefined;
@@ -66,7 +68,7 @@ export function RuntimeChip(props: {
       setChanging(false);
     }
   };
-  const label = chipLabel(s, options);
+  const label = chipLabel(s, options, props.reading);
 
   return (
     <span className="chipwrap" ref={wrap}>
@@ -94,7 +96,7 @@ export function RuntimeChip(props: {
         }}
       >
         <span className={`dot ${dotClass(s?.runtime)}`} />
-        <span className="rt-name">{label}</span>
+        <span className={`rt-name${!s && props.reading ? " reading" : ""}`}>{label}</span>
       </button>
       {open && (
         <div className="pop open small" role="dialog" aria-label="런타임·모델 선택">

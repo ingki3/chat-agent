@@ -12,15 +12,6 @@
     "allowJs": true,
     "checkJs": false
   },
-  "include": ["test"],
-  // Files with type errors from before #349: fix a file and take it out. No new file goes in here.
-  "exclude": [
-    "test/artifact-export.test.ts",
-    "test/backup.test.ts",
-    "test/claude.test.ts",
-    "test/file-tools.test.ts",
-    "test/finance-chart.test.ts",
-    "test/finance.test.ts",
-    "test/runs.test.ts"
-  ]
+  // Every test, with no `exclude`: a file with type errors is fixed, not left out (`ci-rules.test.ts`).
+  "include": ["test"]
 }

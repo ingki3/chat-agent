@@ -2,6 +2,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import ts from "typescript";
 import { describe, expect, it } from "vitest";
 import { EXTERNAL_KEY_NAMES } from "../../apps/server/src/external-keys.js";
 
@@ -388,6 +389,11 @@ describe("the test configs (#377)", () => {
     const files = [...server, ...shared, ...scripts, ...e2e];
     const unchecked = files.filter((f) => /\.d\.([cm]?ts|[^/]*\.ts)$/.test(f));
     expect(unchecked, 'rename these files without ".d." — their types are not checked').toEqual([]);
+    // Nor is a test left out by name: the server's list of exceptions is gone (#517).
+    const config = ts.parseConfigFileTextToJson("tsconfig.test.json", read("apps/server/tsconfig.test.json"));
+    expect(config.error).toBeUndefined();
+    expect(config.config).toMatchObject({ include: ["test"] });
+    expect(config.config).not.toHaveProperty("exclude");
   });
 
   it("T6: the tests over 20 s carry the tag `slow` with a time limit of their own; the export tests `browser`", () => {
