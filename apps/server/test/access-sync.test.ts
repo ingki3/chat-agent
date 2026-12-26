@@ -88,7 +88,7 @@ async function boot(db: Db, m: CloudflareMock | undefined, retryMs = 30) {
     url: string;
     cookie?: string;
     body?: object;
-    edgeEmail?: string;
+    edgeEmail?: string | undefined;
   }) => {
     const write = o.method !== "GET";
     const headers: Record<string, string> = o.edgeEmail

@@ -161,7 +161,10 @@ async function start(script: FakeScript, graceMs = 3000, adapter?: RuntimeAdapte
         payload: { text },
       })
     ).json<{ run: Run; assistant: { id: string } }>();
-  const waitRun = async (id: string, until = (r: { endedAt: number | null }) => r.endedAt !== null) => {
+  const waitRun = async (
+    id: string,
+    until = (r: { endedAt: number | null; status: string }) => r.endedAt !== null,
+  ) => {
     for (let i = 0; i < 500; i++) {
       const r = app.runs!.get(id)!;
       if (until(r)) return r;

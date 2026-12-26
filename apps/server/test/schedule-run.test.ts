@@ -41,7 +41,7 @@ import { refuseEnd } from "./helpers/refuse-end.js";
  * notification consistent (PRD FR-8.3·8.4·8.6); a crash at any step leaves exactly one message, one conversation run
  * per attempt, one result and one notification; the connection warning comes once per occurrence (FR-11.8).
  */
-const closers: (() => Promise<unknown>)[] = [];
+const closers: (() => unknown)[] = [];
 afterEach(async () => {
   while (closers.length) await closers.pop()!();
 });

@@ -86,7 +86,9 @@ describe("the frame's page (C8)", () => {
     const res = await app.inject({ method: "GET", url: MAP_FRAME_PATH });
     expect(res.statusCode).toBe(200);
     expect(res.headers["content-type"]).toMatch(/^text\/html/);
-    const [a, b] = res.headers["content-security-policy"] as string[];
+    const [a, b] = (res.headers as Record<string, string | string[] | undefined>)[
+      "content-security-policy"
+    ] as string[];
     expect([a, b]).toEqual([...mapFrameCsp(NAVER_MAP_HOSTS)]);
     const d = directives(a!);
     const boot = bootOf(res.body);

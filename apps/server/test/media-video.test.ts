@@ -1,3 +1,4 @@
+import type { EventEmitter } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -2345,7 +2346,10 @@ describe("video jobs — review r7 regressions (held outcomes)", () => {
   });
 
   it("4: a long retry leaves no abort listeners behind its waits", async () => {
-    const { getEventListeners } = await import("node:events");
+    const { getEventListeners } = (await import("node:events")) as unknown as Pick<
+      typeof EventEmitter,
+      "getEventListeners"
+    >;
     const t = await start({
       limits: { retryMs: 10 },
       server: fakeServer({ submit: () => new Response(null, { status: 402 }) }),

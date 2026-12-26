@@ -3,6 +3,7 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
+import type { InjectOptions, LightMyRequestResponse } from "fastify";
 import { afterEach, describe, expect, it } from "vitest";
 import { buildApp } from "../src/app.js";
 import { loadConfig } from "../src/config.js";
@@ -37,7 +38,7 @@ async function start(env: Record<string, string> = { TEMP_GATE_CODE: CODE }, gat
 /** The gate covers tunnel requests only: make every injected request arrive with the public Host. */
 const EDGE = { host: PRODUCTION_SETTINGS.PUBLIC_HOST };
 function throughTunnel<T extends Awaited<ReturnType<typeof buildApp>>>(app: T): T {
-  const inject = app.inject.bind(app) as (o: object) => ReturnType<T["inject"]>;
+  const inject: (o: InjectOptions) => Promise<LightMyRequestResponse> = app.inject.bind(app);
   app.inject = ((o: string | { headers?: object }) =>
     inject(
       typeof o === "string" ? { url: o, headers: EDGE } : { ...o, headers: { ...EDGE, ...o.headers } },

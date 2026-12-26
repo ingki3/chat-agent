@@ -31,7 +31,7 @@ import { findSnippet, verifyStats } from "../src/citations/verify.js";
  */
 
 type App = Awaited<ReturnType<typeof buildApp>>;
-const cleanups: (() => Promise<void> | void)[] = [];
+const cleanups: (() => unknown)[] = [];
 afterEach(async () => {
   while (cleanups.length) await cleanups.pop()!();
 });
