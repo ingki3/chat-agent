@@ -1601,7 +1601,11 @@ export async function readUpThenBack(
 export type PressedTwice = {
   /** The button under the second press, by its text (null: none — nothing there but the thread). */
   under: string | null;
-  /** The paragraph's top edge at the second press and once all was still (px, the page): the same when it moved at once. */
+  /**
+   * The paragraph's top edge as the first press gave it the focus, at the second press, and once all was still (px, the
+   * page): the same when it moved at once.
+   */
+  atFocus: number;
   atSecond: number;
   atRest: number;
   /** The distance from the bottom at rest, and in the last frame looked at. */
@@ -1668,8 +1672,20 @@ export async function citationPressedTwice(
       p,
     );
   expect(await under(at), "the button under the first press").toBe((await button.textContent())!.trim());
+  // Read in the page as the focus comes, right after the move was asked for: a move that takes time is seen by it even
+  // when the second press comes late, once that move is over.
+  await mark.evaluate((el) =>
+    el.addEventListener(
+      "focus",
+      () => {
+        (window as unknown as { __citeAtFocus: number }).__citeAtFocus = el.getBoundingClientRect().top;
+      },
+      { once: true },
+    ),
+  );
   await press(at);
   await expect(mark).toBeFocused();
+  const atFocus = await page.evaluate(() => (window as unknown as { __citeAtFocus: number }).__citeAtFocus);
   await page.waitForTimeout(120);
   const point = second === "same" ? at : { x: t.x + 5, y: t.y + t.height / 2 };
   const seen = await under(point);
@@ -1694,6 +1710,7 @@ export async function citationPressedTwice(
   await page.unroute(url);
   return {
     under: seen,
+    atFocus,
     atSecond,
     atRest,
     gap: gap0,
@@ -1709,6 +1726,10 @@ export function expectParagraphKept(r: PressedTwice) {
   expect(r.under, "no button under the second press").toBeNull();
   expect(r.max, "the paragraph's largest move through 50 more words (px)").toBeLessThanOrEqual(2);
   expect(r.gapAfter - r.gap, "the answer grew below (px)").toBeGreaterThan(50);
+  expect(
+    Math.abs(r.atRest - r.atFocus),
+    "how far the thread still had to go as the paragraph got the focus (px)",
+  ).toBeLessThanOrEqual(2);
   expect(
     Math.abs(r.atRest - r.atSecond),
     "how far the thread still had to go at the second press (px)",
