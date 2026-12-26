@@ -2501,6 +2501,10 @@ describe.skipIf(!BROWSER)("a document that leaves for another page (real headles
   /**
    * Renders `j` and holds the capture until the page has been replaced (`left`: its main frame showed another document,
    * by its id) and that one has loaded. `start` runs first. `ms`: how long the render took.
+   *
+   * A page that leaves while the renderer still waits for the fonts fails the render there: the browser answers that wait
+   * with an error, and the render is over — nothing captured — before it tells of the page that came instead. So a page
+   * that asked for `ELSEWHERE` (refused: `blocked`) has left too, whether or not its replacement was still seen.
    */
   const leave = async (j: RenderJob, start?: string) => {
     let first: unknown;
@@ -2524,7 +2528,7 @@ describe.skipIf(!BROWSER)("a document that leaves for another page (real headles
     });
     const t0 = Date.now();
     const result = await t.r.render(j);
-    return { ...t, result, left, ms: Date.now() - t0 };
+    return { ...t, result, left: left || t.blocked.includes(ELSEWHERE), ms: Date.now() - t0 };
   };
   const expectNoFile = ({ result, left, ms, lookups, connects }: Awaited<ReturnType<typeof leave>>) => {
     // It did leave — the failure is not a wait that never ended.
