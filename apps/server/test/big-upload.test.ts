@@ -2521,7 +2521,7 @@ describe("U2 — one verdict after every wait: ended, then past its time (410), 
     expect((await put(app, f.cookies.owner, conv.id, uploadId, 2, p2!)).statusCode).toBe(200);
     clock.t += 59 * 60_000;
     const other = Buffer.from(p2!);
-    other[PIECE - 1] ^= 0xff;
+    other[PIECE - 1]! ^= 0xff;
     // Past the request's first look (the cancel's record, its time) before the time goes on.
     const looked = vi.spyOn(app.files!, "isCancelled");
     const { body, rest } = slowBody(other.subarray(0, 100));

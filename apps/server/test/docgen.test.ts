@@ -609,7 +609,7 @@ describe("guards: limits, pictures, secrets, validation (#49)", () => {
       ["doc_limit", "doc_limit"],
       ["doc_unavailable", "doc_unavailable"],
       ["weird", "doc_failed"],
-    ])
+    ] as const)
       expect(
         await create(new DocGenService({ db, files: () => app.files, runner: failing(code) }), scope, {}),
       ).toEqual({ ok: false, code: want });

@@ -699,7 +699,9 @@ describe("#324: answers stored before it and web builds from before it", () => {
       ["shared, current", SharedView.parse(view.json()).messages],
       ["shared, before #324", BeforeSharedView.parse(view.json()).messages],
     ] as const) {
-      const notes = list.flatMap((m) => m.parts.filter((p) => p.type === "finance_note"));
+      const notes = list.flatMap((m: { parts: (typeof list)[number]["parts"][number][] }) =>
+        m.parts.filter((p) => p.type === "finance_note"),
+      );
       expect(
         notes.map((n) => n.sources.map((x) => x.label)),
         schemaName,

@@ -12,7 +12,7 @@ import { knownMasks, knownPieceAtStart, knownSecrets } from "../src/secrets/know
 import { closers, piece, SPEECH } from "./helpers/meeting-app.js";
 import { shownText } from "../../web/test/helpers/transcript-text.js";
 import { answerWith as answerLines, rows as storedRows } from "./helpers/translation-app.js";
-import { bodyOf, register, setup, warm } from "./helpers/live-translation.js";
+import { bodyOf, register, setup, warm, type T } from "./helpers/live-translation.js";
 
 vi.mock("../../web/src/Sidebar.js", () => ({ CONVERSATIONS_KEY: ["conversations"] }));
 

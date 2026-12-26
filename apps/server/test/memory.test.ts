@@ -80,7 +80,8 @@ async function start(
     context?: Parameters<typeof startContextApp>[1]["context"];
   } = {},
 ) {
-  const models = (m: ModelCapability[]) => (o.window ? m.map((x) => ({ ...x, contextWindow: o.window })) : m);
+  const models = (m: ModelCapability[]) =>
+    o.window ? m.map((x) => ({ ...x, contextWindow: o.window! })) : m;
   const claude = new FakeRuntime({ models: models(CLAUDE_MODELS), needsConnection: true, ...o.script });
   const codex = new FakeRuntime({ id: "codex", models: models(CODEX_MODELS), needsConnection: true });
   const runtimes = new RuntimeRegistry({ minContextWindow: 0 });

@@ -2390,15 +2390,14 @@ describe("fork — remapParts (#52)", () => {
       ]),
       source: new Map<string, string>(),
     };
-    const table = (artifactId: string, chart: string) =>
-      ({
-        type: "table",
-        columns: [],
-        rows: [],
-        artifactId,
-        artifactVersion: 1,
-        chart: { artifactId: chart, version: 1 },
-      }) as const;
+    const table = (artifactId: string, chart: string): Extract<MessagePart, { type: "table" }> => ({
+      type: "table",
+      columns: [],
+      rows: [],
+      artifactId,
+      artifactVersion: 1,
+      chart: { artifactId: chart, version: 1 },
+    });
     const out = remapParts([table("t1", "c1"), table("t2", "c9"), table("t9", "c1")], ids);
     expect(out).toEqual([
       { ...table("T1", "C1") },
