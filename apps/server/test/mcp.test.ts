@@ -5,12 +5,18 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { FINANCE_TOOLS } from "@agentlee/mcp-tools/finance";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { CSRF_HEADER, type Run } from "@agentlee/shared";
-import { SELFTEST_SKILL } from "@agentlee/mcp-tools/skills";
+import { GOOGLE_NEWS_SKILL, SEARCH_GOOGLE_SKILL, SELFTEST_SKILL } from "@agentlee/mcp-tools/skills";
 import { buildApp } from "../src/app.js";
 import { loadConfig } from "../src/config.js";
 import { createTestDb } from "../src/db/client.js";
 import { McpTokens } from "../src/isolation/tokens.js";
-import { McpService, sandboxedSkillRunner, skillPolicy, type SkillRunner } from "../src/mcp/service.js";
+import {
+  DEFAULT_SEARCH_PROVIDERS,
+  McpService,
+  sandboxedSkillRunner,
+  skillPolicy,
+  type SkillRunner,
+} from "../src/mcp/service.js";
 import {
   RuntimeRegistry,
   type RuntimeAdapter,
@@ -18,7 +24,15 @@ import {
   type RuntimeSession,
   type StartContext,
 } from "../src/runtime/adapter.js";
-import { claudeLockdown, codexMcpEnv, codexRunConfig, mcpLoopbackPort } from "../src/runtime/lockdown.js";
+import {
+  CLAUDE_TOOL_TIMEOUT_MS,
+  SLOW_TOOLS,
+  claudeLockdown,
+  codexMcpEnv,
+  codexRunConfig,
+  mcpLoopbackPort,
+} from "../src/runtime/lockdown.js";
+import { WORKER_LIMITS } from "../src/web/service.js";
 import { createFamily } from "./helpers/permission-matrix.js";
 
 const isMac = process.platform === "darwin";
@@ -455,8 +469,64 @@ describe("runtime connection settings (#43, used by #15/#16)", () => {
   it("Claude: our server over HTTP with the run token as bearer", () => {
     const o = claudeLockdown({ cwd: "/srv/w", env: {}, mcp, tools: [] });
     expect(o.mcpServers).toEqual({
-      agentlee: { type: "http", url: mcp.url, headers: { Authorization: "Bearer tok-abc" } },
+      agentlee: {
+        type: "http",
+        url: mcp.url,
+        headers: { Authorization: "Bearer tok-abc" },
+        timeout: 300_000,
+      },
     });
+  });
+  // The tools that may take minutes, with the seconds Codex has given a run with each since before #527.
+  const SLOW = {
+    audio_transcribe: 3660,
+    youtube_audio_fetch: 1860,
+    image_generate: 270,
+    speech_generate: 2750,
+    compose_video: 210,
+  };
+  const names = Object.keys(SLOW) as (keyof typeof SLOW)[];
+  /** Tool sets of a run, and the seconds its slow tools ask for (none without one). */
+  const runs: [string[], number | undefined][] = [
+    [[], undefined],
+    [["echo_time", "web_search", "web_fetch"], undefined],
+    ...names.map((n): [string[], number] => [["web_search", n], SLOW[n]]),
+    [["image_generate", "compose_video"], 270],
+    [["speech_generate", "audio_transcribe"], 3660],
+    [["web_search", ...names], 3660],
+  ];
+  it("Claude (#527): waits for a tool at least 5 minutes, longer in a run whose slow tools need it", () => {
+    const wait = (tools: string[]) =>
+      claudeLockdown({ cwd: "/", env: {}, mcp, tools }).mcpServers.agentlee?.timeout;
+    expect(runs.map(([tools]) => [tools, wait(tools)])).toEqual(
+      runs.map(([tools, sec]) => [tools, Math.max(300, sec ?? 0) * 1000]),
+    );
+    // Always longer than the tool's own budget, so the tool ends first.
+    for (const { name, callTimeoutMs } of SLOW_TOOLS)
+      expect(wait([name]), name).toBeGreaterThan(callTimeoutMs);
+    expect(SLOW_TOOLS.map((t) => t.name).sort()).toEqual([...names].sort());
+    // A run without our server gets no server and no limit.
+    expect(claudeLockdown({ cwd: "/", env: {}, tools: names }).mcpServers).toEqual({});
+  });
+  it("Claude (#527): a web search that goes through every provider ends before that", () => {
+    const budget = {
+      google: SEARCH_GOOGLE_SKILL.timeoutMs!,
+      duckduckgo: WORKER_LIMITS.timeoutMs,
+      "google-news": GOOGLE_NEWS_SKILL.timeoutMs!,
+    };
+    expect(DEFAULT_SEARCH_PROVIDERS.reduce((ms, name) => ms + budget[name], 0)).toBeLessThan(
+      CLAUDE_TOOL_TIMEOUT_MS,
+    );
+  });
+  it("Codex (#527): its settings are what they were, for every set of tools", () => {
+    for (const [tools, sec] of runs)
+      expect(codexRunConfig({ model: "m", mcp, tools })).toEqual([
+        'model="m"',
+        `mcp_servers.agentlee={ url = "${mcp.url}", bearer_token_env_var = "AGENTLEE_MCP_TOKEN", ` +
+          `default_tools_approval_mode = "approve", enabled_tools = [${tools.map((t) => `"${t}"`).join(", ")}], ` +
+          `required = true${sec ? `, tool_timeout_sec = ${sec}` : ""} }`,
+      ]);
+    expect(codexRunConfig({ model: "m", tools: names })).toEqual(['model="m"']);
   });
   it("Codex: URL in config.toml, token only in the environment", () => {
     const toml = codexRunConfig({ model: "m", mcp, tools: ["echo_time"] }).join("\n");

@@ -23,7 +23,7 @@ export function speechCallBudgetMs(): number {
 }
 
 /** Our tools that may take minutes (#173, #191, #238), with the call budget each one enforces itself. */
-const SLOW_TOOLS: readonly { name: string; callTimeoutMs: number }[] = [
+export const SLOW_TOOLS: readonly { name: string; callTimeoutMs: number }[] = [
   { name: AUDIO_TRANSCRIBE_TOOL.name, callTimeoutMs: AUDIO_LIMITS.callTimeoutMs },
   { name: YOUTUBE_AUDIO_TOOL.name, callTimeoutMs: YOUTUBE_LIMITS.callTimeoutMs },
   { name: IMAGE_GENERATE_TOOL.name, callTimeoutMs: MEDIA_TOOL_LIMITS.imageTimeoutMs + 30_000 },
@@ -37,6 +37,23 @@ const SLOW_TOOLS: readonly { name: string; callTimeoutMs: number }[] = [
   // #238 stage 4: the call copies and probes its inputs before the job is queued (the composition runs after it).
   { name: COMPOSE_VIDEO_TOOL.name, callTimeoutMs: COMPOSE_LIMITS.prepareTimeoutMs + 30_000 },
 ];
+
+/**
+ * How long a runtime waits for a tool of our server in a run with slow ones, in seconds: the longest budget of those
+ * present, plus a minute. Undefined without one. It applies to every tool of the run — the others keep their own
+ * limits (each one stops its own work long before this).
+ */
+function slowToolTimeoutSec(tools: readonly string[]): number | undefined {
+  const budget = Math.max(0, ...SLOW_TOOLS.filter((t) => tools.includes(t.name)).map((t) => t.callTimeoutMs));
+  return budget ? Math.ceil(budget / 1000) + 60 : undefined;
+}
+
+/**
+ * The least Claude waits for a tool of ours (#527). By itself it waits 60 s for the first byte of an answer (measured,
+ * SDK 0.3.312), and our server answers in one piece once the tool is done: a longer tool succeeded here and failed
+ * for the model. A `web_search` through all its providers may take 130 s. The same as Codex's own default.
+ */
+export const CLAUDE_TOOL_TIMEOUT_MS = 300_000;
 
 export const AGENTLEE_MCP = "agentlee";
 /** Prefix of tool names coming from our MCP server, as the Claude Agent SDK names them. */
@@ -138,6 +155,7 @@ export function claudeLockdown(o: {
             type: "http" as const,
             url: o.mcp.url,
             headers: { Authorization: `Bearer ${o.mcp.token}` },
+            timeout: Math.max(CLAUDE_TOOL_TIMEOUT_MS, (slowToolTimeoutSec(o.tools) ?? 0) * 1000),
           },
         }
       : {},
@@ -305,16 +323,11 @@ export function codexRunConfig(o: {
   const out = [`model=${toml(o.model)}`];
   if (o.mcp) {
     mcpLoopbackPort(o.mcp);
-    // Codex gives an MCP call 60 s by default; a long recording's transcription (#173) or a video's download (#191)
-    // needs its own budget. Codex has no per-tool timeout (its per-tool config is approval mode and output limit only
-    // — checked in 0.165.0), so this applies to every tool of our server, and only in runs that have a slow tool: the
-    // longest budget of those present, plus a minute. The other tools keep their own limits (each one stops its own
-    // work long before this).
-    const budget = Math.max(
-      0,
-      ...SLOW_TOOLS.filter((t) => o.tools.includes(t.name)).map((t) => t.callTimeoutMs),
-    );
-    const slow = budget ? `, tool_timeout_sec = ${Math.ceil(budget / 1000) + 60}` : "";
+    // Codex gives an MCP call 300 s by default (measured, 0.165.0); a long recording's transcription (#173) or a
+    // video's download (#191) needs its own budget. Codex has no per-tool timeout (its per-tool config is approval
+    // mode and output limit only — checked in 0.165.0), so only runs that have a slow tool get one, for all tools.
+    const sec = slowToolTimeoutSec(o.tools);
+    const slow = sec ? `, tool_timeout_sec = ${sec}` : "";
     out.push(
       `mcp_servers.${AGENTLEE_MCP}={ url = ${toml(o.mcp.url)}, bearer_token_env_var = ${toml(CODEX_MCP_TOKEN_ENV)}, ` +
         `default_tools_approval_mode = "approve", enabled_tools = [${o.tools.map(toml).join(", ")}], required = true${slow} }`,
