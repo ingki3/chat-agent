@@ -172,10 +172,10 @@ const BED_PART = 0.2;
 /** A voice that stands out is this far over the surroundings, for this many frames in a row (80 ms). */
 const CLEAR_DB = 8;
 const CLEAR_MIN_FRAMES = 4;
-/** A buried voice (`loud_room`) counts from this length on: in a steady noise the model hears shorter ones that are none. */
-const BURIED_MIN_S = 1;
+/** A buried voice (`loud_room`) counts from 1 s on (samples): in a steady noise the model hears shorter ones that are none. */
+const BURIED_MIN = 1000 * SAMPLES_PER_MS;
 /** … or, shorter, when it goes on from the sound sent anyway: begun at most this long after it. */
-const GOES_ON_S = 0.1;
+const GOES_ON = 100 * SAMPLES_PER_MS;
 
 /**
  * The sound the speaker model is asked about: the whole unit with its first `sure` samples — what the speech check
@@ -198,7 +198,8 @@ export function restOf(pcm: Buffer, sure: number): Buffer | undefined {
  * as loud as the sound around it (a crowd's murmur, a steady noise taken for one) does not count, and neither does
  * the sound before `sure`, which the model was not given. The model ends its voices inside the unit: an answer with one
  * past its end is none, and `sure` stands. `buried` (`loud_room`): a voice as loud as its surroundings counts too, when
- * what is left of it after `sure` is long or goes on from the sound before `sure` (never from another buried voice).
+ * what is left of it after `sure` is long or goes on from the sound before `sure` (never from another buried voice) —
+ * judged in whole samples, and only when no voice of the answer ends past the unit, not even by the 20 ms let by above.
  * Nothing then stops a voice the model wrongly hears in the noise (user decision 2026-12-26).
  */
 export function withVoices(
@@ -212,13 +213,15 @@ export function withVoices(
   const db = frameFeatures(pcm).map((f) => f.db);
   const clear = [...db].sort((a, b) => a - b)[Math.floor(db.length * BED_PART)]! + CLEAR_DB;
   const frame = (samples: number) => Math.floor(samples / GUARD_FRAME);
+  const sample = (seconds: number) => Math.round(seconds * RATE);
+  const inside = voices.every((v) => sample(v.end) <= n);
   let keep = sure;
   for (const v of voices) {
     let run = 0;
     const from = Math.max(sure, v.start * RATE);
-    const left = v.end * RATE - from;
-    const goesOn = sure > 0 && left > 0 && v.start * RATE <= sure + GOES_ON_S * RATE;
-    const counts = buried && (left >= BURIED_MIN_S * RATE || goesOn);
+    const left = sample(v.end) - Math.max(sure, sample(v.start));
+    const goesOn = sure > 0 && left > 0 && sample(v.start) <= sure + GOES_ON;
+    const counts = buried && inside && (left >= BURIED_MIN || goesOn);
     const own = db.slice(frame(from), frame(v.end * RATE));
     if (!counts && !own.some((x) => (run = x >= clear ? run + 1 : 0) >= CLEAR_MIN_FRAMES)) continue;
     keep = Math.max(keep, Math.round(v.end * RATE) + GUARD_KEEP_SILENCE_MS * SAMPLES_PER_MS);

@@ -515,6 +515,7 @@ test("회의 환경 (#465): 보통 unless chosen, what each does under it on a p
   const place = group.getByLabel("장소");
   const help = group.getByTestId("meeting-place-help");
   await expect(place).toHaveValue("usual");
+  await expect(place.locator("option")).toHaveText(["보통", "에어컨 소리가 큰 방"]);
   await expect(help).toHaveText("대부분의 회의에 맞아요. 주변 소리보다 또렷한 목소리를 받아써요.");
   await place.selectOption({ label: "에어컨 소리가 큰 방" });
   await expect(help).toHaveText(

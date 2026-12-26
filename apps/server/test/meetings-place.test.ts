@@ -98,7 +98,7 @@ async function two(t: App, place: Place, x: Float64Array) {
 }
 
 /** 30 s of steady noise (`x` over it), cut in a dip at 27.1 s. */
-const piece30 = (db: number, x = silence(0), tail = silence(0)) =>
+const piece30 = (db: number, x: Float64Array = silence(0), tail: Float64Array = silence(0)) =>
   cat(mix(noise(27_000, db, 1), x), silence(400), mix(noise(2600, db, 2), tail));
 /** Nothing stands out: the noise, with a voice in it only where the model says so. */
 const buried = () => noise(26_000, -30, 4);
@@ -126,17 +126,21 @@ const FAILS: [string, Look][] = [
 
 describe("#465 withVoices: a buried voice", () => {
   const unit = s16(noise(10_000, -30, 4));
-  /** Seconds sent of 10 s of steady noise: [by default, with buried voices]. */
-  const at = (sure: number, ...v: [number, number][]) =>
+  /** Seconds sent of a unit: [by default, with buried voices]. */
+  const of = (pcm: Buffer, sure: number, ...v: [number, number][]) =>
     [false, true].map(
       (b) =>
         withVoices(
-          unit,
-          sure * RATE,
+          pcm,
+          Math.round(sure * RATE),
           v.map(([start, end]) => ({ start, end })),
           b,
         ) / RATE,
     );
+  /** … of 10 s of steady noise. */
+  const at = (sure: number, ...v: [number, number][]) => of(unit, sure, ...v);
+  /** One sample, in seconds. */
+  const s = 1 / RATE;
 
   it("C5: counts from 1 s on — of what is left of it after the sound sent anyway", () => {
     expect(at(0, [2, 3])).toEqual([0, 3.5]);
@@ -159,6 +163,32 @@ describe("#465 withVoices: a buried voice", () => {
     expect(at(0, [0, 0.9])).toEqual([0, 0]);
     // No chain from one short voice to the next.
     expect(at(4, [4, 4.6], [4.7, 5.3])).toEqual([4, 5.1]);
+  });
+
+  it("C3, C4, C5: both bounds are met in whole samples, however the seconds are written", () => {
+    // Their differences in seconds are a hair off: 1 s, 0.1 s after 16 s, nothing left after 8.06 s.
+    expect(at(0, [4.03, 5.03])).toEqual([0, 5.53]);
+    expect(of(s16(noise(20_000, -30, 4)), 16, [16.1, 16.8])).toEqual([16, 17.3]);
+    expect(at(8.06, [7.8, 8.06])).toEqual([8.06, 8.06]);
+    // One sample inside, and one outside.
+    expect(at(0, [4.03, 5.03 + s])).toEqual([0, 88_481 / RATE]);
+    expect(at(0, [4.03, 5.03 - s])).toEqual([0, 0]);
+    expect(at(4, [4.1 - s, 4.6])).toEqual([4, 5.1]);
+    expect(at(4, [4.1 + s, 4.6])).toEqual([4, 4]);
+    expect(at(8.06, [7.8, 8.06 + s])).toEqual([8.06, 136_961 / RATE]);
+    expect(at(8.06, [7.8, 8.06 - s])).toEqual([8.06, 8.06]);
+  });
+
+  it("C3, C4: an answer past the unit's end, within the 20 ms the shared check lets by, adds no buried voice", () => {
+    expect(at(0, [9.01, 10.01])).toEqual([0, 0]);
+    expect(at(4, [4.05, 10.01])).toEqual([4, 4]);
+    expect(at(0, [2, 3], [9.5, 10.01])).toEqual([0, 0]);
+    expect(at(0, [5, 10 + s])).toEqual([0, 0]);
+    expect(at(0, [5, 10])).toEqual([0, 10]);
+    // A voice that stands out counts as by default.
+    const clear = s16(faint());
+    expect(of(clear, 0, [4, 9.9], [20, 26.01])).toEqual([10.4, 10.4]);
+    expect(of(clear, 0, [4, 26.01])).toEqual([26, 26]);
   });
 
   it("an answer with a voice past the unit's end is none in both", () => {
@@ -201,6 +231,28 @@ describe("#465 the place, through the service", () => {
       expect(own).toBeLessThan(9);
       for (const heard of [voices(), voices([0, 3])])
         expect((await one(place, before(), () => heard)).sent, place).toEqual([own]);
+    }
+  });
+
+  it("C5: the last 0.6 s of speech, as loud as the noise and begun 0.1 s after the part sent anyway, is sent to its end", async () => {
+    const last = talk(600, -45);
+    const rms = (x: Float64Array) => Math.sqrt(x.reduce((sum, y) => sum + y * y, 0) / x.length);
+    const bed = noise(26_000, -45, 4);
+    const level = rms(bed.slice(25.4 * RATE)) / rms(last);
+    const x = mix(
+      bed,
+      cat(
+        silence(200),
+        talk(24_600, -20),
+        silence(600),
+        last.map((y) => y * level),
+      ),
+    );
+    expect(secs(speechInput(s16(x))!.input)).toBe(25.3);
+    // The same moment, written two ways (the model's frames are 0.01 s: 2540 of them).
+    for (const start of [25.4, 2540 * 0.01]) {
+      expect((await one("usual", x, () => voices([start, 26]))).sent, String(start)).toEqual([25.3]);
+      expect((await one("loud_room", x, () => voices([start, 26]))).sent, String(start)).toEqual([26]);
     }
   });
 
