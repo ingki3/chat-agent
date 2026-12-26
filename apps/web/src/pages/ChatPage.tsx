@@ -9,10 +9,8 @@ import {
   useState,
   useSyncExternalStore,
   type ClipboardEvent,
-  type ComponentProps,
   type KeyboardEvent,
   type ReactNode,
-  type RefObject,
 } from "react";
 import { flushSync } from "react-dom";
 import { RecheckTick, useReadStarts } from "../rounds.js";
@@ -71,7 +69,7 @@ import { IDLE, enter, free, type Deferred, type Queued } from "../chat/deferred-
 import { DividerView, FileRef, Parts, RUNTIME_LABEL, textOf } from "../chat/Parts.js";
 import { RuntimeChip } from "../chat/RuntimeChip.js";
 import { appendSaid, Dictation, DICTATION_KEY } from "../chat/dictation.js";
-import { VoiceInput } from "../chat/VoiceInput.js";
+import { GoingButton, VoiceInput } from "../chat/VoiceInput.js";
 import { ThreadFollow, useStickToBottom } from "../chat/scroll.js";
 import { useFirstDisplay } from "../chat/first-display.js";
 import { useRunStream, type LiveReply } from "../chat/stream.js";
@@ -1639,39 +1637,6 @@ const AssistantMessage = memo(function AssistantMessage({
   );
 });
 
-/**
- * In a sending button's place while the composer is dictated into (#477): it looks the same, and only says why nothing
- * is sent. An element of its own, never the one that sends: a press begun on it (a key, the mouse, a finger) and let go
- * once the words are in sends nothing. If it has the focus as it goes, the composer itself takes it: a key still held
- * would press the new button or 🎤, or type a space into the text — there it does nothing, and Tab goes on to the text.
- * A finger's tap alone is given by the browser to whatever is there as it is lifted: the button that went refuses it.
- */
-function HeldButton({
-  composer,
-  ...look
-}: ComponentProps<"button"> & { composer: RefObject<HTMLElement | null> }) {
-  const self = useRef<HTMLButtonElement>(null);
-  useLayoutEffect(() => {
-    const [me, whole] = [self.current!, composer.current];
-    // (Heard after it went too: a touch ends where it began.)
-    me.addEventListener("touchend", (e) => {
-      if (!me.isConnected) e.preventDefault();
-    });
-    return () => {
-      if (document.activeElement === me) whole?.focus();
-    };
-  }, [composer]);
-  return <button {...look} ref={self} type="button" aria-disabled />;
-}
-
-/**
- * On 보내기 (#477): a held Enter's repeats press nothing, as in the text (`onKey`). ■ 중지 is the same element in the same
- * place: an Enter held on it would go on to send what the composer holds.
- */
-const noHeldEnter = (e: KeyboardEvent<HTMLButtonElement>) => {
-  if (e.key === "Enter" && e.repeat) e.preventDefault();
-};
-
 function Composer(props: {
   busy: boolean;
   /** Busy only until the ended run is confirmed (#141): an Enter is queued instead of ignored. */
@@ -1785,7 +1750,6 @@ function Composer(props: {
   const [speechNote, setSpeechNote] = useState(() => !!props.initial?.speech);
   if (speechNote && !text.trim()) setSpeechNote(false);
   const box = useRef<HTMLTextAreaElement>(null);
-  const whole = useRef<HTMLDivElement>(null);
   const { onInitialTaken } = props;
   /** This composer instance (#308): its own sends' refusals come back to it by itself; the tray may hand it others. */
   const [composerId] = useState(() => `c-${crypto.randomUUID()}`);
@@ -2262,7 +2226,8 @@ function Composer(props: {
     e.preventDefault();
     addFiles(e.clipboardData.files);
   };
-  // What 깊이 조사 and 보내기 look like — the same while it is dictated into, when others stand there (`HeldButton`).
+  // What 깊이 조사 and 보내기 look like. While it is dictated into, others that only say why nothing is sent stand there,
+  // looking the same (`GoingButton`): the ones that send are new once the words are in.
   const researchLook = props.research && {
     className: "small research-start",
     "data-testid": "research-start",
@@ -2293,14 +2258,7 @@ function Composer(props: {
         </p>
       )}
       {/* Files dropped on the box, or anywhere else on the screen, come through `useDropTarget` above (#361). */}
-      <div
-        ref={whole}
-        className="box"
-        role="group"
-        aria-label="메시지 쓰기"
-        tabIndex={-1}
-        data-testid="composer"
-      >
+      <div className="box" role="group" aria-label="메시지 쓰기" tabIndex={-1} data-testid="composer">
         <AttachmentChips items={attach.items} onRemove={removeFile} />
         <ZipNotes notes={attach.notes} onDismiss={attach.dismissNote} />
         <textarea
@@ -2421,18 +2379,18 @@ function Composer(props: {
           {researchLook &&
             !stop &&
             (talking ? (
-              <HeldButton {...researchLook} composer={whole} onClick={() => voice.refuses()} />
+              <GoingButton {...researchLook} aria-disabled onClick={() => voice.refuses()} />
             ) : (
               <button {...researchLook} type="button" onClick={() => void startResearch()} />
             ))}
           {stop ? (
-            <button type="button" onClick={stop}>
+            <GoingButton key="stop" onClick={stop}>
               ■ 중지
-            </button>
+            </GoingButton>
           ) : talking ? (
-            <HeldButton {...sendLook} composer={whole} onClick={() => voice.refuses()} />
+            <GoingButton key="held" {...sendLook} aria-disabled onClick={() => voice.refuses()} />
           ) : (
-            <button {...sendLook} type="button" onKeyDown={noHeldEnter} onClick={submit} />
+            <button {...sendLook} type="button" onClick={submit} />
           )}
         </div>
       </div>

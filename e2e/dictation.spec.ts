@@ -320,15 +320,17 @@ async function tabTo(page: Page, name: string) {
 }
 /** A press on `name`, its two halves: a key with the focus on it, or the mouse or a finger in the middle of it. */
 async function press(page: Page, name: string, way: string) {
-  if (way === "a space")
+  if (way === "a space" || way === "Enter") {
+    const key = way === "Enter" ? way : "Space";
     return {
       down: async () => {
         await button(page, name).focus();
-        await page.keyboard.down("Space");
+        await page.keyboard.down(key);
       },
-      again: () => page.keyboard.down("Space"),
-      up: () => page.keyboard.up("Space"),
+      again: () => page.keyboard.down(key),
+      up: () => page.keyboard.up(key),
     };
+  }
   const b = (await button(page, name).boundingBox())!;
   const at = { x: b.x + b.width / 2, y: b.y + b.height / 2 };
   const again = async () => undefined;
@@ -345,6 +347,20 @@ async function press(page: Page, name: string, way: string) {
   const touch = (type: "touchStart" | "touchEnd", touchPoints: { x: number; y: number }[]) =>
     cdp.send("Input.dispatchTouchEvent", { type, touchPoints });
   return { down: () => touch("touchStart", [at]), again, up: () => touch("touchEnd", []) };
+}
+/** The server's own answer, here already and given at `go`: a finger held for much longer would be no tap. */
+async function heldAnswer(page: Page) {
+  let go!: () => void;
+  const gate = new Promise<void>((r) => (go = r));
+  let here = false;
+  await page.route("**/api/dictation", async (route) => {
+    if (route.request().method() !== "POST") return route.continue();
+    const response = await route.fetch();
+    here = true;
+    await gate;
+    await route.fulfill({ response });
+  });
+  return { here: () => here, go };
 }
 /** The two buttons stay where they are, whatever is said beside them: the same place is the same button all along. */
 const pinned = (page: Page) =>
@@ -364,27 +380,17 @@ test.describe("a press begun while it is held", () => {
         test.skip(info.project.name !== "desktop", "one recording at a time on the server");
         await open(page, baseURL!);
         const seen = await countedSends(page);
-        // The server's answer is here already, and given at `go`: a finger held for longer would be no tap.
-        let go!: () => void;
-        const gate = new Promise<void>((r) => (go = r));
-        let answered = false;
-        await page.route("**/api/dictation", async (route) => {
-          if (route.request().method() !== "POST") return route.continue();
-          const response = await route.fetch();
-          answered = true;
-          await gate;
-          await route.fulfill({ response });
-        });
+        const answer = await heldAnswer(page);
         await pinned(page);
         // (Nothing typed: the button is off until the words are in.)
         const typed = way.includes("nothing typed") ? "" : "쓰던 글";
         await box(page).fill(typed);
         await listen(page);
         await button(page, "끝내기").click();
-        await expect.poll(() => answered).toBe(true);
+        await expect.poll(answer.here).toBe(true);
         const it = await press(page, name, way);
         await it.down();
-        go();
+        answer.go();
         await page.waitForFunction((was) => document.querySelector("textarea")!.value !== was, typed);
         await expect(button(page, "음성으로 입력")).toBeVisible({ timeout: 300 });
         for (let i = 0; i < 5; i++) await it.again();
@@ -442,6 +448,113 @@ test.describe("a press begun while it is held", () => {
         go();
       });
   }
+
+  for (const name of ["보내기", "깊이 조사"] as const)
+    test(`C2: a finger held on 취소, let go once the words are in and ${name} is there, sends nothing`, async ({
+      page,
+      baseURL,
+    }, info) => {
+      test.skip(info.project.name !== "desktop", "one recording at a time on the server");
+      await open(page, baseURL!);
+      const seen = await countedSends(page);
+      const answer = await heldAnswer(page);
+      await pinned(page);
+      // On a wide screen a part of 취소 is where the row's last buttons come: here all of it, over the one named.
+      await page.addStyleTag({
+        content: `.composer .voice button:last-of-type { position: fixed; top: 120px; left: ${name === "보내기" ? 160 : 20}px; z-index: 10 }`,
+      });
+      await box(page).fill("쓰던 글");
+      await listen(page);
+      await button(page, "끝내기").click();
+      await expect.poll(answer.here).toBe(true);
+      const it = await press(page, "취소", "a finger");
+      await it.down();
+      answer.go();
+      await expect(button(page, "음성으로 입력")).toBeVisible();
+      await it.up();
+      await page.waitForTimeout(300);
+      expect(seen).toEqual([]);
+      await expect(box(page)).toHaveValue(/^쓰던 글 가짜 받아쓰기 .*문장이에요\.$/);
+      // Tapped anew, at the same place: that one sends, once.
+      const anew = await press(page, name, "a finger");
+      await anew.down();
+      await anew.up();
+      await expect.poll(() => seen.length).toBe(1);
+      await page.waitForTimeout(300);
+      expect(seen).toHaveLength(1);
+    });
+
+  // ■ 중지 stands where 보내기 comes once the reply is over: with the words in first, or the reply over first (then the
+  // one that only says why is between them), or nothing said at all.
+  for (const order of ["the words, then the reply's end", "the reply's end, then the words", "nothing said"])
+    for (const way of ["Enter", "a space", "the mouse", "a finger"])
+      test(`C2: ${way} held on 중지 (${order}), then let go, sends nothing; a new press does`, async ({
+        page,
+        baseURL,
+      }, info) => {
+        test.skip(info.project.name !== "desktop", "one recording at a time on the server");
+        const c = await open(page, baseURL!);
+        const post = async (text: string, to = c.id) => {
+          const r = await page.request.post(`/api/conversations/${to}/messages`, {
+            data: { text },
+            headers: csrf(baseURL!),
+          });
+          expect(r.status()).toBe(201);
+        };
+        const other = await newConversation(page.request, baseURL!, "답을 놓는 대화");
+        const gated = `voice-${Date.now()}`;
+        await post(`/gate ${gated}`);
+        await page.reload();
+        await expect(button(page, "■ 중지")).toBeVisible();
+        const seen = await countedSends(page);
+        // (Enter presses it at once: the reply is to end when this test says so.)
+        await page.route("**/interrupt", (route) => route.abort());
+        const said = order !== "nothing said";
+        const answer = await heldAnswer(page);
+        await page.addStyleTag({
+          content:
+            ".composer .bar > button:last-child { position: fixed; top: 120px; left: 160px; z-index: 9 }",
+        });
+        await box(page).fill("쓰던 글");
+        if (said) {
+          await listen(page);
+          await button(page, "끝내기").click();
+          await expect.poll(answer.here).toBe(true);
+        }
+        const words = async () => {
+          answer.go();
+          await expect(box(page)).not.toHaveValue("쓰던 글", { timeout: 2000 });
+        };
+        const over = async (name: string) => {
+          await post(`/release ${gated}`, other.id);
+          await expect(page.locator(".composer .bar > button:last-child")).toHaveText(name);
+        };
+        const it = await press(page, "■ 중지", way);
+        await it.down();
+        for (let i = 0; i < 3; i++) await it.again();
+        if (order.startsWith("the words")) await words();
+        await over("보내기");
+        if (order.startsWith("the reply")) await words();
+        await page.waitForFunction(
+          () =>
+            !document
+              .querySelector(".composer .bar > button:last-child")!
+              .matches("[disabled], [aria-disabled]"),
+        );
+        for (let i = 0; i < 5; i++) await it.again();
+        await it.up();
+        await page.waitForTimeout(300);
+        expect(seen).toEqual([]);
+        await expect(box(page)).toHaveValue(said ? /^쓰던 글 가짜 받아쓰기 .*문장이에요\.$/ : "쓰던 글");
+        // Pressed anew: that one sends, once.
+        if (way === "a space" || way === "Enter") await tabTo(page, "보내기");
+        const anew = await press(page, "보내기", way);
+        await anew.down();
+        await anew.up();
+        await expect.poll(() => seen.length).toBe(1);
+        await page.waitForTimeout(300);
+        expect(seen).toHaveLength(1);
+      });
 });
 
 test("C6: the permission taken away while it listens — said once, 🎤 gone, the text kept", async ({
