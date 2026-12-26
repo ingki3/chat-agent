@@ -47,6 +47,7 @@ export function fixtureMeetingRunner(seconds: number, o: { hold?: boolean } = {}
   const lengthOf = (wav: string) => (readWavPcm(wav)?.length ?? 0) / (RATE * 2);
   return {
     async convert(job) {
+      fs.mkdirSync(workFolders(job.workdir).out, { recursive: true, mode: 0o700 }); // as the real one does
       const out = path.join(workFolders(job.workdir).out, "audio.wav");
       fs.writeFileSync(out, wavOf(tone(seconds)), { mode: 0o600 });
       return { ok: true, wav: out, seconds };

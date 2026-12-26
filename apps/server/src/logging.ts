@@ -57,6 +57,7 @@ import {
   isVideoCode,
   isComposeCode,
   isMeetingCode,
+  isDictationCode,
   isScheduleStatus,
   isScheduleStep,
   isScheduleTrigger,
@@ -108,6 +109,10 @@ export const LOG_EVENTS = [
   "audio.finished",
   // audio_transcribe working folders left from the last process could not all be removed at start (#173).
   "audio.sweep_failed",
+  // Speech into the composer (#477): a request's fixed code, time and user id — never a word or the sound; and a
+  // working folder that could not be removed after one (the next start's sweep tries again).
+  "dictation.finished",
+  "dictation.cleanup_failed",
   // youtube_audio_fetch (#191): fixed outcome code, duration and IDs — never the address, the video or the file.
   "youtube.finished",
   // youtube_audio_fetch working folders left from the last process could not all be removed at start (#191).
@@ -394,6 +399,7 @@ const FIELDS = new Map<string, Check>([
   ["audioCode", isAudioCode],
   ["audioStt", isAudioStt],
   ["audioDiarization", isAudioDiarization],
+  ["dictationCode", isDictationCode],
   /** `youtube_audio_fetch` (#191): `youtube_ok` or one of the fixed `youtube_*` codes. */
   ["youtubeCode", isYoutubeCode],
   /** `image_generate` / `speech_generate` (#238): `media_ok` or one of the fixed `media_*` codes. */
@@ -759,6 +765,7 @@ export type LogFields = {
   audioCode?: string;
   audioStt?: string;
   audioDiarization?: string;
+  dictationCode?: string;
   youtubeCode?: string;
   mediaCode?: string;
   mediaStep?: "reserve" | "settle" | "release";

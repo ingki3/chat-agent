@@ -12,6 +12,7 @@ import {
   type KeyboardEvent,
   type ReactNode,
 } from "react";
+import { flushSync } from "react-dom";
 import { RecheckTick, useReadStarts } from "../rounds.js";
 import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useLocation, useNavigate, useParams } from "react-router";
@@ -29,6 +30,7 @@ import {
 import {
   ApiError,
   conversations,
+  dictationApi,
   errorCode,
   errorText,
   files as filesApi,
@@ -66,6 +68,8 @@ import {
 import { IDLE, enter, free, type Deferred, type Queued } from "../chat/deferred-send.js";
 import { DividerView, FileRef, Parts, RUNTIME_LABEL, textOf } from "../chat/Parts.js";
 import { RuntimeChip } from "../chat/RuntimeChip.js";
+import { appendSaid, Dictation, DICTATION_KEY } from "../chat/dictation.js";
+import { GoingButton, VoiceInput } from "../chat/VoiceInput.js";
 import { ThreadFollow, useStickToBottom } from "../chat/scroll.js";
 import { useFirstDisplay } from "../chat/first-display.js";
 import { useRunStream, type LiveReply } from "../chat/stream.js";
@@ -92,6 +96,7 @@ import { markStartedHere, useAutoShow } from "../artifacts/ArtifactCard.js";
 import { FileViewContext } from "../files/context.js";
 import { DiagramFixContext, type DiagramFix } from "../chat/diagram-fix.js";
 import { MeetingPanel, MeetingStart } from "../meeting/Meeting.js";
+import { recorder } from "../meeting/recorder.js";
 
 /**
  * Chat screen (#14): streamed replies with markdown, code, math and tool status; stop, regenerate the last
@@ -1712,6 +1717,34 @@ function Composer(props: {
   const out = props.outgoing;
   // What the new chat's screen held when it moved here (#308): this conversation's composer starts with it.
   const [text, setText] = useState(() => props.initial?.text ?? "");
+  const qc = useQueryClient();
+  /** 🎤 (#477): this composer's own. While it is busy nothing is sent, and what is typed stays as it is. */
+  const [voice] = useState(
+    () =>
+      new Dictation({
+        send: (...recording) =>
+          dictationApi.write(...recording).catch((e: unknown) => {
+            // The permission is gone: 🎤 goes now, in every composer, and whether it may be used is asked again.
+            if (errorCode(e) === "dictation_not_allowed") {
+              qc.setQueryData(DICTATION_KEY, false);
+              void qc.invalidateQueries({ queryKey: DICTATION_KEY });
+            }
+            throw e;
+          }),
+        put: (said) => flushSync(() => setText((cur) => appendSaid(cur, said))),
+        locked: () => outbox.locked,
+      }),
+  );
+  const talking = useSyncExternalStore(voice.subscribe, () => voice.busy());
+  useEffect(() => {
+    const stop = outbox.subscribe(() => {
+      if (outbox.locked) voice.cancel();
+    });
+    return () => {
+      stop();
+      voice.cancel();
+    };
+  }, [outbox, voice]);
   const tookInitial = !!props.initial;
   // …from an artifact's "음성으로 만들기" (#478): what sending it means, said until that text is sent or cleared.
   const [speechNote, setSpeechNote] = useState(() => !!props.initial?.speech);
@@ -1922,7 +1955,7 @@ function Composer(props: {
   };
   /** `sent`: told once the message is queued (the new chat's first one: its pair fixed from then on). */
   const deliverNow = (q: Queued, sent?: () => void) => {
-    if (inFlight.current) return;
+    if (inFlight.current || voice.busy()) return;
     // (Its notice beside the composer says why, with 복사·버리기.)
     if (isMaybeAsked(q.text, q.fileIds)) return;
     // The sign-in is being checked again: nothing new is decided until it is known — whichever way it would go.
@@ -1958,6 +1991,7 @@ function Composer(props: {
     if (!kept) return setError(FULL_TEXT);
     sent?.();
     setError(null);
+    voice.forget();
     setText("");
     attach.sent(fileIds);
     if (!hold) void out.go(key);
@@ -1987,14 +2021,15 @@ function Composer(props: {
    * 입력창으로) and the tray: a composer that can send here, empty, with nothing on its way that could still clear it
    * (a 깊이 조사 question, a send without the outbox), the account not locked.
    */
-  const eligible = writable && !occupied && !waiting && !outbox.locked;
+  const eligible = writable && !occupied && !waiting && !outbox.locked && !talking;
   const eligibleNow = () =>
     writableNow.current &&
     alive.current &&
     !occupiedNow.current &&
     !waitingNow.current &&
     !inFlight.current &&
-    !outbox.locked;
+    !outbox.locked &&
+    !voice.busy();
   /** Takes an entry back into this composer (its own refusal, or one the tray hands over): true once it is in. */
   const giveBack = async (e: Outgoing): Promise<boolean> => {
     // Only one surely not stored (#308 r11): anything possibly stored is never a second message.
@@ -2077,7 +2112,7 @@ function Composer(props: {
     await startResearchNow();
   };
   const startResearchNow = async (sent?: () => void) => {
-    if (!props.research || !text.trim()) return;
+    if (!props.research || !text.trim() || voice.busy()) return;
     setWaiting(true);
     setError(null);
     const fileIds = [...attach.ready];
@@ -2105,6 +2140,7 @@ function Composer(props: {
     }
   };
   const submit = () => {
+    if (voice.refuses()) return;
     // A send without the outbox on its way: nothing else goes (nor is queued) until it is answered.
     if (!out && inFlight.current) return;
     // The new chat's target is being read (or checked), or its chips are not in yet: nothing is sent — the text stays
@@ -2129,9 +2165,15 @@ function Composer(props: {
   // composer still holds it.
   // Not while locked (#308 RY8): the queue stays as it is until the account is known again.
   const ready =
-    !props.busy && !props.readRun && !sending && !attach.uploading && !props.ownerUnknown && !outbox.locked;
+    !props.busy &&
+    !props.readRun &&
+    !sending &&
+    !attach.uploading &&
+    !props.ownerUnknown &&
+    !outbox.locked &&
+    !talking;
   const onReady = useEffectEvent(() => {
-    if (outbox.locked) return;
+    if (outbox.locked || voice.busy()) return;
     const step = free(deferred, { text, fileIds: attach.ready });
     setDeferred(step.next);
     if (step.send) deliver(step.send);
@@ -2156,6 +2198,16 @@ function Composer(props: {
     setDeferred(IDLE);
     attach.remove(key);
   };
+  /**
+   * 🎤 (#477): not while something it holds is on its way out or in (its text would change under the words said), nor
+   * while this tab records a meeting. A queued Enter is dropped.
+   */
+  const startVoice = () => {
+    if (ownSending() || inFlight.current || waitingNow.current || checkingRef.current) return;
+    if (restoring.current || outbox.locked || recorder.active()) return;
+    setDeferred(IDLE);
+    voice.start(outbox.account);
+  };
   const stop = props.onStop
     ? () => {
         setDeferred(IDLE);
@@ -2174,6 +2226,30 @@ function Composer(props: {
     e.preventDefault();
     addFiles(e.clipboardData.files);
   };
+  // What 깊이 조사 and 보내기 look like. While it is dictated into, others that only say why nothing is sent stand there,
+  // looking the same (`GoingButton`): the ones that send are new once the words are in.
+  const researchLook = props.research && {
+    className: "small research-start",
+    "data-testid": "research-start",
+    disabled:
+      !!props.research.disabled || !text.trim() || sending || checking || props.busy || attach.uploading,
+    title:
+      props.research.disabled ??
+      "입력한 질문을 깊이 조사해요: 계획을 먼저 보여 드리고, 승인하면 여러 출처를 찾아 검증한 보고서를 만들어요 (최대 30분)",
+    "aria-label": props.research.disabled ? `깊이 조사 — ${props.research.disabled}` : "깊이 조사",
+    children: (
+      <>
+        <span aria-hidden>🔬</span>
+        <span className="research-label"> 깊이 조사</span>
+      </>
+    ),
+  };
+  const sendLook = {
+    className: "primary",
+    disabled: !text.trim() || sending || checking || props.busy || attach.uploading,
+    title: attach.uploading ? "파일을 다 올린 뒤에 보낼 수 있어요" : undefined,
+    children: "보내기",
+  };
   return (
     <div className="composer">
       {speechNote && (
@@ -2182,7 +2258,7 @@ function Composer(props: {
         </p>
       )}
       {/* Files dropped on the box, or anywhere else on the screen, come through `useDropTarget` above (#361). */}
-      <div className="box" data-testid="composer">
+      <div className="box" role="group" aria-label="메시지 쓰기" tabIndex={-1} data-testid="composer">
         <AttachmentChips items={attach.items} onRemove={removeFile} />
         <ZipNotes notes={attach.notes} onDismiss={attach.dismissNote} />
         <textarea
@@ -2195,15 +2271,21 @@ function Composer(props: {
           onChange={(e) => {
             setText(e.target.value);
             setDeferred(IDLE);
+            voice.forget();
           }}
           onKeyDown={onKey}
           rows={2}
           autoFocus={props.autoFocus}
-          readOnly={holding}
+          readOnly={holding || talking}
           aria-busy={holding || undefined}
         />
         <div className="bar">
           <AttachButton onPick={addFiles} />
+          <VoiceInput
+            voice={voice}
+            start={startVoice}
+            disabled={sending || holding || checking || outbox.locked}
+          />
           {error && (
             <span className="error small" role="alert">
               {error.text + error.files.map(namedNote).join("")}
@@ -2294,44 +2376,21 @@ function Composer(props: {
           )}
           <span className="grow" />
           {props.chip}
-          {props.research && !stop && (
-            <button
-              type="button"
-              className="small research-start"
-              data-testid="research-start"
-              disabled={
-                !!props.research.disabled ||
-                !text.trim() ||
-                sending ||
-                checking ||
-                props.busy ||
-                attach.uploading
-              }
-              title={
-                props.research.disabled ??
-                "입력한 질문을 깊이 조사해요: 계획을 먼저 보여 드리고, 승인하면 여러 출처를 찾아 검증한 보고서를 만들어요 (최대 30분)"
-              }
-              aria-label={props.research.disabled ? `깊이 조사 — ${props.research.disabled}` : "깊이 조사"}
-              onClick={() => void startResearch()}
-            >
-              <span aria-hidden>🔬</span>
-              <span className="research-label"> 깊이 조사</span>
-            </button>
-          )}
+          {researchLook &&
+            !stop &&
+            (talking ? (
+              <GoingButton {...researchLook} aria-disabled onClick={() => voice.refuses()} />
+            ) : (
+              <button {...researchLook} type="button" onClick={() => void startResearch()} />
+            ))}
           {stop ? (
-            <button type="button" onClick={stop}>
+            <GoingButton key="stop" onClick={stop}>
               ■ 중지
-            </button>
+            </GoingButton>
+          ) : talking ? (
+            <GoingButton key="held" {...sendLook} aria-disabled onClick={() => voice.refuses()} />
           ) : (
-            <button
-              type="button"
-              className="primary"
-              disabled={!text.trim() || sending || checking || props.busy || attach.uploading}
-              title={attach.uploading ? "파일을 다 올린 뒤에 보낼 수 있어요" : undefined}
-              onClick={submit}
-            >
-              보내기
-            </button>
+            <button {...sendLook} type="button" onClick={submit} />
           )}
         </div>
       </div>

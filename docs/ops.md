@@ -3341,3 +3341,13 @@ Enter(또는 보내기)를 누르면 입력창이 **바로** 비고, 메시지�
 - 경고 `places.judge_capped`(실행 id만): 쓰는 중인 답이나 재시작 복구에서 장소 목록의 판정과 저장 가림이 공통 고정점에 닿지 못해 그 저장을 쓰지 않았다는 뜻이다. 근거상 오지 않는다(결정 기록 isolation.md '지도 프레임'의 실행 중 복원 유예) — 보이면 그 실행 id로 이슈를 연다. 실행 중에 숨긴 목록은 답이 끝날 때 처음 모습으로 다시 판정하고, 재시작으로 실행 메모리가 사라진 답은 저장된 중간 모습으로만 판정한다(숨긴 목록은 숨긴 채).
 - 시험(합성 결과·가짜 지도 스크립트만, 실제 네이버 호출 없음): `apps/server/test/places.test.ts`·`places-runs.test.ts`·`map-frame.test.ts`·`answer-components.test.ts`·`public-links-location.test.ts`, `apps/web/test/place-list.test.ts`·`map-frame.test.ts`, `e2e/places.spec.ts`. e2e 서버는 `FAKE_MAP_SDK=1`(그리고 `FAKE_RUNTIME=1`)로 프레임이 이 서버의 `/map-frame/fake-sdk.js`(적대적으로 행동하는 대역)를 불러온다. 로컬에서 같은 장면은 FakeRuntime의 `/places <말>`(찾은 곳을 모두 고름. 예: `/places 좌표 없는 장소`, `/places 실패 429` — `apps/server/src/runtime/fake-places.ts`), `/places-pick <말>`(검색 두 번에서 한 곳씩), `/places-only <말>`(고르지 않음).
 
+## 59. 말로 글 넣기 — 입력창의 🎤 (#477)
+
+- **경로:** 브라우저가 녹음을 메모리에 모아 `POST /api/dictation`(WebM 본문)으로 한 번 보내고, 같은 답으로 `{ text }`를 받는다. 소리는 맨 앞의 구성(Cloudflare)대로 이 Mac에 온 뒤 `audio_transcribe`와 같은 격리된 프로그램(§46)으로만 받아쓴다. OpenRouter 대체 스위치(§46.2)가 켜져 있어도 이 길은 밖으로 보내지 않는다. DB·파일·로그에 소리와 글이 남지 않는다.
+- **쓸 수 있는 사람:** `audio-transcription` 스킬(§15.4)이 켜진 계정. 설치(§46.1)가 안 됐거나, https가 아니거나, WebM 녹음을 못 하는 브라우저(예: iOS 18.4 전의 Safari)에는 단추가 없다. 확인은 `GET /api/dictation`의 `available`.
+- **한도:** 한 번에 2분(서버는 125초까지), 본문 8MB, 서버 60초(본문 받기 포함), 서버 전체에서 한 번에 하나이고 기다리는 줄은 없다(두 번째는 409 `dictation_busy`). 회의·`audio_transcribe`의 자리와는 따로다.
+- **임시 폴더:** `DATA_DIR/audio-scratch/`. 성공·실패·취소·종료 뒤 바로 지우고, 지우지 못하면 `dictation.cleanup_failed`를 남기고 다음 시작 때 다시 지운다. 그때 남은 폴더를 못 지우면 `audio.sweep_failed`가 남는다. 다만 시작 정리가 폴더 목록을 읽지 못한 때에는 이 경고도 없으므로, 경고가 없다는 것만으로 지워졌다고 보지 않는다 — `dictation.cleanup_failed`가 있었으면 서버가 쉬는 때 이 폴더가 비었는지 직접 본다.
+- **로그:** `dictation.finished` — 사용자 id, `dictationCode`(`dictation_ok` 또는 고정 코드), `durationMs`만. `jq -c 'select(.msg|startswith("dictation."))'`로 본다.
+- **밖의 로그인(Access)이 끝났을 때:** 🎤의 요청은 화면을 새로 고치지 않고 실패만 알린다. 대화 목록 같은 다른 요청은 전처럼 화면을 새로 고친다.
+- **설치 뒤 손 확인(휴대폰):** iPhone Safari·홈 화면 앱·Android Chrome에서 ① 5초쯤 말하고 끝내기 → 쓰던 글 뒤에 붙음 ② 듣는 중 취소 → 글 그대로, 마이크 표시가 꺼짐 ③ 듣는 중 다른 대화로 이동 → 마이크 표시가 꺼지고 어느 입력창에도 글이 들어오지 않음.
+- **시험:** `apps/server/test/dictation.test.ts`(가짜 실행기), `apps/web/test/dictation.test.ts`·`dictation-composer.test.ts`(가짜 마이크), `e2e/dictation.spec.ts`(브라우저의 실제 녹음기 + 페이지가 만든 소리, 스피커로 내지 않음).

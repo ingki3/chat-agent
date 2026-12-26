@@ -1,0 +1,617 @@
+import { createElement as h } from "react";
+import { MemoryRouter, Route, Routes, useNavigate, type NavigateFunction } from "react-router";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { MEETING_LIMITS, type UploadedFile } from "@agentlee/shared";
+import { ChatPage, NewChatPage } from "../src/pages/ChatPage.js";
+import { Outbox, OutboxContext } from "../src/chat/outbox.js";
+import { DICTATION_TEXT } from "../src/chat/dictation.js";
+import type { LiveReply } from "../src/chat/stream.js";
+import { ApiError, conversations, dictationApi, files, meetingsApi, research, settings } from "../src/api.js";
+import { recorder } from "../src/meeting/recorder.js";
+import { FakeElement, fakePage, stage } from "./helpers/fake-page.js";
+import { fakeMic } from "./helpers/fake-mic.js";
+
+/**
+ * Speech into the composer (#477) as it is wired: the real `ChatPage` and `NewChatPage`, composer, `Outbox`, meeting
+ * start and recorders — the API, the microphone and the thread's machinery are fakes.
+ */
+
+const run = vi.hoisted(() => ({ live: null as unknown }));
+vi.mock("../src/Shell.js", () => ({ TopBar: () => null }));
+vi.mock("../src/Sidebar.js", () => ({ CONVERSATIONS_KEY: ["convs"], ConvMenu: () => null }));
+vi.mock("../src/chat/RuntimeChip.js", () => ({ RuntimeChip: () => null }));
+vi.mock("../src/chat/stream.js", async (orig) => ({
+  ...(await orig<object>()),
+  useRunStream: () => ({ live: run.live, reconnect: () => {} }),
+}));
+vi.mock("../src/chat/scroll.js", async (orig) => ({
+  ...(await orig<object>()),
+  useStickToBottom: () => ({
+    scroller: { current: null },
+    content: { current: null },
+    away: false,
+    toBottom: () => {},
+    release: () => {},
+  }),
+}));
+vi.mock("../src/chat/first-display.js", async (orig) => ({
+  ...(await orig<object>()),
+  useFirstDisplay: () => true,
+}));
+vi.mock("../src/citations/ResearchToggle.js", () => ({ ResearchToggle: () => null }));
+vi.mock("../src/citations/ReferencesExport.js", () => ({ ReferencesButton: () => null }));
+
+type Node = FakeElement & { kids: Node[]; nodeValue?: string };
+let page: ReturnType<typeof stage> | undefined;
+let mic: ReturnType<typeof fakeMic>;
+beforeEach(() => {
+  fakePage();
+  mic = fakeMic();
+  run.live = null;
+});
+afterEach(() => {
+  page?.unmount();
+  page = undefined;
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+const wait = (ms = 5) => new Promise((r) => setTimeout(r, ms));
+
+async function scene(at = "/c/CA", o: { available?: boolean } = {}) {
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: 60_000 } } });
+  const outbox = new Outbox("me");
+  vi.spyOn(settings, "defaults").mockResolvedValue({} as never);
+  vi.spyOn(settings, "usableRuntimes").mockResolvedValue([] as never);
+  vi.spyOn(files, "list").mockResolvedValue([]);
+  vi.spyOn(conversations, "messages").mockResolvedValue({ items: [], nextBefore: null } as never);
+  vi.spyOn(conversations, "get").mockImplementation(
+    async (id: string) => ({ id, owned: true, title: "대화", runtime: "claude-code" }) as never,
+  );
+  vi.spyOn(conversations, "activeRun").mockResolvedValue(null as never);
+  const sent = vi.spyOn(conversations, "send").mockImplementation(() => new Promise(() => {}));
+  const asked = vi.spyOn(research, "start").mockImplementation(() => new Promise(() => {}));
+  vi.spyOn(meetingsApi, "state").mockResolvedValue({
+    enabled: true,
+    reason: null,
+    pieceSeconds: MEETING_LIMITS.pieceSeconds,
+    maxSeconds: MEETING_LIMITS.maxSeconds,
+    open: null,
+  });
+  vi.spyOn(meetingsApi, "translationAccess").mockResolvedValue(null as never);
+  vi.spyOn(dictationApi, "available").mockResolvedValue(o.available ?? true);
+  const written: {
+    account: unknown;
+    signal: AbortSignal;
+    ok: (s: string) => void;
+    no: (e: unknown) => void;
+  }[] = [];
+  vi.spyOn(dictationApi, "write").mockImplementation(
+    (_sound, account, signal) => new Promise((ok, no) => void written.push({ account, signal, ok, no })),
+  );
+  Object.defineProperty(navigator, "onLine", { value: true, configurable: true });
+  (FakeElement.prototype as unknown as { focus: () => void }).focus = () => {};
+  let go!: NavigateFunction;
+  const Nav = () => {
+    go = useNavigate();
+    return null;
+  };
+  page = stage(() =>
+    h(
+      MemoryRouter,
+      { initialEntries: [at] },
+      h(Nav),
+      h(
+        QueryClientProvider,
+        { client: qc },
+        h(
+          OutboxContext.Provider,
+          { value: outbox },
+          h(
+            Routes,
+            null,
+            h(Route, { path: "/c/CM", element: null }),
+            h(Route, { path: "/c/:id", element: h(ChatPage) }),
+            h(Route, { path: "/", element: h(NewChatPage) }),
+          ),
+        ),
+      ),
+    ),
+  );
+  const doc = page.win.document as unknown as {
+    createTextNode: (s: string) => unknown;
+    createElement: (tag: string) => FakeElement;
+  };
+  // The meeting start's `<select>`s: React DOM reads their options.
+  const create = doc.createElement.bind(doc);
+  doc.createElement = (tag) => Object.assign(create(tag), tag === "select" ? { options: [] } : {});
+  doc.createTextNode = (s: string) =>
+    Object.assign(new FakeElement("span", page!.win.document as never), { nodeType: 3, nodeValue: s });
+  Object.assign(page.win, { location: { pathname: "/other" }, isSecureContext: true, MediaRecorder });
+  const tick = async () => {
+    for (let i = 0; i < 3; i++) {
+      await page!.caughtUp();
+      await wait();
+    }
+  };
+  const all = (n: Node): Node[] => [n, ...n.kids.flatMap(all)];
+  const nodes = () => all(page!.box as unknown as Node);
+  const textOf = (n: Node): string => (n.nodeValue ?? n.textContent) + n.kids.map(textOf).join("");
+  const propsOf = (n: Node) =>
+    (n as unknown as Record<string, Record<string, unknown>>)[
+      Object.keys(n).find((k) => k.startsWith("__reactProps"))!
+    ]!;
+  const area = () => {
+    const n = nodes().find((x) => x.nodeName === "TEXTAREA");
+    return n ? propsOf(n) : undefined;
+  };
+  const button = (name: string) =>
+    nodes().find((n) => n.nodeName === "BUTTON" && (n.attrs.get("aria-label") ?? textOf(n)) === name);
+  const press = (name: string) => {
+    const b = button(name);
+    if (!b) throw new Error(`no button ${name}`);
+    const p = propsOf(b);
+    if (!p.disabled) (p.onClick as () => void)();
+  };
+  const enter = (repeat = false) =>
+    (area()!.onKeyDown as (e: unknown) => void)({
+      key: "Enter",
+      repeat,
+      nativeEvent: {},
+      preventDefault() {},
+    });
+  const type = async (value: string) => {
+    (area()!.onChange as (e: unknown) => void)({ target: { value } });
+    await tick();
+  };
+  /** 🎤 to that stage. */
+  const speak = async (stage: "asking" | "listening" | "closing" | "writing" = "writing") => {
+    press("음성으로 입력");
+    await tick();
+    if (stage === "asking") return;
+    mic.asked.at(-1)!.grant();
+    await tick();
+    if (stage === "listening") return;
+    const now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now + 2000);
+    press("끝내기");
+    clock.mockRestore();
+    await tick();
+    if (stage === "closing") return;
+    mic.recorder().deliver();
+    await tick();
+  };
+  const said = () =>
+    nodes()
+      .map((n) => (n.kids.length ? "" : textOf(n)))
+      .join("");
+  await tick();
+  return {
+    outbox,
+    sent,
+    asked,
+    written,
+    tick,
+    area,
+    button,
+    propsOf,
+    press,
+    enter,
+    type,
+    speak,
+    said,
+    nav: async (to: string) => {
+      void go(to);
+      await tick();
+    },
+  };
+}
+const STAGES = ["asking", "listening", "closing", "writing"] as const;
+const MIC = "음성으로 입력";
+
+describe("C1: into the composer, after what is typed (#477)", () => {
+  it("typed, said, corrected, sent by hand — never by itself; under the account it began with", async () => {
+    const t = await scene();
+    await t.type("내일 서울");
+    await t.speak();
+    expect(t.written.map((w) => w.account)).toEqual(["me"]);
+    t.written[0]!.ok("날씨 알려 줘");
+    await t.tick();
+    expect(t.area()).toMatchObject({ value: "내일 서울 날씨 알려 줘", readOnly: false });
+    expect(t.said()).toContain(DICTATION_TEXT.done);
+    expect(t.sent).not.toHaveBeenCalled();
+    expect(mic.closed()).toBe(true);
+    await t.type("내일 서울 날씨 알려 줘!");
+    expect(t.said()).not.toContain(DICTATION_TEXT.done);
+    t.enter();
+    await t.tick();
+    expect(t.sent.mock.calls.map((c) => c[1])).toEqual(["내일 서울 날씨 알려 줘!"]);
+  });
+
+  it("no button where it is not available, or this browser cannot record a WebM", async () => {
+    expect((await scene("/c/CA", { available: false })).button(MIC)).toBeUndefined();
+    page!.unmount();
+    vi.mocked(dictationApi.available).mockClear();
+    vi.stubGlobal("MediaRecorder", undefined);
+    expect((await scene()).button(MIC)).toBeUndefined();
+    expect(dictationApi.available).not.toHaveBeenCalled();
+  });
+});
+
+describe("C6: refused for the account's permission (#477)", () => {
+  it("taken away meanwhile: said once, 🎤 gone, the text kept", async () => {
+    const t = await scene();
+    await t.type("쓰던 글");
+    await t.speak();
+    // The server says no from now on.
+    vi.mocked(dictationApi.available).mockResolvedValue(false);
+    t.written[0]!.no(new ApiError(403, "dictation_not_allowed"));
+    await t.tick();
+    expect(t.button(MIC)).toBeUndefined();
+    expect(t.said()).toContain(DICTATION_TEXT.denied);
+    expect(t.area()).toMatchObject({ value: "쓰던 글", readOnly: false });
+    await t.type("쓰던 글!");
+    expect(t.said()).not.toContain(DICTATION_TEXT.denied);
+    expect(t.button(MIC)).toBeUndefined();
+  });
+
+  it("gone at once, before the server is asked again; back if it says yes by then", async () => {
+    const t = await scene();
+    await t.speak();
+    let answer!: (yes: boolean) => void;
+    vi.mocked(dictationApi.available).mockImplementation(() => new Promise((r) => (answer = r)));
+    t.written[0]!.no(new ApiError(403, "dictation_not_allowed"));
+    await t.tick();
+    expect(t.button(MIC)).toBeUndefined();
+    answer(true);
+    await t.tick();
+    expect(t.button(MIC)).toBeDefined();
+  });
+
+  it.each([
+    new ApiError(500, "dictation_failed"),
+    new ApiError(503, "dictation_unavailable"),
+    new ApiError(409, "dictation_busy"),
+    new ApiError(403, "access_denied"),
+    new ApiError(403, "unknown"),
+    new TypeError("Failed to fetch"),
+  ])("any other failure keeps 🎤 (%s)", async (e) => {
+    const t = await scene();
+    await t.speak();
+    t.written[0]!.no(e);
+    await t.tick();
+    expect(t.button(MIC)).toBeDefined();
+    expect(dictationApi.available).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("T2: nothing is sent while it is busy (#477, C2)", () => {
+  it.each(STAGES)(
+    "%s: Enter, 보내기 and 깊이 조사 send nothing and say why; the text cannot be changed",
+    async (stage) => {
+      const t = await scene();
+      await t.type("보내지 마");
+      await t.speak(stage);
+      t.enter();
+      t.press("보내기");
+      t.press("깊이 조사");
+      await t.tick();
+      expect([t.sent.mock.calls, t.asked.mock.calls]).toEqual([[], []]);
+      expect(t.said()).toContain(DICTATION_TEXT.held);
+      expect(t.area()).toMatchObject({ value: "보내지 마", readOnly: true });
+      // Cancelled: as it was, and free again.
+      t.press("취소");
+      await t.tick();
+      expect(mic.closed()).toBe(true);
+      expect(t.area()).toMatchObject({ value: "보내지 마", readOnly: false });
+      t.enter();
+      await t.tick();
+      expect(t.sent).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each(["Enter", "보내기", "깊이 조사"])("%s alone says why, and starts nothing", async (way) => {
+    const t = await scene();
+    await t.type("보내지 마");
+    await t.speak("listening");
+    expect(t.said()).not.toContain(DICTATION_TEXT.held);
+    if (way === "Enter") t.enter();
+    else t.press(way);
+    await t.tick();
+    expect(t.said()).toContain(DICTATION_TEXT.held);
+    expect([t.sent.mock.calls, t.asked.mock.calls]).toEqual([[], []]);
+  });
+
+  it("an Enter held down while the words come in sends nothing", async () => {
+    const t = await scene();
+    await t.speak();
+    t.enter();
+    t.written[0]!.ok("내일 날씨");
+    for (let i = 0; i < 20; i++) {
+      t.enter(true);
+      await Promise.resolve();
+    }
+    await t.tick();
+    t.enter(true);
+    await t.tick();
+    expect(t.area()!.value).toBe("내일 날씨");
+    expect(t.sent).not.toHaveBeenCalled();
+  });
+
+  it("■ 중지, the one that only says why and 보내기 are three elements: no press goes from one to the next", async () => {
+    const reply = (runId: string): LiveReply => ({
+      runId,
+      messageId: `M${runId}`,
+      parts: [],
+      notices: [],
+      reconnecting: false,
+      status: "streaming",
+    });
+    run.live = reply("R");
+    const t = await scene();
+    await t.type("쓰던 글");
+    await t.speak();
+    const stop = t.button("■ 중지")!;
+    expect(t.button("보내기")).toBeUndefined();
+    // The reply is over first, then the words are in.
+    run.live = null;
+    await t.tick();
+    const held = t.button("보내기")!;
+    expect(t.propsOf(held)["aria-disabled"]).toBe(true);
+    t.written[0]!.ok("내일 날씨");
+    await t.tick();
+    const send = t.button("보내기")!;
+    expect(new Set([stop, held, send]).size).toBe(3);
+    // Another reply, over with nothing said.
+    run.live = reply("R2");
+    await t.tick();
+    const again = t.button("■ 중지")!;
+    run.live = null;
+    await t.tick();
+    expect(t.button("보내기")).toBeDefined();
+    expect(t.button("보내기")).not.toBe(again);
+    expect([t.sent.mock.calls, t.asked.mock.calls]).toEqual([[], []]);
+  });
+
+  describe.each(["보내기", "깊이 조사"])(
+    "%s while it is busy is another button, that sends nothing",
+    (name) => {
+      it.each(["the words", "a failure", "취소"])("until %s: the one that sends is new", async (end) => {
+        const t = await scene();
+        await t.type("쓰던 글");
+        const before = t.button(name)!;
+        await t.speak();
+        const held = t.button(name)!;
+        expect(held).not.toBe(before);
+        expect(t.propsOf(held)).toMatchObject({ "aria-disabled": true, disabled: false });
+        const press = t.propsOf(held).onClick as () => void;
+        if (end === "the words") t.written[0]!.ok("내일 날씨");
+        else if (end === "a failure") t.written[0]!.no(new ApiError(500, "dictation_failed"));
+        else t.press("취소");
+        await t.tick();
+        const after = t.button(name)!;
+        expect(after).not.toBe(held);
+        expect(t.propsOf(after)["aria-disabled"]).toBeUndefined();
+        // The one that is gone, pressed after all: nothing.
+        press();
+        await t.tick();
+        expect([t.sent.mock.calls, t.asked.mock.calls]).toEqual([[], []]);
+        t.press(name);
+        await t.tick();
+        expect(t.sent.mock.calls.length + t.asked.mock.calls.length).toBe(1);
+      });
+    },
+  );
+
+  it.each(["before the run ended", "the send's timer already set"])(
+    "a queued Enter is dropped by 🎤 — %s",
+    async (when) => {
+      run.live = {
+        runId: "R",
+        messageId: "M",
+        parts: [],
+        notices: [],
+        reconnecting: false,
+        status: "complete",
+      } satisfies LiveReply;
+      const t = await scene();
+      await t.type("줄 선 글");
+      t.enter();
+      await t.tick();
+      expect(t.said()).toContain("끝나면 바로 보낼게요");
+      expect(t.sent).not.toHaveBeenCalled();
+      if (when === "before the run ended") {
+        t.press(MIC);
+        await t.tick();
+        run.live = null;
+      } else {
+        // The run ended: the send is due in a task of its own — 🎤 comes in this one.
+        run.live = null;
+        await page!.caughtUp();
+        t.press(MIC);
+      }
+      await t.tick();
+      expect(mic.getUserMedia).toHaveBeenCalledTimes(1);
+      t.press("취소");
+      await t.tick();
+      await wait(20);
+      expect(t.sent).not.toHaveBeenCalled();
+      expect(t.area()!.value).toBe("줄 선 글");
+    },
+  );
+
+  it("🎤 while a refused message is being put back (its files looked at): it does not start; the text comes back", async () => {
+    const t = await scene();
+    let list!: (files: UploadedFile[]) => void;
+    const key = "K1";
+    const file = { id: "F1", conversationId: "CA", name: "a.txt", messageId: null } as UploadedFile;
+    t.outbox.add({
+      key,
+      target: "CA",
+      draft: null,
+      text: "되돌릴 글",
+      input: "되돌릴 글",
+      fileIds: ["F1"],
+      attachments: [{ key: "a", name: "a.txt", status: "done", file } as never],
+    });
+    t.outbox.fail(key, "refused", "거절됐어요", "invalid_attachment");
+    await t.tick();
+    vi.mocked(files.list).mockImplementationOnce(() => new Promise((resolve) => (list = resolve)));
+    const slot = t.outbox.usableComposer()!;
+    const back = slot.take(t.outbox.get(key)!);
+    t.press(MIC);
+    await t.tick();
+    expect(mic.getUserMedia).not.toHaveBeenCalled();
+    list([file]);
+    expect(await back).toBe(true);
+    await t.tick();
+    expect(t.area()!.value).toBe("되돌릴 글");
+  });
+
+  it("a message refused while it listens stays in the tray — not put into the composer", async () => {
+    const t = await scene();
+    const slot = t.outbox.usableComposer()!;
+    await t.speak("listening");
+    t.outbox.add({
+      key: "K2",
+      target: "CA",
+      draft: null,
+      text: "돌아온 글",
+      input: "돌아온 글",
+      fileIds: [],
+      attachments: [],
+    });
+    t.outbox.fail("K2", "refused", "거절됐어요", null);
+    await t.tick();
+    expect(t.outbox.usableComposer()).toBeUndefined();
+    expect(await slot.take(t.outbox.get("K2")!)).toBe(false);
+    await t.tick();
+    expect(t.area()!.value).toBe("");
+    expect(t.outbox.get("K2")!.restoredTo).toBeNull();
+    t.press("취소");
+    await t.tick();
+    expect(t.outbox.get("K2")).toBeDefined();
+  });
+});
+
+describe("T4: the account (#477)", () => {
+  it.each(STAGES)("%s: locked — given up on, and unlocking does not bring it back", async (stage) => {
+    const t = await scene();
+    await t.type("쓰던 글");
+    await t.speak(stage);
+    t.outbox.setLocked(true);
+    if (stage === "asking") mic.asked[0]!.grant();
+    await t.tick();
+    expect(mic.closed()).toBe(true);
+    expect(t.written.every((w) => w.signal.aborted)).toBe(true);
+    t.outbox.setLocked(false);
+    for (const w of t.written) w.ok("늦은 말");
+    await t.tick();
+    expect(t.area()).toMatchObject({ value: "쓰던 글", readOnly: false });
+    expect(t.button(MIC)).toBeDefined();
+  });
+
+  it("the server found another account's session: locked, nothing comes in", async () => {
+    const t = await scene();
+    await t.type("쓰던 글");
+    await t.speak();
+    t.outbox.mismatch();
+    t.written[0]!.no(new ApiError(409, "account_mismatch"));
+    await t.tick();
+    expect(t.area()!.value).toBe("쓰던 글");
+    t.press(MIC);
+    await t.tick();
+    expect(mic.getUserMedia).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("T5: moving away and meetings (#477)", () => {
+  it.each(STAGES)("%s: A → B → A — closed, and the old answer comes into neither", async (stage) => {
+    const t = await scene("/c/CA");
+    await t.speak(stage);
+    await t.nav("/c/CB");
+    if (stage === "asking") mic.asked[0]!.grant();
+    await t.tick();
+    expect(mic.closed()).toBe(true);
+    expect(t.written.every((w) => w.signal.aborted)).toBe(true);
+    await t.nav("/c/CA");
+    for (const w of t.written) w.ok("옛 말");
+    await t.tick();
+    expect(t.area()).toMatchObject({ value: "", readOnly: false });
+    expect(t.button(MIC)).toBeDefined();
+  });
+
+  it("the new-chat screen: said into it, and left", async () => {
+    const t = await scene("/");
+    await t.speak();
+    t.written[0]!.ok("새 대화의 말");
+    await t.tick();
+    expect(t.area()!.value).toBe("새 대화의 말");
+    await t.speak("listening");
+    await t.nav("/c/CB");
+    expect(mic.closed()).toBe(true);
+    expect(t.area()!.value).toBe("");
+  });
+
+  it.each(["listening", "writing"] as const)(
+    "a meeting begun while %s: the meeting wins, its microphone is its own",
+    async (stage) => {
+      const t = await scene("/");
+      await t.speak(stage);
+      vi.spyOn(meetingsApi, "create").mockResolvedValue({
+        conversation: { id: "CM" },
+        meeting: {},
+        recorderSession: "s",
+      } as never);
+      vi.spyOn(meetingsApi, "stop").mockResolvedValue(undefined as never);
+      t.press("🎙️ 회의록 모드로 시작");
+      await t.tick();
+      const track = mic.asked[1]!.grant();
+      await t.tick();
+      expect(t.area()).toBeUndefined();
+      expect(mic.tracks[0]!.stopped).toBe(true);
+      expect(track.stopped).toBe(false);
+      expect(recorder.active()).toBe(true);
+      // While this tab records a meeting: off, and it says why.
+      await t.nav("/c/CA");
+      const off = t.button(`${MIC} — ${DICTATION_TEXT.meeting}`)!;
+      expect(t.propsOf(off).disabled).toBe(true);
+      // The meeting's recording ends (its microphone gone): on again.
+      vi.spyOn(meetingsApi, "finish").mockResolvedValue({} as never);
+      vi.spyOn(meetingsApi, "upload").mockResolvedValue({} as never);
+      track.dispatchEvent(new Event("ended"));
+      mic.recorder().deliver();
+      await vi.waitFor(() => expect(recorder.active()).toBe(false));
+      await t.tick();
+      expect(t.button(MIC)).toBeDefined();
+    },
+  );
+
+  it.each(["listening", "writing"] as const)(
+    "a meeting that could not begin while %s: it goes on, the same request's words come in",
+    async (stage) => {
+      const t = await scene("/");
+      await t.speak(stage);
+      vi.spyOn(meetingsApi, "create").mockRejectedValue(new ApiError(503, "meeting_unavailable"));
+      t.press("🎙️ 회의록 모드로 시작");
+      await t.tick();
+      const track = mic.asked[1]!.grant();
+      await t.tick();
+      expect(track.stopped).toBe(true);
+      if (stage === "listening") {
+        expect(mic.tracks[0]!.stopped).toBe(false);
+        const now = Date.now();
+        vi.spyOn(Date, "now").mockReturnValueOnce(now + 2000);
+        t.press("끝내기");
+        mic.recorder().deliver();
+        await t.tick();
+      }
+      expect(t.written).toHaveLength(1);
+      expect(t.written[0]!.signal.aborted).toBe(false);
+      t.written[0]!.ok("이어진 말");
+      await t.tick();
+      expect(t.area()!.value).toBe("이어진 말");
+      expect(mic.closed()).toBe(true);
+    },
+  );
+});
