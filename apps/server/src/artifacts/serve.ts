@@ -19,6 +19,7 @@ import {
 } from "@agentlee/shared";
 import { scrubKnown } from "../secrets/known.js";
 import { MARKDOWN_STYLE, markdownHtml, REPORT_STYLE } from "./markdown.js";
+import { hasDiagram } from "./diagrams.js";
 import { VISUAL_STYLE } from "./visual.js";
 
 /**
@@ -320,6 +321,9 @@ const MACD_STYLE: Record<MacdPane["series"][number]["style"], { colour: string; 
   bar: { colour: "#888", dash: "" },
 };
 
+/** The panel's name: with its symbol where there is a panel a symbol. */
+const macdName = (p: MacdPane) => (p.symbol ? `${p.symbol} ${p.label}` : p.label);
+
 /**
  * The inside of MACD's panel: bars from the zero line up or down, that line over them, then the two lines — and the
  * three names at the right of the panel's own.
@@ -382,7 +386,7 @@ function drawPane(
   const y = (v: number) => (y0 + ph - ((v - lo) / (hi - lo)) * ph).toFixed(2);
   const band = pw / tips.length;
   const x = (i: number) => left + band * (i + 0.5);
-  const name = p.kind === "macd" ? `${p.label} · ${p.unit}` : p.label;
+  const name = p.kind === "macd" ? `${macdName(p)} · ${p.unit}` : p.label;
   const parts = [`<text x="${left}" y="${top + 12}" font-size="12">${escapeHtml(name)}</text>`];
   for (const [v, text] of ticks) {
     const guide = p.kind === "rsi" && v % 100 !== 0;
@@ -624,7 +628,8 @@ function drawSvg(d: Drawing): string {
           return v === null ? [] : [`${s.name} ${tip.format(v)}`];
         });
         const asOf = p.series[0]?.asOf?.[i];
-        if (said.length) lines.push(`${p.label}: ${said.join(" · ")} ${p.unit}${asOf ? ` · ${asOf}` : ""}`);
+        if (said.length)
+          lines.push(`${macdName(p)}: ${said.join(" · ")} ${p.unit}${asOf ? ` · ${asOf}` : ""}`);
         continue;
       }
       for (const s of p.series) {
@@ -870,7 +875,8 @@ export function tableCsv(t: TableData): string {
 }
 
 /** `csp`: the policies to send, one `Content-Security-Policy` header each (all are enforced). */
-export type Served = { type: string; body: string; csp: readonly string[] };
+/** `diagrams`: the body has marked mermaid blocks (PDF export only, #183). */
+export type Served = { type: string; body: string; csp: readonly string[]; diagrams?: true };
 
 /**
  * The one message an artifact page sends the app (#28): Escape pressed inside the sandboxed frame, so the panel can
@@ -909,7 +915,7 @@ export function serveVersion(
   kind: ArtifactKind,
   title: string,
   content: string,
-  opts: { escapeBridge?: boolean; report?: boolean } = {},
+  opts: { escapeBridge?: boolean; report?: boolean; diagrams?: boolean } = {},
 ): Served | undefined {
   const none = [artifactCsp([])];
   switch (kind) {
@@ -934,7 +940,7 @@ export function serveVersion(
             : kind === "markdown"
               ? page(
                   title,
-                  `<style>${MARKDOWN_STYLE}${VISUAL_STYLE}${opts.report ? REPORT_STYLE : ""}</style><article class="md${opts.report ? " report" : ""}">${markdownHtml(content)}</article>`,
+                  `<style>${MARKDOWN_STYLE}${VISUAL_STYLE}${opts.report ? REPORT_STYLE : ""}</style><article class="md${opts.report ? " report" : ""}">${markdownHtml(content, opts.diagrams)}</article>`,
                 )
               : page(
                   title,
@@ -948,7 +954,12 @@ export function serveVersion(
               artifactCsp(kind === "chart" ? [CHART_READY_HASH, ESCAPE_BRIDGE_HASH] : [ESCAPE_BRIDGE_HASH]),
             ],
           }
-        : { type: "text/html; charset=utf-8", body, csp: none };
+        : {
+            type: "text/html; charset=utf-8",
+            body,
+            csp: none,
+            ...(kind === "markdown" && opts.diagrams && hasDiagram(body) ? { diagrams: true as const } : {}),
+          };
     }
     case "document":
       return undefined;

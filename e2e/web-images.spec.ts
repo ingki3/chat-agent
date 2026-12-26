@@ -8,7 +8,7 @@ import {
   type Page,
 } from "@playwright/test";
 import { FIXTURE_PICTURES, PICTURE_COLOURS } from "../apps/server/src/runtime/fixture-pictures.js";
-import { WEB_IMAGE_LIMITS } from "../packages/shared/src/index.js";
+import { WEB_IMAGE_LIMITS, type Message } from "../packages/shared/src/index.js";
 import { csrf, newConversation, newMember, signIn } from "./helpers.js";
 
 /**
@@ -28,18 +28,20 @@ const PAGE_URL = "https://fixture.agentlee.test/travel/seongsan.html";
 /** fake-citations.ts `IMAGE_QUESTION`: no picture word (사진·이미지·그림·짤, image·picture·photo·pic), no command. */
 const QUESTION = "성산일출봉은 어떻게 생겼어?";
 
-/** Every request of the page that leaves its origin (http/https only), and every image request. */
+/** Every request of the page that leaves its origin (http/https only), every image request, every one for a file. */
 function watch(page: Page, baseURL: string) {
   const origin = new URL(baseURL).origin;
   const outside: string[] = [];
   const images: string[] = [];
+  const files: string[] = [];
   page.on("request", (r) => {
     const u = r.url();
     if (!/^https?:/.test(u)) return;
     if (new URL(u).origin !== origin) outside.push(u);
     if (r.resourceType() === "image") images.push(u);
+    if (new URL(u).pathname.startsWith("/api/files/")) files.push(u);
   });
-  return { outside, images, origin };
+  return { outside, images, files, origin };
 }
 
 async function sayAndWait(request: APIRequestContext, baseURL: string, conversationId: string, text: string) {
@@ -364,6 +366,63 @@ test("a youth viewer of a shared answer sees the caption and the source link, ne
   );
   expect(w.images.filter((u) => u.includes("/api/files/"))).toEqual([]);
   expect(w.outside).toEqual([]);
+  await ctx.close();
+});
+
+test("#315 an adult viewer's shared screen and own fork each draw the picture from their one stored copy: no other file is requested, nothing external", async ({
+  page,
+  browser,
+  baseURL,
+}) => {
+  const owner = await newMember(browser, baseURL!, "webimg-adult-owner");
+  const viewer = await newMember(browser, baseURL!, "webimg-adult");
+  await signIn(page, baseURL!, owner);
+  const conv = await newConversation(page.request, baseURL!, `그림 포크 ${crypto.randomUUID().slice(0, 6)}`);
+  await sayAndWait(page.request, baseURL!, conv.id, "/cite image 사진 보여줘");
+  const r = await page.request.post(`/api/conversations/${conv.id}/shares`, {
+    data: { target: { audience: "users", userIds: [viewer.id] }, mode: "live" },
+    headers: csrf(baseURL!),
+  });
+  expect(r.status()).toBe(201);
+  const shareId = ((await r.json()) as { id: string }).id;
+  const ctx = await browser.newContext({ baseURL: baseURL! });
+  const api = ctx.request;
+  await signIn(await ctx.newPage(), baseURL!, viewer);
+  const forked = await api.post(`/api/shares/${shareId}/fork`, { headers: csrf(baseURL!) });
+  expect(forked.status()).toBe(201);
+  const forkId = ((await forked.json()) as { conversation: { id: string } }).conversation.id;
+  // The one picture's file as the server names it to this viewer (a share: the owner's own stored copy; a fork: a new
+  // one) — read apart from the screens.
+  const copyIn = (messages: Message[]) => {
+    const ids = messages.flatMap((m) => m.parts.flatMap((p) => (p.type === "file_ref" ? [p.fileId] : [])));
+    expect(ids).toEqual([expect.stringMatching(/^[0-9a-f-]{36}$/)]);
+    return ids[0]!;
+  };
+  const view = (await (await api.get(`/api/shares/${shareId}/view`)).json()) as { messages: Message[] };
+  const own = (await (await api.get(`/api/conversations/${forkId}/messages`)).json()) as { items: Message[] };
+  const [sharedCopy, forkCopy] = [copyIn(view.messages), copyIn(own.items)];
+  expect(forkCopy).not.toBe(sharedCopy);
+  const decoder = await decoderPage(browser);
+  const seen = [];
+  for (const [what, url, copy] of [
+    ["공유 화면", `/shared/${shareId}`, sharedCopy],
+    ["포크 화면", `/c/${forkId}`, forkCopy],
+  ] as const) {
+    const screen = await ctx.newPage();
+    seen.push({ what, copy, w: watch(screen, baseURL!) });
+    await screen.goto(url);
+    const figure = screen.getByTestId("web-figure");
+    await expect(figure, what).toHaveCount(1, { timeout: 15_000 });
+    // Loaded and drawn: the box, and the fixture's own colours in a screenshot.
+    await expectBox(figure, FIXTURE_PICTURES.seongsan, DEFAULT_LIMITS, what);
+    await expectDrawn(decoder, figure, FIXTURE_PICTURES.seongsan, whole(FIXTURE_PICTURES.seongsan), what);
+  }
+  await decoder.context().close();
+  // Every file request of each screen, whatever asked for it (a repeat of the same one counts once).
+  for (const { what, copy, w } of seen) {
+    expect([...new Set(w.files)], what).toEqual([`${w.origin}/api/files/${copy}/content?inline=1`]);
+    expect(w.outside, what).toEqual([]);
+  }
   await ctx.close();
 });
 

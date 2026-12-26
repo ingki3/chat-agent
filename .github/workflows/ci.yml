@@ -31,6 +31,9 @@ jobs:
       # Two commits deep: the merge commit against its first parent, the base (scripts/ci/changes.sh).
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with: { fetch-depth: 2 }
+      # First (#401): no added line may hold an email address, a home folder path or an address as a setting's default.
+      # Before the next step, which prints the changed paths. docs/ops.md §57.11.
+      - run: node scripts/ci/identity-shapes.mjs
       - id: diff
         shell: bash
         env:

@@ -40,6 +40,7 @@ import {
 } from "./browser.js";
 import { CDN_ALLOW_LIST, serveVersion, type Served } from "./serve.js";
 import { scrubKnown } from "../secrets/known.js";
+import { drawDiagrams, KnownText } from "./diagrams.js";
 
 /**
  * PNG and PDF export of artifacts (#51, PRD FR-6.4; docs/decisions/isolation.md "아티팩트 내보내기 (#51)").
@@ -47,8 +48,8 @@ import { scrubKnown } from "../secrets/known.js";
  * Every export is one fresh headless browser process (`browser.ts`) that knows nothing of the app: a new, empty
  * profile folder (no cookies, no storage, no session), an environment of two variables, and a document handed
  * over the debugging pipe — the browser never opens the app's origin. The document is the same as the served
- * original (`serveVersion`), with the same CSP headers (opaque origin, `connect-src 'none'`, scripts by hash and
- * the exact CDN URLs). Around it, three independent network layers:
+ * original (`serveVersion`; but for a markdown page's diagrams, `exportDocument`), with the same CSP headers (opaque
+ * origin, `connect-src 'none'`, scripts by hash and the exact CDN URLs). Around it, three independent network layers:
  *  1. request interception in the browser: the document's own fake URL once, the exact `CDN_ALLOW_LIST` URLs,
  *     nothing else (this also catches the one thing CSP does not stop — the document navigating itself);
  *  2. every connection goes to an egress proxy that allows CONNECT to the CDN host on 443 only (and, being the
@@ -90,7 +91,9 @@ export const exportFormats = (kind: ArtifactKind): readonly ExportFormat[] => AR
 /**
  * The document a version is exported from: the served original (same body, same CSP) — for markdown the page the
  * server renders (#172: headings, lists, tables, code and math, no script), for code its text in a `<pre>`.
- * `report`: a 깊이 조사 report, in its frame (#386).
+ * `report`: a 깊이 조사 report, in its frame (#386). The one difference (#183): a markdown page's finished mermaid
+ * blocks are marked here, and the renderer puts pictures (`data:` images) in place of those it could draw, with their
+ * style. The CSP is the served one all the same.
  */
 export function exportDocument(
   kind: ArtifactKind,
@@ -98,7 +101,7 @@ export function exportDocument(
   content: string,
   report = false,
 ): Served | undefined {
-  return serveVersion(kind, title, content, { report });
+  return serveVersion(kind, title, content, { report, diagrams: true });
 }
 
 /** The fake address the document is delivered at (`.invalid` never resolves; nothing is fetched from it). */
@@ -125,6 +128,9 @@ export const RENDER_LIMITS = {
   /** PNG: CSS width and the cap on the captured height. */
   width: 800,
   maxHeight: 6000,
+  /** The diagrams of a document (#183): all of their drawing, and the characters of their SVGs together. */
+  drawMs: 8000,
+  maxDrawnChars: 4_000_000,
 };
 
 export type RenderJob = { format: ExportFormat; doc: Served; scripts: boolean };
@@ -152,6 +158,8 @@ export type RenderTestHooks = {
   probe?: () => Promise<{ pid: number; rss: number }[]>;
   /** Every event of the page's session (e.g. a `Runtime.bindingCalled` the test asked for). */
   events?: (method: string, params: Record<string, unknown>) => void;
+  /** The clock of the drawing's deadline (#183). */
+  now?: () => number;
 };
 
 export type RendererOptions = {
@@ -166,6 +174,8 @@ export type RendererOptions = {
   test?: RenderTestHooks;
   /** The worker account (#122): renders run through its launcher while `verified()` gives one. */
   account?: AccountRendering;
+  /** The diagram bundle (#183, `diagramBundle`); none: diagrams stay code. */
+  diagrams?: () => string | undefined;
 };
 
 export type AccountRendering = {
@@ -291,6 +301,9 @@ export class Renderer {
     // asked for (before any wait: a value may leave the registry meanwhile). Nothing to mask: the job as it came.
     const body = scrubKnown(job.doc.body, { tail: false });
     if (body !== job.doc.body) job = { ...job, doc: { ...job.doc, body } };
+    // #183: the drawn diagrams are checked against what is known now, too.
+    const bundle = job.doc.diagrams ? this.o.diagrams?.() : undefined;
+    const drawing = bundle === undefined ? undefined : { bundle, known: new KnownText() };
     if (this.active >= this.limits.concurrent) {
       // A few wait for a free slot (each render is short); beyond that the caller is told to come back.
       if (this.queue.length >= this.limits.queue) return { ok: false, code: "export_busy" };
@@ -302,6 +315,7 @@ export class Renderer {
         this.o.browser,
         job,
         worker ? { worker, onJob: via?.onJob, signal: via?.signal } : undefined,
+        drawing,
       );
     } finally {
       // Hand the slot straight to the next waiter (it never counted itself), or free it.
@@ -322,7 +336,12 @@ export class Renderer {
     return { child, input: child.stdin!, output: child.stdout! };
   }
 
-  private async run(browser: string | undefined, job: RenderJob, via?: RenderVia): Promise<RenderResult> {
+  private async run(
+    browser: string | undefined,
+    job: RenderJob,
+    via?: RenderVia,
+    drawing?: { bundle: string; known: KnownText },
+  ): Promise<RenderResult> {
     const t = this.o.test ?? {};
     const L = this.limits;
     let proxy;
@@ -495,6 +514,11 @@ export class Renderer {
 
       let result: RenderResult;
       try {
+        if (drawing)
+          job = {
+            ...job,
+            doc: await drawDiagrams(cdp, job.doc, { ...drawing, ...L, now: t.now, blocked: t.blocked }),
+          };
         const body = await this.drive(cdp, job);
         result =
           body.length > L.maxFileBytes

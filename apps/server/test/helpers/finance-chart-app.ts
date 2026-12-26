@@ -27,8 +27,9 @@ export async function start(
   runtimes: RuntimeRegistry,
   o: { worker?: FinanceWorker; graceMs?: number; now?: () => number } = {},
 ) {
+  const db = createTestDb();
   const app = await buildApp(loadConfig({ NODE_ENV: "test", PUBLIC_LINKS_ENABLED: "1" }), {
-    db: createTestDb(),
+    db,
     logger: false,
     runtimes,
     runs: { flushMs: 0, ...(o.graceMs ? { interruptGraceMs: o.graceMs } : {}) },
@@ -63,7 +64,7 @@ export async function start(
     expect(res.statusCode, res.body).toBe(201);
     return waitRun(app, (res.json() as { run: Run }).run.id);
   };
-  return { app, f, send, headers };
+  return { app, db, f, send, headers };
 }
 
 export async function waitRun(app: App, id: string) {

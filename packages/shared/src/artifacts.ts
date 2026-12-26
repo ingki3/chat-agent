@@ -117,6 +117,8 @@ export const ChartPane = z.discriminatedUnion("kind", [
   z.strictObject({
     kind: z.literal("macd"),
     label: label(40).min(1),
+    /** Whose values they are, where the chart compares several symbols: a panel a symbol. */
+    symbol: label(100).min(1).optional(),
     unit: label(20).min(1),
     series: z
       .array(
@@ -160,7 +162,7 @@ export type FinanceChartView = z.infer<typeof FinanceChartView>;
 export const FinanceChartSpec = ChartSpec.extend({
   overlays,
   views: z.array(FinanceChartView).max(ARTIFACT_LIMITS.chartViews).optional(),
-  panes: z.array(ChartPane).min(1).max(2).optional(),
+  panes: z.array(ChartPane).min(1).max(6).optional(),
 });
 export type FinanceChartSpec = z.infer<typeof FinanceChartSpec>;
 

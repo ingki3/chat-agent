@@ -214,6 +214,19 @@ describe("the chart above the finance table (#306)", () => {
     expect(
       chartOf(JSON.stringify({ ...both, panes: [{ ...macd, series: macd.series.slice(1) }] })),
     ).toBeUndefined();
+    // A comparison: a MACD panel a symbol, under RSI's or alone — also when only one symbol has enough history.
+    const of = (symbol: string) => ({ ...macd, symbol });
+    const five = ["005930", "000660", "005380", "AAPL", "NVDA"].map(of);
+    for (const panes of [[...pane([null, 61.2]).panes, ...five], five.slice(2, 4), five.slice(3, 4)]) {
+      const compared = chartOf(JSON.stringify({ ...plain, panes }))!;
+      expect(compared.panes).toEqual(panes);
+      for (const width of [360, 760]) {
+        const row = 44; // the buttons' line: one for MACD, whatever the panels
+        const more = chartFrameHeight(compared, width) - chartFrameHeight(plain, width) - row;
+        expect(Math.abs(more - ((width - 32) * CHART_PANE_HEIGHT * panes.length) / 760)).toBeLessThan(2);
+      }
+    }
+    expect(chartOf(JSON.stringify({ ...plain, panes: [...five, of("A"), of("B")] }))).toBeUndefined();
     // A panel of a later build: the whole chart is a notice, never a chart without it.
     expect(
       chartOf(JSON.stringify({ ...plain, panes: [{ kind: "later", label: "MACD", series: [] }] })),

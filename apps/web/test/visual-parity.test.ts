@@ -18,8 +18,11 @@ import {
   type MessagePart,
 } from "@agentlee/shared";
 import Markdown from "../src/chat/Markdown.js";
+import { MAX_SOURCE, prepareSource } from "../src/chat/mermaid-config.js";
 import { tipPlacement } from "../src/chat/visual/VisualBlock.js";
 import { markdownHtml } from "../../server/src/artifacts/markdown.js";
+import { diagramSources } from "../../server/src/artifacts/diagrams.js";
+import { exportDocument } from "../../server/src/artifacts/export.js";
 import { answerText, citationNote, missingUnits } from "../../server/src/citations/checker.js";
 
 /**
@@ -106,6 +109,42 @@ describe("the same body, the same verdict in the app and on the server", () => {
     const doc = fence("stats", STAT, "\r");
     expect(markdownHtml(doc)).toContain('class="vz vz-stats"');
     expect(app(doc)).toContain('data-visual-state="drawn"');
+  });
+
+  it.each([
+    ["LF", ["\n"], ""],
+    ["CRLF", ["\r\n"], ""],
+    ["CR", ["\r"], ""],
+    ["mixed", ["\r\n", "\n", "\r"], ""],
+    ["CRLF, in a quote", ["\r\n"], "> "],
+  ])("a diagram's length (#183): each line break counted as written — %s", (_, breaks, prefix) => {
+    /** A diagram of `n` characters, a blank line and an empty last line in it. */
+    const doc = (n: number) => {
+      const nl = (i: number) => breaks[i % breaks.length]!;
+      const start = `flowchart LR${nl(1)} A --> B${nl(2)}${nl(3)}%% `;
+      const source = start.padEnd(n - nl(4).length, "x") + nl(4);
+      const lines = [
+        "```mermaid",
+        "flowchart LR",
+        " A --> B",
+        "",
+        `%% ${source.slice(start.length, -nl(4).length)}`,
+        "",
+        "```",
+      ];
+      return { source, md: lines.map((l, i) => prefix + l + (i < lines.length - 1 ? nl(i) : "")).join("") };
+    };
+    for (const n of [MAX_SOURCE, MAX_SOURCE + 1]) {
+      const { source, md } = doc(n);
+      expect(source).toHaveLength(n);
+      // The app says it is too long; the PDF's drawing asks the same function about the source it is handed.
+      const refused = n > MAX_SOURCE;
+      expect(app(md).includes("너무 길어 그리지 않았어요"), `app ${n}`).toBe(refused);
+      expect(app(md).includes("원본 20,001자"), `app ${n}`).toBe(refused);
+      const handed = diagramSources(exportDocument("markdown", "글", md)!.body);
+      expect(handed).toEqual([source]);
+      expect(prepareSource(handed[0]!).ok, `PDF ${n}`).toBe(!refused);
+    }
   });
 
   it("a marker line that makes a heading (`> [!WARNING]` / `> ---`) is no callout, and nothing of the quote is lost", () => {

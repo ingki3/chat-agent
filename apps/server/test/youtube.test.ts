@@ -426,8 +426,8 @@ describe("youtube_audio_fetch: the tool (#191)", () => {
     const lock = fs.readFileSync(YOUTUBE_LOCK, "utf8");
     const pins = lock.split("\n").filter((l) => /^[a-z0-9]/i.test(l));
     expect(pins.map((l) => l.split(" ")[0])).toEqual([
-      "yt-dlp==2026.10.26",
-      "yt-dlp-ejs==0.8.0",
+      "yt-dlp==2026.12.12",
+      "yt-dlp-ejs==0.9.0",
       "deno==2.9.8",
     ]);
     // Every pin carries at least one sha256 (pip --require-hashes refuses anything else anyway).
@@ -1090,7 +1090,7 @@ const realFfmpeg =
   process.platform === "darwin" ? ffmpegOf(process.env.TEST_AUDIO_FFMPEG, "/nonexistent-data") : undefined;
 const sandboxIt = realPy?.ok && realFfmpeg?.ok ? it : it.skip;
 
-/** yt-dlp 2026.10.26's `DenoJCP._DENO_BASE_OPTIONS` (the pinned list; no `--allow-*`). */
+/** yt-dlp 2026.12.12's `DenoJCP._DENO_BASE_OPTIONS` (the pinned list; no `--allow-*`). */
 const YTDLP_DENO_BASE = [
   "--ext=js",
   "--no-code-cache",
@@ -1213,7 +1213,7 @@ describe("youtube_audio_fetch: the real fetch.py and ffmpeg in their sandbox (ma
       fs.mkdirSync(stub);
       fs.writeFileSync(path.join(stub, "__init__.py"), STUB);
       fs.writeFileSync(path.join(stub, "version.py"), "__version__ = 'stub'\n");
-      // yt-dlp 2026.10.26's place for deno's options (`DenoJCP._DENO_BASE_OPTIONS`, the pinned list); with
+      // yt-dlp 2026.12.12's place for deno's options (`DenoJCP._DENO_BASE_OPTIONS`, the pinned list); with
       // `allow.txt` present it also allows a permission — fetch.py must refuse to run then.
       const jcp = path.join(stub, "extractor", "youtube", "jsc", "_builtin");
       fs.mkdirSync(jcp, { recursive: true });

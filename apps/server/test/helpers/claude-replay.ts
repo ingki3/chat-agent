@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { Options, Query, SDKMessage, SDKUserMessage, query } from "@anthropic-ai/claude-agent-sdk";
-import { callOurTool, isLiveCall, liveArgs, liveText } from "./live-mcp.js";
+import { callOurTool, isLiveCall, liveArgs, liveText, type LiveCall } from "./live-mcp.js";
 
 /**
  * Recorded Claude Agent SDK conversations, replayed in CI instead of the real CLI (#15: "CI는 녹화 이벤트
@@ -9,7 +9,8 @@ import { callOurTool, isLiveCall, liveArgs, liveText } from "./live-mcp.js";
  * real runtime produced for it (see `recordingQuery`).
  */
 export type RecordedTurn = {
-  messages: SDKMessage[];
+  /** A `LiveCall` marker stands for a call really made to our MCP server at that point (live-mcp.ts). */
+  messages: (SDKMessage | LiveCall)[];
   /** Index in `messages` at which interrupt() was called (what follows is what the runtime sent after it). */
   interruptAt?: number;
   /** The SDK threw this at the end (e.g. after an interrupted turn), after the last message. */
