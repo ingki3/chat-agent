@@ -40,6 +40,7 @@ import {
   plainDir,
   removeMeta,
   removeNamed,
+  writeMeta,
   SESSION_ID,
 } from "./forget.js";
 
@@ -143,12 +144,6 @@ function readMeta(dir: string, id: string): SessionMeta | undefined {
 }
 /** A resumed session's stored prompt, with every secret known by now masked: it is never sent raw again (#144). */
 const scrubbedMeta = (m: SessionMeta): SessionMeta => ({ ...m, systemPrompt: scrubKnown(m.systemPrompt) });
-function writeMeta(dir: string, id: string, m: SessionMeta) {
-  fs.mkdirSync(metaDir(dir), { recursive: true, mode: 0o700 });
-  const f = metaFile(dir, id);
-  fs.writeFileSync(`${f}.tmp`, JSON.stringify(m), { mode: 0o600 });
-  fs.renameSync(`${f}.tmp`, f);
-}
 
 /** Variables the SDK adds for its CLI (entrypoint, SDK version, feature flags) — kept; nothing secret. */
 const SDK_ENV = /^(CLAUDE_CODE_ENTRYPOINT|CLAUDE_AGENT_SDK_[A-Z0-9_]+|CLAUDE_CODE_SDK_[A-Z0-9_]+)$/;
@@ -315,9 +310,12 @@ export class ClaudeAdapter implements RuntimeAdapter {
     if (proxy) Object.assign(env, { HTTPS_PROXY: proxy.url, NO_PROXY: "127.0.0.1,localhost" });
     cancelled();
     // The system prompt is fixed when the session starts (with the history it was given) and reused on resume.
-    const meta: SessionMeta = s.fresh
-      ? { systemPrompt: ctx.systemPrompt + historyPrompt(ctx), costUsd: 0 }
-      : scrubbedMeta(readMeta(conn.dir, s.sessionId)!);
+    // Masked now, a new one too (#290): what the CLI is given is what is known at this moment.
+    const meta: SessionMeta = scrubbedMeta(
+      s.fresh
+        ? { systemPrompt: ctx.systemPrompt + historyPrompt(ctx), costUsd: 0 }
+        : readMeta(conn.dir, s.sessionId)!,
+    );
     // Live in this process from now until it is closed and its processes have exited — a resumed one too (#54
     // review round 4: the reconciliation's last check never takes a session in use for an orphan).
     noteStarted(s.sessionId);
@@ -325,7 +323,8 @@ export class ClaudeAdapter implements RuntimeAdapter {
       // Known before anything of it is written (#54): a failure from here on leaves state the caller forgets.
       ctx.sessionStarted?.(s.sessionId);
       try {
-        writeMeta(conn.dir, s.sessionId, meta);
+        // The CLI starts with the prompt the note holds, the one a resume will send (none kept: the masked one above).
+        Object.assign(meta, writeMeta(conn.dir, s.sessionId, meta));
       } catch (e) {
         noteEnded(s.sessionId); // never live: the caller forgets what was written
         throw e;

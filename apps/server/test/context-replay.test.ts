@@ -310,6 +310,58 @@ describe("context hand-over with both real runtimes' recorded protocols (#45)", 
   }
 });
 
+describe("a session's note that cannot be masked is not kept (#290 C6)", () => {
+  /** The notes of the runtime's sessions (`<dir>-meta/`), by session id. */
+  const notes = (t: Awaited<ReturnType<typeof start>>, rt: string) => {
+    const env =
+      rt === "codex"
+        ? t.codexLog.spawns.at(-1)!.env.CODEX_HOME
+        : t.claudeLog.options.at(-1)!.env!.CLAUDE_CONFIG_DIR;
+    const meta = `${path.dirname(env!)}-meta`;
+    return fs.existsSync(meta) ? fs.readdirSync(meta).map((n) => n.replace(/\.json$/, "")) : [];
+  };
+  const register = (value: string) => {
+    knownSecrets.add(value);
+    closers.push(() => knownSecrets.remove(value));
+  };
+
+  // Values over the note's own JSON syntax: no field holds them. Claude's is that of the note after an answer.
+  for (const [rt, value] of [
+    ["claude-code", '"costUsd":0.0021}'],
+    ["codex", '","history":"'],
+  ] as const)
+    it(`${rt}: the answer ends as usual, and the next question goes to a new session with the summary and the earlier messages`, async () => {
+      register(value);
+      const opts = { summaryRatio: 0.7, recentMessages: 2, reserveTokens: 0 };
+      const t = await start({ window: 600, context: opts });
+      t.connect(rt);
+      const c = await t.newConversation();
+      if (rt === "codex") await t.chip(c, { runtime: "codex" });
+      const a = t.check(await t.send(c, "관심 종목은 삼성전자"));
+      expect(notes(t, rt)).toEqual([]);
+      const b = t.check(await t.send(c, "목표가는 25만원"));
+      expect(b.fresh).toBe(true);
+      expect(b.sessionId).not.toBe(a.sessionId);
+      expect(b.before.map((e) => e.role)).toEqual(["user", "assistant"]);
+      for (let i = 1; i <= 12 && !t.summaries(c).length; i++)
+        await t.send(c, `메시지 ${i}: 관심 종목 삼성전자, 목표가 ${i}0만원으로 정했어요.`);
+      const d = t.check(await t.send(c, "짧게"));
+      expect(d.fresh).toBe(true);
+      expect(d.before[0]).toEqual({ role: "summary", text: SUMMARY_TEXT });
+      expect(notes(t, rt)).toEqual([]);
+    });
+
+  it("claude-code: the last write decides — one kept after the answer is resumed", async () => {
+    register('","costUsd":0}'); // the note as it opens
+    const t = await start();
+    t.connect("claude-code");
+    const c = await t.newConversation();
+    const a = t.check(await t.send(c, "첫 질문"));
+    expect(notes(t, "claude-code")).toEqual([a.sessionId]);
+    expect(t.check(await t.send(c, "둘째 질문"))).toMatchObject({ fresh: false, sessionId: a.sessionId });
+  });
+});
+
 describe("내 지침 with both real runtimes' recorded protocols (#144, AC-14 step 1)", () => {
   /** The start prompt of the last fresh session of a runtime: Claude's system prompt, Codex's base instructions. */
   const startPrompt = (t: Awaited<ReturnType<typeof start>>, rt: string) =>
