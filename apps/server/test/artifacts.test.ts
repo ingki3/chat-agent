@@ -901,7 +901,9 @@ describe("artifact routes (#27)", () => {
           .on("error", reject),
       );
       expect(wire).toHaveLength(2);
-      const [policyA] = r.headers["content-security-policy"] as string[];
+      const [policyA] = (r.headers as Record<string, string | string[] | undefined>)[
+        "content-security-policy"
+      ] as string[];
       expect(policyA).toMatch(/^sandbox allow-scripts; default-src 'none'; script-src 'sha256-/);
       expect(policyA).toContain(sha("draw()"));
       for (const [k, v] of Object.entries(RAW_HEADERS)) expect(r.headers[k.toLowerCase()]).toBe(v);
@@ -1316,7 +1318,9 @@ describe("artifact panel, cards and list (#28)", () => {
     const raw = await get(app, `/a/${id}/v/1/raw`, f.cookies.owner);
     // Appended after the document (never before its doctype), its hash in policy A; policy B unchanged.
     expect(raw.body).toBe(html + ESCAPE_BRIDGE);
-    const [a, b] = raw.headers["content-security-policy"] as string[];
+    const [a, b] = (raw.headers as Record<string, string | string[] | undefined>)[
+      "content-security-policy"
+    ] as string[];
     const bridge = /<script>(.*)<\/script>$/.exec(ESCAPE_BRIDGE)![1]!;
     expect(a).toContain(sha(bridge));
     expect(a).toContain(sha("go()"));

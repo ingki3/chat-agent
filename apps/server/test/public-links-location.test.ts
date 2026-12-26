@@ -1574,7 +1574,8 @@ describe("in time linear in the version's size: the growth (#362 round 5)", () =
       for (const [name, make] of Object.entries({ ...families, ...own[kind] }))
         expectLinear(
           make,
-          (content) => checkVersion({ version: 1, title: "t", kind, content }),
+          (content) =>
+            checkVersion({ version: 1, title: "t", ...(kind === "text" ? {} : { kind }), content }),
           32 * KB,
           256 * KB,
           `${kind} ${name}`,

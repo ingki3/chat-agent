@@ -220,7 +220,7 @@ describe("깊이 조사: plan → approve → research → verified report", () 
   });
 
   it("stops a sub-researcher at its tool-call limit and keeps the notes it wrote", async () => {
-    const [, B] = FIXTURE_PAGES as [{ url: string }, { url: string }];
+    const [, B] = FIXTURE_PAGES as [FixturePage, FixturePage];
     const script = scripted((x) =>
       x.startsWith(TURN_MARK.subagent)
         ? [

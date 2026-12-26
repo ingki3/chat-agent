@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { SDKMessage } from "@anthropic-ai/claude-agent-sdk";
 import { SELFTEST_SKILL } from "@agentlee/mcp-tools/skills";
 import { UserStore } from "../src/auth/users.js";
+import { AppEvents } from "../src/events.js";
 import { ConversationStore } from "../src/conversations/store.js";
 import { createTestDb } from "../src/db/client.js";
 import { McpTokens } from "../src/isolation/tokens.js";
@@ -104,7 +105,7 @@ async function setup() {
   const fx = await startWebFixture();
   closers.push(() => fx.close());
   const db = createTestDb();
-  const users = new UserStore(db);
+  const users = new UserStore(db, new AppEvents());
   const conversations = new ConversationStore(db);
   const sources = new SourceStore(db);
   const son = users.create({

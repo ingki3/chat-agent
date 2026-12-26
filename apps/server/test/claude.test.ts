@@ -74,6 +74,12 @@ const ctx = (over: Partial<StartContext> = {}): StartContext => ({
   mcp: { url: "http://127.0.0.1:45678/mcp", token: "run-token-abc" },
   ...over,
 });
+/** A run that was given no MCP server and no tools. */
+const ctxWithoutMcp = (): StartContext => {
+  const c = ctx({ tools: [] });
+  delete c.mcp;
+  return c;
+};
 
 async function collect(events: AsyncIterable<RuntimeEvent>) {
   const out: RuntimeEvent[] = [];
@@ -301,10 +307,7 @@ describe("Claude adapter (#15): settings it hands to the SDK", () => {
       { x: sdk.answer("s", "ok") },
       { auth: { kind: "oauth_token", token: "oat-123" } },
     );
-    await collect(
-      (await a.start(ctx({ mcp: undefined, tools: [] }))).turn({ text: "x", model: "claude-haiku-5-5" })
-        .events,
-    );
+    await collect((await a.start(ctxWithoutMcp())).turn({ text: "x", model: "claude-haiku-5-5" }).events);
     const env = log.options[0]!.env as Record<string, string>;
     expect(env.CLAUDE_CODE_OAUTH_TOKEN).toBe("oat-123");
     expect(env.ANTHROPIC_API_KEY).toBeUndefined();
@@ -366,12 +369,13 @@ describe("Claude adapter (#15): settings it hands to the SDK", () => {
   });
 
   it("leaves out usage figures the SDK does not report (stored as NULL, #44)", async () => {
+    const reported: object = {
+      ...(sdk.result() as object),
+      usage: { output_tokens: 3 },
+      total_cost_usd: undefined,
+    };
     const { a } = adapter({
-      x: [
-        sdk.init({ session: "s" }),
-        sdk.delta("ok"),
-        { ...(sdk.result() as object), usage: { output_tokens: 3 }, total_cost_usd: undefined } as SDKMessage,
-      ],
+      x: [sdk.init({ session: "s" }), sdk.delta("ok"), reported as SDKMessage],
     });
     const s = await a.start(ctx());
     const ev = await collect(s.turn({ text: "x", model: "claude-haiku-5-5" }).events);
@@ -536,7 +540,7 @@ describe.skipIf(!isMac || !realBin)("Claude adapter (#15): real CLI in the sandb
         connection: () => ({ id: "t", dir: path.join(root, "conn"), auth: { kind: "api_key", apiKey: KEY } }),
         egress,
       });
-      const s = await a.start(ctx({ mcp: undefined, tools: [] }));
+      const s = await a.start(ctxWithoutMcp());
       await expect(collect(s.turn({ text: "hi", model: "claude-haiku-5-5" }).events)).rejects.toMatchObject({
         code: "runtime_auth",
       });
@@ -569,7 +573,7 @@ describe.skipIf(!isMac || !realBin)("Claude adapter (#15): real CLI in the sandb
         connection: () => ({ id: "t", dir: conn, auth: { kind: "api_key", apiKey: KEY } }),
         egress,
       });
-      const s = await a.start(ctx({ mcp: undefined, tools: [] }));
+      const s = await a.start(ctxWithoutMcp());
       // Inside the CLI's own folder (so the sandbox would allow the read): only verbatim delivery stops it.
       fs.mkdirSync(conn, { recursive: true });
       fs.writeFileSync(path.join(conn, "other-person.txt"), "OTHER-PERSON-MARKER");

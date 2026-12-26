@@ -138,7 +138,7 @@ describe("per-user model permission (#35 acceptance: Haiku taken away from the s
     });
     expect(run.statusCode).toBe(403);
     expect(run.json()).toEqual({ error: "model_not_allowed" });
-    expect(t.app.conversations!.messages(conv.id, {})).toEqual([]);
+    expect(t.app.conversations!.messages(conv.id, { limit: 50 })).toEqual([]);
 
     // Saving it as his default again: 403 — for the default runtime's model and for another runtime's entry.
     const again = await t.son.put("/api/settings/defaults", { defaults: haiku });

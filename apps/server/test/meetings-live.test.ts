@@ -285,7 +285,7 @@ describe("the live stream (review R1, R5)", () => {
     const b = await follow(t, id);
     await vi.waitFor(() => expect(b.meetings().length).toBe(1));
     failIn = /stillAllowed/;
-    t.app.appEvents.emit("user-access-changed", { userId: t.f.users.owner.id });
+    t.app.appEvents.emit("user-access-changed", { userId: t.f.users.owner.id, reason: "session_ended" });
     await vi.waitFor(() => expect(b.ended).toBe(true));
     failIn = null;
     await t.upload(m, 2, piece(SPEECH(200)));
@@ -319,7 +319,7 @@ describe("the live stream (review R1, R5)", () => {
       expect([b.statusCode, b.json().error]).toEqual([a.statusCode, a.json().error]);
       expect(b.statusCode).toBe(403);
     }
-    const pages = [];
+    const pages: Awaited<ReturnType<typeof follow>>[] = [];
     for (let i = 0; i <= MEETING_STREAMS_PER_MEETING; i++) {
       const p = await follow(t, id);
       await vi.waitFor(() => expect(p.meetings().length).toBe(1));

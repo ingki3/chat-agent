@@ -642,7 +642,7 @@ describe("image_generate / speech_generate (#238 stage 2)", () => {
     t.enable(
       settingsWith(
         { image: "fixture/image-one" },
-        { perRunLimits: { image: 10, speech: 3, music: 1, video: 1 } },
+        { perRunLimits: { image: 10, speech: 3, music: 1, video: 1, compose: 1 } },
       ),
     );
     const conv = t.app.conversations!.create(t.f.users.owner.id);
@@ -1021,7 +1021,7 @@ describe("media tools: review round 1 regressions (#246)", () => {
     t.enable(
       settingsWith(
         { image: "fixture/image-one" },
-        { perRunLimits: { image: 10, speech: 3, music: 1, video: 1 } },
+        { perRunLimits: { image: 10, speech: 3, music: 1, video: 1, compose: 1 } },
       ),
     );
     const conv = t.app.conversations!.create(t.f.users.owner.id);
@@ -1165,7 +1165,7 @@ describe("media tools: review round 1 regressions (#246)", () => {
     t.enable(
       settingsWith(
         { image: "fixture/image-one" },
-        { perRunLimits: { image: 10, speech: 3, music: 1, video: 1 } },
+        { perRunLimits: { image: 10, speech: 3, music: 1, video: 1, compose: 1 } },
       ),
     );
     const conv = t.app.conversations!.create(t.f.users.owner.id);
@@ -1554,7 +1554,7 @@ describe("media tools: review round 2 regressions (#246)", () => {
     t.enable(
       settingsWith(
         { image: "fixture/image-one" },
-        { perRunLimits: { image: 10, speech: 3, music: 1, video: 1 } },
+        { perRunLimits: { image: 10, speech: 3, music: 1, video: 1, compose: 1 } },
       ),
     );
     const conv = t.app.conversations!.create(t.f.users.owner.id);
@@ -1781,7 +1781,7 @@ describe("media tools: review round 2 regressions (#246)", () => {
     t.enable(
       settingsWith(
         { speech: "fixture/voice-one", image: "fixture/image-one" },
-        { perRunLimits: { image: 1, speech: 3, music: 1, video: 1 } },
+        { perRunLimits: { image: 1, speech: 3, music: 1, video: 1, compose: 1 } },
       ),
     );
     const conv = t.app.conversations!.create(t.f.users.owner.id);
@@ -1956,7 +1956,7 @@ describe("media tools: review round 3 regressions (#246)", () => {
     t.enable(
       settingsWith(
         { image: "fixture/image-one" },
-        { perRunLimits: { image: 10, speech: 3, music: 1, video: 1 } },
+        { perRunLimits: { image: 10, speech: 3, music: 1, video: 1, compose: 1 } },
       ),
     );
     const conv = t.app.conversations!.create(t.f.users.owner.id);

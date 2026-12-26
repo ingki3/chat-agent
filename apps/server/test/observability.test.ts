@@ -93,6 +93,7 @@ class LeakyRuntime implements RuntimeAdapter {
       models: [{ id: "m1", label: "M1", efforts: [] }],
       canSwitchModelInSession: true,
       canResume: false,
+      usesTools: false,
     };
   }
   async resume(): Promise<RuntimeSession> {
@@ -688,7 +689,7 @@ describe("log file failures", () => {
     const file = tmpLog();
     const io = {
       ...fs,
-      writeSync: ((fd: number, buf: Buffer, off = 0, len = buf.length) =>
+      writeSync: ((fd: number, buf: Buffer, off: number = 0, len: number = buf.length) =>
         fs.writeSync(fd, buf, off, Math.min(8, len))) as typeof fs.writeSync,
     };
     const s = rotatingFile(file, { io });
@@ -705,7 +706,7 @@ describe("log file failures", () => {
       let failTruncates = truncateFails ? 1 : 0;
       const io = {
         ...fs,
-        writeSync: ((fd: number, buf: Buffer, off = 0, len = buf.length) => {
+        writeSync: ((fd: number, buf: Buffer, off: number = 0, len: number = buf.length) => {
           const step = plan.shift();
           if (step === "fail") throw enospc();
           return fs.writeSync(fd, buf, off, step === "short" ? Math.min(8, len) : len);
@@ -736,7 +737,7 @@ describe("log file failures", () => {
     let failTruncates = 0;
     const io = {
       ...fs,
-      writeSync: ((fd: number, buf: Buffer, off = 0, len = buf.length) => {
+      writeSync: ((fd: number, buf: Buffer, off: number = 0, len: number = buf.length) => {
         const step = plan.shift();
         if (step === "fail") throw enospc();
         return fs.writeSync(fd, buf, off, step === "short" ? Math.min(8, len) : len);
@@ -774,7 +775,7 @@ describe("log file failures", () => {
     let failTruncates = 0;
     const io = {
       ...fs,
-      writeSync: ((fd: number, buf: Buffer, off = 0, len = buf.length) => {
+      writeSync: ((fd: number, buf: Buffer, off: number = 0, len: number = buf.length) => {
         const step = plan.shift();
         if (step === "fail") throw enospc();
         return fs.writeSync(fd, buf, off, step === "short" ? Math.min(8, len) : len);

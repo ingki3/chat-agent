@@ -15,6 +15,7 @@ import {
   type BundledSkill,
 } from "@agentlee/mcp-tools/skills";
 import { UserStore } from "../src/auth/users.js";
+import { AppEvents } from "../src/events.js";
 import { ConversationStore } from "../src/conversations/store.js";
 import { createTestDb } from "../src/db/client.js";
 import { GATE_LINE_MAX, runIsolated, serveGate, type GateFailure } from "../src/isolation/sandbox.js";
@@ -500,7 +501,7 @@ describe("skillPolicy", () => {
 describe("on our MCP server: the skill tool answers an ordinary failure; only the log says why", () => {
   it("a refused send", async () => {
     const db = createTestDb();
-    const users = new UserStore(db);
+    const users = new UserStore(db, new AppEvents());
     const mom = users.create({ email: "mom@example.com", name: "엄마", role: "member", passwordHash: "x" });
     const c = new ConversationStore(db).create(mom.id);
     const scope = { userId: mom.id, conversationId: c.id, runId: crypto.randomUUID() };
