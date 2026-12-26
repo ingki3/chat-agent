@@ -326,14 +326,19 @@ const macdName = (p: MacdPane) => (p.symbol ? `${p.symbol} ${p.label}` : p.label
 
 /**
  * The inside of MACD's panel: bars from the zero line up or down, that line over them, then the two lines — and the
- * three names at the right of the panel's own.
+ * three names at the right of the panel's own. `colour`: its symbol's, where several are compared — its line in that,
+ * the signal line in the text's: every other colour is another symbol's there. `many`: as `indicatorLine`'s.
  */
 function drawMacd(
   p: MacdPane,
   x: (i: number) => number,
   y: (v: number) => string,
-  o: { left: number; right: number; top: number; band: number },
+  o: { left: number; right: number; top: number; band: number; many: boolean; colour?: string | undefined },
 ): string[] {
+  const look = (style: MacdPane["series"][number]["style"]) =>
+    o.colour && style !== "bar"
+      ? { ...MACD_STYLE[style], colour: style === "solid" ? o.colour : "currentColor" }
+      : MACD_STYLE[style];
   const bw = Math.max(Math.min(o.band * 0.7, 14), 1);
   const zero = `<line class="zero" x1="${o.left}" x2="${o.right}" y1="${y(0)}" y2="${y(0)}" stroke="currentColor" stroke-opacity=".6" stroke-width="1"/>`;
   const bars = p.series.flatMap((s) =>
@@ -346,10 +351,12 @@ function drawMacd(
       : [],
   );
   const lines = p.series.flatMap((s) =>
-    s.style === "bar" ? [] : indicatorLine(s.values, x, y, { cls: "macd", width: 2, ...MACD_STYLE[s.style] }),
+    s.style === "bar"
+      ? []
+      : indicatorLine(s.values, x, y, { cls: "macd", width: 2, many: o.many, ...look(s.style) }),
   );
   const legend = p.series.flatMap((s, i) => {
-    const { colour, dash } = MACD_STYLE[s.style];
+    const { colour, dash } = look(s.style);
     const at = o.right - (p.series.length - i) * 72;
     return [
       s.style === "bar"
@@ -364,7 +371,8 @@ function drawMacd(
 /**
  * One panel (#402) from `top` down, `CHART_PANE_HEIGHT` tall: RSI on its own 0–100 axis with the 30 and 70 guides, one
  * line per series; MACD on an axis of its own values and 0. Then the days' hover bands (the same text as over the
- * price). `many`: under several symbols' lines, each RSI line in its symbol's colour there — that legend names both.
+ * price). `names`: the symbols of the lines over it — under several, each one's RSI line and MACD panel in its colour
+ * there: that legend names them all.
  */
 function drawPane(
   p: ChartPane,
@@ -372,9 +380,10 @@ function drawPane(
   left: number,
   pw: number,
   top: number,
-  many: boolean,
+  names: readonly string[],
   mark = "",
 ): string[] {
+  const many = names.length > 1;
   const y0 = top + 20;
   const ph = CHART_PANE_HEIGHT - 40;
   const values = p.series.flatMap((s) => s.values).filter((v): v is number => v !== null);
@@ -395,8 +404,10 @@ function drawPane(
       `<text x="${left - 6}" y="${Number(y(v)) + 4}" text-anchor="end" font-size="11">${escapeHtml(text)}</text>`,
     );
   }
-  if (p.kind === "macd") parts.push(...drawMacd(p, x, y, { left, right: left + pw, top, band }));
-  else
+  if (p.kind === "macd") {
+    const colour = p.symbol && COLOURS[names.indexOf(p.symbol) % COLOURS.length];
+    parts.push(...drawMacd(p, x, y, { left, right: left + pw, top, band, many, colour }));
+  } else
     p.series.forEach((s, si) =>
       parts.push(
         ...indicatorLine(s.values, x, y, {
@@ -649,9 +660,10 @@ function drawSvg(d: Drawing): string {
     parts.push(
       `<text x="${m.left + pw / 2}" y="${m.top + ph + 38}" text-anchor="middle" font-size="12">${escapeHtml(d.xLabel)}</text>`,
     );
+  const names = d.series.map((s) => s.name);
   panes.forEach((p, i) => {
     const mark = d.marks ? ` i${d.marks.indexOf(p.label)}` : "";
-    parts.push(...drawPane(p, tips, m.left, pw, DH + i * CHART_PANE_HEIGHT, d.series.length > 1, mark));
+    parts.push(...drawPane(p, tips, m.left, pw, DH + i * CHART_PANE_HEIGHT, names, mark));
   });
   footer.forEach((l, i) =>
     parts.push(

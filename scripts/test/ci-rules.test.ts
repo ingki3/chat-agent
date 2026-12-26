@@ -495,9 +495,10 @@ describe("the test configs (#377)", () => {
       "e2e/thread-follow.spec.ts",
       "e2e/thread-follow.spec.ts",
     ]);
-    // Not over 20 s, but it loads the one server for seconds (#402 review): in the heavy shard, on a server of its own.
+    // Over 20 s with its MACD panels, and it loads the one server for seconds (#402 review): in the heavy shard, on a
+    // server of its own, with a limit of its own.
     expect(read("e2e/finance-chart.spec.ts")).toMatch(
-      /"#402: five symbols over a year, compared, with RSI [^\n]*",\s*\{ tag: "@heavy" \},/,
+      /"#402: five symbols over a year, compared, with RSI [^\n]*",\s*\{ tag: "@heavy" \},\s*async [^\n]*\n\s*test\.setTimeout\(/,
     );
   });
 });
