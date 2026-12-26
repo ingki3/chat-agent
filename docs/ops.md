@@ -2550,14 +2550,14 @@ pnpm youtube:status    # youtube_audio_fetch: available
 pnpm youtube:check     # 샌드박스 안에서 yt-dlp의 deno 제공자로 deno 시작(yt-dlp 옵션 + 권한 거부), 풀이 스크립트 싣기, deno 자신의 실행 거부(NotCapable) 확인 (네트워크 없음) — 버전·명령줄 출력
 # 3) 서버 재시작
 ```
-- 고정 버전(2026-11-18): **yt-dlp 2026.10.26**(PyPI 배포 2026-10-26), **yt-dlp-ejs 0.8.0**(2026-03-17, YouTube JS 문제 풀이 스크립트), **deno 2.9.8**(2026-10-21, JS 런타임 — 휠에 바이너리가 들어 있음). 휠 해시 고정, `pip --isolated --no-deps --require-hashes --only-binary=:all: --target`, 고정 환경, 설치 폴더 읽기 전용(§46과 같은 설치기 `installPinnedPackages`). `bin/deno`만 남기고 다른 콘솔 스크립트(`yt-dlp` 등)는 지운다.
-- 운영(`~/.chat-agent`)에서는 그 폴더에서 `DATA_DIR`이 운영 데이터 폴더를 가리키게 해서 같은 명령을 돌린다(§43). 패키지는 파생 데이터라 백업에 들어가지 않는다 — 복원 뒤 다시 `pnpm youtube:install`.
+- 고정 버전(2026-12-26, #501): **yt-dlp 2026.12.12**(PyPI 배포 2026-12-13), **yt-dlp-ejs 0.9.0**(2026-12-05, YouTube JS 문제 풀이 스크립트), **deno 2.9.8**(2026-10-21, JS 런타임 — 휠에 바이너리가 들어 있음). 휠 해시 고정, `pip --isolated --no-deps --require-hashes --only-binary=:all: --target`, 고정 환경, 설치 폴더 읽기 전용(§46과 같은 설치기 `installPinnedPackages`). `bin/deno`만 남기고 다른 콘솔 스크립트(`yt-dlp` 등)는 지운다.
+- 운영에서는 실행 중인 배포본 폴더(`~/.chat-agent/current`)에서 같은 명령을 돌린다(§43). `DATA_DIR`은 그 폴더의 `.env` 링크(`shared/.env`)가 정하므로 따로 주지 않는다(셸에 `DATA_DIR`이 이미 있으면 그 값이 먼저이니 `unset DATA_DIR`). 패키지는 파생 데이터라 백업에 들어가지 않는다 — 복원 뒤 다시 `pnpm youtube:install`.
 
 ### 48.2 yt-dlp 업데이트 (관리자)
 YouTube가 바뀌면 오래된 yt-dlp는 자주 깨진다(봇 확인·`n` 값·서명 오류가 늘어남). 그래서 **yt-dlp와 동반 패키지(yt-dlp-ejs, deno)만 "배포 3일 이상"** 규칙이다(다른 의존성은 2주 — isolation.md의 예외 기록). 서버는 스스로 업데이트하지 않는다.
 1. PyPI에서 새 **정식** 버전(`.devN` nightly 아님)이 배포 3일 이상인지 본다: `https://pypi.org/pypi/yt-dlp/json`의 `upload_time`. 그 버전이 요구하는 `yt-dlp-ejs`(정확한 버전, `requires_dist`의 `extra == "default"`)와 `deno` 최소 버전도 확인한다.
 2. `apps/server/youtube/requirements.in`·`requirements.lock`의 버전과 `--hash=sha256:`(PyPI의 `digests.sha256` — deno는 macOS arm64·x86_64 휠 둘)을 바꾸고, lock 머리의 배포일 주석을 고친다.
-3. 시험(`pnpm vitest run apps/server/test/youtube.test.ts` — lock 고정값 시험의 버전도 같이 고침) → PR → 배포(§43) → 운영 폴더에서 `pnpm youtube:install` → `pnpm youtube:check` → 서버 재시작.
+3. 시험(`pnpm vitest run apps/server/test/youtube.test.ts` — lock 고정값 시험의 버전도 같이 고침) → PR → 배포(§43) → `cd ~/.chat-agent/current`에서 `pnpm youtube:install` → `pnpm youtube:check` → 서버 재시작(`pnpm -s release restart`).
 - lock이 바뀌면 해시가 바뀌어 설치 전까지 `not_installed`(도구가 제공되지 않음)가 되므로 3번의 설치를 빠뜨리지 않는다.
 
 ### 48.3 켜고 끄기
@@ -2579,7 +2579,7 @@ YouTube가 바뀌면 오래된 yt-dlp는 자주 깨진다(봇 확인·`n` 값·�
 | 증상 | 확인 |
 | --- | --- |
 | 관리자 화면 `설치 안 됨` | `pnpm youtube:status` → `pnpm youtube:install`(lock이 바뀐 뒤에는 다시). `needs_python`이면 §35/§46의 `SKILL_PYTHON`, `needs_ffmpeg`면 `AUDIO_FFMPEG` |
-| `youtube:check`가 실패 | 설치 폴더가 지워졌거나 바뀜 → `pnpm youtube:install`. deno가 시작하지 않으면(`youtube_failed`) macOS·아키텍처에 맞는 deno 휠인지(lock에 arm64·x86_64 해시). yt-dlp를 올린 뒤 실패하면 yt-dlp가 deno 옵션의 자리(`DenoJCP._DENO_BASE_OPTIONS`)를 바꿨거나 `--allow-*`를 넣은 것 — `fetch.py`가 일부러 거부한다(`lock_deno`). 새 yt-dlp 코드를 확인하고 `fetch.py`를 맞춘 뒤 올린다 |
+| `youtube:check`가 실패 | 설치 폴더가 지워졌거나 바뀜 → `pnpm youtube:install`. deno가 시작하지 않으면(`youtube_failed`) macOS·아키텍처에 맞는 deno 휠인지(lock에 arm64·x86_64 해시). yt-dlp를 올린 뒤 실패하면 yt-dlp가 deno 옵션의 자리(`DenoJCP._DENO_BASE_OPTIONS`)를 바꿨거나 `--allow-*`를 넣은 것 — `fetch.py`가 일부러 거부한다(`lock_deno`). 또는 풀이 스크립트를 싣는 함수(`_construct_stdin`)가 달라진 것(#501에서 스크립트 모양이 바뀌어 겪음 — 이제 점검도 실제 받기와 같은 함수로 싣는다). 새 yt-dlp 코드를 확인하고 `fetch.py`를 맞춘 뒤 올린다 |
 | `youtube_bot_check`가 자주 | YouTube가 이 IP를 의심함. 잠시 뒤 다시. 계속되면 yt-dlp가 낡았을 수 있음 → §48.2로 새 정식 버전(3일 이상). 쿠키는 쓰지 않는다(결정) — 그 영상은 사용자가 음성 파일을 직접 올리게 안내 |
 | `youtube_failed`·`youtube_no_audio`가 갑자기 많아짐 | 대개 YouTube 변경 → §48.2. 서버 로그에는 고정 코드만 있다(`youtube.finished`의 `youtubeCode`). 원인을 보려면 관리자 Mac에서 같은 고정 yt-dlp를 샌드박스 밖에서 직접 돌려 본다(가족 대화와 무관한 공개 영상으로) |
 | 새로 필요한 호스트 | yt-dlp가 다른 호스트를 쓰기 시작하면 프록시가 403으로 막아 `youtube_failed`. `YOUTUBE_EGRESS_HOSTS`에 그 호스트만 더하는 코드 변경 + isolation.md 기록(와일드카드는 `*.<접미사>`, 라벨 둘 이상) |

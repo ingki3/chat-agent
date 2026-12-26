@@ -244,9 +244,10 @@ def main():
         from yt_dlp.extractor.youtube.jsc._builtin import deno as jcp
 
         # Through yt-dlp's own provider, as a YouTube extraction would: its runtime lookup, its script sources (the
-        # installed yt-dlp-ejs), its deno command line (recorded here) — with a probe instead of a player. The probe
-        # loads the solver scripts, then tries to start an executable the OS sandbox does allow (this deno itself):
-        # only deno's own permission check can refuse that, so the answer must be its `NotCapable`.
+        # installed yt-dlp-ejs) and how it loads them (`_construct_stdin`, here with no player and no request), its
+        # deno command line (recorded here) — then a probe. The probe sees the loaded solver, then tries to start an
+        # executable the OS sandbox does allow (this deno itself): only deno's own permission check can refuse that,
+        # so the answer must be its `NotCapable`.
         argvs = []
 
         class Recording(jcp.Popen):
@@ -269,10 +270,11 @@ def main():
                 "let refused = 'ran';"
                 f" try {{ new Deno.Command({json.dumps(job['deno'])}, {{ args: ['--version'] }}).outputSync(); }}"
                 " catch (e) { refused = e.name; }"
-                " console.log(JSON.stringify({ solver: typeof jsc, refused }))"
+                " console.log(JSON.stringify({ solver: typeof jsc.default, refused }))"
             )
-            out = provider._run_js_runtime(f"{lib.code}\nObject.assign(globalThis, lib);\n{core.code}\n{probe_js}")
-        got = json.loads(out or "{}")
+            out = provider._run_js_runtime(f"{provider._construct_stdin('', True, [])}\n{probe_js}")
+        # The solver's own (empty) answer comes first, the probe's line last.
+        got = json.loads((out or "{}").strip().splitlines()[-1])
         run_args = [a for a in argvs if len(a) > 1 and a[1] == "run"]
         ok = (
             got.get("solver") == "function"
