@@ -678,6 +678,142 @@ describe("inputs that move nothing never hold it (review r2 #e)", () => {
   });
 });
 
+describe("changes of size an input saying up kept back: caught up with at the next input saying down (#356 C4)", () => {
+  /** Following, `px` of growth kept back by an input saying up that moved nothing (a key with the focus elsewhere). */
+  const kept = (px = 140) => {
+    const t = following();
+    t.f.input("up");
+    t.box.grow(px);
+    t.f.resized();
+    expect(t.box.gap).toBe(px);
+    return t;
+  };
+
+  for (const [how, early] of [
+    ["a key", false],
+    ["a wheel's turn", true],
+  ] as const)
+    it(`${how} down every 250 ms, nothing growing any more: at the end at the first one, moved once`, () => {
+      const { box, clock, f, away } = kept();
+      const pulls = box.pulls;
+      for (let i = 0; i < 6; i++) {
+        f.input("down", early);
+        expect(box.gap, `down ${i + 1}`).toBe(0);
+        clock.tick(250);
+      }
+      expect(box.pulls).toBe(pulls + 1);
+      expect(f.following).toBe(true);
+      expect(away()).toBe(false);
+    });
+
+  for (const how of ["a mouse button", "a finger"] as const) {
+    const press = (f: Follower, d: boolean) => (how === "a mouse button" ? f.press(d) : f.touch(d));
+    it(`${how} down: held for its click all the same, GESTURE_MS at most`, () => {
+      const { box, clock, f } = kept();
+      press(f, true);
+      f.input("down");
+      expect(box.gap).toBe(140);
+      clock.tick(GESTURE_MS - 1);
+      f.input("down");
+      expect(box.gap).toBe(140);
+      clock.tick(1);
+      expect(box.gap).toBe(0);
+      press(f, false);
+    });
+
+    it(`${how} just let go: held CLICK_MS after, then at the end`, () => {
+      const { box, clock, f } = kept();
+      press(f, true);
+      clock.tick(50);
+      press(f, false);
+      f.input("down");
+      expect(box.gap).toBe(140);
+      clock.tick(CLICK_MS - 1);
+      f.input("down");
+      expect(box.gap).toBe(140);
+      clock.tick(1);
+      expect(box.gap).toBe(0);
+    });
+  }
+
+  it("a fling on its way up (less than NEAR so far): never pulled from under it; at the end once it is over", () => {
+    const { box, clock, f } = following();
+    f.touch(true);
+    f.input(null, true);
+    scroll(box, f, -20);
+    f.touch(false);
+    clock.tick(CLICK_MS); // the tap's stillness is over: only the way up holds it now
+    scroll(box, f, -20);
+    box.grow(30);
+    f.resized();
+    expect(box.gap).toBe(70);
+    f.input("down");
+    expect(box.gap).toBe(70);
+    scroll(box, f, -5);
+    f.input("down");
+    expect(box.gap).toBe(75);
+    clock.tick(GESTURE_MS);
+    expect(box.gap).toBe(0);
+    expect(f.following).toBe(true);
+  });
+
+  it("stopped with a change still kept back: inputs saying down never move it", () => {
+    const { box, clock, f, away } = kept();
+    scroll(box, f, -300);
+    expect(f.following).toBe(false);
+    const { pulls } = box;
+    const top = box.scrollTop;
+    for (let i = 0; i < 4; i++) {
+      f.input("down");
+      expect(box.scrollTop, `down ${i + 1}`).toBe(top);
+      clock.tick(250);
+    }
+    expect(box.pulls).toBe(pulls);
+    expect(f.following).toBe(false);
+    expect(away()).toBe(true);
+  });
+
+  it("nothing kept back: an input saying down moves nothing — at the end, or up from it by a scroll no input made", () => {
+    const { box, clock, f } = following();
+    const { pulls } = box;
+    f.input("up");
+    f.input("down");
+    clock.tick(GESTURE_MS);
+    box.move(-50); // the browser's find
+    f.scrolled();
+    clock.tick(LOOSE_MS);
+    f.input("down");
+    expect(box.gap).toBe(50);
+    clock.tick(GESTURE_MS);
+    expect(box.gap).toBe(50);
+    expect(box.pulls).toBe(pulls);
+    expect(f.following).toBe(true);
+  });
+
+  it("kept back by a move up no input made (over NEAR): a key down ends that move and catches up; a wheel's turn down makes it the user's, stopped", () => {
+    for (const early of [false, true]) {
+      const { box, clock, f } = following();
+      box.move(-120);
+      f.scrolled();
+      box.grow(77);
+      f.resized();
+      expect(box.gap).toBe(197);
+      clock.tick(10);
+      f.input("down", early);
+      expect(box.gap).toBe(early ? 197 : 0);
+      expect(f.following).toBe(!early);
+    }
+  });
+
+  it("only an input saying down: any other one drops the up, and leaves the catching up to the end of its gesture", () => {
+    const { box, clock, f } = kept();
+    f.input(); // Tab
+    expect(box.gap).toBe(140);
+    clock.tick(GESTURE_MS);
+    expect(box.gap).toBe(0);
+  });
+});
+
 describe("the browser's changes of layout are never the user's (review r2 P2)", () => {
   for (const eventFirst of [false, true])
     it(`under an input the content shrinks at the end (clamped), then grows again${eventFirst ? " — the clamp's event first" : ""}: following, at the end`, () => {
