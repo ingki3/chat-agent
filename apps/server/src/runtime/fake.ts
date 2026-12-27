@@ -21,6 +21,7 @@ import {
   type CitationScenarioName,
 } from "./fake-citations.js";
 import { messageText, renderPriorContext, SUMMARY_MARKER } from "./context.js";
+import { TITLE_MARKER } from "../conversations/title.js";
 import { docScenario } from "./fake-docs.js";
 import { xlsxFillScenario } from "./fake-xlsx.js";
 import { pythonScenario, type PythonScenario } from "./fake-python.js";
@@ -659,6 +660,11 @@ export const defaultScript: FakeScript = (input, memory, lastChart) => {
       { text: fakeSummary(memory) },
       { usage: { inputTokens: 20 * memory.length, outputTokens: 30, costUsd: 0.0001 } },
     ];
+  // A title (#557): the one the question asks for (`(제목: …)`), else none — the title stays the question.
+  if (t.startsWith(TITLE_MARKER)) {
+    const want = /\(제목: (.+?)\)/.exec(t)?.[1];
+    return want ? [{ text: want }, { usage: { inputTokens: 300, outputTokens: 12 } }] : [];
+  }
   if (t.startsWith(TEST_MARKER)) return connectionTestSteps(t);
   // 회의록 모드 실시간 번역 (#287): a batch's lines, "translated".
   const translated = translationSteps(t);

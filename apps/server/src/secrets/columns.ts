@@ -48,7 +48,7 @@ export const TEXT_COLUMNS: Record<string, ColumnRule> = {
   "conversations.id": ID,
   "conversations.owner_id": ID,
   "conversations.title": {
-    write: "ConversationStore.create / rename / append (auto title)",
+    write: "ConversationStore.create / rename / append (auto title) / setAutoTitle",
     rescrub: "text",
   },
   "conversations.title_source": ENUM,

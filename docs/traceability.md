@@ -16,7 +16,7 @@ PRD v0.6의 모든 항목이 어느 이슈에서 구현되고 어떻게 검증�
 | FR-1.5 | 역할, 본인·공유만 열람, 관리자도 내용 불가 | #10, #29 | I | 🟨 |
 | FR-1.6 | 사용자별 런타임·모델·스킬 허용 | #17, #21, #35, #191 | I, E | 🟨 (#191 청소년 계정은 `"all"`이어도 `youtube-audio-download` 숨김(카탈로그 `youthHidden` — 금융 스킬과 같은 규칙, 관리자가 이름으로 켬, 다른 스킬 토글에도 유지) — `youtube.test.ts`. #17 런타임·모델·추론 강도·연결 허용 정책과 공통 검사 함수 — 보내기·고치기·다시 생성에 403. #21 스킬: `users.permissions.skills`·`PUT /api/admin/users/:id/skills`, 사용자별 도구 목록·호출 거부 — `skills.test.ts`. #30 청소년 계정은 `"all"`이어도 금융 스킬·도구 숨김 — `finance.test.ts`. #35 관리자 화면 권한 탭(런타임·모델·추론 강도·개인/공용 연결 허용·스킬·처음 기본값), 스킬 한 개씩 켜기 `PUT /api/admin/users/:id/skills/:name`(청소년 금융 숨김 유지), 서버 허용 목록 `PUT /api/admin/skills/:name`. 청소년 계정의 사용자별 설정에서 Haiku 해제 → `/api/runtimes`·설정 선택기에서 빠지고 실행·기본값 저장 403 — `admin.test.ts`·`e2e/admin.spec.ts`. 칩(#19)은 그중 지금 답할 수 있는 것만 `/api/runtimes/usable`) |
 | FR-2.1 | 대화 목록·새 대화·이름 변경·삭제·고정·검색 | #11, #13, #54, #144, #146, #470 | I, E | 🟨 (#54 삭제 연쇄: 파일·추출 글·아티팩트 전 버전·출처·공유·스냅샷·열람 기록·알림·런타임 세션 상태, DB 파일·WAL 바이트까지 — 포크 사본은 남음, `delete-cascade.test.ts`·`e2e/delete-cascade.spec.ts`, docs/ops.md §38. #470 만든 지 48시간이 지난 런타임 세션의 기록·메모를 서버가 정리, 대화 내용은 그대로 — `delete-cascade.test.ts`, docs/ops.md §38.3. Claude의 도구 연결 로그도 기록과 함께, 이미 쌓인 것은 켤 때 정리 — `claude.test.ts`·`delete-cascade.test.ts`·`claude-records.test.ts`(Mac), docs/ops.md §38.2) |
-| FR-2.2 | 첫 메시지 뒤 제목 자동 생성 | #11 | I | 🟨 |
+| FR-2.2 | 첫 메시지 뒤 제목 자동 생성 | #11, #557 | I | 🟨 (#557 첫 질문을 줄인 짧은 제목 — `title.test.ts`) |
 | FR-2.3 | 대화 간 맥락 분리 | #11, #42, #45, #144 | I | 🟨 (#45 새 세션 맥락은 그 대화의 활성 기록·요약·참조만, 세션은 대화별 — `context.test.ts`) |
 | FR-2.4 | 사이드바 "가족 공유" 묶음 | #13, #52 | E | 🟨 (#52 공유받은 항목·공유한 사람·시각·"새로" — `e2e/share-screens.spec.ts`. 머지 후 ✅) |
 | FR-2.5 | 프로젝트 (v1.1 선택) | #64 (v1.1 백로그) | — | v1.1 |
