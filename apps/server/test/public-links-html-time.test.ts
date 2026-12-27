@@ -6,10 +6,11 @@ import { measured, ratio } from "./helpers/linear.js";
 
 /**
  * Row 43's rule (#362, design v5 3.2): the worst families within 1,500 ms at the meter's limit — 1 µs a unit of work.
- * The limit was set by that time and stays; what is held here is that a unit does not get slower: the reader's time
+ * The limit was set by that time and stays; a dearer unit is seen here indirectly: the reader's time for the whole page
  * against parse5's own for the same page in the same run, not the clock (#571 — a slow machine alone passed 1,500 ms).
  * The reference is the parser under this reader with parse5's own tree: none of the reader's tree, meter or loop. A
- * slower parse5 is not seen here (its version is pinned; docs/decisions/isolation.md). Where reading stops at 512 KiB:
+ * slower parse5 lowers the ratio and can hide a slower reader (its version is pinned; docs/decisions/isolation.md).
+ * Where reading stops at 512 KiB:
  * `row 43` in public-links-location.test.ts. A file of its own: no test before it changes the times (ops.md 57.4).
  */
 const sink = { attribute: () => {}, text: () => {} };
