@@ -124,6 +124,18 @@ const CHARTS: Record<string, unknown> = {
     unit: "만 원",
     source: "가계부",
   },
+  heatmap: {
+    type: "heatmap",
+    title: "요일별 걸음 수",
+    labels: ["월", "화", "수"],
+    series: [
+      { name: "오전", values: [1200, null, 300] },
+      { name: "오후", values: [0, 2500, 4200] },
+    ],
+    xLabel: "요일",
+    yLabel: "시간대",
+    unit: "보",
+  },
 };
 const CARDS: Record<string, unknown> = {
   stats: {
@@ -458,14 +470,35 @@ test("hover shows the value with its unit; 표로 보기 by keyboard; SVG, PNG a
   }
 });
 
+/**
+ * The letters as this browser draws them, not as the layout estimates them (#412 C5): which texts of a drawing are out of
+ * it or on another. CI's Linux has none of the fonts the drawing names, and draws Hangul and "…" a full em wide; Apple's
+ * font draws digits wider than most.
+ */
+const crossings = (chart: Locator) =>
+  chart.evaluate((svg) => {
+    const box = svg.getBoundingClientRect();
+    const texts = [...svg.querySelectorAll("text")].map((t) => {
+      const r = t.getBoundingClientRect();
+      return { t: t.textContent!, x0: r.left, x1: r.right, y0: r.top, y1: r.bottom };
+    });
+    return texts.flatMap((p, k) => [
+      ...(p.x0 < box.left || p.x1 > box.right || p.y0 < box.top || p.y1 > box.bottom
+        ? [`${p.t} is out`]
+        : []),
+      ...texts
+        .slice(k + 1)
+        .filter((q) => p.x0 < q.x1 && q.x0 < p.x1 && p.y0 < q.y1 && q.y0 < p.y1)
+        .map((q) => `${p.t} × ${q.t}`),
+    ]);
+  });
+
 test("waterfall: no letter on another at the narrowest, in either form; the total and the unit in the drawing, the table and the files", async ({
   page,
   browser,
   baseURL,
   isMobile,
 }) => {
-  // The letters as this browser draws them, not as the layout estimates them (#412 C5): CI's Linux has none of the fonts
-  // the drawing names, and draws Hangul and "…" a full em wide; Apple's font draws digits wider than most.
   const long = "대중교통과자동차에쓴돈".repeat(4).slice(0, 40);
   const crowded = {
     type: "waterfall",
@@ -488,29 +521,7 @@ test("waterfall: no letter on another at the narrowest, in either form; the tota
     await page.setViewportSize({ width, height: 800 });
     for (const i of [0, 1])
       await expect
-        .poll(
-          () =>
-            charts
-              .nth(i)
-              .getByTestId("chart-svg")
-              .evaluate((svg) => {
-                const box = svg.getBoundingClientRect();
-                const texts = [...svg.querySelectorAll("text")].map((t) => {
-                  const r = t.getBoundingClientRect();
-                  return { t: t.textContent!, x0: r.left, x1: r.right, y0: r.top, y1: r.bottom };
-                });
-                return texts.flatMap((p, k) => [
-                  ...(p.x0 < box.left || p.x1 > box.right || p.y0 < box.top || p.y1 > box.bottom
-                    ? [`${p.t} is out`]
-                    : []),
-                  ...texts
-                    .slice(k + 1)
-                    .filter((q) => p.x0 < q.x1 && q.x0 < p.x1 && p.y0 < q.y1 && q.y0 < p.y1)
-                    .map((q) => `${p.t} × ${q.t}`),
-                ]);
-              }),
-          { message: `${width} ${i}` },
-        )
+        .poll(() => crossings(charts.nth(i).getByTestId("chart-svg")), { message: `${width} ${i}` })
         .toEqual([]);
     const texts = charts.nth(1).locator("[data-testid=chart-svg] text");
     await expect(texts.filter({ hasText: `단위: ${crowded.unit}` })).toHaveCount(1);
@@ -542,6 +553,87 @@ test("waterfall: no letter on another at the narrowest, in either form; the tota
   await page.emulateMedia({ colorScheme: "light" });
   for (const colour of ["#1a9e72", "#e0682e"])
     expect(await pngColumn(browser, png.bytes, colour), colour).not.toBeNull();
+});
+
+test("heatmap: no letter on another at the narrowest; a number in every cell or in none; an empty cell; the table and the files", async ({
+  page,
+  browser,
+  baseURL,
+  isMobile,
+}) => {
+  const long = "대중교통과자동차에쓴돈".repeat(4).slice(0, 40);
+  const crowded = {
+    type: "heatmap",
+    title: "제목이길다".repeat(20),
+    labels: [long, "2026".repeat(10), "CNGOQ".repeat(8)],
+    series: [
+      { name: long, values: [-999_999_999_999_999, 0.123456789, null] },
+      { name: "2026".repeat(10), values: [98_765_432.123456, 1, 2] },
+    ],
+    xLabel: "CNGOQ".repeat(8),
+    yLabel: long,
+    unit: "가나다라마바사아자차카타파하거너더러머버",
+    source: "출처가길다".repeat(40),
+  };
+  const month = {
+    type: "heatmap",
+    labels: Array.from({ length: 31 }, (_, c) => `${c + 1}일`),
+    series: Array.from({ length: 24 }, (_, r) => ({
+      name: `${r}시`,
+      values: Array.from({ length: 31 }, (_, c) => (r * 37 + c * 53) % 900),
+    })),
+  };
+  await page.setViewportSize({ width: 320, height: 800 });
+  const { reply } = await answered(
+    page,
+    baseURL!,
+    [CHARTS.heatmap, crowded, month].map((c) => fence("chart", c)).join("\n\n"),
+  );
+  const charts = reply.locator("[data-chart=heatmap]");
+  await expect(charts).toHaveCount(3);
+  for (const width of [320, 390, 760]) {
+    await page.setViewportSize({ width, height: 800 });
+    for (const i of [0, 1, 2])
+      await expect
+        .poll(() => crossings(charts.nth(i).getByTestId("chart-svg")), { message: `${width} ${i}` })
+        .toEqual([]);
+    const texts = charts.nth(1).locator("[data-testid=chart-svg] text");
+    await expect(texts.filter({ hasText: `단위: ${crowded.unit}` })).toHaveCount(1);
+    // Whole beside its colour, whether the cells have the room for it or not.
+    await expect(texts.filter({ hasText: /^98,765,432\.123456$/ }).last()).toBeVisible();
+    await expect(
+      charts
+        .first()
+        .locator("[data-testid=chart-svg] text")
+        .filter({ hasText: /^2,500$/ }),
+    ).toHaveCount(1);
+  }
+
+  const chart = charts.first();
+  const tip = chart.getByTestId("chart-tooltip");
+  for (const [i, text] of [
+    [1, "오전 · 화값값 없음"],
+    [4, "오후 · 화값2,500보"],
+  ] as const) {
+    const hit = chart.getByTestId("chart-hit").nth(i);
+    if (isMobile) await hit.tap();
+    else await hit.hover();
+    await expect(tip).toHaveText(text);
+  }
+  await chart.getByTestId("chart-table-toggle").click();
+  await expect(chart.locator("tbody tr")).toHaveText(["월1,2000", "화—2,500", "수3004,200"]);
+  await chart.getByTestId("chart-table-toggle").click();
+  expect((await saved(page, chart, "csv")).bytes.toString("utf8")).toBe(
+    "\uFEFF요일,오전 (보),오후 (보)\r\n월,1200,0\r\n화,,2500\r\n수,300,4200\r\n",
+  );
+  await page.emulateMedia({ colorScheme: "light" });
+  await expect(chart.locator("[data-testid=chart-svg] path").last()).toHaveAttribute("fill", THEME.light.s0);
+  const svg = (await saved(page, chart, "svg")).bytes.toString("utf8");
+  for (const t of [">4,200</text>", ">세로: 시간대 · 가로: 요일</text>", ">단위: 보</text>"])
+    expect(svg).toContain(t);
+  // The deepest cell in the picture: the light theme's blue, 60% over white.
+  const deep = await pngColumn(browser, (await saved(page, chart, "png")).bytes, "#82a7d3");
+  expect(deep).not.toBeNull();
 });
 
 test("a tooltip taller than a short chart is shown whole: nothing around it clips its last row", async ({
@@ -737,7 +829,7 @@ test("only answers and markdown artifacts draw: a user's message, a family share
   await signIn(page, baseURL!, owner);
   const tag = crypto.randomUUID().slice(0, 6);
   const conv = await newConversation(page.request, baseURL!, `범위 ${tag}`);
-  const md = `${fence("chart", BAR)}\n\n${fence("chart", CHARTS.waterfall)}\n\n> [!WARNING]\n> 주의 ${tag}`;
+  const md = `${fence("chart", BAR)}\n\n${fence("chart", CHARTS.waterfall)}\n\n${fence("chart", CHARTS.heatmap)}\n\n> [!WARNING]\n> 주의 ${tag}`;
   await runAndWait(page.request, baseURL!, conv.id, `/mdecho\n${md}`);
   await page.goto(`/c/${conv.id}`);
   const user = page.getByTestId("user-message").last();
@@ -760,8 +852,12 @@ test("only answers and markdown artifacts draw: a user's message, a family share
   const items = vpage.getByTestId("shared-message");
   await expect(items).toHaveCount(2);
   await expect(items.nth(0).locator("[data-visual-state], .callout")).toHaveCount(0);
-  await expect(items.nth(0).locator("pre")).toContainText(['"type":"bar"', '"type":"waterfall"']);
-  for (const type of ["bar", "waterfall"])
+  await expect(items.nth(0).locator("pre")).toContainText([
+    '"type":"bar"',
+    '"type":"waterfall"',
+    '"type":"heatmap"',
+  ]);
+  for (const type of ["bar", "waterfall", "heatmap"])
     await expect(items.nth(1).locator(`[data-chart=${type}] [data-testid=chart-svg]`)).toBeVisible();
   await expect(items.nth(1).getByTestId("callout")).toHaveCount(1);
 
@@ -780,7 +876,7 @@ test("only answers and markdown artifacts draw: a user's message, a family share
   await page.goto(`/a/${byTitle(`문서 ${tag}`)}`);
   const doc = page.getByTestId("artifact-text");
   await expect(doc).toHaveAttribute("data-kind", "markdown");
-  for (const type of ["bar", "waterfall"])
+  for (const type of ["bar", "waterfall", "heatmap"])
     await expect(doc.locator(`[data-chart=${type}] [data-testid=chart-svg]`)).toBeVisible();
   await expect(doc.getByTestId("callout")).toHaveCount(1);
   await page.goto(`/a/${byTitle(`코드 ${tag}`)}`);
@@ -852,6 +948,8 @@ test("a markdown artifact's public link and PDFs draw the same blocks (no script
     "",
     fence("chart", CHARTS.waterfall),
     "",
+    fence("chart", CHARTS.heatmap),
+    "",
     fence("stats", CARDS.stats),
     "",
     "> [!WARNING]",
@@ -881,7 +979,7 @@ test("a markdown artifact's public link and PDFs draw the same blocks (no script
   const visitor = await stranger.newPage();
   await visitor.goto(link);
   const frame = visitor.frameLocator("[data-testid=public-frame]");
-  await expect(frame.locator("figure.vz-chart")).toHaveCount(3);
+  await expect(frame.locator("figure.vz-chart")).toHaveCount(4);
   await expect(frame.locator(".callout-warning .callout-title")).toHaveText("주의");
   const firstBar = frame.locator("figure[data-chart=bar] .vz-w svg path").first();
   for (const mode of ["light", "dark"] as const) {
@@ -947,6 +1045,9 @@ test("a markdown artifact's public link and PDFs draw the same blocks (no script
       "+26.5",
       "257.5",
       "단위:만원",
+      "요일별걸음수",
+      "4,200",
+      "단위:보",
       "핵심수치",
       "1,720",
       "주의할점이에요",

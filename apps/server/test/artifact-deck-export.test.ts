@@ -177,4 +177,18 @@ describe.skipIf(!BROWSER)("a deck's files (real headless shell)", { timeout: 120
     expect(measured[0]!.letters).toBeGreaterThanOrEqual(10);
     expect(measured[0]!.chart).toBeGreaterThan(21 * 40);
   });
+
+  it("a heatmap of the most rows is as high as its letters need too (#412)", async () => {
+    const heatmap = `## heatmap\n\n${"```"}chart\n${JSON.stringify({
+      type: "heatmap",
+      labels: Array.from({ length: 31 }, (_, c) => `${c + 1}`),
+      series: Array.from({ length: 24 }, (_, r) => ({
+        name: `${r}h`,
+        values: Array.from({ length: 31 }, (_, c) => r * c),
+      })),
+    })}\n${"```"}`;
+    await render("png", [heatmap, "## last"]);
+    expect(measured[0]!.letters).toBeGreaterThanOrEqual(10);
+    expect(measured[0]!.chart).toBeGreaterThan(24 * 26);
+  });
 });

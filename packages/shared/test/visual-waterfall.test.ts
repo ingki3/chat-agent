@@ -13,8 +13,8 @@ import {
   toUnits,
   type ChartLayout,
   type InlineChart,
-  type VzShape,
 } from "../src/index.js";
+import { overlaps, texts, widest, type Text } from "./visual-letters.js";
 
 /**
  * The waterfall (#412): a start value, what was added and taken, and a total the app adds up — exactly, in the drawing,
@@ -47,8 +47,6 @@ const of = (values: number[], more: Spec = {}) =>
     ...more,
   });
 
-type Text = Extract<VzShape, { k: "text" }>;
-const texts = (l: ChartLayout) => l.shapes.filter((s): s is Text => s.k === "text");
 const said = (l: ChartLayout) => texts(l).map((s) => s.t);
 /** The bars: each path but the legend's keys, with where it starts and ends across. */
 const bars = (l: ChartLayout) =>
@@ -65,35 +63,6 @@ const ends = (l: ChartLayout) =>
   texts(l)
     .filter((s) => s.anchor === "end" && s.x === l.width - 12)
     .map((s) => s.t);
-
-/**
- * A text's width where it is widest (review 1 P1), as browsers drew each kind of letter at 11px: Hangul and "…" a full em
- * on a device without the fonts the drawing names, digits in Apple's, capitals in Arial's.
- */
-const EM: [RegExp, number][] = [
-  [/[가-힣…]/, 1],
-  [/[MWmw%]/, 0.974],
-  [/[A-Z]/, 0.778],
-  [/[ilr.,:() ]/, 0.32],
-  [/./, 0.643],
-];
-const widest = (s: string, size: number) =>
-  size * [...s].reduce((w, ch) => w + EM.find(([kind]) => kind.test(ch))![1], 0);
-/** Texts that lie on each other, drawn that wide (80% of the size over the baseline, 20% under it). */
-function overlaps(l: ChartLayout): string[] {
-  const box = texts(l).map((s) => {
-    const w = widest(s.t, s.size);
-    const x0 = s.anchor === "start" ? s.x : s.anchor === "end" ? s.x - w : s.x - w / 2;
-    return { t: s.t, x0, x1: x0 + w, y0: s.y - s.size * 0.8, y1: s.y + s.size * 0.2 };
-  });
-  return box.flatMap((p, i) => [
-    ...(p.x0 < -0.1 || p.x1 > l.width + 0.1 || p.y0 < 0 || p.y1 > l.height ? [`${p.t} is out`] : []),
-    ...box
-      .slice(i + 1)
-      .filter((q) => p.x0 < q.x1 - 0.1 && q.x0 < p.x1 - 0.1 && p.y0 < q.y1 && q.y0 < p.y1)
-      .map((q) => `${p.t} × ${q.t}`),
-  ]);
-}
 
 /** Whether two shown ticks of the value axis lie on each other, drawn that wide. */
 function ticksTouch(l: ChartLayout): boolean {

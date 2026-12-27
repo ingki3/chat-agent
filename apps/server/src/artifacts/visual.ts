@@ -33,8 +33,8 @@ import { diagramBlock } from "./diagrams.js";
  * the HTML afterwards (R3): a fenced code block's language and code come from its tokens, a block quote's marker from
  * its own source. The markup is fixed tags and attributes with coordinates from the shared layout; every text (labels,
  * titles, notes, reasons) is escaped where it is written. A block that is not drawn stays the code block micromark
- * made, with the one-line reason under it. No script: hover on a chart is the browser's own tooltip (SVG `<title>`),
- * the values are a `<details>` table.
+ * made, with the one-line reason under it. No script: hover on a chart is the browser's own tooltip (SVG `<title>`,
+ * none on a heatmap's cells), the values are a `<details>` table.
  */
 
 type HtmlExtension = NonNullable<Options["htmlExtensions"]>[number];
@@ -60,6 +60,8 @@ function chartHtml(spec: InlineChart): string {
   const wide = chartLayout(spec, WIDE);
   const narrow = chartLayout(spec, NARROW);
   const t = chartTable(spec);
+  // A heatmap's hundreds of cells would say every value twice over: the table under it has them (#412).
+  const titles = spec.type !== "heatmap";
   const head = t.columns
     .map((c, i) => `<th scope="col"${t.numeric[i] ? ' class="n"' : ""}>${esc(c)}</th>`)
     .join("");
@@ -71,8 +73,8 @@ function chartHtml(spec: InlineChart): string {
     .join("");
   return (
     `<figure class="vz vz-chart" data-kind="chart" data-chart="${esc(spec.type)}">` +
-    `<div class="vz-w">${svgMarkup(wide, paintVar, { fluid: true, titles: true })}</div>` +
-    `<div class="vz-n">${svgMarkup(narrow, paintVar, { fluid: true, titles: true })}</div>` +
+    `<div class="vz-w">${svgMarkup(wide, paintVar, { fluid: true, titles })}</div>` +
+    `<div class="vz-n">${svgMarkup(narrow, paintVar, { fluid: true, titles })}</div>` +
     `<details class="vz-data"><summary>표로 보기</summary><table><caption>${esc(wide.label)}</caption><thead><tr>${head}</tr></thead><tbody>${rows}</tbody></table></details>` +
     `</figure>`
   );
