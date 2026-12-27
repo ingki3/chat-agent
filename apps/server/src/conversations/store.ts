@@ -467,6 +467,35 @@ export class ConversationStore {
       .run();
   }
 
+  /**
+   * The title made from the first question (#557), scrubbed. Only while the user has given none, and while that question
+   * is still in the history: one edited meanwhile leaves nothing in a title others may see. Not activity.
+   */
+  setAutoTitle(id: string, questionId: string, title: string): void {
+    this.db
+      .update(conversations)
+      .set({ title: finalText(title) })
+      .where(
+        and(
+          eq(conversations.id, id),
+          eq(conversations.titleSource, "auto"),
+          sql`exists (select 1 from ${messages} where ${messages.id} = ${questionId} and ${messages.active} = 1)`,
+        ),
+      )
+      .run();
+  }
+
+  /** The first question the conversation ever had, whether or not it is still in the history (#557). */
+  firstUserMessageId(id: string): string | undefined {
+    return this.db
+      .select({ id: messages.id })
+      .from(messages)
+      .where(and(eq(messages.conversationId, id), eq(messages.role, "user")))
+      .orderBy(asc(messages.seq))
+      .limit(1)
+      .get()?.id;
+  }
+
   /** 자료 조사 모드 (FR-5.5). Not activity either; the next run picks it up (new instructions → fresh session). */
   setResearchMode(id: string, researchMode: boolean): void {
     this.db.update(conversations).set({ researchMode }).where(eq(conversations.id, id)).run();
@@ -526,7 +555,7 @@ export class ConversationStore {
     if (row) for (const hook of this.deletedHooks) hook(row);
   }
 
-  /** Appends to the current history. A first user message names an untitled conversation. */
+  /** Appends to the current history. The conversation's first user message, and no other, names an untitled one. */
   append(
     conversationId: string,
     m: {
@@ -577,7 +606,10 @@ export class ConversationStore {
       };
       this.db.insert(messages).values(row).run();
       const firstUserText =
-        m.role === "user" && conv.titleSource === "auto" && conv.title === DEFAULT_TITLE
+        m.role === "user" &&
+        conv.titleSource === "auto" &&
+        conv.title === DEFAULT_TITLE &&
+        this.firstUserMessageId(conversationId) === row.id
           ? parts.find((p) => p.type === "text")
           : undefined;
       this.db

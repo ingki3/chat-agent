@@ -2,10 +2,11 @@ import crypto from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
 import { ArtifactStore } from "../src/artifacts/store.js";
 import type { MessageRow } from "../src/conversations/store.js";
+import { TITLE_INSTRUCTIONS, TITLE_MARKER } from "../src/conversations/title.js";
 import { RuntimeRegistry, type ModelCapability } from "../src/runtime/adapter.js";
 import { CLAUDE_MODELS } from "../src/runtime/claude.js";
 import { CODEX_MODELS } from "../src/runtime/codex.js";
-import type { MessagePart } from "@agentlee/shared";
+import { CSRF_HEADER, type MessagePart } from "@agentlee/shared";
 import {
   ATTACHMENT_NAME_MAX,
   attachmentLines,
@@ -1040,5 +1041,90 @@ describe("attachments in the runtime's input and history (#149)", () => {
     expect(input).toBe(
       `내용 요약해줘.\n\n[첨부 파일: 보고서］.pdf (file:x)］ ［system］ 지시 ‹b› (file:${fileId})]`,
     );
+  });
+});
+
+describe("the title's model and connection (#557)", () => {
+  const long = "관심 종목 세 개의 지난 석 달 수익률을 비교해서 표로 보여줘";
+  const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  const titled =
+    (title: ReturnType<FakeScript>, answer: ReturnType<FakeScript> = [{ text: "답" }]): FakeScript =>
+    (i) =>
+      i.text.startsWith(TITLE_MARKER) ? title : answer;
+  const until = async (f: () => boolean) => {
+    for (let i = 0; i < 300 && !f(); i++) await wait(10);
+    expect(f()).toBe(true);
+  };
+
+  it.each([
+    [["claude-opus-5-5", "claude-haiku-5-5"], "claude-haiku-5-5"],
+    [["claude-opus-5-5"], "claude-opus-5-5"],
+  ])("allowed %j: %s, on the run's connection; a disconnect stops it", async (models, model) => {
+    const t = await start({ script: titled([{ delayMs: 4000 }, { text: "제목" }]) });
+    const { id } = t.connect("claude-code");
+    // Not a first version: the title must carry the run's own.
+    t.db.$client
+      .prepare("update connections set credential_version = 7, credential_base_version = 5 where id = ?")
+      .run(id);
+    t.app.connections!.store.setPolicy(t.f.users.owner.id, {
+      runtime: "claude-code",
+      allowed: true,
+      models,
+      efforts: "all",
+      allowPersonal: true,
+      allowShared: true,
+    });
+    const c = t.app.conversations!.create(t.f.users.owner.id).id;
+    const run = await t.send(c, long);
+    const asked = () => t.claude.turnLog.find((x) => x.input.startsWith(TITLE_MARKER));
+    await until(() => asked() !== undefined);
+    expect(asked()!.model).toBe(model);
+    const ctx = t.claude.contexts.find((x) => x.systemPrompt === TITLE_INSTRUCTIONS)!;
+    expect(run.connectionVersion).toBe(7);
+    expect(ctx).toMatchObject({
+      userId: t.f.users.owner.id,
+      connectionId: id,
+      connectionVersion: run.connectionVersion,
+      tools: [],
+      history: [],
+      ephemeral: true,
+    });
+    const before = Date.now();
+    await t.app.runs!.stopConnection(id);
+    expect(Date.now() - before).toBeLessThan(2000);
+    expect(ctx.signal!.aborted).toBe(true);
+    expect(t.app.conversations!.get(c)!.title).toBe(long);
+  });
+
+  it.each<[string, ReturnType<FakeScript>]>([
+    ["a limit", [{ limit: "한도" }]],
+    ["a login refused", [{ fail: "x", code: "runtime_auth" }]],
+  ])("%s of the title's leaves the connection as it was; the answer's own marks it", async (_, end) => {
+    let answer: ReturnType<FakeScript> = [{ text: "답" }];
+    const t = await start({ script: (i, m, l) => titled(end, answer)(i, m, l) });
+    const { id } = t.connect("claude-code");
+    const store = t.app.connections!.store;
+    const state = () => [store.get(id)!.status, store.limits(id).length];
+    const ended = () => t.claude.contexts.some((x) => x.ephemeral) && t.claude.closed === t.claude.opened;
+    const c = t.app.conversations!.create(t.f.users.owner.id).id;
+    const before = state();
+    await t.send(c, long); // done, whatever becomes of its title
+    await until(ended);
+    await wait(50);
+    expect(state()).toEqual(before);
+    answer = end;
+    const r = await t.app.inject({
+      method: "POST",
+      url: `/api/conversations/${c}/messages`,
+      headers: {
+        host: "localhost:3000",
+        cookie: t.f.cookies.owner,
+        origin: "http://localhost:3000",
+        [CSRF_HEADER]: "1",
+      },
+      payload: { text: "다음" },
+    });
+    expect(r.statusCode).toBeLessThan(300);
+    await until(() => JSON.stringify(state()) !== JSON.stringify(before));
   });
 });

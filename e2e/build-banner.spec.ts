@@ -562,9 +562,12 @@ test.describe("review round 3: family sharing", () => {
     dialog = await open();
     await bothFailed(dialog);
     await expect(dialog.getByText("서버 응답의 형식이 예상과 달라요.")).toHaveCount(1, { timeout: 10_000 });
-    await expect(dialog.getByTestId("share-targets-error")).toHaveText("오류가 났어요 (e2e_refused)", {
-      timeout: 10_000,
-    });
+    await expect(dialog.getByTestId("share-targets-error")).toHaveText(
+      "서버에서 문제가 생겼어요. 잠시 뒤 다시 확인해 주세요.",
+      {
+        timeout: 10_000,
+      },
+    );
   });
 
   test("the share list unreadable: the dialog says it once", async ({ page, baseURL }) => {

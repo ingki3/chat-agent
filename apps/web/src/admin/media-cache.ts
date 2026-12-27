@@ -155,12 +155,23 @@ export class MediaScreenStore {
    * The save's answer. Success: confirmed by the first status read **started after** this moment (read order, not
    * a revision compare — a restore may bring back any revision). Ignored unless it is the current operation.
    */
-  settleSave(id: number, r: { ok: true } | { ok: false; code: string; kind?: string | undefined }): boolean {
+  settleSave(
+    id: number,
+    r: { ok: true } | { ok: false; code: string; text: string; kind?: string | undefined },
+  ): boolean {
     if (!this.owns(id) || this.pending?.phase !== "sending") return false;
     const { values, base } = this.pending;
     this.pending = r.ok
       ? { phase: "confirming", values, base, afterTicket: this.reads.current() }
-      : { phase: "failed", values, base, code: r.code, kind: r.kind, afterTicket: this.reads.current() };
+      : {
+          phase: "failed",
+          values,
+          base,
+          code: r.code,
+          text: r.text,
+          kind: r.kind,
+          afterTicket: this.reads.current(),
+        };
     this.slot = null;
     this.emit();
     return true;
@@ -254,6 +265,8 @@ export type SettingsSave =
       values: MediaSettings;
       base: string;
       code: string;
+      /** What it says, by its status too (#570): fixed as it fails. */
+      text: string;
       kind?: string | undefined;
       /** The latest read started at the refusal: a later one shows the latest values (review r10). */
       afterTicket: number;

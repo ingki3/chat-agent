@@ -260,7 +260,7 @@ describe("what a failed request says (errorText)", () => {
     const e = await failure(admin.media());
     expect(e).toBeInstanceOf(ApiError);
     expect((e as ApiError).status).toBe(500);
-    expect(errorText(e)).toBe("오류가 났어요 (unknown)");
+    expect(errorText(e)).toBe("서버에서 문제가 생겼어요. 잠시 뒤 다시 확인해 주세요.");
     expect(isStaleBuild()).toBe(true); // the refusal's header still counts for the banner
 
     // 401 of our server: the app re-checks its login, as before.
