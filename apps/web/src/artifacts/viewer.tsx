@@ -343,8 +343,37 @@ export function useArtifactViewer(id: string, control?: VersionControl) {
   };
 }
 
-/** Version picker, revert, downloads (original, HTML) and PNG/PDF export. */
-export function ArtifactToolbar({ v }: { v: ArtifactViewer }) {
+/**
+ * "크게 보기" (#478): the app shows the HTML artifact's own frame alone — the document cannot by itself, and its sandbox
+ * stays as it is —, with the keys going to it at once. Refused, nothing changes. Escape: `ArtifactPage`.
+ * `framed`: the frame is there. Until it is, the button waits in its place — not `disabled`, which would drop the focus.
+ * Held while the frame comes, a press is any button's: the mouse and Space count when let go, Enter only by its repeats.
+ * A frame only checked again (hidden) is there: the first press is heard.
+ */
+function FullViewButton({ framed }: { framed: boolean }) {
+  const open = async () => {
+    const frame = document.querySelector<HTMLIFrameElement>("iframe.artifact-frame");
+    try {
+      await frame?.requestFullscreen();
+      frame?.focus();
+    } catch {
+      // The page stays as it was.
+    }
+  };
+  return (
+    <button
+      type="button"
+      aria-disabled={!framed || undefined}
+      onClick={framed ? () => void open() : undefined}
+      data-testid="artifact-full"
+    >
+      크게 보기
+    </button>
+  );
+}
+
+/** Version picker, revert, full view, downloads (original, HTML) and PNG/PDF export. */
+export function ArtifactToolbar({ v, framed }: { v: ArtifactViewer; framed: boolean }) {
   const { data, version } = v;
   if (v.revoked || !data || version === undefined) return null;
   // A redacted version (#53 review) has nothing to download, export or restore.
@@ -381,6 +410,11 @@ export function ArtifactToolbar({ v }: { v: ArtifactViewer }) {
             이 버전으로 되돌리기
           </button>
         )}
+        {/* Here on the left, nothing that comes and goes (the menu below, while checked again) moves it under a press. */}
+        {data.kind === "html" &&
+          !redacted &&
+          typeof document !== "undefined" &&
+          document.fullscreenEnabled && <FullViewButton framed={framed} />}
         {data.kind !== "document" && !redacted && (
           <span className="grow-right row">
             <a
@@ -568,7 +602,7 @@ export const isReportVersion = (v: Pick<ArtifactViewer, "data" | "version">) =>
  * The chosen version: markdown and code rendered by the app, the sandboxed frame for the rest, or the document's
  * download — or the notice of a redacted version (nothing of it is requested).
  */
-export function ArtifactBody({ v }: { v: ArtifactViewer }) {
+export function ArtifactBody({ v, generation }: { v: ArtifactViewer; generation: number }) {
   const { data, version } = v;
   if (v.revoked) return <ArtifactRevoked />;
   if (!data || version === undefined) return null;
@@ -595,15 +629,12 @@ export function ArtifactBody({ v }: { v: ArtifactViewer }) {
         report={isReportVersion(v)}
       />
     );
-  const shown = data.versions.find((x) => x.version === version);
   return (
     <OriginalFrame
       id={data.id}
       version={version}
       title={v.title}
-      // The artifact and version are part of what is confirmed: a restored version with the same title and content is
-      // still another frame, made only once it is confirmed (#306 review).
-      signature={shown ? `${data.id}:${version}\u0000${shown.contentHash}\u0000${shown.title}` : ""}
+      generation={generation}
       confirmed={v.confirmed}
     />
   );
@@ -619,20 +650,26 @@ function OriginalFrame({
   id,
   version,
   title,
-  signature,
+  generation,
   confirmed,
 }: {
   id: string;
   version: number;
   title: string;
-  signature: string;
+  /** `useGeneration`'s: 0 while there is no frame to show. */
+  generation: number;
   confirmed: boolean;
 }) {
-  const generation = useGeneration(signature, confirmed);
+  const frame = useRef<HTMLIFrameElement>(null);
+  // Hidden while it is checked, it cannot have the focus: in full view (#478) it gets it once it shows again.
+  useEffect(() => {
+    if (confirmed && frame.current && document.fullscreenElement === frame.current) frame.current.focus();
+  }, [confirmed]);
   if (!generation) return <div className="empty muted">불러오는 중…</div>;
   return (
     <iframe
       key={`${id}:${version}:${generation}`}
+      ref={frame}
       className="artifact-frame"
       title={title}
       src={artifactRawPath(id, version)}
@@ -664,10 +701,21 @@ export function ViewerBody({ v }: { v: ArtifactViewer }) {
         <p>이 버전은 볼 수 없어요. 지워졌거나 더 이상 나에게 공유되지 않아요.</p>
       </div>
     );
+  return <ShownVersion v={v} />;
+}
+
+/** The toolbar and the version under it, which both follow whether its frame is there (#478 "크게 보기"). */
+function ShownVersion({ v }: { v: ArtifactViewer }) {
+  const shown = isRedactedVersion(v) ? undefined : v.data?.versions.find((x) => x.version === v.version);
+  // The artifact and version are part of what is confirmed: a restored version with the same title and content is
+  // still another frame, made only once it is confirmed (#306 review). A redacted one ends the frame before it at once.
+  const signature = shown ? `${v.data!.id}:${v.version}\u0000${shown.contentHash}\u0000${shown.title}` : "";
+  const made = useGeneration(signature, v.confirmed || !signature);
+  const generation = signature ? made : 0;
   return (
     <>
-      <ArtifactToolbar v={v} />
-      <ArtifactBody v={v} />
+      <ArtifactToolbar v={v} framed={generation > 0} />
+      <ArtifactBody v={v} generation={generation} />
     </>
   );
 }
