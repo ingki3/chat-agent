@@ -271,7 +271,11 @@ for (const what of ["text", "a file"] as const)
     if (what === "text") await box(page).fill("");
     else await chip.getByRole("button", { name: /빼기$/ }).click();
     f.over = loginPage;
-    await loadedOnce(page, f);
+    // (A minute on, again if what it read on coming back was still on its way: that minute's reads are skipped then.)
+    await expect(async () => {
+      if (!f.loads) await page.clock.fastForward(61_000);
+      await expect.poll(() => f.loads, { timeout: 300 }).toBe(1);
+    }).toPass({ timeout: 5_000 });
   });
 
 test("a file alone, on its way up or there, holds the page; taken out, it does not (#499)", async ({
