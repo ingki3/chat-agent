@@ -109,6 +109,10 @@ export const LOG_EVENTS = [
   "audio.finished",
   // audio_transcribe working folders left from the last process could not all be removed at start (#173).
   "audio.sweep_failed",
+  // Compiled GPU shaders for a meeting's speaker steps (#291): ready (how long it took), or off until the next start —
+  // never a path.
+  "audio.shaders_ready",
+  "audio.shaders_off",
   // Speech into the composer (#477): a request's fixed code, time and user id — never a word or the sound; and a
   // working folder that could not be removed after one (the next start's sweep tries again).
   "dictation.finished",

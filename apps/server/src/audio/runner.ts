@@ -3,7 +3,9 @@ import path from "node:path";
 import { z } from "zod";
 import { AUDIO_LIMITS, type AudioCode } from "@agentlee/shared";
 import { runIsolated, type RunIsolatedOptions, type RunResult } from "../isolation/sandbox.js";
+import { RATE, wavOf } from "../meetings/pcm.js";
 import { AUDIO_DIR, AUDIO_ENTRY, type AudioEnv } from "./packages.js";
+import type { Shaders } from "./shaders.js";
 
 /**
  * How `audio_transcribe` runs its programs (#173, PRD NFR 격리). Every step is its own sandboxed process (#42) with
@@ -14,7 +16,8 @@ import { AUDIO_DIR, AUDIO_ENTRY, type AudioEnv } from "./packages.js";
  * 2. **diarize**, then **transcribe** — the pinned python (`transcribe.py`) reads only that WAV, the pinned packages
  *    and models (read-only program folders), writes only its own `py/` folder (HOME, TMPDIR), and reaches the GPU
  *    through Metal (`gpu`: two IOKit user clients). Two processes, so a Whisper crash or memory kill never takes
- *    the speaker turns with it, and the fallback (OpenRouter) needs only the words.
+ *    the speaker turns with it, and the fallback (OpenRouter) needs only the words. A meeting's diarize step may have a
+ *    folder of compiled shaders too (#291, `Shaders`); the words' step never has.
  * 3. **chunks** (fallback only) — ffmpeg re-encodes the WAV to 64 kbps mono MP3 pieces under the provider's limit.
  *
  * Tests give the service a runner of their own (fake STT and diarizer); off macOS this one answers
@@ -132,8 +135,12 @@ export function convertOptions(job: ConvertJob): RunIsolatedOptions {
   };
 }
 
-/** The python run of one model step (exported for the profile tests). */
-export function modelsOptions(job: ModelsJob, step: "diarize" | "transcribe"): RunIsolatedOptions {
+/** The python run of one model step, with a shader folder of its own or none (exported for the profile tests). */
+export function modelsOptions(
+  job: ModelsJob,
+  step: "diarize" | "transcribe",
+  shaders?: string,
+): RunIsolatedOptions {
   const f = workFolders(job.workdir);
   const { runtime, packages, models } = job.env;
   return {
@@ -141,7 +148,12 @@ export function modelsOptions(job: ModelsJob, step: "diarize" | "transcribe"): R
     // -I: no PYTHON* variables, no user site, no script folder on sys.path. -S: no site-packages. -B: no .pyc.
     args: ["-I", "-S", "-B", AUDIO_ENTRY],
     cwd: f.py,
-    env: modelsEnvVars(job.workdir),
+    // The folder's name: macOS then uses that folder of the user's cache folder as this process's own cache folder.
+    env: {
+      ...modelsEnvVars(job.workdir),
+      ...(shaders ? { DIRHELPER_USER_DIR_SUFFIX: path.basename(shaders) } : {}),
+    },
+    ...(shaders ? { shaders } : {}),
     read: [f.out],
     write: [f.py],
     trusted: [runtime.root, AUDIO_DIR, packages, models.stt, models.diarizer],
@@ -316,8 +328,40 @@ export function whisperLanguage(v: string | null | undefined): string | undefine
 const finite = (s: { start: number; end: number }) =>
   Number.isFinite(s.start) && Number.isFinite(s.end) && s.start >= 0 && s.end >= s.start;
 
-/** The runner the app uses: every step under `runIsolated` (macOS only). */
-export function sandboxedAudioRunner(o: { run?: typeof runIsolated } = {}): AudioRunner {
+/** What the diarize step's process answered. */
+function diarized(r: RunResult): { ok: true; turns: SpeakerTurn[] } | Fail {
+  const rep = modelsReport(r);
+  if (typeof rep === "string") return { ok: false, code: rep };
+  if (!rep.diarization?.ok) return { ok: false, code: "audio_failed" };
+  return { ok: true, turns: rep.diarization.segments.filter(finite) };
+}
+
+/** Fills the base folder of `Shaders`: the diarize step once with it, on a synthetic tone. True when it answered. */
+export async function fillShaders(
+  env: AudioEnv,
+  workdir: string,
+  dir: string,
+  signal: AbortSignal,
+  run: typeof runIsolated = runIsolated,
+): Promise<boolean> {
+  const f = workFolders(workdir);
+  for (const d of [f.out, path.join(f.py, "tmp")]) fs.mkdirSync(d, { recursive: true, mode: 0o700 });
+  const pcm = Buffer.alloc(3 * RATE * 2);
+  for (let i = 0; i < 3 * RATE; i++)
+    pcm.writeInt16LE(Math.round(Math.sin((2 * Math.PI * 440 * (i % RATE)) / RATE) * 3000), i * 2);
+  const wav = path.join(f.out, "tone.wav");
+  fs.writeFileSync(wav, wavOf(pcm), { flag: "wx", mode: 0o600 });
+  const job = { env, workdir, wav, language: null, threshold: AUDIO_LIMITS.threshold.default };
+  return diarized(await run({ ...modelsOptions(job, "diarize", dir), signal })).ok;
+}
+
+/**
+ * The runner the app uses: every step under `runIsolated` (macOS only). `shaders` (the meetings' only, #291): a folder
+ * of compiled shaders for each diarize step.
+ */
+export function sandboxedAudioRunner(
+  o: { run?: typeof runIsolated | undefined; shaders?: Shaders | undefined } = {},
+): AudioRunner {
   const run = o.run ?? runIsolated;
   const attempt = async (opts: RunIsolatedOptions, signal?: AbortSignal): Promise<RunResult | Fail> => {
     try {
@@ -345,12 +389,18 @@ export function sandboxedAudioRunner(o: { run?: typeof runIsolated } = {}): Audi
     },
     async diarize(job, signal) {
       fs.mkdirSync(path.join(workFolders(job.workdir).py, "tmp"), { recursive: true, mode: 0o700 });
-      const r = await attempt(modelsOptions(job, "diarize"), signal);
-      if (isFail(r)) return r;
-      const rep = modelsReport(r);
-      if (typeof rep === "string") return { ok: false, code: rep };
-      if (!rep.diarization?.ok) return { ok: false, code: "audio_failed" };
-      return { ok: true, turns: rep.diarization.segments.filter(finite) };
+      const dir = o.shaders?.take(job.env);
+      try {
+        const r = await attempt(modelsOptions(job, "diarize", dir), signal);
+        const d = isFail(r) ? r : diarized(r);
+        // Failed by itself, with a folder: never run again — the answer stands — and no later step gets one. A stop
+        // (the recording stopped, the meeting's time limit) is no failure.
+        if (dir && !d.ok && !signal?.aborted) o.shaders!.turnOff();
+        return d;
+      } finally {
+        // Its process has ended, whatever the caller still waits for.
+        if (dir) o.shaders!.drop(dir);
+      }
     },
     async transcribe(job, signal) {
       fs.mkdirSync(path.join(workFolders(job.workdir).py, "tmp"), { recursive: true, mode: 0o700 });
