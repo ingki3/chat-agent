@@ -1876,6 +1876,13 @@ label.inline {
     width: 120px;
   }
 }
+/* 6 px more of what the row has left: "불러오지 못함" is whole from 340 px on, in CI's wider letters too (#515). At
+   360 px and up that room is kept for the fonts that differ (#477). */
+@media (max-width: 359px) {
+  .rtchip .rt-name {
+    max-width: calc(100vw - 264px);
+  }
+}
 .md.plain {
   white-space: pre-wrap;
 }

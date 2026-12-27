@@ -23,8 +23,10 @@ const dotClass = (r: string | null | undefined) =>
  */
 export function RuntimeChip(props: {
   settings: ChatSettings | null;
-  /** Where the read stands that `settings` come from (#326, #515). */
+  /** Where the read of the defaults stands, if `settings` come from them (#326, #515); else "read". */
   from: ChipRead;
+  /** The conversation is not read yet: the chip waits for it (#499) — the popover looks at the list alone (#515). */
+  unread?: boolean | undefined;
   /** Said instead of "쓸 수 있는 런타임 없음": one is to be picked here (#480). */
   none?: string | undefined;
   options: RuntimeOption[] | undefined;
@@ -84,7 +86,8 @@ export function RuntimeChip(props: {
       setChanging(false);
     }
   };
-  const label = (!s && props.from === "read" && props.none) || chipLabel(s, options, props.from);
+  const labelFrom = props.unread ? "reading" : props.from;
+  const label = (!s && labelFrom === "read" && props.none) || chipLabel(s, options, labelFrom);
   const says = readsSay({ shown: s !== null, options, list: props.list, from: props.from, now });
 
   return (
@@ -106,14 +109,14 @@ export function RuntimeChip(props: {
         disabled={props.locked}
         aria-haspopup="dialog"
         aria-expanded={open}
-        aria-label={`런타임·모델: ${!s && props.from === "failed" ? "기본값을 " : ""}${label}`}
+        aria-label={`런타임·모델: ${!s && labelFrom === "failed" ? "기본값을 " : ""}${label}`}
         onClick={() => {
           setNow(Date.now());
           setOpen((o) => !o);
         }}
       >
         <span className={`dot ${dotClass(s?.runtime)}`} />
-        <span className={`rt-name${!s && props.from === "reading" ? " reading" : ""}`}>{label}</span>
+        <span className={`rt-name${!s && labelFrom === "reading" ? " reading" : ""}`}>{label}</span>
       </button>
       {open && (
         <div className="pop open small" role="dialog" aria-label="런타임·모델 선택" tabIndex={-1} ref={pop}>

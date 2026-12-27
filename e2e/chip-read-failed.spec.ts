@@ -35,8 +35,13 @@ type Answer = "ok" | "bad" | "null" | "empty" | "limited" | "shared";
 async function answered(route: Route, a: Answer) {
   if (a === "ok") return route.continue();
   if (a === "bad") return route.fulfill({ status: 503, json: { error: "unavailable" } });
-  const body = (await (await route.fetch()).json()) as { start?: unknown; items?: { runtime: string }[] };
-  if (a === "null") body.start = null;
+  const body = (await (await route.fetch()).json()) as {
+    start?: unknown;
+    settings?: unknown;
+    items?: { runtime: string }[];
+  };
+  // Nothing to start with: the defaults' `start`, a conversation's `settings`.
+  if (a === "null") body["settings" in body ? "settings" : "start"] = null;
   if (a === "empty") body.items = [];
   if (a === "limited" || a === "shared") {
     const limits = a === "limited" ? [{ scope: "all", until: Date.now() + 3_600_000 }] : [];
@@ -70,9 +75,15 @@ async function wire(page: Page, url: string, auto: Answer | null = null) {
   const w = {
     auto,
     asks: 0,
+    /** Those whose answer the page has. */
+    over: 0,
+    /** Answers the ask waiting longest: done once the page has it, and has drawn again. */
     go: async (a: Answer) => {
       await expect.poll(() => waiting.length).toBeGreaterThan(0);
+      const before = w.over;
       waiting.shift()!(a);
+      await expect.poll(() => w.over).toBeGreaterThan(before);
+      await drawn(page);
     },
     /** Failed for good: the ask, and the one the page makes again by itself. */
     lose: async () => {
@@ -80,6 +91,9 @@ async function wire(page: Page, url: string, auto: Answer | null = null) {
       await w.go("bad");
     },
   };
+  page.on("requestfinished", (q) => {
+    if (q.method() === "GET" && new URL(q.url()).pathname === url.slice(2)) w.over++;
+  });
   await page.route(url, async (route) => {
     if (route.request().method() !== "GET") return route.fallback();
     w.asks++;
@@ -92,6 +106,11 @@ async function lookAgain(page: Page) {
   await page.clock.fastForward(6_000);
   await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange", { bubbles: true })));
 }
+/** Two frames on: what the page was last answered is on the screen. */
+const drawn = (page: Page) =>
+  page.evaluate(
+    () => new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done()))),
+  );
 /** Every conversation or schedule asked to be made or changed. */
 function writes(page: Page) {
   const out: string[] = [];
@@ -168,12 +187,14 @@ for (const name of SCREENS) {
     const picked = await chip(page).innerText();
     // Read again and failed, both: the list and the choice stay. The defaults are asked for again where they are used.
     list.auto = defaults.auto = "bad";
+    const over = defaults.over;
     await lookAgain(page);
     await expect(says(page)).toHaveText(NO_LIST, { timeout: 10_000 });
     await expect(codex(page)).toBeChecked();
     if (form) await expect(line(page)).toHaveText(LIST_LINE);
-    // Over for the defaults too, where they are read.
-    await page.waitForTimeout(1_500);
+    // Over for the defaults too, where they are read: asked twice, and the second answer drawn.
+    if (name !== "chat") await expect.poll(() => defaults.over).toBe(over + 2);
+    await drawn(page);
     list.auto = defaults.auto = "ok";
     before = [list.asks, defaults.asks];
     await again(page).click();
@@ -183,6 +204,76 @@ for (const name of SCREENS) {
     expect([list.asks, defaults.asks]).toEqual([before[0]! + 1, before[1]! + (isNew ? 1 : 0)]);
   });
 }
+
+test("chat: the conversation not read either: the popover tells of the list alone, and asks for it alone", async ({
+  page,
+  browser,
+  baseURL,
+}) => {
+  const at = (await screens(page, browser, baseURL!)).chat;
+  const log = writes(page);
+  const [list, conv] = [
+    await wire(page, USABLE),
+    await wire(page, `**${at.replace("/c/", "/api/conversations/")}`),
+  ];
+  await page.goto(at);
+  await named(page, READING);
+  await text(page).fill("쓰던 글");
+  await chip(page).click();
+  await reading(page);
+  // The list is over first, then the conversation: the chip waits for it all the while (#499).
+  await list.lose();
+  await expect(says(page)).toHaveText(NO_LIST);
+  await named(page, READING);
+  await conv.lose();
+  await expect(page.getByTestId("read-failed")).toContainText("대화를 열 수 없어요");
+  await expect(says(page)).toHaveText(NO_LIST);
+  await named(page, READING);
+  const before = [list.asks, conv.asks];
+  await again(page).click();
+  await reading(page);
+  await expect(pop(page)).toBeFocused();
+  await list.go("ok");
+  await expect(says(page)).toHaveText("");
+  await expect(codex(page)).toBeEnabled();
+  await named(page, READING);
+  expect([list.asks, conv.asks]).toEqual([before[0]! + 1, before[1]]);
+  await expect(text(page)).toHaveValue("쓰던 글");
+  expect(log).toEqual([]);
+});
+
+// Every end of the two reads: the popover says what the list is, whatever the conversation is.
+for (const c of ["bad", "null"] as const)
+  test(`chat: the conversation ${c === "bad" ? "not read" : "read, with no runtime"}: the popover says how the list ended, each way`, async ({
+    page,
+    browser,
+    baseURL,
+  }) => {
+    const at = (await screens(page, browser, baseURL!)).chat;
+    const shown = c === "bad" ? READING : "쓸 수 있는 런타임 없음";
+    const list = await wire(page, USABLE);
+    await wire(page, `**${at.replace("/c/", "/api/conversations/")}`, c);
+    for (const [l, said] of [
+      ["ok", ""],
+      ["limited", ""],
+      ["empty", ""],
+      ["bad", NO_LIST],
+    ] as const) {
+      await page.goto(at);
+      if (c === "bad") await expect(page.getByTestId("read-failed")).toBeVisible();
+      await named(page, shown);
+      await chip(page).click();
+      await reading(page);
+      if (l === "bad") await list.lose();
+      else await list.go(l);
+      await expect(says(page)).toHaveText(said);
+      await expect(again(page)).toHaveCount(l === "bad" ? 1 : 0);
+      if (l === "empty") await expect(pop(page)).toHaveText(ASK_ADMIN);
+      if (l === "ok") await expect(codex(page)).toBeEnabled();
+      if (l === "limited") await expect(codex(page)).toBeDisabled();
+      await named(page, shown);
+    }
+  });
 
 for (const name of NEW) {
   test(`${name}: the defaults not read: the chip says so, and the popover; read again, they are there`, async ({
@@ -236,7 +327,6 @@ for (const name of NEW) {
       await reading(page);
       await expect(pop(page)).toBeFocused();
       await one.lose();
-      await page.waitForTimeout(300);
       await reading(page);
       await expect(line(page)).toHaveCount(0);
       await other.go("ok");
@@ -255,7 +345,6 @@ for (const name of NEW) {
       await chip(page).click();
       await again(page).click();
       await one.go("ok");
-      await page.waitForTimeout(300);
       await reading(page);
       await other.lose();
       await expect(says(page)).toHaveText(first === "list" ? NO_DEFAULTS : NO_LIST);
@@ -316,7 +405,7 @@ for (const name of NEW) {
     expect(await now()).toEqual(picked);
   });
 
-  test(`${name}: on a phone the popover and its button are on the screen, the chip's words whole from 360 px`, async ({
+  test(`${name}: on a phone the popover and its button are on the screen, the chip's words whole from 340 px`, async ({
     page,
     browser,
     baseURL,
@@ -329,7 +418,7 @@ for (const name of NEW) {
     await named(page, "불러오지 못함", "기본값을 불러오지 못함");
     await chip(page).click();
     await expect(again(page)).toBeVisible();
-    // At 340 px whether its words fit hangs on the font (#477 gives them 70 px): the spoken name is whole anyway.
+    // At 320 px the words may end in "…": the spoken name is whole anyway.
     for (const width of [320, 340, 360, 390]) {
       await page.setViewportSize({ width, height: 800 });
       const got = await pop(page).evaluate((el) => {
@@ -345,7 +434,7 @@ for (const name of NEW) {
           cut: name.scrollWidth > name.clientWidth,
         };
       });
-      expect({ width, ...got, cut: width >= 360 && got.cut }).toEqual({
+      expect({ width, ...got, cut: width >= 340 && got.cut }).toEqual({
         width,
         pop: true,
         button: true,

@@ -861,8 +861,9 @@ export function ChatPage() {
         chip={
           <RuntimeChip
             settings={chatSettings}
-            // Not read, it is said beside the composer (#499): the chip waits for it.
-            from={conv.data ? "read" : "reading"}
+            from="read"
+            // Not read, it is said beside the composer (#499).
+            unread={!conv.data}
             options={usable.data}
             list={chipRead(usable)}
             onReadAgain={() => readAgain(usable)}
