@@ -29,7 +29,17 @@ const TEST_CODE: Record<string, string> = {
   timeout: "시간 안에 끝나지 않았어요",
   usage_limit: "사용 한도에 걸렸어요",
   no_runtime: "이 런타임을 이 서버에서 쓸 수 없어요",
+  no_connection: "이 연결의 키나 로그인 정보를 찾지 못했어요",
+  runtime_policy: "런타임이 허용되지 않은 도구를 쓰려고 해서 멈췄어요",
+  runtime_error: "런타임에 문제가 생겨 끝내지 못했어요. 잠시 뒤 다시 테스트해 주세요",
+  cancelled: "연결이 바뀌거나 해제되어 테스트를 멈췄어요",
 };
+/** A test's result in words (#570). One with no words here keeps its code, only if it looks like ours (no digits: never a key). */
+export function testText(code: string): string {
+  if (Object.hasOwn(TEST_CODE, code)) return TEST_CODE[code]!;
+  const named = code.length <= 40 && /^[a-z]+(_[a-z]+)*$/.test(code);
+  return `까닭을 알 수 없는 결과예요. 다시 테스트해 주세요.${named ? ` (${code})` : ""}`;
+}
 const LOGIN_END: Record<string, string> = {
   cancelled: "로그인을 취소했어요.",
   timeout: "시간 안에 코드를 입력하지 않아 로그인이 끝났어요. 다시 시도해 주세요.",
@@ -213,7 +223,7 @@ export function RuntimeConnections({ isAdmin }: { isAdmin: boolean }) {
                     {(r || c.lastTestCode) && (
                       <span className="small" data-testid="test-result">
                         <br />
-                        테스트: {TEST_CODE[r?.code ?? c.lastTestCode ?? ""] ?? r?.code ?? c.lastTestCode}
+                        테스트: {testText(r?.code ?? c.lastTestCode ?? "")}
                       </span>
                     )}
                   </td>
