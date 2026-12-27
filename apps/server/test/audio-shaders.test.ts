@@ -460,6 +460,46 @@ describe("#291 C5: the stop and what is left", () => {
     for (const n of stay) expect(fs.readdirSync(path.join(cache, n))).toEqual(["deep"]);
   });
 
+  it("the names it makes and the names it removes are one rule: all it made go, a name it cannot make stays", async () => {
+    const [cache, dataDir] = [tmp(), tmp()];
+    const s = new Shaders({ dataDir, cacheDir: () => cache, fill: async () => true });
+    await vi.waitFor(() => expect(s.take(FAKE_ENV)).toBeDefined());
+    for (let i = 0; i < 50; i++) s.take(FAKE_ENV);
+    const made = fs.readdirSync(cache);
+    expect(made).toHaveLength(52);
+    sweep(dataDir, cache);
+    expect(fs.readdirSync(cache)).toEqual([]);
+
+    // One name, changed in one place to what the rule cannot give. (Another random digit is another name of its own.)
+    const [name, id] = [made[0]!, made[0]!.length - 36];
+    const other = new Set<string>();
+    const put = (i: number, c: string, skip = 1) => other.add(name.slice(0, i) + c + name.slice(i + skip));
+    for (let i = 0; i < name.length; i++) {
+      put(i, "");
+      put(i, "0", 0);
+      put(i, "g");
+      put(i, name[i]!.toUpperCase());
+      // The product's name and the data folder's hash are fixed; so are the version and the variant's bits.
+      const wrong = i < id ? "0123456789abcdef" : { 14: "012356789abcdef", 19: "01234567cdef" }[i - id];
+      for (const c of wrong ?? "") put(i, c);
+    }
+    for (const u of ["019b5e0a-7c1e-7d3a-9f00-0123456789ab", "00000000-0000-0000-0000-000000000000"])
+      other.add(name.slice(0, id) + u);
+    other.delete(name);
+    put(name.length, "0");
+    put(name.length, "\n");
+    expect(other.size).toBeGreaterThan(300);
+    // One at a time: on a volume that ignores letter case two of them would be one folder.
+    const gone = [...other].filter((n) => {
+      fs.mkdirSync(path.join(cache, n));
+      sweep(dataDir, cache);
+      const left = fs.existsSync(path.join(cache, n));
+      if (left) fs.rmdirSync(path.join(cache, n));
+      return !left;
+    });
+    expect(gone).toEqual([]);
+  });
+
   it("a step's folder put aside for a link: only the link goes, never what it points to", async () => {
     const elsewhere = tmp();
     fs.writeFileSync(path.join(elsewhere, "kept"), "someone's");
