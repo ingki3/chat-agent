@@ -98,6 +98,7 @@ import { readOpen, retryUnlessClosed, useClosed } from "../closed.js";
 import { FileViewContext } from "../files/context.js";
 import { DiagramFixContext, type DiagramFix } from "../chat/diagram-fix.js";
 import { MeetingPanel, MeetingStart } from "../meeting/Meeting.js";
+import { holdReload } from "../outer-login.js";
 import { recorder } from "../meeting/recorder.js";
 
 /**
@@ -1976,6 +1977,7 @@ function Composer(props: {
   useEffect(() => {
     occupiedNow.current = occupied;
   }, [occupied]);
+  useEffect(() => holdReload(() => occupiedNow.current || voice.busy()), [voice]);
   const [deferred, setDeferred] = useState<Deferred>(IDLE);
   const alive = useRef(true);
   useEffect(() => {

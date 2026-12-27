@@ -2,11 +2,18 @@ import {
   useEffect,
   useEffectEvent,
   useLayoutEffect,
+  useRef,
   useState,
   useSyncExternalStore,
   type ReactNode,
 } from "react";
-import { QueryClient, QueryClientProvider, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  focusManager,
+  QueryClient,
+  QueryClientProvider,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 import { BrowserRouter, Navigate, Route, Routes, useLocation, useNavigate, useParams } from "react-router";
 import { SERVICE_NAME, type AuthState } from "@agentlee/shared";
 import {
@@ -37,6 +44,13 @@ import { Outbox, OutboxContext } from "./chat/outbox.js";
 import { SendTray } from "./chat/SendTray.js";
 import { watchVisibleBuild } from "./build-version.js";
 import { StaleBuildBanner } from "./StaleBuildBanner.js";
+import { holdReload, outerConfirmed, outerEra } from "./outer-login.js";
+import {
+  OUTER_EXPIRED_TEXT,
+  OuterLoginActions,
+  OuterLoginNotice,
+  useOuterExpired,
+} from "./OuterLoginNotice.js";
 
 /** Only the login state lives here. Everything an account sees lives in a per-account client (AccountData). */
 const authClient = new QueryClient({
@@ -69,6 +83,7 @@ export function App() {
       <div className="app-frame">
         <div className="account-frame" inert={locked} aria-hidden={locked || undefined}>
           <StaleBuildBanner />
+          <OuterLoginNotice onCheck={() => void authClient.invalidateQueries({ queryKey: AUTH_KEY })} />
         </div>
         <BrowserRouter>
           <AuthGate />
@@ -115,9 +130,44 @@ function ArtifactRoute() {
   return <ArtifactPage key={id} id={id} />;
 }
 
+const subscribeFocus = (fn: () => void) => focusManager.subscribe(fn);
+const isAway = () => !focusManager.isFocused();
+
 function AuthGate() {
   const qc = useQueryClient();
-  const { data, isError, error, dataUpdatedAt } = useQuery({ queryKey: AUTH_KEY, queryFn: auth.state });
+  const outerOver = useOuterExpired();
+  // #499: what the sign-in answer on the screen was asked in (`outerEra`): it ends that expiry only.
+  const askedIn = useRef(0);
+  const { data, isError, error, dataUpdatedAt, fetchStatus } = useQuery({
+    queryKey: AUTH_KEY,
+    queryFn: async ({ signal }) => {
+      const since = outerEra();
+      const s = await auth.state();
+      // (Given up for a newer read: it says nothing, however late it answers.)
+      if (!signal.aborted) askedIn.current = since;
+      return s;
+    },
+  });
+  // (Answered with the window left: whoever comes back is asked for anew.)
+  useEffect(() => {
+    if (!isAway()) outerConfirmed(askedIn.current);
+  }, [dataUpdatedAt]);
+  // The window left while it is over: covered from then on — whoever comes back sees nothing before it is known who —
+  // and asked anew on coming back: a read already on its way may be from before the new sign-in.
+  // (The look at a window by itself would wait for that one.)
+  const away = useSyncExternalStore(subscribeFocus, isAway, () => false);
+  useEffect(() => {
+    if (!outerOver) return;
+    return focusManager.subscribe((focused) => {
+      if (focused) void qc.invalidateQueries({ queryKey: AUTH_KEY });
+    });
+  }, [outerOver, qc]);
+  const checking = outerOver && fetchStatus !== "idle";
+  const again = (
+    <button type="button" autoFocus onClick={() => void qc.invalidateQueries({ queryKey: AUTH_KEY })}>
+      다시 확인
+    </button>
+  );
   useNotificationOpen();
   const set = (s: AuthState) => {
     applyAuth(qc, s);
@@ -147,7 +197,8 @@ function AuthGate() {
     <AccountData
       key={data.user.id}
       account={data.user.id}
-      locked={isError}
+      // The login in front over (#499): the window left, or being asked who it is, covers them too.
+      locked={isError || checking || (outerOver && away)}
       authAt={dataUpdatedAt}
       lockScreen={
         <div
@@ -159,13 +210,14 @@ function AuthGate() {
         >
           <Card title={SERVICE_NAME}>
             <p>
-              {isError
-                ? errorText(error)
-                : "이 브라우저의 로그인 계정이 바뀌었어요. 누구인지 확인하는 중이에요…"}
+              {outerOver
+                ? OUTER_EXPIRED_TEXT
+                : isError
+                  ? errorText(error)
+                  : "이 브라우저의 로그인 계정이 바뀌었어요. 누구인지 확인하는 중이에요…"}
             </p>
-            <button type="button" autoFocus onClick={() => void qc.invalidateQueries({ queryKey: AUTH_KEY })}>
-              다시 확인
-            </button>
+            {checking && <p role="status">확인하는 중이에요…</p>}
+            <div className="row wrap">{outerOver ? <OuterLoginActions check={again} /> : again}</div>
           </Card>
         </div>
       }
@@ -261,6 +313,8 @@ function AccountData({
       setAccountLocked(false);
     };
   }, [client, outbox]);
+  // A message not known to be stored would go with the page (#499).
+  useEffect(() => holdReload(() => outbox.snapshot().some((e) => !e.confirmed)), [outbox]);
   useEffect(() => {
     outbox.setLocked(locked);
   }, [outbox, locked]);

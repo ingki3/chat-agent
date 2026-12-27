@@ -152,6 +152,7 @@ import {
   type ZipSkipReason,
 } from "@agentlee/shared";
 import { noteResponseBuild, type BuildVerdict } from "./build-version.js";
+import { outerEra, outerExpired } from "./outer-login.js";
 
 const enc = encodeURIComponent;
 
@@ -251,12 +252,14 @@ type Method = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
 
 /**
  * The outer layers (Cloudflare Access, the temporary code page) answer with these when *their* login ran out.
- * The app cannot renew those itself: reload the page so they can — they bring the user back to this address.
+ * The app cannot renew those itself: reload the page so they can — they bring the user back to this address. Not while
+ * something typed would go with it (#499): the page says so instead (outer-login.ts). `since`: what the request was
+ * asked in (`outerEra`).
  */
 const OUTER_AUTH = new Set(["gate_required", "access_denied", "access_not_configured"]);
 let reloading = false;
-function reauthenticateOuter() {
-  if (reloading) return;
+function reauthenticateOuter(since: number) {
+  if (reloading || !outerExpired(since)) return;
   reloading = true;
   window.location.reload();
 }
@@ -265,7 +268,7 @@ function reauthenticateOuter() {
  * A fetch that failed outright may be Cloudflare Access sending an expired session to its login page (a
  * cross-origin redirect a fetch cannot follow). Check without following redirects; reload only in that case.
  */
-async function checkOuterRedirect(signal?: AbortSignal) {
+async function checkOuterRedirect(since: number, signal?: AbortSignal) {
   try {
     // The failed request's own signal (#273 review r4): a request given up on meanwhile (its page gone, a newer
     // connection) never reloads the page for its late look — only a request still wanted does.
@@ -276,7 +279,7 @@ async function checkOuterRedirect(signal?: AbortSignal) {
     });
     noteResponseBuild(r);
     if (signal?.aborted) return;
-    if (r.type === "opaqueredirect" || r.status === 401) reauthenticateOuter();
+    if (r.type === "opaqueredirect" || r.status === 401) reauthenticateOuter(since);
   } catch {
     // really offline / server down: nothing to re-authenticate
   }
@@ -308,6 +311,7 @@ async function ask(
 ): Promise<Answer> {
   if (method !== "GET" && !url.startsWith("/api/auth/"))
     headers = { ...accountHeader(pageAccount), ...headers };
+  const since = outerEra();
   let res: Response;
   try {
     res = await fetch(url, {
@@ -331,7 +335,7 @@ async function ask(
     });
   } catch (e) {
     // A request this app gave up on (its deadline) says nothing about the outer login.
-    if (!signal?.aborted) void checkOuterRedirect(signal);
+    if (!signal?.aborted) void checkOuterRedirect(since, signal);
     throw e;
   }
   // Before anything else: every answer, a refusal too, says which build the server runs (#262).
@@ -342,7 +346,7 @@ async function ask(
   // renew its login.
   if (!res.ok && !isJson) {
     void res.body?.cancel().catch(() => {});
-    if (res.status === 401 || res.status === 403) reauthenticateOuter();
+    if (res.status === 401 || res.status === 403) reauthenticateOuter(since);
     throw new ApiError(res.status, "unknown", {});
   }
   // Settled as the status comes: nothing that happens to its body — cut off, never ending, the request given up on
@@ -379,7 +383,7 @@ async function ask(
   }
   if (!res.ok) {
     const error = unreadable ? undefined : errorField(json);
-    if (error && OUTER_AUTH.has(error)) reauthenticateOuter();
+    if (error && OUTER_AUTH.has(error)) reauthenticateOuter(since);
     else sessionRefused(res.status, error, url, headers[ACCOUNT_HEADER]);
     // Only JSON gets here (above): a body that never came whole is told apart from one that says nothing we know.
     throw new ApiError(
@@ -1492,6 +1496,7 @@ export const references = {
     format: ReferenceFormat,
   ) => {
     const url = references.url(id, style, includeUnverified, format);
+    const since = outerEra();
     let res: Response;
     try {
       res = await fetch(url, {
@@ -1499,7 +1504,7 @@ export const references = {
         headers: { "X-Requested-With": "XMLHttpRequest" },
       });
     } catch (e) {
-      void checkOuterRedirect();
+      void checkOuterRedirect(since);
       throw e;
     }
     noteResponseBuild(res);
