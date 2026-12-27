@@ -430,15 +430,17 @@ test.describe("nothing to start on by default: what was put in stays, nothing go
     await box(page).fill("글");
     await nothingToStart(page);
     await expect(note(page)).toBeVisible();
-    for (const width of [340, 390]) {
+    // Below 360 px any chip's name may end in "…" (#477: it gives way to the buttons beside it), as the font has it.
+    for (const [width, looked] of [
+      [340, "html, [data-testid=no-start-note]"],
+      [360, "html, [data-testid=no-start-note], #runtime-chip .rt-name"],
+      [390, "html, [data-testid=no-start-note], #runtime-chip .rt-name"],
+    ] as const) {
       await page.setViewportSize({ width, height: 800 });
-      const over = await page.evaluate(() =>
-        [
-          document.documentElement,
-          ...document.querySelectorAll("#runtime-chip .rt-name, [data-testid=no-start-note]"),
-        ].map((e) => e.scrollWidth - e.clientWidth),
-      );
-      expect(over).toEqual([0, 0, 0]);
+      const over = await page
+        .locator(looked)
+        .evaluateAll((all) => all.map((e) => e.scrollWidth - e.clientWidth));
+      expect(over).toEqual(looked.split(",").map(() => 0));
     }
   });
 });
