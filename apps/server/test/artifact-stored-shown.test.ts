@@ -588,10 +588,13 @@ const MADE = (secret: string): Record<string, unknown>[] => [
   // A slide is read by itself: the one before it leaves its code open.
   { kind: "html", title: "발표", slides: ["```\n글", `값 ${slashes(secret)}`] },
 ];
-/** Which of them a test that reads its calls in every way takes: with its last answer replaced, a deck stays in both. */
+/**
+ * Which of them a test that reads its calls in every way takes, and which its last answer is made again with: a deck
+ * stays in an answer and in one that was replaced, and so does the table.
+ */
 const MADE_IN_TWO = [
-  ["a page and both decks", [0, 4, 5]],
-  ["a picture and both markdowns", [1, 2, 3]],
+  ["a page and both decks", [0, 4, 5], 0],
+  ["a picture and both markdowns", [1, 2, 3], 3],
 ] as const;
 const withheld = (input: object) => ({
   ...input,
@@ -706,7 +709,7 @@ describe.each<[string, FakeStep[]]>([
 ])("a stored call that made a document, in %s (#533)", (_what, before) => {
   it.each(MADE_IN_TWO)(
     "is read without the text from the next request on: its owner, a version of the answer, a share, a replay, a copy — %s",
-    async (_which, taken) => {
+    async (_which, taken, again) => {
       const w = await calls();
       const secret = synthetic();
       const every = MADE(secret);
@@ -715,8 +718,9 @@ describe.each<[string, FakeStep[]]>([
       for (const input of made) await w.say([...before, { call: "artifact_create", input }]);
       // The last one answered again: the answer it was stays readable as its version.
       const last = made.at(-1)!;
-      const replaced = await w.again([...before, { call: "artifact_create", input: made[0]! }]);
-      const all = [...made.slice(0, -1), made[0]!];
+      const remade = every[again]!;
+      const replaced = await w.again([...before, { call: "artifact_create", input: remade }]);
+      const all = [...made.slice(0, -1), remade];
       const id = await w.share();
       const early = await w.copy(id);
       const copied = (c: string) => w.read(w.viewer, `/api/conversations/${c}/messages`);
@@ -734,7 +738,7 @@ describe.each<[string, FakeStep[]]>([
         const now = await w.everywhere(id);
         expect(holding(now, secret)).toEqual([]);
         for (const who of [mine, theirs]) expect(w.inputsOf(now[who]!)).toEqual(all.map(withheld));
-        expect(w.inputsOf(now[`owner ${w.versions(replaced)}`]!)).toEqual([last, made[0]!].map(withheld));
+        expect(w.inputsOf(now[`owner ${w.versions(replaced)}`]!)).toEqual([last, remade].map(withheld));
         const body = await copied(early);
         expect(holding([body], secret)).toEqual([]);
         expect(w.inputsOf(body)).toEqual(all.map(withheld));
