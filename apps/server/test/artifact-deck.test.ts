@@ -487,7 +487,7 @@ describe("a deck's style over the real MCP path (#591)", () => {
     const other = await w.make("발표", slides, good);
     const before = w.rows();
     design(bad, "rounded:\n", "");
-    const calls: [string, object][] = [
+    const calls: Parameters<typeof w.call>[] = [
       ["artifact_create", { kind: "html", title: "둘", slides, style: bad }],
       ["artifact_update", { artifactId: mine, slides: ["# 다른"] }],
       ["artifact_update", { artifactId: other, slides: ["# 다른"], style: bad }],
@@ -513,7 +513,7 @@ describe("a deck's style over the real MCP path (#591)", () => {
     design(bad, "rounded:\n", "");
     expect(await all()).toEqual(seen);
     expect((await w.link(mine)).status).toBe(201);
-    const calls: [string, object][] = [
+    const calls: Parameters<typeof w.call>[] = [
       ["artifact_create", { kind: "html", title: "둘", slides, style: good }],
       ["artifact_update", { artifactId: other, slides: ["# 다른"] }],
       ["artifact_update", { artifactId: mine, slides: ["# 다른"], style: good }],
