@@ -51,6 +51,8 @@ export type Outgoing = {
   text: string;
   /** As typed: what the composer gets back on a refusal; emptied once the server has answered. */
   input: string;
+  /** Sent with the notice of what making speech means above it (#478 C7): it comes back with the text (#514). */
+  speech?: boolean;
   fileIds: readonly string[];
   /** The composer chips of `fileIds` (done uploads, with the server's file names), in that order. */
   attachments: readonly Attachment[];
@@ -129,7 +131,7 @@ export function sentChips(items: readonly Attachment[], fileIds: readonly string
 }
 
 type NewEntry = Pick<Outgoing, "key" | "target" | "draft" | "text" | "input" | "fileIds" | "attachments"> &
-  Partial<Pick<Outgoing, "composer">>;
+  Partial<Pick<Outgoing, "composer" | "speech">>;
 
 /** A mounted composer, as the tray sees it: whether it is empty, and how it takes an entry back. */
 export type ComposerSlot = {

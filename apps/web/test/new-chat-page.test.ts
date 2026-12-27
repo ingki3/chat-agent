@@ -3,10 +3,11 @@ import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { UploadedFile } from "@agentlee/shared";
-import { ChatPage, NewChatPage } from "../src/pages/ChatPage.js";
+import { ChatPage, NewChatPage, TARGET_EDITED_TEXT } from "../src/pages/ChatPage.js";
 import { Outbox, OutboxContext } from "../src/chat/outbox.js";
 import { BigUploads, BigUploadsContext } from "../src/chat/big-upload.js";
 import { ChipChoice } from "../src/chat/chip.js";
+import { SPEECH_NOTE } from "../src/chat/handover.js";
 import { ApiError, conversations, files, research, settings, TOO_MANY_FILES_TEXT } from "../src/api.js";
 import { markFilesSent } from "../src/chat/send.js";
 import { FakeElement, stage } from "./helpers/fake-page.js";
@@ -297,6 +298,36 @@ describe("the first send: the target and its files checked when it is actually s
     await t.enter();
     expect(t.sent).not.toHaveBeenCalled();
     expect(t.props("TEXTAREA").value).toBe("edited");
+  });
+
+  it("a speech request put back here, all of it cleared and its very words typed again while the first send is checked: nothing is sent — the user's own text never comes back with the notice (#514)", async () => {
+    const first = held<UploadedFile[]>();
+    const t = await scene({ first: first.promise });
+    vi.spyOn(conversations, "changeSettings").mockRejectedValue(new ApiError(403, "connection_limited"));
+    t.qc.setQueryData(["settings", "defaults"], {
+      start: { runtime: "claude-code", model: "a", effort: "low", useShared: false },
+    });
+    const text = "음성으로 만들어 줘";
+    const entry = { key: "K", target: "CX", draft: null, text, input: text, speech: true };
+    t.outbox.add({ ...entry, fileIds: [], attachments: [] });
+    t.outbox.fail("K", "refused", "", null);
+    await t.tick();
+    // Put back from the tray while the list is read; then the new chat's file is on its chip.
+    expect(await t.outbox.usableComposer()!.take(t.outbox.get("K")!)).toBe(true);
+    first.resolve([FA]);
+    await t.tick();
+    expect([t.chips().length, t.text().includes(SPEECH_NOTE)]).toEqual([1, true]);
+    const read = held<UploadedFile[]>();
+    t.list.mockImplementationOnce(() => read.promise);
+    await t.enter();
+    await t.edit("");
+    await t.edit(text);
+    expect(t.text()).not.toContain(SPEECH_NOTE);
+    read.resolve([FA]);
+    await t.tick();
+    expect([t.props("TEXTAREA").value, t.text().includes(SPEECH_NOTE)]).toEqual([text, false]);
+    expect(t.text()).toContain(TARGET_EDITED_TEXT);
+    expect(conversations.changeSettings).not.toHaveBeenCalled();
   });
 
   it("control: the file removed elsewhere with nothing else attached — the first send stops, the text stays", async () => {

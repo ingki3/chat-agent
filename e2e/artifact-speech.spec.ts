@@ -333,9 +333,9 @@ test("the version on screen when it is pressed: an older one, or the newest show
 });
 
 /** The conversation opened (its run state read: none), then the artifact's card — all in the app, nothing reloaded. */
-const viaChat = async (page: Page, h: { c: { id: string }; id: string }) => {
+const viaChat = async (page: Page, h: { c: { id: string }; id: string }, messages = 1) => {
   await page.goto(`/c/${h.c.id}`);
-  await expect(users(page)).toHaveCount(1);
+  await expect(users(page)).toHaveCount(messages);
   await expect(page.getByRole("button", { name: "보내기" })).toBeVisible();
   await page.locator(`a[href^="/a/${h.id}"]`).first().click();
   await offered(page);
@@ -708,5 +708,257 @@ test("slides picked while words said before are still being written: they never 
   await written[1]!.fulfill({ json: { text: "다섯 장으로" } });
   await expect(box(page)).toHaveValue(`${slidesRequest(h.id, 1)}다섯 장으로`);
   expect(h.sends).toEqual([]);
+  await page.unrouteAll({ behavior: "ignoreErrors" });
+});
+
+/* A refused message comes back into the composer: with the notice when it was sent under it, and only then (#514). */
+
+const back = (page: Page) => page.getByTestId("send-refused");
+const chips = (page: Page) => page.getByTestId("attachment");
+const tray = (page: Page) => page.getByTestId("send-tray");
+const inTray = (page: Page) => tray(page).getByTestId("tray-item");
+const openTray = async (page: Page) => {
+  const toggle = tray(page).getByRole("button", { name: /보내지 못한 글/ });
+  if ((await toggle.getAttribute("aria-expanded")) !== "true") await toggle.click();
+  await expect(inTray(page)).toHaveCount(1);
+};
+const trayDoes = async (page: Page, what: "입력창으로" | "버리기") => {
+  await openTray(page);
+  await inTray(page).getByRole("button", { name: what }).click();
+};
+/** `item` picked on the artifact's page: its request is in the composer, and the run state there was read (none). */
+const asked = async (page: Page, h: { c: { id: string }; id: string }, item = button, messages = 1) => {
+  await viaChat(page, h, messages);
+  const read = page.waitForResponse(`**/api/conversations/${h.c.id}/active-run`);
+  await item(page).click();
+  await (await read).finished();
+  await expect(box(page)).toHaveValue(item === button ? request(h.id, 1) : slidesRequest(h.id, 1));
+};
+/**
+ * Enter, refused by the server (409): a reply was started elsewhere since the run state was read here. `meanwhile`
+ * happens while the message is on its way. That reply is over when this returns. Returns what was posted.
+ */
+const refused = async (
+  page: Page,
+  baseURL: string,
+  h: Awaited<ReturnType<typeof open>>,
+  meanwhile?: () => Promise<void>,
+) => {
+  const name = `back-${tag()}`;
+  const path = `**/api/conversations/${h.c.id}/messages`;
+  const posts: Route[] = [];
+  const hold = (route: Route) =>
+    route.request().method() === "POST" ? void posts.push(route) : route.fallback();
+  await page.route(path, hold);
+  await h.post(`/gate ${name}`);
+  await box(page).press("Enter");
+  await expect.poll(() => posts.length).toBe(1);
+  await expect(box(page)).toHaveValue("");
+  await expect(note(page)).toHaveCount(0);
+  await meanwhile?.();
+  const post = posts[0]!.request();
+  await posts[0]!.fallback();
+  expect((await post.response())!.status()).toBe(409);
+  const other = await newConversation(page.request, baseURL, `놓기 ${name}`);
+  await page.request.post(`/api/conversations/${other.id}/messages`, {
+    data: { text: `/release ${name}` },
+    headers: csrf(baseURL),
+  });
+  await h.idle();
+  await page.unroute(path, hold);
+  return post.postDataJSON() as Record<string, unknown>;
+};
+const withNote = async (page: Page, text: string) => {
+  await expect(box(page)).toHaveValue(text);
+  await expect(note(page)).toBeVisible();
+};
+const without = async (page: Page, text: string) => {
+  await expect(box(page)).toHaveValue(text);
+  await expect(note(page)).toHaveCount(0);
+};
+
+test("refused, it comes back by itself with the notice; thrown away in the tray, both stay; changed, sent and refused again, the notice is there again; sent, it is gone (#514 C5)", async ({
+  page,
+  baseURL,
+}) => {
+  const h = await open(page, baseURL!);
+  await asked(page, h);
+  const text = request(h.id, 1);
+  // Nothing of the notice leaves this tab's memory.
+  const post = await refused(page, baseURL!, h);
+  expect(post).toEqual({ text: text.trim() });
+  await withNote(page, text);
+  const kept = await page.evaluate(() =>
+    JSON.stringify([{ ...localStorage }, { ...sessionStorage }, history.state]),
+  );
+  expect(kept).not.toMatch(/speech|음성으로/);
+
+  await openTray(page);
+  await expect(inTray(page)).toHaveAttribute("data-folded", "true");
+  await trayDoes(page, "버리기");
+  await expect(tray(page)).toHaveCount(0);
+  await withNote(page, text);
+
+  await box(page).fill(`${text}짧게`);
+  await refused(page, baseURL!, h);
+  await withNote(page, `${text}짧게`);
+  // Put back, changed, sent: the message made of it carries the notice on.
+  await box(page).fill(`${text}더 짧게`);
+  await refused(page, baseURL!, h);
+  await withNote(page, `${text}더 짧게`);
+
+  await expect(page.getByRole("button", { name: "보내기", exact: true })).toBeEnabled();
+  await box(page).press("Enter");
+  await without(page, "");
+  await expect(tray(page)).toHaveCount(0);
+  await expect.poll(() => h.sends.length).toBe(4);
+  await h.idle();
+  await page.unrouteAll({ behavior: "ignoreErrors" });
+});
+
+test("refused while something else is typed or attached: that stays as it is, without the notice; emptied, 입력창으로 brings both (#514 C5)", async ({
+  page,
+  baseURL,
+}) => {
+  const h = await open(page, baseURL!);
+  await asked(page, h);
+  const text = request(h.id, 1);
+  const take = back(page).getByRole("button", { name: "입력창으로" });
+  await refused(page, baseURL!, h, async () => {
+    await box(page).fill("새로 쓰던 글");
+    await page
+      .getByTestId("file-input")
+      .setInputFiles([{ name: "a.txt", mimeType: "text/plain", buffer: Buffer.from("a") }]);
+    await expect(chips(page)).toHaveAttribute("data-status", "done");
+  });
+  await expect(take).toBeDisabled();
+  await expect(tray(page)).toHaveCount(0);
+  await without(page, "새로 쓰던 글");
+  await box(page).fill("");
+  await expect(take).toBeDisabled();
+  await without(page, "");
+  await chips(page).getByRole("button", { name: /빼기/ }).click();
+  await expect(take).toBeEnabled();
+  await without(page, "");
+  await take.click();
+  await withNote(page, text);
+  await page.unrouteAll({ behavior: "ignoreErrors" });
+});
+
+test("put back, its text cleared: the notice goes, also with its file still there; emptied of that too, it is offered again and brings the notice (#514 C5)", async ({
+  page,
+  baseURL,
+}) => {
+  const h = await open(page, baseURL!);
+  await asked(page, h);
+  const text = request(h.id, 1);
+  await page
+    .getByTestId("file-input")
+    .setInputFiles([{ name: "a.txt", mimeType: "text/plain", buffer: Buffer.from("a") }]);
+  await expect(chips(page)).toHaveAttribute("data-status", "done");
+  await refused(page, baseURL!, h);
+  await withNote(page, text);
+  await expect(chips(page)).toHaveCount(1);
+
+  await box(page).fill("");
+  await expect(note(page)).toHaveCount(0);
+  // What is written next is something else.
+  await box(page).fill("다른 글");
+  await expect(note(page)).toHaveCount(0);
+  await box(page).fill("");
+  await openTray(page);
+  await expect(inTray(page)).toHaveAttribute("data-folded", "true");
+  await chips(page).getByRole("button", { name: /빼기/ }).click();
+  await expect(inTray(page)).not.toHaveAttribute("data-folded", "true");
+  await without(page, "");
+  await trayDoes(page, "입력창으로");
+  await withNote(page, text);
+  await page.unrouteAll({ behavior: "ignoreErrors" });
+});
+
+test("its composer gone: only 입력창으로 brings it, with the notice, into another one — a new chat's too, where a send that stops gives it back again; thrown away, nothing changes (#514 C5, #480)", async ({
+  page,
+  baseURL,
+}) => {
+  const h = await open(page, baseURL!);
+  await asked(page, h);
+  const text = request(h.id, 1);
+  /** In the app, nothing reloaded: this tab's memory stays. */
+  const newChat = async () => {
+    if (await page.getByRole("button", { name: "메뉴 열기" }).isVisible())
+      await page.getByRole("button", { name: "메뉴 열기" }).click();
+    await page.getByRole("link", { name: "✏️ 새 대화" }).click();
+    await expect(page.locator(".topbar .title")).toHaveText("새 대화");
+  };
+  await refused(page, baseURL!, h, newChat);
+  await openTray(page);
+  await without(page, "");
+  await trayDoes(page, "버리기");
+  await expect(tray(page)).toHaveCount(0);
+  await without(page, "");
+
+  await asked(page, h, button, 2);
+  await refused(page, baseURL!, h, newChat);
+  await openTray(page);
+  await without(page, "");
+  await trayDoes(page, "입력창으로");
+  await withNote(page, text);
+
+  // The new chat's send stops before anything is sent: its conversation was made on no runtime.
+  let made = 0;
+  await page.route(/\/api\/conversations$/, async (route) => {
+    if (route.request().method() !== "POST" || made++) return route.fallback();
+    const res = await route.fetch();
+    await route.fulfill({
+      status: res.status(),
+      json: { ...((await res.json()) as object), settings: null },
+    });
+  });
+  const posts: unknown[] = [];
+  page.on("request", (r) => {
+    if (r.method() === "POST" && /\/messages$/.test(new URL(r.url()).pathname)) posts.push(r.postDataJSON());
+  });
+  await box(page).press("Enter");
+  await expect(page.getByTestId("composer").getByRole("alert")).toContainText("보내지 않았어요");
+  await withNote(page, text);
+  expect([made, posts]).toEqual([1, []]);
+  // The move to its conversation hands over what the composer holds, with nothing of the notice (gone from the
+  // history entry right after: seen as it is made).
+  await page.evaluate(() => {
+    const moves: string[] = ((window as unknown as { __moves: string[] }).__moves = []);
+    const push = history.pushState.bind(history);
+    history.pushState = (state: unknown, ...rest) => {
+      moves.push(JSON.stringify(state));
+      push(state, ...rest);
+    };
+  });
+  await box(page).press("Enter");
+  await page.waitForURL(/\/c\/[^/]+$/);
+  const moves = await page.evaluate(() => (window as unknown as { __moves: string[] }).__moves);
+  expect(moves).toHaveLength(1);
+  expect(moves[0]).toContain('"handover"');
+  expect(moves[0]).not.toContain("speech");
+  await expect(users(page)).toHaveCount(1);
+  await without(page, "");
+  expect(posts).toEqual([{ text: text.trim() }]);
+  await expect(reply(page)).toHaveAttribute("data-status", "complete");
+  await page.unrouteAll({ behavior: "ignoreErrors" });
+});
+
+test("anything else refused comes back without the notice: a plain message, the slides' request (#514 C5)", async ({
+  page,
+  baseURL,
+}) => {
+  const h = await open(page, baseURL!);
+  await asked(page, h, slides);
+  await refused(page, baseURL!, h);
+  await without(page, slidesRequest(h.id, 1));
+  // The speech request cleared, its very words typed again: the user's own text.
+  await asked(page, h, button, 2);
+  await expect(note(page)).toBeVisible();
+  await box(page).fill("");
+  await box(page).fill(request(h.id, 1));
+  await refused(page, baseURL!, h);
+  await without(page, request(h.id, 1));
   await page.unrouteAll({ behavior: "ignoreErrors" });
 });
