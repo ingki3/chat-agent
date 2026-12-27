@@ -686,6 +686,17 @@ export class ArtifactStore {
     return this.readAll(id).map(givenOut);
   }
 
+  /** The numbers of its versions, oldest first — no text is read. */
+  versionNumbers(id: string): number[] {
+    return this.db
+      .select({ version: artifactVersions.version })
+      .from(artifactVersions)
+      .where(eq(artifactVersions.artifactId, id))
+      .orderBy(asc(artifactVersions.version))
+      .all()
+      .map((v) => v.version);
+  }
+
   private readAll(id: string): ReadVersion[] {
     const kind = this.kindOf(id);
     return this.db

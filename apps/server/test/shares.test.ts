@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  type ArtifactDetail,
   CitationNotePart,
   type MessagePart,
   CreateConversationShareRequest,
@@ -1427,6 +1428,179 @@ describe("fork — 이어서 대화하기 (#52, FR-14.3)", () => {
     const v = w.app.artifacts!.version(arts[0]!.id, 1)!;
     expect(JSON.parse(v.content)).toMatchObject({ fileId: files[0]!.id });
     expect(JSON.stringify(files)).not.toContain(other);
+  });
+});
+
+/**
+ * The list of a shared artifact (#533): it says which versions a viewer may read, and is made at every read of theirs.
+ * Only the versions' numbers are read for it, and it stays the list their texts gave — a version nobody can read is in
+ * it (409, not 403).
+ */
+describe("the versions an artifact share lists (#533)", () => {
+  afterEach(() => knownSecrets.clear());
+  type World = Awaited<ReturnType<typeof start>>;
+  type Body = Parameters<NonNullable<World["app"]["artifacts"]>["create"]>[1];
+
+  /** The list as it was made before #533, from the texts of every version. */
+  const listBefore = (w: World, artifactId: string, conversationId: string) => {
+    const versions = w.app.artifacts!.versions(artifactId);
+    const named = versions.flatMap((v) => {
+      if (w.app.artifacts!.get(artifactId)!.kind !== "document") return [];
+      return /"fileId":"([^"]+)"/.exec(v.content)?.[1] ?? [];
+    });
+    const files = w.db.$client
+      .prepare(
+        "select id, sha256 from files where conversation_id = ? and id in (select value from json_each(?))",
+      )
+      .all(conversationId, JSON.stringify([...new Set(named)])) as { id: string; sha256: string }[];
+    return [
+      ...versions.map((v) => ({
+        itemType: "artifact_version",
+        itemId: artifactId,
+        revision: v.version,
+        digest: null,
+      })),
+      ...files.map((f) => ({ itemType: "file", itemId: f.id, revision: 0, digest: f.sha256 })),
+    ];
+  };
+
+  /** Four versions of each kind; the second holds the value registered later, so that nobody can read it (code: masked). */
+  const secret = "7301846,5920173";
+  const typeSecret = "x-7301846.5920173"; // as a document's media type can hold it
+  const refs = [...secret].map((c) => `&#${c.charCodeAt(0)};`).join("");
+  const text = (n: number) => (n === 2 ? refs : `글 ${n}`);
+  const values = (n: number) => (n === 2 ? [7301846, 5920173] : [n, n]);
+  const KINDS: Record<string, (n: number, fileId: string) => Omit<Body, "kind" | "title">> = {
+    html: (n) => ({ content: `<p>${text(n)}</p>` }),
+    svg: (n) => ({ content: `<svg xmlns="http://www.w3.org/2000/svg"><text>${text(n)}</text></svg>` }),
+    markdown: (n) => ({ content: text(n) }),
+    code: (n) => ({ content: n === 2 ? `f(${secret})` : `f(${n})` }),
+    chart: (n) => ({
+      chart: { type: "bar", labels: ["가", "나"], series: [{ name: "값", values: values(n) }] },
+    }),
+    table: (n) => ({ table: { columns: ["가", "나"], rows: [values(n)] } }),
+    document: (n, fileId) => ({
+      document: {
+        fileId,
+        name: "보고서.pdf",
+        mimeType: n === 2 ? `application/${typeSecret}` : "application/pdf",
+      },
+    }),
+  };
+
+  it.each(Object.keys(KINDS))(
+    "are those its texts gave, with the same answers for each: %s",
+    async (kind) => {
+      const w = await start();
+      const c = w.app.conversations!.create(w.f.users.owner.id);
+      const scope = w.artifactScope(c.id, "made");
+      const files: string[] = [];
+      for (const n of [1, 2, 3, 4]) files.push(await w.upload(c.id, `보고서${n}.pdf`, `%PDF ${n}`));
+      const other = await w.upload(c.id, "다른.txt", "다른 파일");
+      const given = (n: number) => KINDS[kind]!(n, files[n - 1]!);
+      const store = w.app.artifacts!;
+      const id = store.create(scope, { kind, title: "문서", ...given(1) } as Body).artifact.id;
+      for (const n of [2, 3]) store.update(scope, id, given(n));
+      // Another one of the conversation, with more versions: none of them is this one's.
+      const next = store.create(scope, { kind: "html", title: "다른 문서", content: "<p>1</p>" }).artifact.id;
+      for (const n of [2, 3, 4, 5, 6]) store.update(scope, next, { content: `<p>${n}</p>` });
+      // Registered while the rows still hold it (`fresh`: no rescrub).
+      knownSecrets.add(kind === "document" ? typeSecret : secret, { fresh: true });
+
+      const list = () => w.app.sharing!.artifactSnapshot(id, c.id);
+      const listed = (numbers: number[]) => {
+        expect(list()).toEqual(listBefore(w, id, c.id));
+        expect(list().flatMap((x) => (x.itemType === "artifact_version" ? [x.revision] : []))).toEqual(
+          numbers,
+        );
+        return list();
+      };
+      const now = listed([1, 2, 3]);
+      const share = async (userId: string, mode: string) => {
+        const target = { audience: "users", userIds: [userId] };
+        const r = await w.owner.send("POST", `/api/artifacts/${id}/shares`, { target, mode });
+        expect(r.statusCode, r.body).toBe(201);
+        return r.json<Share>().id;
+      };
+      const frozen = await share(w.f.users.shared.id, "snapshot");
+      await share(w.f.users.stranger.id, "live");
+      store.update(scope, id, given(4));
+      listed([1, 2, 3, 4]);
+      // The rows a snapshot stored (their order is not promised).
+      const rows = w.db.$client
+        .prepare(
+          "select item_type as itemType, item_id as itemId, revision, digest from share_snapshots where share_id = ?",
+        )
+        .all(frozen);
+      expect(rows).toHaveLength(now.length);
+      expect(rows).toEqual(expect.arrayContaining(now));
+
+      const hidden = kind === "code" ? 200 : 409;
+      const answers = (who: World["viewer"]) =>
+        Promise.all(
+          [1, 2, 3, 4, 5].map(async (n) => (await who.get(`/api/artifacts/${id}/versions/${n}`)).statusCode),
+        );
+      expect(await answers(w.viewer)).toEqual([200, hidden, 200, 403, 403]);
+      expect(await answers(w.stranger)).toEqual([200, hidden, 200, 200, 403]);
+      expect(await answers(w.owner)).toEqual([200, hidden, 200, 200, 404]);
+      for (const x of ["raw", "download"])
+        for (const [n, status] of [...(hidden === 409 ? [[2, 409]] : []), [4, 403], [5, 403]])
+          expect((await w.viewer.get(`/a/${id}/v/${n}/${x}`)).statusCode, `${x} ${n}`).toBe(status);
+      const marks = async (who: World["viewer"]) =>
+        (await who.get(`/api/artifacts/${id}`))
+          .json<ArtifactDetail>()
+          .versions.map((v) => [v.version, v.redacted ?? false]);
+      const all = [1, 2, 3, 4].map((n) => [n, n === 2 && hidden === 409]);
+      expect(await marks(w.viewer)).toEqual(all.slice(0, 3));
+      expect(await marks(w.stranger)).toEqual(all);
+
+      // The files: a document's own only, of the versions that can be read; none of any other kind.
+      const opened = async (who: World["viewer"]) =>
+        Promise.all(
+          [...files, other].map(async (f) => (await who.get(`/api/files/${f}/content`)).statusCode),
+        );
+      const doc = kind === "document" ? 200 : 403;
+      expect(await opened(w.viewer)).toEqual([doc, 403, doc, 403, 403]);
+      expect(await opened(w.stranger)).toEqual([doc, 403, doc, doc, 403]);
+    },
+  );
+
+  it("are read without their texts: a viewer's read takes the one version it gives", async () => {
+    const w = await start();
+    const c = w.app.conversations!.create(w.f.users.owner.id);
+    const scope = w.artifactScope(c.id, "made");
+    const { id } = w.app.artifacts!.create(scope, {
+      kind: "html",
+      title: "문서",
+      content: "<p>1</p>",
+    }).artifact;
+    for (const n of [2, 3, 4]) w.app.artifacts!.update(scope, id, { content: `<p>${n}</p>` });
+    /** The reads of stored texts while `run` runs: "one" version's, or "every" one's. */
+    const texts = async (run: () => Promise<{ statusCode: number }>, status: number) => {
+      const prepare = vi.spyOn(w.db.$client, "prepare");
+      try {
+        expect((await run()).statusCode).toBe(status);
+        return prepare.mock.calls
+          .map(([sql]) => sql)
+          .filter((sql) => /^\s*select\b.*(\bcontent\b|\*).*\bartifact_versions\b/is.test(sql))
+          .map((sql) => (/\bwhere\b.*\bversion"? = \?/is.test(sql) ? "one" : "every"));
+      } finally {
+        prepare.mockRestore();
+      }
+    };
+    const share = (mode: string) =>
+      w.owner.send("POST", `/api/artifacts/${id}/shares`, {
+        target: { audience: "users", userIds: [w.f.users.shared.id] },
+        mode,
+      });
+    // Its notice takes the title of the newest one.
+    expect(await texts(() => share("snapshot"), 201)).toEqual(["one"]);
+    expect(await texts(() => share("live"), 201)).toEqual(["one"]);
+    expect(await texts(() => w.viewer.get(`/api/artifacts/${id}/versions/2`), 200)).toEqual(["one"]);
+    expect(await texts(() => w.viewer.get(`/a/${id}/v/2/raw`), 200)).toEqual(["one"]);
+    expect(await texts(() => w.viewer.get(`/api/artifacts/${id}/versions/5`), 403)).toEqual([]);
+    // The counting itself: a detail lists what each version holds, so it reads them all.
+    expect(await texts(() => w.owner.get(`/api/artifacts/${id}`), 200)).toContain("every");
   });
 });
 
