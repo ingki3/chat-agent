@@ -30,16 +30,21 @@ export const convertRequest = (ask: Ask, id: string, version: number) =>
  * "다른 형식으로 ▾" (#478): what is picked opens the artifact's conversation with the request in its composer. Nothing is
  * sent and nothing is asked here: the user writes on and sends it.
  */
-export function ConvertMenu(props: { data: ArtifactDetail; version: number; asks: readonly Ask[] }) {
-  const { data, version, asks } = props;
-  const navigate = useNavigate();
+export function ConvertMenu(props: {
+  data: ArtifactDetail;
+  version: number;
+  asks: readonly Ask[];
+  /** The three above are from the detail read again (#563): until then nothing of them is offered; opened, it waits. */
+  ready: boolean;
+}) {
+  const { ready } = props;
   const [open, setOpen] = useState(false);
   const wrap = useRef<HTMLDivElement>(null);
-  // Once per screen: a held Enter or a double click adds no second history entry.
-  const handed = useRef(false);
+  useEffect(() => {
+    if (open && ready) wrap.current?.querySelector<HTMLElement>("[role=menuitem]")?.focus();
+  }, [open, ready]);
   useEffect(() => {
     if (!open) return;
-    wrap.current?.querySelector<HTMLElement>("[role=menuitem]")?.focus();
     const close = () => setOpen(false);
     const away = (e: Event) => {
       if (!wrap.current?.contains(e.target as Node)) close();
@@ -63,15 +68,6 @@ export function ConvertMenu(props: { data: ArtifactDetail; version: number; asks
       window.removeEventListener("blur", close);
     };
   }, [open]);
-  const hand = (ask: Ask) => {
-    if (handed.current) return;
-    handed.current = true;
-    void navigate(`/c/${encodeURIComponent(data.conversationId)}`, {
-      state: {
-        handover: { text: convertRequest(ask, data.id, version), chips: [], ask },
-      } satisfies HandoverState,
-    });
-  };
   const onKeyDown = (e: KeyboardEvent<HTMLElement>) => {
     // The Enter that opened it, still held, picks nothing.
     if (e.key === "Enter" && e.repeat) e.preventDefault();
@@ -94,21 +90,47 @@ export function ConvertMenu(props: { data: ArtifactDetail; version: number; asks
       >
         다른 형식으로 <span aria-hidden>▾</span>
       </button>
-      {open && (
+      {open && !ready && (
+        <div className="menu muted small" role="status">
+          확인하는 중…
+        </div>
+      )}
+      {open && ready && (
         <div className="menu" role="menu" aria-label="다른 형식으로">
-          {asks.map((ask) => (
-            <button
-              key={ask}
-              type="button"
-              role="menuitem"
-              onClick={() => hand(ask)}
-              data-testid={`artifact-${ask}`}
-            >
-              {ASKS[ask].label}
-            </button>
-          ))}
+          <Items {...props} />
         </div>
       )}
     </div>
+  );
+}
+
+/** What the open menu offers, from the detail as confirmed. */
+function Items({ data, version, asks }: { data: ArtifactDetail; version: number; asks: readonly Ask[] }) {
+  const navigate = useNavigate();
+  // Once: a held Enter or a double click adds no second history entry.
+  const handed = useRef(false);
+  const hand = (ask: Ask) => {
+    if (handed.current) return;
+    handed.current = true;
+    void navigate(`/c/${encodeURIComponent(data.conversationId)}`, {
+      state: {
+        handover: { text: convertRequest(ask, data.id, version), chips: [], ask },
+      } satisfies HandoverState,
+    });
+  };
+  return (
+    <>
+      {asks.map((ask) => (
+        <button
+          key={ask}
+          type="button"
+          role="menuitem"
+          onClick={() => hand(ask)}
+          data-testid={`artifact-${ask}`}
+        >
+          {ASKS[ask].label}
+        </button>
+      ))}
+    </>
   );
 }

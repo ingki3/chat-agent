@@ -378,8 +378,9 @@ export function ArtifactToolbar({ v, framed }: { v: ArtifactViewer; framed: bool
   if (v.revoked || !data || version === undefined) return null;
   // A redacted version (#53 review) has nothing to download, export or restore.
   const redacted = isRedactedVersion(v);
-  // Only from the detail read again for this version (#478): switched off meanwhile, it goes.
-  const asks = v.confirmed && !redacted ? convertAsks(data, v.owner) : [];
+  // The menu keeps its place while the detail is read again (#563): gone, it took the press that brought the focus back
+  // from the frame with it, or moved the buttons beside it from under one. What is in it waits for that read (`ready`).
+  const asks = redacted ? [] : convertAsks(data, v.owner);
   return (
     <>
       <div className="artifact-bar row">
@@ -410,7 +411,7 @@ export function ArtifactToolbar({ v, framed }: { v: ArtifactViewer; framed: bool
             이 버전으로 되돌리기
           </button>
         )}
-        {/* Here on the left, nothing that comes and goes (the menu below, while checked again) moves it under a press. */}
+        {/* Here on the left, nothing that comes and goes (the menu below, as the kind and the owner allow) moves it. */}
         {data.kind === "html" &&
           !redacted &&
           typeof document !== "undefined" &&
@@ -443,7 +444,7 @@ export function ArtifactToolbar({ v, framed }: { v: ArtifactViewer; framed: bool
         {v.owner && !redacted && data.kind !== "document" && (
           <PublicLinkButton artifactId={data.id} version={version} title={v.title} className="small ghost" />
         )}
-        {asks.length > 0 && <ConvertMenu data={data} version={version} asks={asks} />}
+        {asks.length > 0 && <ConvertMenu data={data} version={version} asks={asks} ready={v.confirmed} />}
         {(redacted ? [] : ARTIFACT_EXPORTS[data.kind]).map((format) => (
           <button
             key={format}

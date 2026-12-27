@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { expect, test, type Page, type Route } from "@playwright/test";
+import { expect, test, type Locator, type Page, type Route } from "@playwright/test";
 import { SON, csrf, newConversation, sendMessage, useAccount } from "./helpers.js";
 
 /**
@@ -15,6 +15,8 @@ const box = (page: Page) => page.getByLabel("메시지 입력");
 const menu = (page: Page) => page.getByTestId("artifact-convert");
 const button = (page: Page) => page.getByTestId("artifact-speech");
 const slides = (page: Page) => page.getByTestId("artifact-slides");
+const checking = (page: Page) => page.getByText("확인하는 중…");
+const frame = (page: Page) => page.getByTestId("artifact-frame");
 const note = (page: Page) => page.getByTestId("speech-note");
 const queued = (page: Page) => page.getByTestId("queued-send");
 const users = (page: Page) => page.getByTestId("user-message");
@@ -35,6 +37,13 @@ const onlySlides = async (page: Page) => {
   await offered(page, slides);
   await expect(page.getByRole("menuitem")).toHaveText(["발표 자료"]);
   await expect(button(page)).toHaveCount(0);
+};
+/** The detail being read again (#563): the menu is in its place and opens, with nothing to pick in it. */
+const waits = async (page: Page) => {
+  await expect(menu(page)).toBeVisible();
+  if ((await menu(page).getAttribute("aria-expanded")) === "false") await menu(page).click();
+  await expect(checking(page)).toBeVisible();
+  await expect(page.getByRole("menuitem")).toHaveCount(0);
 };
 /** Away and back: a resume round of the artifact page (rounds.ts). */
 const comeBack = (page: Page) =>
@@ -122,8 +131,7 @@ test("shown only from a detail read again for the version on screen: switched of
   h.s.on = false;
   h.s.holding = true;
   await comeBack(page);
-  await expect(menu(page)).toHaveCount(0);
-  await expect(button(page)).toHaveCount(0);
+  await waits(page);
   await expect.poll(() => h.held.length).toBeGreaterThan(0);
   await h.release();
   await expect(page.getByTestId("artifact-title")).toContainText("보고서");
@@ -137,13 +145,152 @@ test("shown only from a detail read again for the version on screen: switched of
   for (const v of ["1", "2"]) {
     h.s.holding = true;
     await page.getByTestId("artifact-version").selectOption(v);
-    await expect(menu(page)).toHaveCount(0);
-    await expect(button(page)).toHaveCount(0);
+    await waits(page);
     await expect.poll(() => h.held.length).toBeGreaterThan(0);
     await h.release();
     await expect(page.getByTestId("artifact-text")).toBeVisible();
     await onlySlides(page);
   }
+  await page.unrouteAll({ behavior: "ignoreErrors" });
+});
+
+/** A real press in the middle of `on`, wherever it is now: held for 100 ms with the mouse, a tap on a phone. */
+const press = async (page: Page, on: Locator) => {
+  const at = (await on.boundingBox())!;
+  const [x, y] = [at.x + at.width / 2, at.y + at.height / 2];
+  if (test.info().project.name === "mobile") return page.touchscreen.tap(x, y);
+  await page.mouse.move(x, y);
+  await page.mouse.down();
+  await page.waitForTimeout(100);
+  await page.mouse.up();
+};
+/** The document is there, checked, and pressed: the focus is in its frame. */
+const pressDocument = async (page: Page) => {
+  await expect(frame(page)).toBeVisible();
+  await press(page, frame(page));
+  await expect.poll(() => page.evaluate(() => document.activeElement?.tagName)).toBe("IFRAME");
+};
+
+test("the first press after the document itself was pressed opens the menu: what is in it waits for the detail read again (#563 C1, C3)", async ({
+  page,
+  baseURL,
+}) => {
+  const h = await open(page, baseURL!, 2, "html");
+  // Answered at once.
+  await pressDocument(page);
+  await expect(menu(page)).toHaveAttribute("aria-expanded", "false");
+  await press(page, menu(page));
+  await expect(page.getByRole("menuitem")).toHaveText(["음성", "발표 자료"]);
+  await expect(button(page)).toBeFocused();
+
+  // Answered late, speech switched off meanwhile: nothing of what was known before shows.
+  await pressDocument(page);
+  h.s.on = false;
+  h.s.holding = true;
+  await press(page, menu(page));
+  await expect.poll(() => h.held.length).toBeGreaterThan(0);
+  await expect(menu(page)).toHaveAttribute("aria-expanded", "true");
+  await expect(checking(page)).toBeVisible();
+  await expect(page.getByRole("menuitem")).toHaveCount(0);
+  await expect(frame(page)).toBeHidden();
+  await expect(page.getByTestId("artifact-title")).toHaveText("🌐 아티팩트");
+  await expect(page.getByText("보고서")).toHaveCount(0);
+  await h.release();
+  await expect(page.getByRole("menuitem")).toHaveText(["발표 자료"]);
+  await expect(slides(page)).toBeFocused();
+  await expect(checking(page)).toHaveCount(0);
+
+  // Another version picked: the request names the one that was confirmed, not the one the menu was there for before.
+  h.s.holding = true;
+  await page.getByTestId("artifact-version").selectOption("1");
+  await waits(page);
+  await expect.poll(() => h.held.length).toBeGreaterThan(0);
+  await h.release();
+  await expect(slides(page)).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(box(page)).toHaveValue(slidesRequest(h.id, 1));
+  expect(h.sends).toEqual([]);
+  await page.unrouteAll({ behavior: "ignoreErrors" });
+});
+
+test("closed while it waits, by Escape or a press elsewhere, the menu stays closed when the answer comes (#563 C3)", async ({
+  page,
+  baseURL,
+}) => {
+  const h = await open(page, baseURL!, 1, "html");
+  await pressDocument(page);
+  h.s.holding = true;
+  await press(page, menu(page));
+  await expect(checking(page)).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(checking(page)).toHaveCount(0);
+  await expect(menu(page)).toBeFocused();
+  await expect(page).toHaveURL(new RegExp(`/a/${h.id}$`));
+  await waits(page);
+  await press(page, page.getByTestId("artifact-title"));
+  await expect(checking(page)).toHaveCount(0);
+  await expect.poll(() => h.held.length).toBeGreaterThan(0);
+  await h.release();
+  await expect(frame(page)).toBeVisible();
+  await expect(menu(page)).toHaveAttribute("aria-expanded", "false");
+  await expect(page.getByRole("menuitem")).toHaveCount(0);
+  await page.unrouteAll({ behavior: "ignoreErrors" });
+});
+
+test("the buttons beside the menu keep their places while the detail is read again: the first press on each is heard, once (#563 C2)", async ({
+  page,
+  baseURL,
+}) => {
+  const h = await open(page, baseURL!, 1, "html");
+  const heard: string[] = [];
+  page.on("download", () => heard.push("artifact-download"));
+  for (const format of ["png", "pdf"])
+    await page.route(`**/v/1/${format}`, (route) => {
+      heard.push(`artifact-export-${format}`);
+      return route.fulfill({ status: 500, json: { error: "internal_error" } });
+    });
+  const dialog = page.getByRole("dialog");
+  const full = () => page.evaluate(() => !!document.fullscreenElement);
+  const ids = [
+    "artifact-full",
+    "artifact-download",
+    "share-open",
+    "public-link-open",
+    "artifact-export-png",
+    "artifact-export-pdf",
+  ];
+  const places = () =>
+    Promise.all([...ids, "artifact-convert"].map((id) => page.getByTestId(id).boundingBox()));
+  for (const late of [false, true])
+    for (const id of ids) {
+      await test.step(`${id}, answered ${late ? "late" : "at once"}`, async () => {
+        await pressDocument(page);
+        const before = await places();
+        expect(before).not.toContain(null);
+        h.s.holding = late;
+        await press(page, page.getByTestId(id));
+        if (late) await expect.poll(() => h.held.length).toBeGreaterThan(0);
+        if (id === "artifact-full") {
+          await expect.poll(full).toBe(true);
+          await page.evaluate(() => document.exitFullscreen());
+          await expect.poll(full).toBe(false);
+        } else if (id === "share-open" || id === "public-link-open") {
+          await expect(dialog).toHaveCount(1);
+          await page.keyboard.press("Escape");
+          await expect(dialog).toHaveCount(0);
+        } else {
+          await expect.poll(() => heard).toEqual([id]);
+          heard.length = 0;
+          await expect(page.getByTestId(id)).toBeEnabled();
+        }
+        if (late) await expect(frame(page)).toBeHidden();
+        expect(await places()).toEqual(before);
+        await h.release();
+        await expect(frame(page)).toBeVisible();
+        expect(await places()).toEqual(before);
+      });
+    }
+  expect(heard).toEqual([]);
   await page.unrouteAll({ behavior: "ignoreErrors" });
 });
 

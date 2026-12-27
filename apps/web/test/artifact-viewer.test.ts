@@ -114,8 +114,8 @@ describe('"다른 형식으로" (#478 C1, T1)', () => {
     expect(page({})).toBe(true);
     expect(page({ owner: false })).toBe(false);
     for (const speech of [{ speech: true } as const, {}]) {
-      // Being read again, or that read failed.
-      expect(page({ ...speech, confirmed: false })).toBe(false);
+      // Being read again: in its place (#563), with nothing in it until it is confirmed (the e2e).
+      expect(page({ ...speech, confirmed: false })).toBe(true);
       expect(page({ ...speech, at: 2 })).toBe(false);
     }
   });
