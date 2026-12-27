@@ -1432,9 +1432,10 @@ describe("fork — 이어서 대화하기 (#52, FR-14.3)", () => {
 });
 
 /**
- * The list of a shared artifact (#533): it says which versions a viewer may read, and is made at every read of theirs.
- * Only the versions' numbers are read for it, and it stays the list their texts gave — a version nobody can read is in
- * it (409, not 403).
+ * The list of a shared artifact (#533): it says which versions a viewer may read. A live share makes it at every read
+ * of theirs, a snapshot keeps the one made when it was shared. Only the versions' numbers are read for it (a
+ * `document`'s texts too: they name its files), and it stays the list their texts gave — a version nobody can read is
+ * in it (409, not 403).
  */
 describe("the versions an artifact share lists (#533)", () => {
   afterEach(() => knownSecrets.clear());
@@ -1446,7 +1447,12 @@ describe("the versions an artifact share lists (#533)", () => {
     const versions = w.app.artifacts!.versions(artifactId);
     const named = versions.flatMap((v) => {
       if (w.app.artifacts!.get(artifactId)!.kind !== "document") return [];
-      return /"fileId":"([^"]+)"/.exec(v.content)?.[1] ?? [];
+      try {
+        const id = (JSON.parse(v.content) as { fileId?: unknown } | null)?.fileId;
+        return typeof id === "string" ? id : [];
+      } catch {
+        return [];
+      }
     });
     const files = w.db.$client
       .prepare(
@@ -1526,14 +1532,13 @@ describe("the versions an artifact share lists (#533)", () => {
       await share(w.f.users.stranger.id, "live");
       store.update(scope, id, given(4));
       listed([1, 2, 3, 4]);
-      // The rows a snapshot stored (their order is not promised).
+      // The rows a snapshot stored, as they were put in.
       const rows = w.db.$client
         .prepare(
-          "select item_type as itemType, item_id as itemId, revision, digest from share_snapshots where share_id = ?",
+          "select item_type as itemType, item_id as itemId, revision, digest from share_snapshots where share_id = ? order by rowid",
         )
         .all(frozen);
-      expect(rows).toHaveLength(now.length);
-      expect(rows).toEqual(expect.arrayContaining(now));
+      expect(rows).toEqual(now);
 
       const hidden = kind === "code" ? 200 : 409;
       const answers = (who: World["viewer"]) =>
