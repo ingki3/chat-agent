@@ -4,9 +4,13 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   ANSWER_COMPONENTS,
+  CHART_TYPES,
   FINANCE_CHART_COMPONENT,
   MAP_COMPONENT,
   PLACE_LIMITS,
+  VISUAL_COMPONENT,
+  VISUAL_LANGS,
+  VISUAL_LIMITS,
   type TemplateLine,
 } from "@agentlee/shared";
 import { FINANCE_CHART_TOOL } from "@agentlee/mcp-tools/finance";
@@ -28,7 +32,7 @@ const TEST_NAME = /\b(?:it|test)\(\s*(["'`])((?:(?!\1)[^\\]|\\.)*)\1/g;
 
 describe("the registry (#367 F9 — C12)", () => {
   it("each component names tests for T1–T6, and each named test is in its file", () => {
-    expect(ANSWER_COMPONENTS.map((c) => c.id)).toEqual(["map", "finance-chart"]);
+    expect(ANSWER_COMPONENTS.map((c) => c.id)).toEqual(["map", "finance-chart", "visual"]);
     for (const c of ANSWER_COMPONENTS)
       for (const line of LINES) {
         expect(c.tests[line].length, `${c.id} ${line}`).toBeGreaterThan(0);
@@ -45,6 +49,7 @@ describe("the registry (#367 F9 — C12)", () => {
     const OWN: Record<string, RegExp> = {
       map: /places|map-frame|place-list/,
       "finance-chart": /finance-chart/,
+      visual: /visual/,
     };
     for (const c of ANSWER_COMPONENTS)
       for (const line of ["T2", "T4", "T6"] as const)
@@ -77,6 +82,35 @@ describe("the registry (#367 F9 — C12)", () => {
     expect(lineStarting(read("apps/server/instructions/finance.md"), "- 주식·ETF의 기간·추세")).toContain(
       `한 답에 ${policy.maxPerAnswer}개까지다.`,
     );
+  });
+
+  it("the visual blocks' policies are the ones in force: nothing switches them, the instructions' limit (#412 C9)", () => {
+    expect(VISUAL_COMPONENT).toMatchObject({
+      message: { kind: "fence", langs: VISUAL_LANGS },
+      values: "model",
+      exceptions: [],
+    });
+    // P1, P2, P4: in every run's common instructions, no skill or tool of its own (a youth account's scheduled run:
+    // `schedule-run.test.ts`, T5). P3: the instructions' limit — as it was before this entry.
+    expect(VISUAL_COMPONENT.policy).toEqual({
+      youth: "on",
+      scheduled: "on",
+      maxPerAnswer: 3,
+      enforcedBy: "instructions",
+      switchNames: [],
+    });
+    expect(lineStarting(read("apps/server/instructions/common.md"), "- **적합할 때만**")).toContain(
+      `**최대 ${VISUAL_COMPONENT.policy.maxPerAnswer}개**`,
+    );
+  });
+
+  it("the document gives the fields and limits of the three chart types of #412; only those that are drawn are types", () => {
+    const doc = read("docs/decisions/answer-components.md");
+    for (const type of ["waterfall", "heatmap", "dumbbell"]) expect(doc).toContain(`| \`${type}\` `);
+    expect(doc).toContain(`| 2~${VISUAL_LIMITS.waterfall}개`);
+    expect(CHART_TYPES.filter((t) => ["waterfall", "heatmap", "dumbbell"].includes(t))).toEqual([
+      "waterfall",
+    ]);
   });
 
   it("the map's limits and policies are the ones the server enforces", () => {
@@ -132,11 +166,12 @@ describe("the registry (#367 F9 — C12)", () => {
     expect(at, title).toBeGreaterThan(-1);
     return doc.slice(at + 1, doc.indexOf("\n## ", at + 1)).split("\n");
   };
-  const ENTRIES = { map: "지도 항목", "finance-chart": "금융 차트 항목" };
+  const ENTRIES = { map: "지도 항목", "finance-chart": "금융 차트 항목", visual: "시각 블록 항목" };
 
   it.each([
     [ENTRIES.map, 15],
     [ENTRIES["finance-chart"], 12],
+    [ENTRIES.visual, 7],
   ])(
     "the evidence of %s: every bound B1–B7 has its own, each `name` (`file:line`) a file of the repository whose lines hold that name",
     (title, least) => {
@@ -197,15 +232,15 @@ function lineStarting(t: string, start: string): string {
 }
 
 describe("the earlier components' instructions are unchanged (#367 C8, #362 C17)", () => {
-  it("common.md: '다이어그램' and '시각 요소' (mermaid, visual blocks) — the section as at common@16", () => {
+  it("common.md: '다이어그램' and '시각 요소' (mermaid, visual blocks) — the section as at common@19", () => {
     const t = read("apps/server/instructions/common.md");
     // common@14 (#383) and common@15 (#386) changed the '출처' and '아티팩트' sections only; common@16 (#391, on dev)
     // added one line to '시각 요소' (a report's notes in a `[!NOTE]` box) — dev's, not this PR's: pinned as dev has it.
     // common@17 (#396) changed the opening words only. common@18 (#478) names slide decks in one line of '시각 요소' (and
-    // one of '아티팩트').
-    expect(versionOf(t)).toBe("18");
+    // one of '아티팩트'). common@19 (#412) adds the waterfall to '시각 요소': its type and limits, no `null`, an example.
+    expect(versionOf(t)).toBe("19");
     expect(sha(section(t, "## 다이어그램", "## 출처"))).toBe(
-      "7059d73299e66fd65f60a819f78621efd8f9c4675f5c76d6d6fbeed3811a2a99",
+      "a348106120bb3b5c9bd92aa2898b3e87deb350530c02eb62a47f005eec4a1d7f",
     );
   });
 

@@ -34,6 +34,7 @@ export const CHART_TYPES = [
   "donut",
   "scatter",
   "combo",
+  "waterfall",
 ] as const;
 export type ChartType = (typeof CHART_TYPES)[number];
 
@@ -48,6 +49,7 @@ export const CHART_TYPE_NAME: Record<ChartType, string> = {
   donut: "도넛",
   scatter: "산점도",
   combo: "막대·선 이중 축",
+  waterfall: "폭포",
 };
 
 /** Limits of one block (characters are UTF-16 units, as `string.length`). */
@@ -57,6 +59,8 @@ export const VISUAL_LIMITS = {
   /** Categories of a bar, line, area or combo chart. */
   labels: 60,
   series: CHART_SERIES_MAX,
+  /** Items of a waterfall: its start value and the changes (#412) — the total the app adds is not one of them. */
+  waterfall: 20,
   /** Slices of a pie or donut. */
   slices: CHART_SERIES_MAX,
   /** Points of a scatter chart, all series together. */
@@ -170,11 +174,22 @@ const Combo = z.strictObject({
     .max(L.series),
 });
 
+/** `labels[0]` is the start value and each other one a change; the total is added up here, never written (#412). */
+const Waterfall = z.strictObject({
+  type: z.literal("waterfall"),
+  ...categorical,
+  labels: z.array(text(L.label)).min(2).max(L.waterfall),
+  totalLabel: text(L.label).optional(),
+  // No `null`: a level after a missing value would be made up. As many values as labels: `chartShape`.
+  series: z.array(z.strictObject({ name: text(L.name), values: z.array(num) })).length(1),
+});
+
 export type BarLikeChart = z.infer<typeof BarLike>;
 export type PieChart = z.infer<typeof Pie>;
 export type ScatterChart = z.infer<typeof Scatter>;
 export type ComboChart = z.infer<typeof Combo>;
-export type InlineChart = BarLikeChart | PieChart | ScatterChart | ComboChart;
+export type WaterfallChart = z.infer<typeof Waterfall>;
+export type InlineChart = BarLikeChart | PieChart | ScatterChart | ComboChart | WaterfallChart;
 
 const Trend = z.enum(["up", "down", "flat"]);
 export const StatsBlock = z.strictObject({
@@ -366,6 +381,12 @@ function narrow(values: readonly number[], zero: boolean, axis: string): string 
 }
 const nums = (vs: readonly (number | null)[]) => vs.filter((v): v is number => v !== null);
 
+/** The level a waterfall is at after each of its values (#412), in exact decimal units: the last one is its total. */
+export function runningTotals(values: readonly number[]): bigint[] {
+  let sum = 0n;
+  return values.map((v) => (sum += toUnits(v)));
+}
+
 function chartShape(c: InlineChart): string | null {
   if (c.type === "scatter") {
     const total = c.series.reduce((n, s) => n + s.points.length, 0);
@@ -485,7 +506,9 @@ export function parseVisualBlock(lang: VisualLang, raw: string): VisualParse {
           ? Scatter
           : type === "combo"
             ? Combo
-            : BarLike;
+            : type === "waterfall"
+              ? Waterfall
+              : BarLike;
     const r = schema.safeParse(data, { reportInput: true });
     if (!r.success) return { ok: false, reason: issueText(r.error.issues[0]!) };
     const spec = r.data as InlineChart;

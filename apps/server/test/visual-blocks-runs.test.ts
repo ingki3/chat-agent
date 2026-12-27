@@ -1,0 +1,190 @@
+import crypto from "node:crypto";
+import { afterEach, describe, expect, it } from "vitest";
+import { z } from "zod";
+import {
+  CSRF_HEADER,
+  Message,
+  SharedView,
+  parseVisualBlock,
+  type CreatePublicLinkResponse,
+  type MessagePart,
+  type PublicLinkCheck,
+  type Run,
+} from "@agentlee/shared";
+import { buildApp } from "../src/app.js";
+import { loadConfig } from "../src/config.js";
+import { createTestDb } from "../src/db/client.js";
+import { RuntimeRegistry } from "../src/runtime/adapter.js";
+import { FakeRuntime } from "../src/runtime/fake.js";
+import { KNOWN_PLACEHOLDER, knownSecrets } from "../src/secrets/known.js";
+import { createFamily } from "./helpers/permission-matrix.js";
+
+/**
+ * Visual blocks under the run manager (#412 C3, C8, C9 — the convention of #367): the block is text of the answer, so a
+ * share, a fork and a build from before have it as written; a registered value in it is masked, and no public link
+ * shows one. How it is drawn: packages/shared/test/visual*.test.ts, artifact-visual.test.ts, e2e/visual.spec.ts.
+ */
+const closers: (() => Promise<unknown>)[] = [];
+afterEach(async () => {
+  while (closers.length) await closers.pop()!();
+  knownSecrets.clear();
+});
+const waterfall = (label = "식비") => ({
+  type: "waterfall",
+  title: "생활비가 달라진 까닭",
+  labels: ["10월", label, "통신"],
+  series: [{ name: "생활비", values: [234, 26, -3] }],
+  totalLabel: "11월",
+  unit: "만 원",
+});
+const fence = (spec: unknown) => `\`\`\`chart\n${JSON.stringify(spec)}\n\`\`\``;
+
+async function world() {
+  const runtime = new FakeRuntime({ runTools: true });
+  const runtimes = new RuntimeRegistry();
+  runtimes.register(runtime);
+  const app = await buildApp(loadConfig({ NODE_ENV: "test", PUBLIC_LINKS_ENABLED: "1" }), {
+    db: createTestDb(),
+    logger: false,
+    runtimes,
+    runs: { flushMs: 0 },
+  });
+  closers.push(() => app.close());
+  const f = await createFamily(app);
+  const as = (cookie?: string) => ({
+    get: (url: string) =>
+      app.inject({ url, headers: { host: "localhost:3000", ...(cookie ? { cookie } : {}) } }),
+    post: (url: string, payload: object = {}) =>
+      app.inject({
+        method: "POST",
+        url,
+        headers: {
+          host: "localhost:3000",
+          origin: "http://localhost:3000",
+          [CSRF_HEADER]: "1",
+          ...(cookie ? { cookie } : {}),
+        },
+        payload,
+      }),
+  });
+  const owner = as(f.cookies.owner);
+  const c = app.conversations!.create(f.users.owner.id);
+  const ask = async (text: string) => {
+    const r = await owner.post(`/api/conversations/${c.id}/messages`, { text });
+    expect(r.statusCode, r.body).toBe(201);
+    const { run } = r.json<{ run: Run }>();
+    await expect.poll(() => app.runs!.get(run.id)!.endedAt, { timeout: 10_000 }).not.toBeNull();
+    return app.conversations!.messageById(run.assistantMessageId)!.parts as MessagePart[];
+  };
+  /** A Markdown artifact of the owner's, and its public link (or why there is none). */
+  const artifact = async (title: string, markdown: string) => {
+    await ask(`/artifact markdown ${title}\n${markdown}`);
+    return app.artifacts!.list(c.id).find((a) => a.title === title)!.id;
+  };
+  const link = async (id: string) => {
+    const r = await owner.post(`/api/artifacts/${id}/public-links`, { version: 1, expiresInDays: 7 });
+    return { status: r.statusCode, body: r.json<CreatePublicLinkResponse & { error?: string }>() };
+  };
+  return { app, f, c, as, owner, ask, artifact, link };
+}
+const textOf = (parts: readonly { type: string; text?: unknown }[]) =>
+  parts.flatMap((p) => (p.type === "text" ? [String(p.text)] : [])).join("");
+
+describe("a visual block is text of the answer (#412 C3, C9)", () => {
+  it("the same block in a live share and a fork; a build from before the waterfall reads both and says it cannot draw it", async () => {
+    const w = await world();
+    const block = fence(waterfall());
+    expect(textOf(await w.ask(`/mdecho\n${block}`))).toBe(block);
+    const viewer = w.as(w.f.cookies.shared);
+    const share = await w.owner.post(`/api/conversations/${w.c.id}/shares`, {
+      target: { audience: "users", userIds: [w.f.users.shared.id] },
+      mode: "live",
+    });
+    const view = await viewer.get(`/api/shares/${share.json<{ id: string }>().id}/view`);
+    const fork = await viewer.post(`/api/shares/${share.json<{ id: string }>().id}/fork`);
+    expect(fork.statusCode, fork.body).toBe(201);
+    const copy = fork.json<{ conversation: { id: string } }>().conversation.id;
+    const lists = [
+      await w.owner.get(`/api/conversations/${w.c.id}/messages`),
+      await viewer.get(`/api/conversations/${copy}/messages`),
+    ];
+
+    // The build of `5dbac2e0`, as far as this answer goes: a text part and its nine chart types, kept here as they were.
+    const BeforeText = z.object({
+      type: z.literal("text"),
+      text: z.string(),
+      plain: z.literal(true).optional(),
+    });
+    const BeforeMessage = Message.extend({ parts: z.array(BeforeText) });
+    const BEFORE = ["bar", "hbar", "stacked", "line", "area", "pie", "donut", "scatter", "combo"];
+    const answers = [
+      ...lists.map((r) => BeforeMessage.array().parse(r.json<{ items: unknown }>().items)),
+      SharedView.extend({ messages: z.array(BeforeMessage) }).parse(view.json()).messages,
+    ].map((messages) => messages.filter((m) => m.role === "assistant").at(-1)!);
+    expect(answers).toHaveLength(3);
+    for (const { parts } of answers) {
+      // As written: this build draws it, the build before finds a type that is none of its nine and shows the code.
+      expect(textOf(parts)).toBe(block);
+      const source = textOf(parts).split("\n")[1]!;
+      expect(parseVisualBlock("chart", source)).toMatchObject({ ok: true });
+      expect(BEFORE).not.toContain((JSON.parse(source) as { type: string }).type);
+    }
+  });
+
+  it("a Markdown artifact's original and its public link draw it: two drawings, the table with the total, no script", async () => {
+    const w = await world();
+    const id = await w.artifact("보고", `# 보고\n\n${fence(waterfall())}`);
+    const { status, body } = await w.link(id);
+    expect(status).toBe(201);
+    for (const r of [await w.owner.get(`/a/${id}/v/1/raw`), await w.as().get(`${body.path}/raw`)]) {
+      expect(r.statusCode).toBe(200);
+      const figure =
+        /<figure class="vz vz-chart" data-kind="chart" data-chart="waterfall">.*?<\/figure>/s.exec(
+          r.body,
+        )![0];
+      // Both widths have the unit on its own line (#412 C5) and the total the app added up.
+      expect(figure.split(">단위: 만 원</text>")).toHaveLength(3);
+      expect(figure.split(">+26</text>")).toHaveLength(3);
+      expect(figure.split(">257</text>")).toHaveLength(3);
+      expect(figure).toContain('<tr><td>11월</td><td class="n">—</td><td class="n">257</td></tr>');
+      expect(figure).toContain("<title>식비\n변화: +26만 원\n여기까지: 260만 원</title>");
+      expect(figure).not.toMatch(/<script|<a |<img|src=|url\(/i);
+    }
+    const check = await w.owner.get(`/api/artifacts/${id}/public-links/check?version=1`);
+    expect(check.json<PublicLinkCheck>()).toMatchObject({ secret: false, externalHosts: [] });
+  });
+});
+
+describe("a registered value in a visual block (#412 C8)", () => {
+  it("is masked in the answer, a Markdown artifact and a deck; one registered later stops the public link", async () => {
+    const w = await world();
+    const secret = `SynthChart${crypto.randomUUID().slice(0, 8)}`;
+    const later = `SynthLater${crypto.randomUUID().slice(0, 8)}`;
+    knownSecrets.add(secret);
+    const block = fence(waterfall(secret));
+    const answer = textOf(await w.ask(`/mdecho\n${block}`));
+    expect(answer).toBe(block.replace(secret, KNOWN_PLACEHOLDER));
+    // Still a chart: the masked name is a name.
+    expect(parseVisualBlock("chart", answer.split("\n")[1]!)).toMatchObject({ ok: true });
+
+    const masked = await w.artifact("가린 것", block);
+    const scope = { userId: w.f.users.owner.id, conversationId: w.c.id, runId: "none" };
+    const deck = w.app.artifacts!.create(scope, { kind: "html", title: "발표", slides: ["# 하나", block] });
+    for (const id of [masked, deck.artifact.id]) {
+      const raw = await w.owner.get(`/a/${id}/v/1/raw`);
+      expect(raw.statusCode).toBe(200);
+      expect(raw.body).not.toContain(secret);
+      expect(raw.body).toContain(KNOWN_PLACEHOLDER);
+      expect(raw.body).toContain('data-chart="waterfall"');
+    }
+
+    const open = await w.artifact("나중 것", fence(waterfall(later)));
+    const made = await w.link(open);
+    expect((await w.as().get(`${made.body.path}/raw`)).body).toContain(later);
+    knownSecrets.add(later);
+    const check = await w.owner.get(`/api/artifacts/${open}/public-links/check?version=1`);
+    expect(check.json<PublicLinkCheck>().secret).toBe(true);
+    expect(await w.link(open)).toMatchObject({ status: 422, body: { error: "public_link_secret" } });
+    expect((await w.as().get(`${made.body.path}/raw`)).body).not.toContain(later);
+  });
+});

@@ -21,6 +21,8 @@ import {
   type InlineChart,
   type PieChart,
   type ScatterChart,
+  type WaterfallChart,
+  runningTotals,
 } from "./spec.js";
 
 /**
@@ -1158,6 +1160,203 @@ function pie(spec: PieChart, width: number): ChartLayout {
   };
 }
 
+/** Where a chart of rows draws: the value axis, and each row's place. */
+type RowFrame = {
+  x: (v: number) => number;
+  plotL: number;
+  plotW: number;
+  /** A row's top; its bar `barY` under it, `barH` high. */
+  top: (i: number) => number;
+  rowH: number;
+  barY: number;
+  barH: number;
+  /** Name and value on a line of their own over the bar (a narrow drawing). */
+  tall: boolean;
+};
+
+/** The least room for the bars beside the names and the values; with less, each row takes two lines. */
+const ROW_PLOT_MIN = 96;
+
+/**
+ * A chart of one row an item (#412): its name, its bar on the one value axis, its value as text at the right edge. All
+ * on one line where the bars keep `ROW_PLOT_MIN` px, else the name and the value over the bar. The values and the unit
+ * are always whole (the longest is about 200px, the narrowest drawing 280): only a name without the room is cut.
+ */
+function rowsChart(
+  spec: WaterfallChart,
+  width: number,
+  rows: {
+    names: readonly string[];
+    ends: readonly string[];
+    range: readonly [bigint, bigint];
+    legend: readonly LegendItem[];
+    what: string;
+  },
+  draw: (f: RowFrame, shapes: VzShape[]) => VzHit[],
+): ChartLayout {
+  const shapes: VzShape[] = [];
+  const { names, ends } = rows;
+  const small = (
+    x: number,
+    y: number,
+    t: string,
+    anchor: "start" | "middle" | "end",
+    fill: Paint = "muted",
+  ) => shapes.push({ k: "text", x: n1(x), y: n1(y), t, size: TICK, fill, anchor });
+  const top = header(shapes, width, heading(spec), rows.legend);
+  const inner = width - 2 * PAD;
+  const endW = Math.max(...ends.map((t) => textWidth(t, TICK))) + 8;
+  // The names' room is kept as it was measured: worked back from a sum, the widest name would miss it by a rounding.
+  const nameRoom = Math.min(width * 0.34, Math.max(...names.map((l) => textWidth(l, TICK))));
+  const tall = inner - (nameRoom + 10) - endW < ROW_PLOT_MIN;
+  const [rowH, barY, barH] = tall ? [40, 20, 14] : [28, 6, 16];
+  const [before, after] = tall ? [0, 0] : [nameRoom + 10, endW];
+  // Half of the first and the last tick label stick out of the plot.
+  const half = (l: string) => textWidth(l, TICK) / 2;
+  const leftOf = (labels: readonly string[]) => PAD + Math.max(before, half(labels[0]!));
+  const rightOf = (labels: readonly string[]) => PAD + Math.max(after, half(labels.at(-1)!));
+  const { t, labels, show } = spreadTicks(
+    (count) => niceTicks(...rows.range, count, true),
+    tickCount(width - before - after, 90),
+    spec.unit,
+    (ls) => width - rightOf(ls) - leftOf(ls),
+  );
+  const plotL = leftOf(labels);
+  const plotW = width - rightOf(labels) - plotL;
+  if (spec.xLabel) small(PAD, top + 11, fitText(spec.xLabel, TICK, inner), "start");
+  const plotTop = top + (spec.xLabel ? 20 : 4);
+  const plotBottom = plotTop + rowH * names.length;
+  const f: RowFrame = {
+    x: (v) => plotL + ((v - t.lo) / (t.hi - t.lo)) * plotW,
+    plotL,
+    plotW,
+    top: (i) => plotTop + rowH * i,
+    rowH,
+    barY,
+    barH,
+    tall,
+  };
+  // The grid: down the whole plot, or beside each bar alone — never through a two-line row's words.
+  const spans = tall
+    ? names.map((_, i) => [f.top(i) + barY - 2, f.top(i) + barY + barH + 2] as const)
+    : [[plotTop, plotBottom] as const];
+  t.ticks.forEach((v, k) => {
+    const X = n1(f.x(v));
+    for (const [y1, y2] of spans)
+      shapes.push({
+        k: "line",
+        x1: X,
+        y1: n1(y1),
+        x2: X,
+        y2: n1(y2),
+        stroke: v === 0 ? "axis" : "grid",
+        sw: 1,
+      });
+    if (show[k]) small(X, plotBottom + 15, labels[k]!, "middle");
+  });
+  names.forEach((l, i) => {
+    const y = f.top(i) + (tall ? 14 : rowH / 2 + 4);
+    const end = ends[i]!;
+    if (tall) small(PAD, y, fitText(l, TICK, inner - 8 - textWidth(end, TICK)), "start", "fg");
+    else small(plotL - 8, y, fitText(l, TICK, nameRoom), "end", "fg");
+    small(width - PAD, y, end, "end", "fg");
+  });
+  const hits = draw(f, shapes);
+  // Under the ticks what the values are, then their unit on a line of its own: cut with a long name, it would be lost.
+  let bottom = plotBottom + 22;
+  for (const line of [
+    spec.yLabel && fitText(spec.yLabel, TICK, inner),
+    spec.unit && axisCaption(undefined, spec.unit),
+  ])
+    if (line) {
+      small(
+        clamp(plotL + plotW / 2, PAD + half(line), width - PAD - half(line)),
+        bottom + 10,
+        line,
+        "middle",
+      );
+      bottom += 16;
+    }
+  return {
+    width,
+    height: Math.ceil(footer(shapes, width, bottom, spec)),
+    shapes,
+    hits,
+    label: chartLabel(spec, rows.what),
+    axes: [{ side: "x", ticks: t.ticks, labels, px: t.ticks.map((v) => n1(f.x(v))), show }],
+  };
+}
+
+/** What a waterfall's total is called where the spec does not say. */
+export const WATERFALL_TOTAL = "합계";
+
+// Up and down, not good and bad: which one is good depends on what is measured.
+const WHOLE: LegendItem = { name: "처음·합계", paint: "s0", mark: "bar" };
+const RISE: LegendItem = { name: "늘어남", paint: "s2", mark: "bar" };
+const FALL: LegendItem = { name: "줄어듦", paint: "s1", mark: "bar" };
+
+/** How a value came to be what it is (#412): the start, each change from where the last one ended, the total. */
+function waterfall(spec: WaterfallChart, width: number): ChartLayout {
+  const s = spec.series[0]!;
+  const n = spec.labels.length;
+  const levels = runningTotals(s.values);
+  const names = [...spec.labels, spec.totalLabel ?? WATERFALL_TOTAL];
+  // The start and the total stand on 0; a sign is only for what changed.
+  const whole = (i: number) => i === 0 || i === n;
+  const amounts = [...s.values.map((v) => toUnits(v)), levels[n - 1]!];
+  const ends = amounts.map((u, i) => `${!whole(i) && u > 0n ? "+" : ""}${formatUnits(u)}`);
+  const kindOf = (i: number) =>
+    whole(i) ? WHOLE : amounts[i]! > 0n ? RISE : amounts[i]! < 0n ? FALL : undefined;
+  const kinds = new Set(names.map((_, i) => kindOf(i)));
+  return rowsChart(
+    spec,
+    width,
+    {
+      names,
+      ends,
+      range: [levels.reduce((a, b) => (b < a ? b : a)), levels.reduce((a, b) => (b > a ? b : a))],
+      legend: [WHOLE, RISE, FALL].filter((k) => kinds.has(k)),
+      what: `항목 ${n}개와 합계`,
+    },
+    (f, shapes) =>
+      names.map((name, i) => {
+        const y = f.top(i) + f.barY;
+        const paint = kindOf(i)?.paint;
+        const from = f.x(whole(i) ? 0 : unitsNumber(levels[i - 1]!));
+        const to = f.x(unitsNumber(levels[Math.min(i, n - 1)]!));
+        if (paint && from !== to) shapes.push({ k: "path", d: hbar(y, f.barH, from, to), fill: paint });
+        // Where this one ends the next begins (not through the words of a two-line row).
+        if (i < n && !f.tall) {
+          const X = n1(to);
+          shapes.push({
+            k: "line",
+            x1: X,
+            y1: n1(y + f.barH),
+            x2: X,
+            y2: n1(y + f.rowH),
+            stroke: "axis",
+            sw: 1,
+          });
+        }
+        const value = withUnit(ends[i]!, spec.unit);
+        return {
+          area: { k: "rect", x: n1(f.plotL), y: n1(f.top(i)), w: n1(f.plotW), h: f.rowH },
+          tip: {
+            title: name,
+            rows: whole(i)
+              ? [{ name: s.name, value, paint: WHOLE.paint }]
+              : [
+                  { name: "변화", value, ...(paint ? { paint } : {}) },
+                  { name: "여기까지", value: withUnit(formatUnits(levels[i]!), spec.unit) },
+                ],
+          },
+          band: { x: n1(f.plotL), y: n1(y - 4), w: n1(f.plotW), h: f.barH + 8 },
+          at: { x: n1(f.plotL + f.plotW / 2), y: n1(f.top(i)) },
+        };
+      }),
+  );
+}
+
 /**
  * The drawing's accessible name: its title and, for one series, the series' name — even where the drawing leaves it
  * out as already shown on the value axis (review 11: the name, not the axis, is what is read), unless it is the title
@@ -1184,6 +1383,8 @@ export function chartLayout(spec: InlineChart, width: number): ChartLayout {
       return scatter(spec, w);
     case "hbar":
       return horizontal(spec, w);
+    case "waterfall":
+      return waterfall(spec, w);
     default:
       return cartesian(spec, w);
   }

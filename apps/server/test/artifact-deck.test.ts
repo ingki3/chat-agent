@@ -40,6 +40,21 @@ const FENCE = "```";
 const chart = (title: string) =>
   `${FENCE}chart\n{"type":"bar","title":"${title}","labels":["1월","2월"],"series":[{"name":"값","values":[310,295]}]}\n${FENCE}`;
 
+/** The largest waterfall (#412): 20 items, every text as long as it may be. */
+const waterfall = (values: (number | null)[] = Array.from({ length: 20 }, (_, i) => 99_999_990 + i)) =>
+  `${FENCE}chart\n${JSON.stringify({
+    type: "waterfall",
+    title: "가".repeat(100),
+    labels: values.map((_, i) => `${i + 10}${"가".repeat(38)}`),
+    series: [{ name: "나".repeat(40), values }],
+    totalLabel: "다".repeat(40),
+    xLabel: "라".repeat(40),
+    yLabel: "마".repeat(40),
+    unit: "바".repeat(20),
+    source: "사".repeat(200),
+    note: "아".repeat(300),
+  })}\n${FENCE}`;
+
 /** A runtime whose calls are run before their start is told (Codex tells it through a queue). */
 class CallsFirst extends FakeRuntime {
   override async start(ctx: StartContext): Promise<RuntimeSession> {
@@ -199,6 +214,13 @@ describe("a deck's slides over the real MCP path (#478 C3)", () => {
     ["an empty slide", { slides: ["# 둘", ""] }, "a blank slide"],
     // Each slide within its limit, the page they make over a version's.
     ["over 512 KB", { slides: Array(ARTIFACT_LIMITS.slides).fill("가".repeat(3000)) }, "artifact_too_large"],
+    // #412 C4: the same two, whatever is drawn on the slide.
+    [
+      "8,001 characters with a waterfall",
+      { slides: ["# 하나", `${waterfall()}\n`.padEnd(ARTIFACT_LIMITS.slideChars + 1, "가")] },
+      "Too big",
+    ],
+    ["over 512 KB of waterfalls", { slides: Array(12).fill(waterfall()) }, "artifact_too_large"],
   ])("are refused, made or changed, and nothing is saved: %s", async (_what, body, error, kind = "html") => {
     const w = await world();
     const { id } = w.store.create(
@@ -237,6 +259,18 @@ describe("a deck's slides over the real MCP path (#478 C3)", () => {
       expect(content).toBe(deckHtml("발표", slides));
       expect(content).toContain(shown);
     }
+  });
+
+  it("a block that is not drawn refuses no deck: saved, its slide with the code and why (#412 C4)", async () => {
+    const w = await world();
+    const id = await w.make("발표", ["# 하나", waterfall([1, null]), waterfall()]);
+    const { content } = w.store.version(id, 1)!;
+    expect(content).toContain(
+      "차트를 그리지 못했어요: series[0].values[1]: 형식이 맞지 않아요 (숫자 필요, null은 쓸 수 없어요)",
+    );
+    expect(content.split('data-chart="waterfall"')).toHaveLength(2);
+    // The largest waterfall there can be is well under an eighth of what a deck may be.
+    expect(Buffer.byteLength(deckHtml("발표", [waterfall()]))).toBeLessThan(ARTIFACT_LIMITS.contentBytes / 6);
   });
 
   it("change nothing of another conversation: its artifact is not found", async () => {
@@ -497,6 +531,11 @@ describe("what the model is told of decks (#478 C9)", () => {
     ["the sources", 'The last slide is "## 출처"'],
     ["the reply", "give the number of slides, what you left out and the new address"],
     ["a change", "call artifact_update with ALL its slides again"],
+    ["a waterfall's limit", "a waterfall: 20 items and 1 series"],
+    [
+      "too large (#412)",
+      "If a call is refused with Too big or artifact_too_large, nothing was saved: make it again with that slide or its large charts smaller or split up, and if that is refused too, tell the user.",
+    ],
   ])("%s", (_what, text) => expect(d).toContain(text));
 
   it("within what the Claude runtime passes on (4,096 characters); the change tool names slides too", () => {
