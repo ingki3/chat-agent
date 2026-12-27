@@ -13,6 +13,7 @@ import { closers, piece, SPEECH } from "./helpers/meeting-app.js";
 import { shownText } from "../../web/test/helpers/transcript-text.js";
 import { answerWith as answerLines, rows as storedRows } from "./helpers/translation-app.js";
 import { bodyOf, register, setup, warm, type T } from "./helpers/live-translation.js";
+import { meterWork } from "./helpers/work-meter.js";
 
 vi.mock("../../web/src/Sidebar.js", () => ({ CONVERSATIONS_KEY: ["conversations"] }));
 
@@ -1670,8 +1671,13 @@ describe("RP1, RQ2: the provisional translation's checks", () => {
 
   it("r15 P2: 16,384 different CJK characters registered, an 8-digit answer — quick (forms and places counted in the work)", () => {
     register(Array.from({ length: 16_384 }, (_, k) => String.fromCodePoint(0x4e00 + k)).join(""));
-    quick("20261209");
-    quick("20261209 회의");
+    // Counted, not timed (#571): up to 6 million with the budget kept (4 of them the other values this file registered),
+    // 20 million with these forms left out of it.
+    for (const text of ["20261209", "20261209 회의"])
+      expect(
+        meterWork(() => void knownPieceAtStart(text, knownSecrets)),
+        text,
+      ).toBeLessThan(8_000_000);
   });
 
   it("r15 P2: 65 values of 16,384 characters registered, a plain sentence — quick (each value's index kept while it is registered)", () => {

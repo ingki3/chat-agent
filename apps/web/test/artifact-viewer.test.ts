@@ -108,14 +108,14 @@ describe('"다른 형식으로" (#478 C1, T1)', () => {
     }
   });
 
-  it("only from a detail confirmed for this version, never on a redacted one, nor for someone it is shared with", () => {
+  it("the button stays while the detail is read again (only what is in it waits); never on a redacted version, nor for someone it is shared with", () => {
     expect(page({ speech: true })).toBe(true);
     // Speech off: slides are still there.
     expect(page({})).toBe(true);
     expect(page({ owner: false })).toBe(false);
     for (const speech of [{ speech: true } as const, {}]) {
-      // Being read again, or that read failed.
-      expect(page({ ...speech, confirmed: false })).toBe(false);
+      // Being read again: in its place (#563), with nothing in it until it is confirmed (the e2e).
+      expect(page({ ...speech, confirmed: false })).toBe(true);
       expect(page({ ...speech, at: 2 })).toBe(false);
     }
   });
