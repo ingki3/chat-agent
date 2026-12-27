@@ -1,5 +1,5 @@
-import { useMemo, useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useEffect, useEffectEvent, useMemo, useState } from "react";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import {
   docSize,
   lineDiff,
@@ -9,7 +9,10 @@ import {
   type InstructionDoc,
 } from "@agentlee/shared";
 import { errorText, type DocApi } from "../api.js";
+import { rereadQuery } from "../chat/reread.js";
 import { RichText } from "../chat/RichText.js";
+import { isClosed, usePart } from "../closed.js";
+import { useHoldReload } from "../outer-login.js";
 
 const time = (ms: number) =>
   new Intl.DateTimeFormat("ko-KR", { dateStyle: "short", timeStyle: "short", timeZone: "Asia/Seoul" }).format(
@@ -41,32 +44,52 @@ export function DocEditor({
   const [base, setBase] = useState(doc.version);
   const [mode, setMode] = useState<"edit" | "preview">("edit");
   const [message, setMessage] = useState<{ ok: boolean; text: string }>();
+  // What is stored, as last confirmed: by a save's or a restore's answer, else by a read that brings something new. The
+  // one thing the text is held against (#570).
+  const [stored, setStored] = useState({ content: doc.content, version: doc.version });
   // A newer version from elsewhere (a restore, another tab) replaces the text only while it is not being edited; an
-  // edit in progress keeps its base, so saving it is refused (409) instead of overwriting the newer one.
-  const [loaded, setLoaded] = useState({ content: doc.content, version: doc.version });
+  // edit in progress keeps its base, so saving it is refused (409) instead of overwriting the newer one. Read to be the
+  // very text typed (a save whose answer was lost was stored after all): gone on with from that version.
+  const [loaded, setLoaded] = useState(stored);
   if (loaded.content !== doc.content || loaded.version !== doc.version) {
-    if (text === loaded.content) {
+    if (text === stored.content || text === doc.content) {
       setText(doc.content);
       setBase(doc.version);
     }
     setLoaded({ content: doc.content, version: doc.version });
+    setStored({ content: doc.content, version: doc.version });
   }
   const size = docSize(text);
   const over = doc.limit !== null && (size.chars > doc.limit.chars || size.bytes > doc.limit.bytes);
-  const done = (d: InstructionDoc, what: string) => {
-    // The list refreshes after this: `loaded` stays the old one, so the refresh does not reset the text again.
+  const done = (answer: InstructionDoc, what: string) => {
+    // (One of elsewhere, newer than this answer, may have been read before it.)
+    const d = doc.version > answer.version ? doc : answer;
+    // The document is read again after this: `loaded` stays the old one until it is.
+    setStored({ content: d.content, version: d.version });
     setText(d.content);
     setBase(d.version);
     setMessage({ ok: true, text: what });
-    void qc.invalidateQueries({ queryKey });
-    void qc.invalidateQueries({ queryKey: [...queryKey, "versions", doc.kind, doc.ref] });
+    void rereadQuery(qc, queryKey, true);
+  };
+  const failed = (e: unknown) => {
+    setMessage({ ok: false, text: errorText(e) });
+    if (isClosed(e)) void qc.invalidateQueries({ queryKey, exact: true });
   };
   const save = useMutation({
     mutationFn: () => api.save(text, base),
     onMutate: () => setMessage(undefined),
     onSuccess: (d) => done(d, "저장했어요. 다음 메시지부터 새 대화 세션에 적용돼요."),
-    onError: (e) => setMessage({ ok: false, text: errorText(e) }),
+    onError: failed,
   });
+  const restore = useMutation({
+    mutationFn: (v: number) => api.restore(v, base),
+    onSuccess: (d) => done(d, "되돌렸어요. 고른 버전의 내용으로 새 버전을 만들었어요."),
+    onError: failed,
+  });
+  // Locked while its answer is on its way: that answer takes the text's place.
+  const busy = save.isPending || restore.isPending;
+  const changed = text !== stored.content;
+  useHoldReload(changed);
   const label = doc.ref ?? doc.kind;
   return (
     <div className="doc-editor" data-testid={`doc-${label}`}>
@@ -102,6 +125,8 @@ export function DocEditor({
               aria-label={`${MEMORY_DOC_FILE[doc.kind]} 내용`}
               value={text}
               rows={14}
+              readOnly={busy}
+              aria-busy={busy}
               onChange={(e) => {
                 setText(e.target.value);
                 setMessage(undefined);
@@ -122,10 +147,10 @@ export function DocEditor({
             <span className="spacer" />
             <button
               type="button"
-              disabled={(text === doc.content && base === doc.version) || save.isPending}
+              disabled={(!changed && base === stored.version) || busy}
               onClick={() => {
-                setText(doc.content);
-                setBase(doc.version);
+                setText(stored.content);
+                setBase(stored.version);
                 setMessage(undefined);
               }}
             >
@@ -134,7 +159,7 @@ export function DocEditor({
             <button
               type="button"
               className="primary"
-              disabled={over || save.isPending || (text === doc.content && base === doc.version)}
+              disabled={over || busy || (!changed && base === stored.version)}
               onClick={() => save.mutate()}
             >
               저장
@@ -153,13 +178,11 @@ export function DocEditor({
       )}
       {doc.editable && (
         <Versions
-          doc={doc}
           api={api}
           queryKey={[...queryKey, "versions", doc.kind, doc.ref]}
-          current={doc.content}
-          onRestored={(d) => done(d, "되돌렸어요. 고른 버전의 내용으로 새 버전을 만들었어요.")}
-          onError={(text) => setMessage({ ok: false, text })}
-          base={base}
+          stored={stored}
+          busy={busy}
+          onRestore={(v) => restore.mutateAsync(v)}
         />
       )}
     </div>
@@ -167,41 +190,36 @@ export function DocEditor({
 }
 
 function Versions({
-  doc,
   api,
   queryKey,
-  current,
-  base,
-  onRestored,
-  onError,
+  stored,
+  busy,
+  onRestore,
 }: {
-  doc: InstructionDoc;
   api: DocApi;
   queryKey: readonly unknown[];
-  current: string;
-  base: number;
-  onRestored: (d: InstructionDoc) => void;
-  onError: (text: string) => void;
+  stored: { content: string; version: number };
+  busy: boolean;
+  onRestore: (version: number) => Promise<unknown>;
 }) {
   const [open, setOpen] = useState(false);
   const [chosen, setChosen] = useState<number>();
-  const list = useQuery({ queryKey: [...queryKey, doc.version], queryFn: api.versions, enabled: open });
-  const detail = useQuery({
+  const qc = useQueryClient();
+  // Kept no longer than they are shown: gone with the document. One list whichever version is stored, read again when
+  // that changes, so that a read that fails leaves the one before. A read still on its way then, the first one too, is
+  // from before it: not taken.
+  const list = usePart({ queryKey, queryFn: api.versions, enabled: open, gcTime: 0 });
+  const readAgain = useEffectEvent(() => void rereadQuery(qc, queryKey, true));
+  useEffect(() => readAgain(), [stored.version]);
+  const detail = usePart({
     queryKey: [...queryKey, "v", chosen],
     queryFn: () => api.version(chosen!),
     enabled: chosen !== undefined,
-  });
-  const restore = useMutation({
-    mutationFn: (v: number) => api.restore(v, base),
-    onSuccess: (d) => {
-      setChosen(undefined);
-      onRestored(d);
-    },
-    onError: (e) => onError(errorText(e)),
+    gcTime: 0,
   });
   const diff = useMemo(
-    () => (detail.data ? lineDiff(linesOf(current), linesOf(detail.data.content)) : []),
-    [detail.data, current],
+    () => (detail.data ? lineDiff(linesOf(stored.content), linesOf(detail.data.content)) : []),
+    [detail.data, stored.content],
   );
   return (
     <details
@@ -209,8 +227,9 @@ function Versions({
       open={open}
       onToggle={(e) => setOpen((e.target as HTMLDetailsElement).open)}
     >
-      <summary>버전 ({doc.version})</summary>
+      <summary>버전 ({stored.version})</summary>
       {list.isError && <p className="error small">{errorText(list.error)}</p>}
+      {list.note}
       {list.data && list.data.length === 0 && <p className="muted small">아직 저장한 버전이 없어요.</p>}
       <ul className="version-list">
         {list.data?.map((v) => (
@@ -223,10 +242,12 @@ function Versions({
               {time(v.createdAt)} · {VERSION_AUTHOR_LABEL[v.author]}
               {v.restoredFrom !== null ? ` · v${v.restoredFrom}에서 되돌림` : ""} · {num(v.chars)}자
             </span>
-            {v.version === doc.version && <span className="small"> (지금)</span>}
+            {v.version === stored.version && <span className="small"> (지금)</span>}
           </li>
         ))}
       </ul>
+      {chosen !== undefined && detail.isError && <p className="error small">{errorText(detail.error)}</p>}
+      {detail.note}
       {chosen !== undefined && detail.data && (
         <div className="version-diff" data-testid="version-diff">
           <p className="small muted">지금 내용 → v{chosen} (빨강: 빠짐, 초록: 생김)</p>
@@ -241,8 +262,13 @@ function Versions({
           </pre>
           <button
             type="button"
-            disabled={chosen === doc.version || restore.isPending}
-            onClick={() => restore.mutate(chosen)}
+            disabled={chosen === stored.version || busy}
+            onClick={() =>
+              void onRestore(chosen).then(
+                () => setChosen(undefined),
+                () => {},
+              )
+            }
           >
             v{chosen}으로 되돌리기
           </button>

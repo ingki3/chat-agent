@@ -229,9 +229,12 @@ export function adminFromGet(old: DreamingAdmin | undefined, next: DreamingAdmin
   return { ...next, config: c.config, configRev: c.configRev, users };
 }
 
-/** The admin's config save answer: only the config, only if strictly newer. */
-export function adminConfigFromPut(old: DreamingAdmin | undefined, put: DreamingAdmin): DreamingAdmin {
-  if (!old) return saved(put);
+/** The admin's config save answer: only the config, only if strictly newer — into what was read, as a row's. */
+export function adminConfigFromPut(
+  old: DreamingAdmin | undefined,
+  put: DreamingAdmin,
+): DreamingAdmin | undefined {
+  if (!old) return undefined;
   return put.configRev > old.configRev
     ? saved({ ...old, config: put.config, configRev: put.configRev })
     : old;

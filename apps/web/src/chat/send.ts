@@ -1,5 +1,5 @@
-import type { QueryClient } from "@tanstack/react-query";
-import type { Message, Run, UploadedFile } from "@agentlee/shared";
+import type { InfiniteData, QueryClient } from "@tanstack/react-query";
+import type { Message, Run, StartRunResponse, UploadedFile } from "@agentlee/shared";
 import { ApiError, conversations } from "../api.js";
 import { markReplyStartedHere, markStartedHere } from "../artifacts/ArtifactCard.js";
 import { CONVERSATIONS_KEY } from "../Sidebar.js";
@@ -101,6 +101,21 @@ const watched = (qc: QueryClient, id: string) =>
     .getQueryCache()
     .find({ queryKey: messagesKey(id) })
     ?.getObserversCount() ?? 0) > 0;
+
+/**
+ * A changed message as its answer brings it, in the place of the one it replaced and with nothing after it (cut off by
+ * the server): what the list shows until it is read again — that read failing too (#570).
+ */
+export function showChanged(qc: QueryClient, id: string, messageId: string, { message }: StartRunResponse) {
+  type Pages = InfiniteData<{ items: Message[]; nextBefore: number | null }>;
+  qc.setQueryData<Pages>(messagesKey(id), (old) => {
+    const was = old?.pages.flatMap((p) => p.items).find((m) => m.id === messageId);
+    if (!old || !was) return old;
+    const items = (all: Message[]) =>
+      all.flatMap((m) => (m.id === messageId ? (message ?? []) : m.seq < was.seq ? m : []));
+    return { ...old, pages: old.pages.map((p) => ({ ...p, items: items(p.items) })) };
+  });
+}
 
 export function sendEntry(qc: QueryClient, o: Outbox, key: string) {
   return dispatchSend(o, key, {

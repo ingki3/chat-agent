@@ -83,7 +83,7 @@ import { ThreadFollow, useStickToBottom } from "../chat/scroll.js";
 import { useFirstDisplay } from "../chat/first-display.js";
 import { useRunStream, type LiveReply } from "../chat/stream.js";
 import { takeAfter, type AfterRun } from "../chat/after-run.js";
-import { markFilesSent, messageIdOf, sendEntry, settleFromList } from "../chat/send.js";
+import { markFilesSent, messageIdOf, sendEntry, settleFromList, showChanged } from "../chat/send.js";
 import {
   OFFLINE_TEXT,
   PreSendError,
@@ -106,7 +106,7 @@ import { readOpen, retryUnlessClosed, useClosed } from "../closed.js";
 import { FileViewContext } from "../files/context.js";
 import { DiagramFixContext, type DiagramFix } from "../chat/diagram-fix.js";
 import { MeetingPanel, MeetingStart } from "../meeting/Meeting.js";
-import { holdReload } from "../outer-login.js";
+import { holdReload, useHoldReload } from "../outer-login.js";
 import { recorder } from "../meeting/recorder.js";
 
 /**
@@ -278,6 +278,9 @@ export function ChatPage() {
   // No run in progress, yet the latest reply reads as unfinished: opened as its run ended (the messages read before
   // the end, the run after it), or a reply sent from another tab — settled like any end (#103 review).
   const lastAssistant = list?.findLast((m) => m.role === "assistant");
+  // The last question or answer: only an answer to the last question is made again. A changed question stands last until
+  // the list is read again (#570) — making the answer before it again would cut it off.
+  const lastSaid = list?.findLast((m) => m.role !== "system");
   const noRun = active.isSuccess && !active.isFetching && (!active.data || active.data.endedAt !== null);
   const unfinishedId =
     noRun && (lastAssistant?.status === "pending" || lastAssistant?.status === "streaming")
@@ -532,9 +535,19 @@ export function ChatPage() {
   });
   const conversationId = useCallback(async () => id, [id]);
   // Stable callbacks: messages are memoised and must not re-render on every streamed frame.
+  /** Done once the server took it; the list is read again on its own. */
   const edit = useCallback(
-    (messageId: string, text: string) => start(() => conversations.edit(id, messageId, text)),
-    [id, start],
+    (messageId: string, text: string) =>
+      new Promise<void>((taken, refused) => {
+        const call = async () => {
+          const r = await conversations.edit(id, messageId, text);
+          showChanged(qc, id, messageId, r);
+          taken();
+          return r;
+        };
+        start(call).catch(refused);
+      }),
+    [id, qc, start],
   );
   const regenerate = useCallback(
     (messageId: string) =>
@@ -787,7 +800,7 @@ export function ChatPage() {
                       after={after[m.id]}
                       // A 깊이 조사 card (#211) is not an answer to regenerate.
                       canRegenerate={
-                        !busy && m.id === lastAssistant?.id && !m.parts.some((p) => p.type === "research")
+                        !busy && m.id === lastSaid?.id && !m.parts.some((p) => p.type === "research")
                       }
                       onRegenerate={regenerate}
                       onReconnect={reconnect}
@@ -1465,6 +1478,7 @@ const UserMessage = memo(function UserMessage({
 }: {
   m: Message;
   canEdit: boolean;
+  /** Done once the server took it: the list then shows its answer in this message's place. */
   onEdit: (messageId: string, text: string) => Promise<void>;
   /** #308: the send's answer, shown until the list has it. */
   pending?: "sent";
@@ -1490,6 +1504,8 @@ const UserMessage = memo(function UserMessage({
     setEditing(null);
   };
   const [saving, setSaving] = useState(false);
+  const box = useRef<HTMLDivElement>(null);
+  useHoldReload(editing !== null && editing !== text);
   const [error, setError] = useState<string | null>(null);
   const submit = async () => {
     const t = editing?.trim();
@@ -1498,29 +1514,33 @@ const UserMessage = memo(function UserMessage({
     setError(null);
     try {
       await onEdit(m.id, t);
-      setEditing(null);
-      document.getElementById(COMPOSER_INPUT)?.focus();
+      // This box goes with the message it was of (not closed here: the old text could show until then).
+      // The composer is next — unless the user went on to another screen or another box meanwhile.
+      const at = document.activeElement;
+      if (box.current && (!at || at === document.body || box.current.contains(at)))
+        document.getElementById(COMPOSER_INPUT)?.focus();
     } catch (e) {
       setError(errorText(e));
-    } finally {
       setSaving(false);
     }
   };
   if (editing !== null)
     return (
-      <div className="msg user editing" data-testid="user-message" data-key={keys}>
+      <div className="msg user editing" data-testid="user-message" data-key={keys} ref={box}>
         <div className="editbox">
           <textarea
             aria-label="메시지 수정"
             value={editing}
             rows={3}
             autoFocus
+            readOnly={saving}
+            aria-busy={saving}
             onChange={(e) => setEditing(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
                 e.preventDefault();
                 void submit();
-              } else if (e.key === "Escape") cancel();
+              } else if (e.key === "Escape" && !saving) cancel();
             }}
           />
           <div className="small muted">수정하면 이 메시지 뒤의 대화는 새 답으로 바뀌어요.</div>
@@ -1531,7 +1551,7 @@ const UserMessage = memo(function UserMessage({
           )}
           <div className="row">
             <span className="grow" />
-            <button type="button" className="ghost" onClick={cancel}>
+            <button type="button" className="ghost" disabled={saving} onClick={cancel}>
               취소
             </button>
             <button
