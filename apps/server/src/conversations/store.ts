@@ -12,7 +12,7 @@ import {
 } from "@agentlee/shared";
 import type { Db } from "../db/client.js";
 import { conversations, messages, runtimeSessions } from "../db/schema.js";
-import { callShown, kindIn } from "../artifacts/shown.js";
+import { callShown, kindIn, readRecorded } from "../artifacts/shown.js";
 import {
   knownSecrets,
   PartsScrubCache,
@@ -218,11 +218,19 @@ export class ConversationStore {
           look: this.unsettled(),
         })
       : scrubParts(publicParts(parts));
-    // A call that made or changed a document shows what the document may (#533, #543).
+    // A call that made or changed a document shows what the document may (#533, #543); one that read it, not its text
+    // (#545) — by the tool's name as stored: `served` has the same parts, scrubbed.
     const kindOf = kindIn(this.db, m.conversationId);
-    const shown = served.map((p) =>
-      p.type === "tool_call" ? { ...p, input: callShown(p.name, p.input, kindOf) } : p,
-    );
+    const stored = publicParts(parts);
+    const names = new Map<string, string>();
+    const shown = served.map((p, k) => {
+      const as = stored[k]!;
+      if (as.type === "tool_call") names.set(as.id, as.name);
+      if (p.type === "tool_call") return { ...p, input: callShown(p.name, p.input, kindOf) };
+      if (p.type === "tool_result" && as.type === "tool_result")
+        return { ...p, output: readRecorded(names.get(as.callId), p.output) };
+      return p;
+    });
     return { ...shell.before, parts: shown, ...shell.after } as Message;
   }
 

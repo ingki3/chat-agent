@@ -364,7 +364,7 @@ describe("runtime switch with files, sources and artifacts (#53, both runtimes' 
       const edited = await t.send(owner, cid, `/ref-artifact-update 0\n${V2}`);
       expect(edited.errors).toEqual([false, false]);
       expect(edited.outputs[0]).toMatchObject({ artifactId: ids.artifactId, version: 1, latestVersion: 1 });
-      expect(String(edited.outputs[0]!.content)).toContain(V1);
+      expect(edited.outputs[0]).toMatchObject({ chars: V1.length });
       expect(edited.outputs[1]).toMatchObject({ artifactId: ids.artifactId, version: 2 });
       expect(t.app.artifacts!.version(ids.artifactId, 2)).toMatchObject({
         content: V2,
@@ -441,7 +441,7 @@ describe("runtime switch with files, sources and artifacts (#53, both runtimes' 
       // The artifact copy: read and changed; the original stays as it was.
       const edited = await t.send(viewer, fid, `/ref-artifact-update 0\n${V2}`);
       expect(edited.errors).toEqual([false, false]);
-      expect(String(edited.outputs[0]!.content)).toContain(V1);
+      expect(edited.outputs[0]).toMatchObject({ version: 1, chars: V1.length });
       const copy = t.app.artifacts!.get(refs.artifact[0]!)!;
       expect(copy.userId).toBe(t.f.users.shared.id);
       expect(t.app.artifacts!.version(copy.id, copy.latestVersion)).toMatchObject({ content: V2 });
@@ -505,7 +505,7 @@ describe("the FakeRuntime's switch commands (#53: the e2e run's runtimes)", () =
     const [read, updated] = edited.flatMap((p) =>
       p.type === "tool_result" ? [(p as { output?: Record<string, unknown> }).output!] : [],
     );
-    expect(String(read!.content)).toContain(V1);
+    expect(read).toMatchObject({ version: 1, chars: V1.length });
     expect(updated).toMatchObject({ version: 2 });
     const a = app.artifacts!.list(cid)[0]!;
     expect(app.artifacts!.version(a.id, 2)!.content).toBe(V2);

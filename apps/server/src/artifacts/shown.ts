@@ -1,7 +1,11 @@
 import crypto from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import type { ArtifactKind } from "@agentlee/shared";
-import { ARTIFACT_CREATE_TOOL, ARTIFACT_UPDATE_TOOL } from "@agentlee/mcp-tools/artifacts";
+import {
+  ARTIFACT_CREATE_TOOL,
+  ARTIFACT_READ_TOOL,
+  ARTIFACT_UPDATE_TOOL,
+} from "@agentlee/mcp-tools/artifacts";
 import type { Db } from "../db/client.js";
 import { artifacts, conversations } from "../db/schema.js";
 import { readHtml, type HtmlSink } from "../public-links/html-links.js";
@@ -128,4 +132,23 @@ export function callShown(
     slidesShowKnown(textsOf(call.slides), textShowsKnown) ||
     texts.some((t) => kinds.some((k) => textShowsKnown(k, t)));
   return shows ? withoutDocument(input) : input;
+}
+
+/** What an answer of `artifact_read` says of the version it read, or of why it read none: all its fields but the text. */
+const READ_FIELDS = new Set(
+  "artifactId kind version latestVersion language url chars offset next hint title error".split(" "),
+);
+
+/**
+ * A tool's answer as it is recorded, streamed and read (#545): one of `artifact_read` never with the document's text,
+ * whatever it holds — the version has it, and only the model needs it here (it has the tool's own answer, not this). An
+ * answer in another form than the tool gives (a runtime's own text of it) is left out whole, and so is one whose tool is
+ * not known (`name` undefined: its call is not on record). A stored row stays.
+ */
+export function readRecorded(name: string | undefined, output: unknown): unknown {
+  if (name === undefined) return null;
+  const tool = ARTIFACT_READ_TOOL.name;
+  if (name !== tool && name !== `${OUR_TOOL_PREFIX}${tool}`) return output; // these two names, no other tool's
+  if (!output || typeof output !== "object" || Array.isArray(output)) return null;
+  return Object.fromEntries(Object.entries(output).filter(([k]) => READ_FIELDS.has(k)));
 }

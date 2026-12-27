@@ -4,7 +4,8 @@ import type { ArtifactKind } from "@agentlee/shared";
 import { parse } from "parse5";
 import { SaxesParser } from "saxes";
 import { markdownHtml } from "../src/artifacts/markdown.js";
-import { callShown, showsKnown as judged, versionShowsKnown } from "../src/artifacts/shown.js";
+import { callShown, readRecorded, showsKnown as judged, versionShowsKnown } from "../src/artifacts/shown.js";
+import { OUR_TOOL_PREFIX } from "../src/runtime/lockdown.js";
 import { knownMasks, knownSecrets, MAX_KNOWN_LENGTH, scrubKnown } from "../src/secrets/known.js";
 
 /**
@@ -347,5 +348,40 @@ describe("the kind of the document a call changes (#543)", () => {
     expect(asked("artifact_read", { ...of, content: at })).toEqual([false, []]);
     knownSecrets.clear();
     expect(asked("artifact_update", { ...of, content: at })).toEqual([false, []]);
+  });
+});
+
+describe("the record of a tool's answer (#545)", () => {
+  const fields =
+    "artifactId kind version latestVersion language url chars offset next hint title error".split(" ");
+  const answer = {
+    ...Object.fromEntries(fields.map((k, i) => [k, i])),
+    content: "글",
+    text: "글",
+    pages: ["글"],
+  };
+
+  it("has the fields the tool's answer names, in their order, and no other, for its two names", () => {
+    for (const name of ["artifact_read", `${OUR_TOOL_PREFIX}artifact_read`]) {
+      expect(Object.keys(readRecorded(name, answer) as object)).toEqual(fields);
+      expect(Object.values(readRecorded(name, answer) as object)).toEqual(fields.map((_, i) => i));
+      for (const other of [null, undefined, "글", "", 1, true, ["글"], []])
+        expect(readRecorded(name, other), JSON.stringify(other)).toBeNull();
+      expect(readRecorded(name, {})).toEqual({});
+    }
+  });
+
+  it("is another tool's as it came, and of no known tool nothing", () => {
+    for (const name of [
+      "",
+      "artifact_read_2",
+      "artifact_create",
+      "mcp__other__artifact_read",
+      "Artifact_read",
+    ])
+      for (const output of [answer, "글", ["글"], null])
+        expect(readRecorded(name, output), name).toBe(output);
+    for (const output of [answer, "글", ["글"], 1, null, undefined])
+      expect(readRecorded(undefined, output)).toBeNull();
   });
 });

@@ -76,7 +76,7 @@ import { EVENT_RETENTION_MS } from "./retention.js";
 import { classifyError, runFailureCategory, type ErrorLog } from "../observability/errors.js";
 import { registerToolNames, toolLabel } from "../observability/policy.js";
 import { OUR_TOOL_PREFIX } from "./lockdown.js";
-import { callShown, kindIn } from "../artifacts/shown.js";
+import { callShown, kindIn, readRecorded } from "../artifacts/shown.js";
 import {
   assembleInstructions,
   defaultTemplates,
@@ -1001,11 +1001,16 @@ export class RunManager {
     // A place list's update carries the part its message holds as read (#362 round 4: the one judgement).
     const shown = this.placeListsShown();
     const kindOf = kindIn(this.db, this.get(id)?.conversationId ?? "");
+    const names = new Map<string, string>();
     return scrubEventSequence(all)
       .map((e, k) => {
+        const stored = all[k]!.data;
+        if (stored.type === "tool_start") names.set(stored.callId, stored.name);
         if (e.data.type === "tool_start")
           return { ...e, data: { ...e.data, input: callShown(e.data.name, e.data.input, kindOf) } };
-        const stored = all[k]!.data;
+        // An answer to a call that read a document goes without its text (#545), one whose call is not here too.
+        if (e.data.type === "tool_end" && stored.type === "tool_end")
+          return { ...e, data: { ...e.data, output: readRecorded(names.get(stored.callId), e.data.output) } };
         const part = stored.type === "part_update" ? shown(stored) : undefined;
         return part ? { ...e, data: { ...e.data, part } as StreamEvent } : e;
       })
@@ -2335,7 +2340,10 @@ export class RunManager {
           flush(true);
         } else if (ev.type === "tool_end") {
           const extra = ev.isError ? { isError: true } : {};
-          const output = redactSecrets(scrubKnownDeep(ev.output ?? null));
+          const output = readRecorded(
+            live.tools.get(ev.callId)?.name,
+            redactSecrets(scrubKnownDeep(ev.output ?? null)),
+          );
           this.toolEnded(run, live, ev.callId, ev.isError === true);
           parts.push({ type: "tool_result", callId: ev.callId, output, ...extra });
           this.emit(runId, { type: "tool_end", messageId, callId: ev.callId, output, ...extra });
