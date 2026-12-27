@@ -1777,12 +1777,15 @@ label.inline {
 .jump {
   display: flex;
   justify-content: center;
-  margin: -44px 0 8px;
+  /* No height of its own, whatever the button's (#485): shown or gone, the thread keeps its size. */
+  height: 0;
+  align-items: flex-end;
   position: relative;
   z-index: 2;
   pointer-events: none;
 }
 .jump button {
+  margin-bottom: 8px;
   pointer-events: auto;
   box-shadow: var(--shadow);
   border-radius: 999px;
