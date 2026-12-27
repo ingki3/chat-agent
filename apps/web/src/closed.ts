@@ -26,27 +26,28 @@ const newest = new WeakMap<Query, number>();
  * Reads what `key` holds. Closed (`isClosed`): what was read of it before is dropped, with every other read that names
  * `id` (its messages, runs, files; null: a piece read on its own) — nothing of it can show again before a read answers
  * with it. A read asked for later that already succeeded: which of the two holds now is not known — on screen it is
- * read again and that answer decides; with no screen (nothing typed to lose) it is dropped. Read: whatever of those has
- * nothing to show and failed — or was on its way by now and fails yet — is read once more.
+ * read again and that answer decides; with no screen (nothing typed to lose) it is dropped. Read: whatever of `rest`
+ * (what the screen cannot do without; none: every other read goes by its own rules) has nothing to show and failed — or
+ * was on its way by now and fails yet — is read once more.
  */
 export async function readOpen<T>(
   qc: QueryClient,
   key: QueryKey,
   id: string | null,
   read: () => Promise<T>,
+  rest: QueryKey[] = [],
 ): Promise<T> {
   const at = ++asked;
   const cache = qc.getQueryCache();
-  const find = () => cache.find({ queryKey: key, exact: true });
-  const others = () => cache.getAll().filter((q) => id && q !== find() && q.queryKey.includes(id));
+  const find = (queryKey = key) => cache.find({ queryKey, exact: true });
   try {
     const v = await read();
     const own = find();
     if (own) newest.set(own, Math.max(at, newest.get(own) ?? 0));
     const empty = (q: Query) => q.state.status === "error" && q.state.data === undefined;
-    for (const { queryKey, state, promise } of others())
-      if (state.data === undefined)
-        void Promise.resolve(promise)
+    for (const queryKey of rest)
+      if (find(queryKey)?.state.data === undefined)
+        void Promise.resolve(find(queryKey)?.promise)
           .catch(() => {})
           .then(() => qc.refetchQueries({ queryKey, exact: true, type: "active", predicate: empty }));
     return v;
@@ -57,7 +58,7 @@ export async function readOpen<T>(
         void qc.invalidateQueries({ queryKey: key, exact: true });
       else {
         own?.setState({ data: undefined, dataUpdatedAt: 0, status: "error", error: e as Error });
-        for (const q of others())
+        for (const q of cache.getAll().filter((q) => id && q !== own && q.queryKey.includes(id)))
           if (q.state.data !== undefined || q.state.fetchStatus !== "idle") cache.remove(q);
         if (id) listsOf(qc)?.drop(id);
       }

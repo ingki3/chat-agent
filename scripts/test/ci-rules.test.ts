@@ -58,7 +58,14 @@ function vitestShardProblems(text: string): string[] {
 
   const splitIds = Array.from({ length: SPLIT }, (_, k) => `${k + 1}-of-${SPLIT}`);
   const ids = rows.map((r) => r.id).join(" ");
-  const expected = [...splitIds, "file-tools", "markdown", "tagged", "tagged-markdown"].join(" ");
+  const expected = [
+    ...splitIds,
+    "file-tools",
+    "markdown",
+    "tagged",
+    "tagged-markdown",
+    "tagged-secrets",
+  ].join(" ");
   if (ids !== expected) problems.push(`rows: ${ids}`);
 
   const isTagged = (id: string) => /^tagged(-|$)/.test(id);
@@ -138,6 +145,8 @@ describe("ci.yml (#377)", () => {
   const combos = "apps/server/test/public-links-location-combos.test.ts";
   const growth = "apps/server/test/public-links-location-growth.test.ts";
   const fileTools = "apps/server/test/file-tools.test.ts";
+  const secrets = "apps/server/test/known-secrets-incremental.test.ts";
+  const redact = "packages/shared/test/redact.test.ts";
   /** ci.yml with the args of the row `id` changed; the change must take. */
   const inRow = (id: string, from: string | RegExp, to: string) => (text: string) =>
     text.replace(new RegExp(`(- id: ${id}\\n\\s+args: )([^\\n]*)`), (_, head: string, args: string) => {
@@ -153,7 +162,7 @@ describe("ci.yml (#377)", () => {
     [
       "a part missing",
       (t) => t.replace(/ {10}- id: 4-of-4\n.*\n/, ""),
-      "rows: 1-of-4 2-of-4 3-of-4 file-tools markdown tagged tagged-markdown",
+      "rows: 1-of-4 2-of-4 3-of-4 file-tools markdown tagged tagged-markdown tagged-secrets",
     ],
     ["another denominator in one row", inRow("4-of-4", "=4/4", "=4/5"), "4-of-4: shard: 4/5"],
     ["another denominator in every row", (t) => t.replace(/(--shard=\d)\/4/g, "$1/5"), "1-of-4: shard: 1/5"],
@@ -188,8 +197,14 @@ describe("ci.yml (#377)", () => {
     [
       "not left out of `tagged`",
       inRow("tagged", ` --exclude ${growth}`, ""),
-      "tagged: leaves out: apps/server/test/public-links-location.test.ts",
+      `tagged: leaves out: apps/server/test/public-links-location.test.ts ${secrets} ${redact}`,
     ],
+    [
+      "left out of `tagged`, gone from its row",
+      inRow("tagged-secrets", `${secrets} `, ""),
+      `tagged: leaves out: apps/server/test/public-links-location.test.ts ${growth} ${secrets} ${redact}`,
+    ],
+    ["in two tagged rows", inRow("tagged-secrets", /^"/, `"${growth} `), `run twice: ${growth}`],
     [
       "gone from its row, still left out of the others",
       inRow("markdown", `${combos} `, ""),

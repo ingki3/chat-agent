@@ -381,7 +381,7 @@ test("예약 결과 — 대화를 다시 읽지 못해 스레드 대신 '열 수
   const id = await scheduleResult(page, baseURL!);
   for (const text of ["/md", "/burst 300"]) await post(page.request, baseURL!, id, text);
   expect(await newResult(page, id)).toBe(true);
-  // The conversation's reads: the first answered, later ones refused (the query's own retry too).
+  // The conversation's reads: the first answered, later ones refused.
   let convReads = 0;
   let refuse = false;
   await page.route(

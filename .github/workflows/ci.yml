@@ -90,11 +90,14 @@ jobs:
             args: "apps/server/test/public-links-location-pieces.test.ts apps/server/test/public-links-location-combos.test.ts --tags-filter '!slow && !browser'"
           # Tests over 20 s (T6, tag `slow`) and the real-browser tests (tag `browser`: the PNG/PDF export, #51).
           - id: tagged
-            args: "--tags-filter 'slow || browser' --exclude apps/server/test/public-links-location.test.ts --exclude apps/server/test/public-links-location-growth.test.ts"
+            args: "--tags-filter 'slow || browser' --exclude apps/server/test/public-links-location.test.ts --exclude apps/server/test/public-links-location-growth.test.ts --exclude apps/server/test/known-secrets-incremental.test.ts --exclude packages/shared/test/redact.test.ts"
             browser: shell
           # The tests over 20 s of two files: how the Markdown reader's time grows (#362) — the most of `tagged` before.
           - id: tagged-markdown
             args: "apps/server/test/public-links-location.test.ts apps/server/test/public-links-location-growth.test.ts --tags-filter 'slow || browser'"
+          # The tests over 20 s of two more: finding known secrets and the shapes of secrets (#499) — the most of `tagged` since.
+          - id: tagged-secrets
+            args: "apps/server/test/known-secrets-incremental.test.ts packages/shared/test/redact.test.ts --tags-filter 'slow || browser'"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: ./.github/actions/setup

@@ -161,7 +161,8 @@ export function ChatPage() {
     queryKey: ["conversation", id],
     queryFn: () => {
       readStarts.bump();
-      return readOpen(qc, ["conversation", id], id, () => conversations.get(id));
+      const rest = ["messages", "active-run", "files"].map((of) => [of, id]);
+      return readOpen(qc, ["conversation", id], id, () => conversations.get(id), rest);
     },
     retry: retryUnlessClosed,
     refetchInterval: 60_000,

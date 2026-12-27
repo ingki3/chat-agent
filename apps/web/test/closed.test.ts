@@ -3,11 +3,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FILE_LIMITS, type UploadedFile } from "@agentlee/shared";
 import {
   ApiError,
+  connections,
   conversations,
   dictationApi,
   errorText,
   references,
   setAccountMismatchHandler,
+  setPageAccount,
   setUnauthenticatedHandler,
 } from "../src/api.js";
 import { BIG_TIMING, BigUploads, listsOf, type BigDeps } from "../src/chat/big-upload.js";
@@ -158,6 +160,17 @@ describe("closed: what was read is dropped (#499)", () => {
       big.close();
     }
   });
+});
+
+it("the cache is not looked through again for every piece it holds: read or refused (#499 review 2)", async () => {
+  for (const answer of [async () => ({}), () => Promise.reject(refusals[1][1])]) {
+    const { cache, big, read } = await opened();
+    for (let i = 0; i < 300; i++) cache.setQueryData(["other", i], {});
+    const looks = [vi.spyOn(cache.getQueryCache(), "find"), vi.spyOn(cache.getQueryCache(), "getAll")];
+    await read(answer).catch(() => {});
+    expect(looks.reduce((n, l) => n + l.mock.calls.length, 0)).toBeLessThan(20);
+    big.close();
+  }
 });
 
 /**
@@ -386,4 +399,15 @@ describe("who is signed in is not known any more (#499)", () => {
       expect([lock.mock.calls, login.mock.calls]).toEqual([[], []]);
     });
   }
+  // #510: a write says the page's account itself.
+  it.each([
+    [409, "account_mismatch", "user-a"],
+    [401, "unauthenticated", undefined],
+    [403, "access_email_mismatch", undefined],
+  ])("a write that says its account, answered %i %s: once each too", async (status, error, claimed) => {
+    setPageAccount("user-a");
+    vi.stubGlobal("fetch", async () => Response.json({ error }, { status }));
+    await expect(connections.remove("c1")).rejects.toMatchObject({ status, code: error });
+    expect([lock.mock.calls, login.mock.calls]).toEqual([[[claimed]], [[]]]);
+  });
 });

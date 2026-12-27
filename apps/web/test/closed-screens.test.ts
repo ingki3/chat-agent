@@ -1,7 +1,7 @@
 import { createElement as h, type ReactNode } from "react";
 import { MemoryRouter, Route, Routes } from "react-router";
-import { afterEach, describe, expect, it, vi } from "vitest";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { environmentManager, focusManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type {
   ComposeJob,
   MemoryProposal,
@@ -143,10 +143,10 @@ function chat(owned: boolean) {
   const messages = vi
     .spyOn(conversations, "messages")
     .mockResolvedValue({ items: [], nextBefore: null } as never);
-  vi.spyOn(conversations, "activeRun").mockResolvedValue(null as never);
-  vi.spyOn(files, "list").mockResolvedValue([]);
+  const active = vi.spyOn(conversations, "activeRun").mockResolvedValue(null as never);
+  const list = vi.spyOn(files, "list").mockResolvedValue([]);
   const open = () => show(h(Routes, null, h(Route, { path: "/c/:id", element: h(ChatPage) })), "/c/C");
-  return { c, get, messages, open };
+  return { c, get, messages, active, list, open };
 }
 const READ_FAILED = "메시지를 불러오지 못했어요.";
 
@@ -213,6 +213,18 @@ describe("the conversation (#499 review)", () => {
     whole.messages.mockClear();
     await whole.open();
     expect(whole.messages).toHaveBeenCalledTimes(1);
+  });
+
+  it("read at last: its reply on its way and its files, not read either, are read once more too", async () => {
+    const { c, get, active, list, open } = chat(true);
+    for (const read of [get, active, list]) read.mockRejectedValueOnce(broken).mockRejectedValueOnce(broken);
+    const t = await open();
+    const asked = () => [active.mock.calls.length, list.mock.calls.length];
+    expect(asked()).toEqual([2, 2]);
+    get.mockResolvedValue(c);
+    void t.qc.invalidateQueries({ queryKey: ["conversation", "C"] });
+    await t.tick();
+    expect(asked()).toEqual([3, 3]);
   });
 });
 
@@ -386,5 +398,78 @@ describe("a piece read on its own (#499 review)", () => {
     read.mockRejectedValue(broken);
     await t.again();
     expect(t.field("INPUT")?.value).toBe("쓰던 답");
+  });
+});
+
+describe("a schedule's runs go by their own reads (#499 review 2)", () => {
+  const { view, path, api, shown } = PIECES["a schedule's runs"];
+  /** The page of a schedule; `one()`: the schedule read again, answered at once. */
+  const opened = async (runs: ReturnType<typeof api>) => {
+    const t = await show(view, path);
+    const one = async () => {
+      void t.qc.invalidateQueries({ queryKey: ["schedules", "one", "S"] });
+      await t.tick();
+    };
+    runs.mockClear();
+    return { ...t, one };
+  };
+
+  it.each(
+    [refused, new ApiError(404, "not_found")].flatMap((no) => [
+      [no.status, "first", no] as const,
+      [no.status, "last", no] as const,
+    ]),
+  )("refused (%i), answered %s of the two: gone, asked for once", async (_status, when, no) => {
+    const runs = api();
+    const t = await opened(runs);
+    const answers = [held<Schedule>(), held<ScheduleRun[]>()] as const;
+    vi.mocked(schedules.get).mockImplementationOnce(() => answers[0].promise);
+    runs.mockImplementationOnce(() => answers[1].promise);
+    await t.again();
+    const answer = [() => answers[0].yes(schedule), () => answers[1].no(no)];
+    for (const come of when === "first" ? answer.reverse() : answer) {
+      come();
+      await t.tick();
+    }
+    expect([runs.mock.calls.length, t.has(shown), t.text().includes("아침 예약")]).toEqual([1, false, true]);
+  });
+
+  it("not read again: they stay and say so — the schedule read meanwhile asks for nothing more; read again: whole", async () => {
+    const runs = api();
+    const t = await opened(runs);
+    runs.mockRejectedValue(broken);
+    await t.again();
+    await t.one();
+    expect([runs.mock.calls.length, t.has(shown), t.has("part-read-failed")]).toEqual([2, true, true]);
+    runs.mockResolvedValue([run]);
+    await t.again();
+    expect([runs.mock.calls.length, t.has(shown), t.has("part-read-failed")]).toEqual([3, true, false]);
+  });
+
+  it("never read: said so in their place, the schedule read meanwhile asks for nothing more; a look back at the page reads them", async () => {
+    const runs = api().mockRejectedValue(broken);
+    const t = await show(view, path);
+    void t.qc.invalidateQueries({ queryKey: ["schedules", "one", "S"] });
+    await t.tick();
+    expect([runs.mock.calls.length, t.has(shown)]).toEqual([2, false]);
+    runs.mockResolvedValue([run]);
+    focusManager.setFocused(false);
+    focusManager.setFocused(true);
+    await t.tick();
+    focusManager.setFocused(undefined);
+    expect([runs.mock.calls.length, t.has(shown)]).toEqual([3, true]);
+  });
+
+  it("not read again while a run is going: asked again by themselves 2 s later", async () => {
+    // (Node is a server to the query library: it would set no timer.)
+    environmentManager.setIsServer(() => false);
+    onTestFinished(() => environmentManager.setIsServer(() => true));
+    const runs = api().mockResolvedValue([{ ...run, status: "running" }]);
+    const t = await opened(runs);
+    runs.mockRejectedValueOnce(broken).mockRejectedValueOnce(broken).mockResolvedValue([run]);
+    await t.again();
+    expect([runs.mock.calls.length, t.has("part-read-failed")]).toEqual([2, true]);
+    await vi.waitFor(() => expect(t.has("part-read-failed")).toBe(false), { timeout: 4000 });
+    expect([runs.mock.calls.length, t.has(shown)]).toEqual([3, true]);
   });
 });
