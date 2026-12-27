@@ -16,11 +16,13 @@ import {
   buildProfile,
   HardLinkError,
   runIsolated,
+  spawnIsolated,
   type RunIsolatedOptions,
   type RunResult,
 } from "../src/isolation/sandbox.js";
 import { RATE, readWavPcm } from "../src/meetings/pcm.js";
 import { MeetingService, untilStopped } from "../src/meetings/service.js";
+import { caseInsensitive, realDataDir } from "../src/storage/data-lock.js";
 import { closers, FAKE_ENV, piece, scripted, start, tmp } from "./helpers/meeting-app.js";
 
 /**
@@ -53,7 +55,7 @@ const crashed = done({ code: 1 });
 const soon = (ms = 5) => new Promise((r) => setTimeout(r, ms));
 /** What a server of `dataDir` names its folders. */
 const own = (dataDir: string) =>
-  `agentlee-${crypto.createHash("sha256").update(path.resolve(dataDir)).digest("hex").slice(0, 12)}-`;
+  `agentlee-${crypto.createHash("sha256").update(realDataDir(dataDir)).digest("hex").slice(0, 12)}-`;
 
 /** A runner over a scripted process: `answer` gets each run in order; its folder is looked at as the run starts. */
 async function rig(
@@ -434,6 +436,120 @@ describe("#291 C5: the stop and what is left", () => {
     expect([t.left(), t.events()]).toEqual([[], []]);
   });
 
+  const sweep = (dataDir: string, cache: string) =>
+    new Shaders({ dataDir, cacheDir: () => cache, fill: async () => false }).sweep();
+
+  it("the start removes only a real folder with a whole name of its own: like names, files and links stay", () => {
+    const [cache, dataDir, elsewhere] = [tmp(), tmp(), tmp()];
+    const name = () => own(dataDir) + crypto.randomUUID();
+    const folder = (n: string) => (fs.mkdirSync(path.join(cache, n, "deep"), { recursive: true }), n);
+    const mine = folder(name());
+    const stay = [`${own(dataDir)}old`, own(dataDir), `${name()}-x`, `${name()}.bak`, `x${name()}`].map(
+      folder,
+    );
+    stay.push(folder(own(dataDir) + crypto.randomUUID().replaceAll("-", "")));
+    const [file, link, dangling] = [name(), name(), name()];
+    fs.writeFileSync(path.join(cache, file), "a file");
+    fs.writeFileSync(path.join(elsewhere, "kept"), "someone's");
+    fs.symlinkSync(elsewhere, path.join(cache, link));
+    fs.symlinkSync(path.join(elsewhere, "none"), path.join(cache, dangling));
+    expect(fs.readdirSync(cache)).toContain(mine);
+    sweep(dataDir, cache);
+    expect(fs.readdirSync(cache).sort()).toEqual([...stay, file, link, dangling].sort());
+    expect(fs.readdirSync(elsewhere)).toEqual(["kept"]);
+    for (const n of stay) expect(fs.readdirSync(path.join(cache, n))).toEqual(["deep"]);
+  });
+
+  it("a step's folder put aside for a link: only the link goes, never what it points to", async () => {
+    const elsewhere = tmp();
+    fs.writeFileSync(path.join(elsewhere, "kept"), "someone's");
+    const t = await rig((o) => {
+      fs.rmSync(o.shaders!, { recursive: true });
+      fs.symlinkSync(elsewhere, o.shaders!);
+      return good;
+    });
+    expect((await t.runner.diarize(t.job())).ok).toBe(true);
+    expect(t.left()).toHaveLength(1);
+    const base = path.join(t.cache, t.left()[0]!);
+    fs.rmSync(base, { recursive: true });
+    fs.symlinkSync(elsewhere, base);
+    await t.shaders.close();
+    expect([t.left(), fs.readdirSync(elsewhere)]).toEqual([[], ["kept"]]);
+  });
+
+  /** What a server of `dataDir` killed at work leaves: its base and a step's folder. */
+  const killed = async (dataDir: string, cache: string) => {
+    const s = new Shaders({ dataDir, cacheDir: () => cache, fill: async () => true });
+    await vi.waitFor(() => expect(s.take(FAKE_ENV)).toBeDefined());
+    return fs.readdirSync(cache);
+  };
+
+  it("the data folder by its real path, as its lock: found again through links, others' never", async () => {
+    const root = tmp();
+    const [a, b, link] = ["a", "b", "link"].map((n) => path.join(root, n)) as [string, string, string];
+    for (const d of [a, b]) fs.mkdirSync(path.join(d, "data"), { recursive: true });
+    fs.symlinkSync(a, link);
+    fs.symlinkSync(path.join("link", "data"), path.join(root, "far"));
+    const spelled = [path.join(a, "data"), path.join(link, "data"), path.join(root, "far")];
+    for (const left of spelled)
+      for (const next of spelled) {
+        const cache = tmp();
+        expect(await killed(left, cache)).toHaveLength(2);
+        sweep(path.join(b, "data"), cache);
+        expect(fs.readdirSync(cache)).toHaveLength(2);
+        sweep(next, cache);
+        expect(fs.readdirSync(cache), `${left} then ${next}`).toEqual([]);
+      }
+    // The same link, now to another folder: that one's server leaves the first one's alone.
+    const cache = tmp();
+    await killed(path.join(link, "data"), cache);
+    fs.unlinkSync(link);
+    fs.symlinkSync(b, link);
+    sweep(path.join(link, "data"), cache);
+    expect(fs.readdirSync(cache)).toHaveLength(2);
+  });
+
+  it("the data folder in another letter case: the same one where the volume says so, another one where not", async () => {
+    const root = tmp();
+    const [lower, upper] = [path.join(root, "data"), path.join(root, "Data")];
+    fs.mkdirSync(lower);
+    const same = caseInsensitive(root);
+    if (!same) fs.mkdirSync(upper);
+    for (const [left, next] of [
+      [lower, upper],
+      [upper, lower],
+    ] as const) {
+      const cache = tmp();
+      await killed(left, cache);
+      sweep(next, cache);
+      expect(fs.readdirSync(cache)).toHaveLength(same ? 0 : 2);
+      sweep(left, cache);
+      expect(fs.readdirSync(cache)).toEqual([]);
+    }
+  });
+
+  it("a folder made whose real path cannot be read does not stay: a step's, the base", async () => {
+    const real = fs.realpathSync.native;
+    const refuse = (cache: () => string) =>
+      vi.spyOn(fs.realpathSync, "native").mockImplementation(((p: string) => {
+        if (path.dirname(p) === cache()) throw Object.assign(new Error("no"), { code: "EIO" });
+        return real(p);
+      }) as never);
+    const t = await rig();
+    const spy = refuse(() => t.cache);
+    expect((await t.runner.diarize(t.job())).ok).toBe(true);
+    expect([had(t), t.left().length]).toEqual([[false], 1]); // the base
+    spy.mockRestore();
+    await t.runner.diarize(t.job());
+    expect(had(t)).toEqual([false, true]);
+
+    const u = await rig(undefined, { ready: false });
+    refuse(() => u.cache);
+    await u.runner.diarize(u.job());
+    await vi.waitFor(() => expect(u.events().map((e) => e.event)).toEqual(["audio.shaders_off"]));
+    expect(u.left()).toEqual([]);
+  });
+
   it("a removal the system refused: the step's answer stands, the next start removes it", async () => {
     const t = await rig();
     const rm = vi.spyOn(fs, "rmSync").mockImplementation(() => {
@@ -572,9 +688,9 @@ describe("#291 in the app", () => {
   it("the start removes what was left — no model run, before any meeting step, and only this data folder's", async () => {
     const dataDir = path.join(tmp(), "data");
     const p = processes();
-    const other = `${own(path.join(tmp(), "data"))}x`;
+    const other = own(path.join(tmp(), "data")) + crypto.randomUUID();
     const stranger = "com.example.other";
-    for (const n of [`${own(dataDir)}old`, other, stranger])
+    for (const n of [own(dataDir) + crypto.randomUUID(), other, stranger])
       fs.mkdirSync(path.join(p.cache, n, "deep"), { recursive: true });
     const order = [vi.spyOn(Shaders.prototype, "sweep"), vi.spyOn(MeetingService.prototype, "start")];
     const t = await start({ process: p.process, dataDir });
@@ -661,5 +777,18 @@ describe.skipIf(process.platform !== "darwin")("#291 in the real sandbox (macOS)
     // Like every folder a run may write: refused while a hard-linked file is in it.
     fs.linkSync(path.join(mine, "x"), path.join(mine, "y"));
     await expect(reach(mine)).rejects.toBeInstanceOf(HardLinkError);
+  });
+
+  it("without the GPU a folder is not looked at either: both ways to run answer as without one", async () => {
+    const [shaders, cwd] = [tmp(), tmp()];
+    fs.writeFileSync(path.join(shaders, "x"), "1");
+    fs.linkSync(path.join(shaders, "x"), path.join(shaders, "y"));
+    const o = { command: "/usr/bin/true", args: [], cwd, env: {}, read: [], write: [], shaders };
+    const limits = { timeoutMs: 10_000, maxOutputBytes: 1000 };
+    expect((await runIsolated({ ...o, ...limits })).code).toBe(0);
+    const child = spawnIsolated(o);
+    expect(await new Promise((r) => child.once("exit", r))).toBe(0);
+    await expect(runIsolated({ ...o, ...limits, gpu: true })).rejects.toBeInstanceOf(HardLinkError);
+    expect(() => spawnIsolated({ ...o, gpu: true })).toThrow(HardLinkError);
   });
 });

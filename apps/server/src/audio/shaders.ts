@@ -4,10 +4,13 @@ import fs from "node:fs";
 import path from "node:path";
 import { logEvent, type EventLogger } from "../logging.js";
 import { removeTree } from "../python/service.js";
+import { realDataDir } from "../storage/data-lock.js";
 import type { AudioEnv } from "./packages.js";
 
 /** How long the server's stop waits for the steps it stopped to be gone (they are killed: milliseconds). */
 const CLOSE_MS = 1000;
+/** What `crypto.randomUUID` ends a folder's name with. */
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 /**
  * Compiled GPU shaders for a meeting's speaker model steps (#291). macOS keeps them in the user's cache folder, which a
@@ -27,6 +30,7 @@ export class Shaders {
   /** The folders steps have now; `close` waits for them. */
   private readonly held = new Set<string>();
   private wake: () => void = () => undefined;
+  private names: string | undefined;
 
   constructor(
     private readonly o: {
@@ -39,12 +43,17 @@ export class Shaders {
     },
   ) {}
 
-  /** At the server's start, under the data folder's lock: what an earlier server of this data folder left. */
+  /**
+   * At the server's start, under the data folder's lock: what an earlier server of this data folder left. The cache
+   * folder is every program's: only a real folder with a whole name of `make`'s goes; a file or a link is not ours.
+   */
   sweep(): void {
     try {
       const root = this.root();
-      for (const n of root ? fs.readdirSync(root) : [])
-        if (n.startsWith(this.prefix())) removeTree(path.join(root!, n));
+      const prefix = this.prefix();
+      for (const e of root ? fs.readdirSync(root, { withFileTypes: true }) : [])
+        if (e.isDirectory() && e.name.startsWith(prefix) && UUID.test(e.name.slice(prefix.length)))
+          removeTree(path.join(root!, e.name));
     } catch {
       // the next start
     }
@@ -125,16 +134,27 @@ export class Shaders {
     return (this.o.cacheDir ?? darwinCacheDir)();
   }
 
-  /** The names of this data folder's: another server's on the same account are never touched. */
+  /**
+   * The names of this data folder's: another server's on the same account are never touched. The folder is the one its
+   * lock names (links and letter case resolved), asked once.
+   */
   private prefix(): string {
-    const id = crypto.createHash("sha256").update(path.resolve(this.o.dataDir)).digest("hex").slice(0, 12);
-    return `agentlee-${id}-`;
+    return (this.names ??= `agentlee-${crypto
+      .createHash("sha256")
+      .update(realDataDir(this.o.dataDir))
+      .digest("hex")
+      .slice(0, 12)}-`);
   }
 
   private make(root: string): string {
     const dir = path.join(root, this.prefix() + crypto.randomUUID());
     fs.mkdirSync(dir, { mode: 0o700 });
-    return fs.realpathSync.native(dir);
+    try {
+      return fs.realpathSync.native(dir);
+    } catch (e) {
+      removeTree(dir); // the caller never learns its name
+      throw e;
+    }
   }
 }
 
