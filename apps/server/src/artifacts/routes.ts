@@ -230,7 +230,7 @@ export function registerArtifactRoutes(
         ? store.version(a.id, Number(req.params.version))
         : undefined;
       if (v && isRedactedContent(v.content)) return redacted(reply);
-      // In the app's frame: Escape inside the artifact reaches the panel (#28, `ESCAPE_BRIDGE`).
+      // In the app's frame: its Escape reaches the panel (#28; HTML `HTML_ESCAPE_BRIDGE`, drawn pages `ESCAPE_BRIDGE`).
       const served =
         v &&
         serveVersion(a.kind, v.title, v.content, {

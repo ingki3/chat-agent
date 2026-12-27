@@ -13,11 +13,24 @@ import {
 import { useFollowRun } from "../artifacts/follow-run.js";
 
 /**
+ * An Escape heard while the frame is in full view (#478): it ends that and nothing else. Desktop Chromium ends it by
+ * itself and keeps that Escape from the page: then nothing is heard here, and the next one is the page's.
+ */
+function endedFullView(): boolean {
+  if (!document.fullscreenElement) return false;
+  // Refused when the browser is ending it too.
+  document.exitFullscreen().catch(() => {});
+  return true;
+}
+
+/**
  * `/a/:id` (#27): one artifact on its own page — the artifact menu, where the chat sends the user when a reply makes
  * an artifact and when a card is clicked (#172; the chat is never split). The chosen version is in the address
  * (`?v=`, none = the newest, followed), so a link opens it and a reload keeps it. "대화로 돌아가기" leads back to
  * where it was opened from (the conversation, or a shared view), else to its conversation for the owner; Escape does
- * the same — also with the focus inside an HTML artifact's sandboxed frame (its one message, `ESCAPE_BRIDGE`).
+ * the same — also with the focus inside the artifact's sandboxed frame (its one message: `HTML_ESCAPE_BRIDGE` in an HTML
+ * original, `ESCAPE_BRIDGE` in the pages the server draws) — but in full view (#478, HTML only) it only ends that, and
+ * one still held (`repeat`) after closing something never leads back.
  */
 export function ArtifactPage({ id }: { id: string }) {
   const [params, setParams] = useSearchParams();
@@ -82,7 +95,7 @@ export function ArtifactPage({ id }: { id: string }) {
   const view = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Escape" || e.defaultPrevented) return;
+      if (e.key !== "Escape" || e.defaultPrevented || e.repeat || endedFullView()) return;
       // Not while the drawer, a dialog or a form field has it.
       const t = e.target instanceof Element ? e.target : null;
       if (document.querySelector(".app.drawer-on, dialog[open], [role=dialog][aria-modal=true]")) return;
@@ -90,7 +103,7 @@ export function ArtifactPage({ id }: { id: string }) {
       goBack();
     };
     // Escape inside the sandboxed frame (key events never leave it): accepted only from the frame on this page and
-    // in exactly that shape; all it can do is go back.
+    // in exactly that shape; all it can do is go back, or in full view (HTML, #478) only end that.
     const onMessage = (e: MessageEvent) => {
       const frame = view.current?.querySelector("iframe");
       if (!frame || e.source !== frame.contentWindow) return;
@@ -99,7 +112,8 @@ export function ArtifactPage({ id }: { id: string }) {
         typeof d === "object" &&
         d !== null &&
         Object.keys(d).length === 1 &&
-        (d as { type?: unknown }).type === ARTIFACT_ESCAPE_MESSAGE
+        (d as { type?: unknown }).type === ARTIFACT_ESCAPE_MESSAGE &&
+        !endedFullView()
       )
         goBack();
     };
