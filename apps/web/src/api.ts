@@ -1118,6 +1118,9 @@ const CLIENT_MESSAGES: Record<string, string> = {
   response_json: "서버 응답을 읽지 못했어요.",
   response_schema: "서버 응답의 형식이 예상과 달라요.",
   connection_failed: "서버에 연결하지 못했어요.",
+  // A new chat with nothing to start on by default and nothing picked (#480).
+  runtime_not_chosen:
+    "기본 런타임을 지금 쓸 수 없어요 — 입력창에서 런타임을 골라야 시작할 수 있어요. 고를 것이 없으면 관리자에게 문의하세요.",
   // The sign-in being read again (#301): the meeting was not started.
   account_unsure: "로그인을 다시 확인하고 있어요. 잠시 뒤 다시 시작해 주세요.",
 };

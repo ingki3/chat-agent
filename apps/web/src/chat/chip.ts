@@ -154,6 +154,11 @@ export class ChipChoice<S> {
     return next;
   }
 
+  /** The last good choice, once every preview is in: a refused one stays for `settled` to tell (#480). */
+  last(): Promise<S | null> {
+    return this.pending.catch(() => this.good);
+  }
+
   /** The choice to create the conversation with (null: none made — the server's start settings). */
   async settled(): Promise<S | null> {
     const p = this.pending;

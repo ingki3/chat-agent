@@ -187,6 +187,7 @@ async function scene(at = "/c/CA", o: { available?: boolean } = {}) {
       .join("");
   await tick();
   return {
+    qc,
     outbox,
     sent,
     asked,
@@ -614,4 +615,104 @@ describe("T5: moving away and meetings (#477)", () => {
       expect(mic.closed()).toBe(true);
     },
   );
+});
+
+describe("#480: the new chat's defaults come with nothing to start on", () => {
+  const NOTE = "기본 런타임을 지금 쓸 수 없어요";
+  const nothing = async (t: Awaited<ReturnType<typeof scene>>, start: unknown = null) => {
+    t.qc.setQueryData(["settings", "defaults"], { start });
+    await t.tick();
+  };
+  const said = (t: Awaited<ReturnType<typeof scene>>) => t.said().split(NOTE).length - 1;
+
+  it("control: nothing put in — the screen says so, no composer", async () => {
+    const t = await scene("/");
+    await nothing(t);
+    expect(t.area()).toBeUndefined();
+  });
+
+  it.each([
+    ["the permission asked for", "asking", () => {}],
+    ["listening", "listening", () => {}],
+    ["given up while it was asked for", "asking", (t) => t.press("취소")],
+    ["given up while listening", "listening", (t) => t.press("취소")],
+    ["the permission refused", "asking", () => mic.asked[0]!.deny()],
+    ["the transcription failed", "writing", (t) => t.written[0]!.no(new ApiError(500, "dictation_failed"))],
+  ] as [string, (typeof STAGES)[number], (t: Awaited<ReturnType<typeof scene>>) => void][])(
+    "nothing typed, 🎤 pressed — %s: the composer stays, nothing is sent",
+    async (_name, stage, then) => {
+      const t = await scene("/");
+      const make = vi.spyOn(conversations, "create");
+      await t.speak(stage);
+      then(t);
+      await t.tick();
+      await nothing(t);
+      expect(t.area()).toBeDefined();
+      expect(said(t)).toBe(1);
+      t.enter();
+      await t.tick();
+      // The one line says why — not 받아쓰기 as well.
+      expect(t.said()).not.toContain(DICTATION_TEXT.held);
+      expect([make.mock.calls.length, t.sent.mock.calls.length]).toEqual([0, 0]);
+    },
+  );
+
+  it("said into it before: the words stay, the buttons that send are off", async () => {
+    const t = await scene("/");
+    await t.speak();
+    t.written[0]!.ok("받아쓴 글");
+    await t.tick();
+    await nothing(t);
+    expect(t.area()!.value).toBe("받아쓴 글");
+    const send = t.propsOf(t.button("보내기")!);
+    expect([send.disabled, String(send.title).startsWith(NOTE)]).toEqual([true, true]);
+  });
+
+  it("a meeting started while blocked: no microphone, nothing made; the reason said once, and gone with the block", async () => {
+    const t = await scene("/");
+    const make = vi.spyOn(meetingsApi, "create");
+    await t.type("글");
+    await nothing(t);
+    t.press("🎙️ 회의록 모드로 시작");
+    await t.tick();
+    expect([mic.getUserMedia.mock.calls.length, make.mock.calls.length, said(t)]).toEqual([0, 0, 1]);
+    await nothing(t, { runtime: "claude-code", model: "m", effort: null, useShared: false });
+    expect([said(t), t.area()!.value]).toEqual([0, "글"]);
+  });
+
+  it("…blocked while its microphone was asked for: closed, nothing made, said once, and gone with the block", async () => {
+    const t = await scene("/");
+    const make = vi.spyOn(meetingsApi, "create");
+    await t.type("글");
+    t.press("🎙️ 회의록 모드로 시작");
+    await t.tick();
+    await nothing(t);
+    const track = mic.asked[0]!.grant();
+    await t.tick();
+    expect([track.stopped, make.mock.calls.length, said(t)]).toEqual([true, 0, 1]);
+    await nothing(t, { runtime: "claude-code", model: "m", effort: null, useShared: false });
+    expect(said(t)).toBe(0);
+  });
+
+  it("a send stopped for it with something typed since: its reason is not said beside the line, nor left after it", async () => {
+    const t = await scene("/");
+    let answer!: (c: unknown) => void;
+    vi.spyOn(conversations, "create").mockReturnValue(new Promise((r) => (answer = r)) as never);
+    await t.type("먼저 보낸 글");
+    t.enter();
+    await t.tick();
+    await t.type("새로 쓰는 글");
+    answer({ id: "CN", settings: null });
+    await t.tick();
+    expect(said(t)).toBe(1);
+    await nothing(t);
+    expect(said(t)).toBe(1);
+    expect(t.said()).toContain("보내지 못했어요");
+    await nothing(t, { runtime: "claude-code", model: "m", effort: null, useShared: false });
+    expect(said(t)).toBe(0);
+    await t.type("");
+    t.press("입력창으로");
+    await t.tick();
+    expect([t.area()!.value, said(t), t.sent.mock.calls.length]).toEqual(["먼저 보낸 글", 0, 0]);
+  });
 });

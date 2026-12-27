@@ -396,6 +396,35 @@ describe("the fallback notice is shown once", () => {
     expect((await t.newConversation()).fallbackNotice).toBeNull();
   });
 
+  // The new-chat screen sets a conversation a file made to its chip before every send (#480): mostly the same values.
+  it.each([
+    ["the same settings: it stays", {}, true],
+    ["another runtime", { runtime: "codex", model: undefined, effort: undefined }, false],
+    ["another model", { model: "claude-haiku-5-5", effort: undefined }, false],
+    ["another effort", { effort: "low" }, false],
+    ["공용으로 쓰기", { useShared: true }, false],
+  ])("the settings put again — %s", async (_name, other, stays) => {
+    const t = await start();
+    t.connect("claude-code", "owner");
+    t.connect("claude-code", null);
+    t.connect("codex", null);
+    t.policy("claude-code", { models: ["claude-sonnet-5-5", "claude-haiku-5-5"] });
+    const c = await t.newConversation();
+    expect(c).toMatchObject({ settings: { model: "claude-sonnet-5-5", useShared: false } });
+    expect(c.fallbackNotice).not.toBeNull();
+    const { effort, ...rest } = c.settings!;
+    const r = await t.owner.put(`/api/conversations/${c.id}/settings`, {
+      ...rest,
+      ...(effort ? { effort } : {}),
+      ...other,
+    });
+    expect(r.statusCode).toBe(200);
+    const now = Conversation.parse(r.json());
+    if (stays) expect(now).toEqual(c);
+    else expect(now.settings).not.toEqual(c.settings);
+    expect((await consume(t, c.id)).json()).toEqual({ notice: stays ? c.fallbackNotice : null });
+  });
+
   it("two tabs consuming at once: exactly one gets it", async () => {
     const t = await start();
     t.connect("codex", null);
@@ -900,10 +929,10 @@ describe("a usage limit is an FR-12.6 fallback condition (reviews #101 1·2)", (
     ]);
   });
 
-  it("own connection at its limit, the shared one free: no start, but a schedule is made on the one picked (#326)", async () => {
+  it("own connection at its limit, the shared one free: no start, but a schedule (#326) and a conversation (#480) are made on the one picked", async () => {
     const t = await start();
     const own = t.connect("claude-code", "owner");
-    t.connect("claude-code", null);
+    const shared = t.connect("claude-code", null);
     const now = Date.now();
     t.app.connections!.store.recordLimit(own.id, "all", now + 60_000, now);
     const d = DefaultsResponse.parse((await t.owner.get("/api/settings/defaults")).json());
@@ -927,6 +956,16 @@ describe("a usage limit is an FR-12.6 fallback condition (reviews #101 1·2)", (
       useShared: s.useShared,
     });
     expect([made.statusCode, made.json().settings]).toEqual([201, s]);
+    const c = await t.newConversation({
+      settings: {
+        runtime: s.runtime,
+        model: s.model,
+        ...(s.effort ? { effort: s.effort } : {}),
+        useShared: true,
+      },
+    });
+    expect([c.settings, c.fallbackNotice]).toEqual([s, null]);
+    expect(await t.send(c.id)).toMatchObject({ status: "done", connectionId: shared.id });
   });
 
   it("an Opus-only window leaves Sonnet usable; a Sonnet success does not end it", async () => {

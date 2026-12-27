@@ -39,7 +39,7 @@ import {
   type MeetingView,
   type RuntimeId,
 } from "@agentlee/shared";
-import { ApiError, errorText, meetingsApi } from "../api.js";
+import { ApiError, errorCode, errorText, meetingsApi } from "../api.js";
 import { CONVERSATIONS_KEY } from "../Sidebar.js";
 import { onStreamOpen } from "../build-version.js";
 import { useOutbox } from "../chat/outbox.js";
@@ -203,6 +203,8 @@ export function MeetingStart(props: {
    * — never the defaults' answer meanwhile; asked for the confirmed settings once they come.
    */
   checking?: boolean | undefined;
+  /** Nothing can be started now (#480; the page says why, once): no sound source is opened. */
+  blocked?: boolean | undefined;
 }) {
   const navigate = useNavigate();
   const qc = useQueryClient();
@@ -246,7 +248,7 @@ export function MeetingStart(props: {
     if (!outbox.sure) throw new ApiError(0, "account_unsure");
   };
   const start = async () => {
-    if (busy.current) return;
+    if (busy.current || props.blocked) return;
     const why = unsupportedReason() ?? offOf(mode);
     if (why) {
       setNotice(why);
@@ -284,7 +286,8 @@ export function MeetingStart(props: {
     } catch (e) {
       if (e instanceof CaptureError) setNotice(captureFailureText(e.kind, mode));
       else {
-        setNotice(errorText(e));
+        // (Blocked meanwhile: said by the page, #480.)
+        if (errorCode(e) !== "runtime_not_chosen") setNotice(errorText(e));
         void qc.invalidateQueries({ queryKey: MEETINGS_KEY });
       }
     } finally {

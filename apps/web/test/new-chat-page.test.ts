@@ -1570,3 +1570,46 @@ it("review7 two conflicts in one list before the recheck starts require only one
     l.nameOf("FB") === second.name,
   ]).toEqual([1, true, true]);
 });
+
+describe("#480: going on with a new chat's conversation, set to the chip before every send", () => {
+  const A = { runtime: "claude-code", model: "a", effort: "low", useShared: false };
+  const chip = async (t: Awaited<ReturnType<typeof scene>>, start: unknown) => {
+    t.qc.setQueryData(["settings", "defaults"], { start });
+    await t.tick();
+  };
+
+  it("nothing to start on comes while the first send is checked: nothing is sent, its text stays", async () => {
+    const t = await scene();
+    const put = vi.spyOn(conversations, "changeSettings");
+    await chip(t, A);
+    await t.edit("hello");
+    const read = held<UploadedFile[]>();
+    t.list.mockImplementationOnce(() => read.promise);
+    await t.enter();
+    await chip(t, null);
+    read.resolve([FA]);
+    await t.tick();
+    expect([t.sent.mock.calls.length, put.mock.calls.length]).toEqual([0, 0]);
+    expect(t.props("TEXTAREA").value).toBe("hello");
+    expect(t.chips()).toHaveLength(1);
+  });
+
+  it("set to the chip, then sent; refused: not sent, and set again by the next send", async () => {
+    const t = await scene();
+    const order: string[] = [];
+    const put = vi.spyOn(conversations, "changeSettings").mockImplementation(async (id, change) => {
+      order.push(`put ${id} ${change.model}`);
+      if (order.length === 1) throw new ApiError(403, "connection_limited");
+      return { id } as never;
+    });
+    t.sent.mockImplementation(async (id: string) => (order.push(`send ${id}`), new Promise(() => {})));
+    await chip(t, A);
+    await t.edit("hello");
+    await t.enter();
+    expect(t.sent).not.toHaveBeenCalled();
+    expect([t.props("TEXTAREA").value, t.chips().length]).toEqual(["hello", 1]);
+    await t.enter();
+    expect(order).toEqual(["put CA a", "put CA a", "send CA"]);
+    expect(put.mock.calls[0]![1]).toEqual(A);
+  });
+});
