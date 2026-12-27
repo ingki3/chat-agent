@@ -279,9 +279,8 @@ export class ArtifactStore {
   /**
    * Whether a document tool's call (scrubbed: `scrubKnownDeep`) carries a document that would show a known value (#423,
    * `showsKnown`), by the kind it gives, or for an update the kind (it never changes) of the scope's own artifact —
-   * another's is not judged: not found, as before. Asked by the tool, which then saves nothing, and for an update also by
-   * the run's record of the call, which then leaves its text out — neither relying on the other or on which comes first.
-   * The record of a call that makes a document is judged by `createShown` (#533).
+   * another's is not judged: not found, as before. Asked by the tool, which then saves nothing; the record of the call is
+   * judged by `callShown` (#533, #543) — neither relying on the other or on which comes first.
    */
   callShowsKnown(
     scope: Pick<ArtifactScope, "userId" | "conversationId">,
