@@ -68,7 +68,7 @@ const bigFile = (name = "more.m4a") => {
   return f;
 };
 
-type Node = FakeElement & { kids: Node[]; attrs: Map<string, string> };
+type Node = FakeElement & { kids: Node[]; attrs: Map<string, string>; nodeValue?: string };
 let page: ReturnType<typeof stage> | undefined;
 const opened: BigUploads[] = [];
 afterEach(() => {
@@ -103,10 +103,12 @@ async function scene(o: { strict?: boolean; first?: Promise<UploadedFile[]>; cha
       async (id: string, _file: File, uploadId: string) =>
         ({ ...FA, id: "FB", conversationId: id, uploadId, name: "b.txt", kind: "txt" }) as UploadedFile,
     );
-  vi.spyOn(conversations, "create").mockResolvedValue({ id: "CB" } as never);
+  const set = { runtime: "claude-code", model: "a", effort: "low", useShared: false };
+  vi.spyOn(conversations, "create").mockResolvedValue({ id: "CB", settings: set } as never);
   // The conversation page (`chat`): its conversation, this account's, no run.
   vi.spyOn(conversations, "get").mockImplementation(
-    async (id: string) => ({ id, owned: true, title: "대화", runtime: "claude-code" }) as never,
+    async (id: string) =>
+      ({ id, owned: true, title: "대화", runtime: "claude-code", settings: set }) as never,
   );
   vi.spyOn(conversations, "activeRun").mockResolvedValue(null as never);
   Object.defineProperty(navigator, "onLine", { value: true, configurable: true });
@@ -184,6 +186,8 @@ async function scene(o: { strict?: boolean; first?: Promise<UploadedFile[]>; cha
     (button as unknown as Record<string, { onClick: () => void }>)[key]!.onClick();
     await tick();
   };
+  const textOf = (n: Node): string => (n.nodeValue ?? n.textContent) + n.kids.map(textOf).join("");
+  const text = () => textOf(page!.box as unknown as Node);
   const route = async (on: boolean) => {
     show = on;
     await tick();
@@ -204,6 +208,7 @@ async function scene(o: { strict?: boolean; first?: Promise<UploadedFile[]>; cha
     chips,
     removeLast,
     ask,
+    text,
     route,
     outbox,
     b,
@@ -600,7 +605,7 @@ describe("U3 — the new chat's slot is let go once nothing of it is under way (
     const create = vi
       .spyOn(conversations, "create")
       .mockResolvedValueOnce({ id: "CB" } as never)
-      .mockResolvedValueOnce({ id: "CC" } as never);
+      .mockResolvedValueOnce({ id: "CC", settings: {} } as never);
     t.db.used = true;
     await t.pick();
     expect(t.uploaded.mock.calls.map((c) => c[0])).toEqual(["CB"]);
@@ -1604,7 +1609,7 @@ describe("#480: going on with a new chat's conversation, set to the chip before 
     const put = vi.spyOn(conversations, "changeSettings").mockImplementation(async (id, change) => {
       order.push(`put ${id} ${change.model}`);
       if (order.length === 1) throw new ApiError(403, "connection_limited");
-      return { id } as never;
+      return { id, settings: change } as never;
     });
     t.sent.mockImplementation(async (id: string) => (order.push(`send ${id}`), new Promise(() => {})));
     await chip(t, A);
@@ -1633,7 +1638,7 @@ describe("#480: going on with a new chat's conversation, set to the chip before 
     const went: string[] = [];
     vi.spyOn(conversations, "changeSettings").mockImplementation(async (id, change) => {
       went.push(`put ${id} ${change.model}`);
-      return { id } as never;
+      return { id, settings: change } as never;
     });
     t.sent.mockImplementation(async (id: string) => (went.push(`send ${id}`), new Promise(() => {})));
     vi.spyOn(research, "start").mockImplementation(
@@ -1652,7 +1657,7 @@ describe("#480: going on with a new chat's conversation, set to the chip before 
     vi.mocked(conversations.changeSettings).mockImplementationOnce(() => set.promise);
     await press[how](t);
     await chip(t, null);
-    set.resolve({ id: "CA" } as never);
+    set.resolve({ id: "CA", settings: A } as never);
     await t.tick();
     expect(went).toEqual([]);
     expect([t.props("TEXTAREA").value, t.chips().length]).toEqual(["hello", 1]);
@@ -1685,17 +1690,55 @@ describe("#480: going on with a new chat's conversation, set to the chip before 
     expect(went).toEqual(["put CA a", "send CA"]);
   });
 
-  it("the defaults read only while its target is checked (nothing on the chip at the Enter): the default", async () => {
+  it.each(HOW)("%s, its conversation set to another than asked: nothing is sent", async (how) => {
+    const { t, went } = await typed();
+    vi.mocked(conversations.changeSettings).mockResolvedValueOnce({ id: "CA", settings: B } as never);
+    await press[how](t);
+    expect(went).toEqual([]);
+    expect([t.props("TEXTAREA").value, t.chips().length]).toEqual(["hello", 1]);
+  });
+
+  // Nothing on the chip at the Enter: never set to a default read since; its own settings are looked at.
+  it.each([
+    ["set to A, nothing read since", A, undefined, ["send CA"]],
+    ["set to A, the default A read since", A, A, ["send CA"]],
+    ["set to A, the default B read since", A, B, []],
+    ["set to none, the default B read since", null, B, []],
+    ["set to none, nothing read since", null, undefined, []],
+  ] as const)("nothing on the chip at the Enter, its conversation %s", async (_n, now, since, all) => {
     const { t, went } = await typed();
     t.qc.setQueryData(["settings", "defaults"], {});
     await t.tick();
+    vi.mocked(conversations.get).mockResolvedValue({ id: "CA", settings: now } as never);
     const read = held<UploadedFile[]>();
     t.list.mockImplementationOnce(() => read.promise);
     await t.enter();
-    await chip(t, B);
+    if (since) await chip(t, since);
     read.resolve([FA]);
     await t.tick();
-    expect(went).toEqual(["put CA b", "send CA"]);
+    expect([went, t.props("TEXTAREA").value]).toEqual([all, all.length ? "" : "hello"]);
+  });
+
+  it("a pick refused, another refused while the first send is checked: each is told by a send of its own", async () => {
+    const { t, went, preview } = await typed();
+    const said = () => t.text();
+    const [first, second] = ["허용되지 않은 런타임이에요", "허용되지 않은 모델이에요"];
+    preview.mockRejectedValueOnce(new ApiError(403, "runtime_not_allowed"));
+    await pickB().catch(() => {});
+    const read = held<UploadedFile[]>();
+    t.list.mockImplementationOnce(() => read.promise);
+    await t.enter();
+    preview.mockRejectedValueOnce(new ApiError(403, "model_not_allowed"));
+    await pickB().catch(() => {});
+    await chip(t, null);
+    read.resolve([FA]);
+    await t.tick();
+    expect([said().includes(first), said().includes(second)]).toEqual([true, false]);
+    await t.enter();
+    expect([said().includes(first), said().includes(second)]).toEqual([false, true]);
+    // Both told: blocked from here.
+    expect((chipShown.props as { none?: string }).none).toBe("런타임 고르기");
+    expect([went, t.props("TEXTAREA").value]).toEqual([[], "hello"]);
   });
 
   it.each([

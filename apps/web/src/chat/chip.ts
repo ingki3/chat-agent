@@ -164,13 +164,16 @@ export class ChipChoice<S> {
     return this.pending;
   }
 
-  /** The choice to create the conversation with (null: none made — the server's start settings). */
-  async settled(p = this.pending): Promise<S | null> {
+  /** The choice to create the conversation with (null: the server's start). `told`: the one refused is the latest. */
+  async settled(p = this.pending, told?: () => void): Promise<S | null> {
     try {
       return await p;
     } catch (e) {
       // Reported once; the next send goes with the last good choice, unless another change came meanwhile.
-      if (this.pending === p) this.pending = Promise.resolve(this.good);
+      if (this.pending === p) {
+        this.pending = Promise.resolve(this.good);
+        told?.();
+      }
       throw e;
     }
   }

@@ -931,8 +931,8 @@ type NewChatSlot = ChatSlot & {
   changed: Set<() => void>;
 };
 
-/** `none`: the server had nothing to start it on (#480: it has no settings). */
-type MadeChat = { id: string; none?: boolean };
+/** `settings`: as its making was answered (null: the server had nothing to start it on, #480). */
+type MadeChat = { id: string; settings?: ChatSettings | null };
 
 const slotChanged = (s: NewChatSlot) => {
   for (const fn of [...s.changed]) fn();
@@ -962,11 +962,10 @@ function dropCreated(s: NewChatSlot, p?: NewChatSlot["created"]): void {
 }
 
 const NOT_CHOSEN = "runtime_not_chosen";
+/** What a first send stopped for its runtime says (#480). */
+const STOPPED = [NOT_CHOSEN, "runtime_changed"].map((code) => errorText(new ApiError(0, code)));
 
-/**
- * What one first send (or 🔬 question) goes with, fixed at its Enter (#480): the choice made here — once the server has
- * computed it; a refused one is told then — and what the chip said by default. What changes later is not its own.
- */
+/** What one first send (or 🔬 question) goes with, fixed at its Enter (#480): the choice made here, and the default. */
 type SendAs = { pick: Promise<ChatSettings | null>; start: ChatSettings | null };
 /** …computed: the choice made here (`chosen`), and what the chip said (`chip`). */
 type Going = { chosen: ChatSettings | null; chip: ChatSettings | null };
@@ -995,15 +994,15 @@ export function NewChatPage() {
   const shown = standIn ?? start;
   // Nothing the defaults could start with, and no choice made here either: none still being computed, none the server
   // approved (#312: e.g. only on the shared connection while the personal one is at its limit).
-  const nothing = defaults.data?.start === null && !chosen && !picked;
-  // Why nothing is started (#480) — 보내기, Enter, 깊이 조사 and a meeting alike — until a runtime is picked. (A pick
-  // refused is told by the send it stops once, #312.)
-  const blocked = nothing && !pickFailed ? errorText(new ApiError(0, NOT_CHOSEN)) : undefined;
-  // …and what of it is over: said by the page's one line, or something can be started (again).
-  const over = blocked || start ? errorText(new ApiError(0, NOT_CHOSEN)) : undefined;
-  const chipNow = useRef({ byDefault, none: defaults.data?.start === null, blocked });
+  const none = defaults.data?.start === null;
+  const nothing = none && !chosen && !picked;
+  // Why nothing is started (#480), until a runtime is picked. (A pick refused is told by the send it stops once, #312.)
+  const blocked = nothing && !pickFailed ? STOPPED[0] : undefined;
+  // Why a send is stopped, as things are now: nothing to go with is known yet, or it is to be sent again.
+  const why = blocked || !(start || none) ? NOT_CHOSEN : "runtime_changed";
+  const chipNow = useRef({ byDefault, none, why });
   useLayoutEffect(() => {
-    chipNow.current = { byDefault, none: defaults.data?.start === null, blocked };
+    chipNow.current = { byDefault, none, why };
   });
   // Every chip change is previewed by the server; a send waits for the latest result (review #101 4차).
   const [choice] = useState(() => new ChipChoice<ChatSettings>(settingsApi.preview));
@@ -1019,19 +1018,12 @@ export function NewChatPage() {
   const take = (): SendAs => ({ pick: choice.now(), start: chipNow.current.byDefault });
   /** A choice refused is told once (#312), then it is as if it was not made. */
   const settled = async (as: SendAs = take()): Promise<Going> => {
-    const chosen = await choice.settled(as.pick).catch((e: unknown) => {
-      setPickFailed(false);
-      throw e;
-    });
+    const chosen = await choice.settled(as.pick, () => setPickFailed(false));
     return { chosen, chip: chosen ?? as.start };
   };
-  /**
-   * The one judgement right before each step that cannot be taken back (#480): nothing chosen for it, and nothing to
-   * start on by default any more — it stops. Whatever was picked since is the next send's.
-   */
+  /** Right before each step that cannot be taken back (#480): nothing chosen for it and no default any more — stopped. */
   const notBlocked = (sent: Going) => {
-    if (!sent.chosen && chipNow.current.none)
-      throw new ApiError(0, chipNow.current.blocked ? NOT_CHOSEN : "runtime_changed");
+    if (!sent.chosen && chipNow.current.none) throw new ApiError(0, chipNow.current.why);
   };
   /**
    * Made on the first file (uploads need a conversation) or on send, whichever comes first — once, with the chip's
@@ -1152,13 +1144,8 @@ export function NewChatPage() {
         const mine = !slot.created;
         if (!slot.created) {
           const p = (async () => {
-            // A refused pick is not told here (a file's making it): the first send tells it, and fits it (#480).
-            // A send on the default: the server's own start — another default read since: by name.
-            const same = (c: typeof chosen) =>
-              JSON.stringify(asRequest(c)) === JSON.stringify(asRequest(chipNow.current.byDefault));
-            const settings = sent
-              ? (sent.chosen ?? (same(sent.chip) ? null : sent.chip))
-              : await choice.last();
+            // (A refused pick is told by a send, not by a file; the server's own start is looked at in `fit`, #480.)
+            const settings = sent ? sent.chosen : await choice.last();
             // Signed out (another account) while the chip's choice was on its way: nothing is made for it; the
             // sign-in being checked again: waits for it (#308).
             if (!(await outbox.ready())) throw new Error("signed out");
@@ -1166,7 +1153,7 @@ export function NewChatPage() {
             qc.setQueryData(["conversation", c.id], c);
             // Listed at once (#308): a message refused before it moves there is found there (with its files).
             void qc.invalidateQueries({ queryKey: CONVERSATIONS_KEY });
-            return { id: c.id, none: c.settings === null };
+            return { id: c.id, settings: c.settings };
           })();
           p.catch(() => dropCreated(slot, p));
           // Its making under way keeps the account's slot for a screen back meanwhile (#376 U3).
@@ -1211,21 +1198,23 @@ export function NewChatPage() {
     };
   }, []);
   /**
-   * The conversation set to what the chip said as it was sent, before anything goes to it (#480): every time, but for
-   * one this very send made with it — what it was told before is never relied on. Nothing on the chip then: the default
-   * read since; none, and nothing the server could start it on: not sent. Its last check is the one before the send.
+   * The one rule right before anything is sent (#480): its conversation is really on what the chip said at the Enter
+   * (nothing then: the default, once read) — another, or none: it stops. One this very send made is as its making was
+   * answered; any other is set to the chip first, every time (nothing on it: only looked at).
    */
   const fit = async (made: MadeChat & { mine?: boolean }, sent: Going) => {
+    const { id, mine } = made;
+    const chip = asRequest(sent.chip);
     await stillHere(sent);
-    const change = asRequest(sent.chip ?? chipNow.current.byDefault);
-    if (!change && made.none) {
-      void defaults.refetch();
-      throw new ApiError(0, NOT_CHOSEN);
+    if (!mine) {
+      made = await (chip ? conversations.changeSettings(id, chip, outbox.account) : conversations.get(id));
+      qc.setQueryData(["conversation", id], made);
+      await stillHere(sent);
     }
-    if (!change || (made.mine && !made.none)) return;
-    const c = await conversations.changeSettings(made.id, change, outbox.account);
-    qc.setQueryData(["conversation", made.id], c);
-    await stillHere(sent);
+    const said = chip ?? asRequest(chipNow.current.byDefault);
+    if (made.settings && (!said || JSON.stringify(asRequest(made.settings)) === JSON.stringify(said))) return;
+    void defaults.refetch();
+    throw new ApiError(0, chipNow.current.why);
   };
   const go = async (key: string, as?: SendAs) => {
     // A first message queued: this new chat is the account's no longer — the next one starts afresh (#376 U3).
@@ -1395,7 +1384,7 @@ export function NewChatPage() {
         onDraft={keepDraft}
         onUsed={keepScreen}
         blocked={blocked}
-        over={over}
+        stopped={blocked ? null : errorText(new ApiError(0, why))}
         autoFocus
         chip={
           <RuntimeChip
@@ -1767,8 +1756,8 @@ function Composer(props: {
   onUsed?: () => void;
   /** Why nothing can be sent from here now (#480; said beside it by the page): Enter and 보내기 do nothing. */
   blocked?: string | undefined;
-  /** A reason that holds no longer, or that the page says itself (#480): gone from beside it and from its messages. */
-  over?: string | undefined;
+  /** Why a send stopped for its runtime is not sent, as things are now (#480; null: the page says it itself). */
+  stopped?: string | null | undefined;
   /**
    * Whose conversation this is is not known yet (its read on its way): Enter keeps the text — it goes only once the
    * owner's send can keep its one key from the first attempt (#308).
@@ -1964,12 +1953,14 @@ function Composer(props: {
   const ownSending = () =>
     outbox.snapshot().some((e) => owns(e) && (e.state === "sending" || e.state === "held") && !e.confirmed);
   const outgoing = useSyncExternalStore(outbox.subscribe, outbox.snapshot);
-  // Gone from here, for good, and from the messages it stopped (#480).
-  const { over } = props;
-  if (over && error?.text === over) setError(null, error.files);
+  // Kept as things are now, here and on the messages it stopped (#480).
+  const { stopped } = props;
+  const stale = (said: string | null | undefined) =>
+    stopped !== undefined && !!said && said !== stopped && STOPPED.includes(said);
+  if (error && stale(error.text)) setError(stopped ?? null, error.files);
   useEffect(() => {
-    if (over) for (const e of outgoing) if (e.error === over) outbox.patch(e.key, { error: null });
-  }, [over, outgoing, outbox]);
+    for (const e of outgoing) if (stale(e.error)) outbox.patch(e.key, { error: stopped ?? null });
+  });
   const sending =
     waiting || outgoing.some((e) => owns(e) && (e.state === "sending" || e.state === "held") && !e.confirmed);
   const heldOne = outgoing.find((e) => owns(e) && e.state === "held");

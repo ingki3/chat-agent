@@ -824,21 +824,82 @@ describe("#480: the new chat's defaults come with nothing to start on", () => {
   });
 
   it.each([
-    ["another default", [B], A],
-    ["nothing, then the same again", [null, A], undefined],
-    ["nothing, then another", [null, B], A],
+    ["another default", [B], false],
+    ["nothing, then the same again", [null, A], true],
+    ["nothing, then another", [null, B], false],
   ])(
-    "the default changed while the account is checked — %s: made with the one at the Enter",
-    async (_n, steps, as) => {
+    "the default changed while the account is checked — %s: sent only on the one at the Enter",
+    async (_n, steps, goes) => {
       const { t, make, checked } = await checking();
       for (const start of steps) await nothing(t, start && { ...start });
+      make.mockResolvedValue({ id: "CN", settings: steps.at(-1) } as never);
+      vi.mocked(settings.defaults).mockResolvedValue({ start: steps.at(-1) } as never);
       checked.ok(true);
       await t.tick();
-      const made = as && { runtime: as.runtime, model: as.model, useShared: false };
-      expect(make.mock.calls.map((c) => c[0])).toEqual([made]);
-      expect(t.sent.mock.calls.map((c) => c[0])).toEqual(["CN"]);
+      expect(make.mock.calls.map((c) => c[0])).toEqual([undefined]);
+      expect(t.sent.mock.calls.map((c) => c[0])).toEqual(goes ? ["CN"] : []);
+      expect([t.area()?.value, t.said().includes(CHANGED)]).toEqual([goes ? "" : "글", !goes]);
     },
   );
+
+  // Its conversation being made (its answer held), the default another or a pick approved: it goes only on the
+  // runtime it was to go with; stopped, its text is back with one reason, and the next one goes with the chip.
+  const HOW = ["Enter", "깊이 조사"] as const;
+  it.each(
+    HOW.flatMap((how) =>
+      (
+        [
+          ["on A, the default B read since", A, "default", B],
+          ["on A, the default B not read", A, "", B],
+          ["on A, nothing to start on any more, not read", A, "", null],
+          ["nothing read, made on none, the default read since", null, "default", null],
+          ["nothing read, made on none, a pick approved since", null, "pick", null],
+          ["nothing read, made on A, the default B read since", null, "default", A],
+        ] as const
+      ).map((c) => [how, ...c] as const),
+    ),
+  )("%s %s: not sent, told to send again; then it goes with the chip", async (how, _n, at, then, made) => {
+    vi.spyOn(settings, "preview").mockResolvedValue(B as never);
+    const t = await scene("/");
+    if (at) await nothing(t, at);
+    const answer = later<unknown>();
+    const make = vi.spyOn(conversations, "create").mockReturnValue(answer.p as never);
+    const went: string[] = [];
+    vi.spyOn(conversations, "changeSettings").mockImplementation(async (id, c) => {
+      went.push(`put ${c.runtime}`);
+      return { id, settings: { ...B, ...c } } as never;
+    });
+    t.sent.mockImplementation(async () => (went.push("send"), new Promise(() => {})));
+    vi.spyOn(research, "start").mockImplementation(async () => (went.push("send"), new Promise(() => {})));
+    await t.type("글");
+    if (how === "Enter") t.enter();
+    else t.press("깊이 조사");
+    await t.tick();
+    if (then === "default") await nothing(t, B);
+    if (then === "pick") await pickB();
+    await t.tick();
+    // What the server has now is read again by the page.
+    vi.mocked(settings.defaults).mockResolvedValue({ start: B } as never);
+    answer.ok({ id: "CN", settings: made });
+    await t.tick();
+    expect([went, make.mock.calls.map((c) => c[0]), t.area()!.value]).toEqual([[], [undefined], "글"]);
+    expect([said(t), t.said().split(CHANGED).length - 1, shownChip()]).toEqual([0, 1, "codex"]);
+    t.enter();
+    await t.tick();
+    expect([went, make.mock.calls.length]).toEqual([["put codex", "send"], 1]);
+  });
+
+  it("stopped, and nothing to start on is read after it: the page's one line says why, alone", async () => {
+    const t = await scene("/");
+    await nothing(t, A);
+    vi.spyOn(conversations, "create").mockResolvedValue({ id: "CN", settings: null } as never);
+    vi.mocked(settings.defaults).mockResolvedValue({ start: null } as never);
+    await t.type("글");
+    t.enter();
+    await t.tick();
+    expect([t.area()!.value, said(t), t.said().includes(CHANGED)]).toEqual(["글", 1, false]);
+    expect(t.sent).not.toHaveBeenCalled();
+  });
 
   it.each([
     ["approved", false],
@@ -891,7 +952,7 @@ describe("#480: the new chat's defaults come with nothing to start on", () => {
     ["a runtime picked", () => pickB()],
     ["the default read", (t) => nothing(t, A)],
   ] as [string, (t: Awaited<ReturnType<typeof scene>>) => Promise<void>][])(
-    "stopped for it before the defaults came, then %s: its reason goes",
+    "stopped for it before the defaults came, then %s: told to send again instead",
     async (_n, then) => {
       vi.spyOn(settings, "preview").mockResolvedValue(B as never);
       const t = await scene("/");
@@ -902,7 +963,7 @@ describe("#480: the new chat's defaults come with nothing to start on", () => {
       expect([t.area()!.value, said(t)]).toEqual(["글", 1]);
       await then(t);
       await t.tick();
-      expect([t.area()!.value, said(t)]).toEqual(["글", 0]);
+      expect([t.area()!.value, said(t), t.said().includes(CHANGED)]).toEqual(["글", 0, true]);
     },
   );
 });

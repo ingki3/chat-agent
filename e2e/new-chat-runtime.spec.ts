@@ -14,6 +14,7 @@ const PREVIEW = "**/api/settings/preview";
 const SETTINGS = /\/api\/conversations\/[^/]+\/settings$/;
 const CREATE = /\/api\/conversations$/;
 const WHY = "기본 런타임을 지금 쓸 수 없어요";
+const CHANGED = "기다리는 동안 런타임이 바뀌어 보내지 않았어요. 다시 보내 주세요.";
 const REFUSED = "허용되지 않은 런타임이에요.";
 const FILE = { name: "a.txt", mimeType: "text/plain", buffer: Buffer.from("a") };
 
@@ -618,7 +619,7 @@ test.describe("what the chip says is what answers", () => {
     await expect(chip(page)).toContainText("Claude Code");
   });
 
-  test("the runtime taken away since the screen read it: the server refuses it, nothing is sent", async ({
+  test("the runtime taken away since the screen read it: nothing is sent, the page says why", async ({
     page,
     browser,
     baseURL,
@@ -629,10 +630,81 @@ test.describe("what the chip says is what answers", () => {
     await allow(browser, baseURL!, false);
     await box(page).fill("보낼 글");
     await send(page).click();
-    await expect(alert(page, REFUSED)).toBeVisible();
-    await expect(box(page)).toHaveValue("보낼 글");
-    expect(log).toEqual([MADE, PUT]);
+    await blocked(page, "보낼 글");
+    await expect(page.getByText(CHANGED)).toHaveCount(0);
+    expect(log).toEqual([MADE]);
   });
+
+  /** Its conversation made on the server, the answer held: `fields` changed in it. */
+  async function making(page: Page, start: () => Promise<void>, fields?: Record<string, unknown>) {
+    const made = gate();
+    const go = gate();
+    await page.route(CREATE, async (r) => {
+      if (r.request().method() !== "POST") return r.fallback();
+      const res = await r.fetch();
+      const c = (await res.json()) as object;
+      made.open();
+      await go.p;
+      await r.fulfill({ status: res.status(), json: { ...c, ...fields } });
+    });
+    await start();
+    await made.p;
+    return go.open;
+  }
+  /** Stopped: its text back, one reason, nothing but the conversation written; then it goes with the chip. */
+  async function stopped(page: Page, log: string[], runtime: string) {
+    await expect(alert(page, CHANGED)).toBeVisible();
+    await expect(page.getByText(CHANGED)).toHaveCount(1);
+    await saidTimes(page, 0);
+    await expect(box(page)).toHaveValue("첫 글");
+    expect(log).toEqual([MADE]);
+    await box(page).press("Enter");
+    await inChat(page);
+    await answeredBy(page, runtime);
+    expect(log.filter((l) => l === PUT)).toHaveLength(1);
+  }
+
+  for (const how of ["Enter", "깊이 조사"] as const)
+    test(`${how}, another default before its conversation is made, read here before its answer: not sent; the next one goes with that default`, async ({
+      page,
+      baseURL,
+    }) => {
+      await page.goto("/");
+      await expect(chip(page)).toContainText("Claude Code");
+      const log = writes(page);
+      await box(page).fill("첫 글");
+      await setDefault(page, baseURL!, "codex");
+      const answer = await making(page, () =>
+        how === "Enter" ? box(page).press("Enter") : research(page).click(),
+      );
+      await lookAgain(page);
+      await expect(chip(page)).toContainText("Codex");
+      answer();
+      await stopped(page, log, "codex");
+    });
+
+  for (const [since, runtime] of [
+    ["the default read", "claude-code"],
+    ["a pick approved", "codex"],
+  ] as const)
+    test(`nothing on the chip, made on none, ${since} before its answer: not sent, and says so`, async ({
+      page,
+    }) => {
+      const read = gate();
+      await page.route(DEFAULTS, async (r) => (await read.p, r.continue()));
+      await page.goto("/");
+      const log = writes(page);
+      await box(page).fill("첫 글");
+      const answer = await making(page, () => box(page).press("Enter"), { settings: null });
+      if (runtime === "codex") await picked(page, "Codex");
+      else {
+        read.open();
+        await expect(chip(page)).toContainText("Claude Code");
+      }
+      answer();
+      await stopped(page, log, runtime);
+      read.open();
+    });
 
   test("started by a fallback, a file first: the notice is still said, once", async ({
     page,
