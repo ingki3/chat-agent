@@ -12,7 +12,7 @@ import {
 } from "@agentlee/shared";
 import type { Db } from "../db/client.js";
 import { conversations, messages, runtimeSessions } from "../db/schema.js";
-import { callShown, kindIn, readRecorded } from "../artifacts/shown.js";
+import { callShown, kindIn, readRecorded, takeCall } from "../artifacts/shown.js";
 import {
   knownSecrets,
   PartsScrubCache,
@@ -228,7 +228,7 @@ export class ConversationStore {
       if (as.type === "tool_call") names.set(as.id, as.name);
       if (p.type === "tool_call") return { ...p, input: callShown(p.name, p.input, kindOf) };
       if (p.type === "tool_result" && as.type === "tool_result")
-        return { ...p, output: readRecorded(names.get(as.callId), p.output) };
+        return { ...p, output: readRecorded(takeCall(names, as.callId), p.output) };
       return p;
     });
     return { ...shell.before, parts: shown, ...shell.after } as Message;

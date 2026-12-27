@@ -134,6 +134,13 @@ export function callShown(
   return shows ? withoutDocument(input) : input;
 }
 
+/** The call an answer ends, by its id: taken out of the open ones, so no later answer goes by it (#545). */
+export function takeCall<T>(open: Map<string, T>, callId: string): T | undefined {
+  const call = open.get(callId);
+  open.delete(callId);
+  return call;
+}
+
 /** What an answer of `artifact_read` says of the version it read, or of why it read none: all its fields but the text. */
 const READ_FIELDS = new Set(
   "artifactId kind version latestVersion language url chars offset next hint title error".split(" "),

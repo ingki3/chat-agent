@@ -1424,6 +1424,31 @@ describe("what reading a document answers (#545)", () => {
     );
   });
 
+  it("is given back by its own call alone, also where an ended call had the same id", async () => {
+    const w = await reads();
+    const name = synthetic();
+    const tools = ["doc_read", `read ${name}`, "doc_list"];
+    await w.say(tools.map((tool, k): FakeStep => ({ tool, ms: 0, output: { count: k + 1 } })));
+    const sql = w.db.$client;
+    for (const [table, column] of [
+      ["messages", "parts"],
+      ["run_events", "data"],
+    ])
+      sql.prepare(`update ${table} set ${column} = replace(${column}, '"call-2"', '"call-1"')`).run();
+    const { id } = sql.prepare("select id from runs where conversation_id = ?").get(w.c.id) as { id: string };
+    const replay = () => w.app.runs!.eventsAfter(id, 0).map((e) => e.data);
+    const replayed = () => replay().flatMap((e) => (e.type === "tool_end" ? [e.output] : []));
+    const own = async () => w.outputs(await w.read(w.owner, w.messages));
+    const all = [{ count: 1 }, { count: 2 }, { count: 3 }];
+    expect({ own: await own(), replayed: replayed() }).toEqual({ own: all, replayed: all });
+    knownSecrets.add(name);
+    await w.app.storedRescrub!.idle();
+    const starts = replay().flatMap((e) => (e.type === "tool_start" ? [e.name] : []));
+    expect(starts).toEqual(["doc_read", "doc_list"]);
+    const left = [{ count: 1 }, null, { count: 3 }];
+    expect({ own: await own(), replayed: replayed() }).toEqual({ own: left, replayed: left });
+  });
+
   it("is given whole to the model: written back it is refused, and saved without the value", async () => {
     const w = await reads();
     const secret = synthetic();

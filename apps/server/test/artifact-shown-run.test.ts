@@ -570,6 +570,33 @@ describe("what reading a document answers, in whatever form it comes (#545)", ()
     },
   );
 
+  it("is a call's one answer: another by the same id has no call of its own, recorded and read", async () => {
+    const w = await world();
+    const start = w.runtime.start.bind(w.runtime);
+    w.runtime.start = async (ctx) => {
+      const s = await start(ctx);
+      const turn = s.turn.bind(s);
+      s.turn = (input) => {
+        const t = turn(input);
+        const events = (async function* () {
+          for await (const e of t.events) {
+            yield e;
+            if (e.type === "tool_end") yield { ...e, output: { count: 2 } };
+          }
+        })();
+        return Object.assign(Object.create(t) as typeof t, { events });
+      };
+      return s;
+    };
+    const { run, live, parts } = await w.turn([{ tool: "doc_read", ms: 0, output: { count: 1 } }]);
+    expect(parts.flatMap((p) => (p.type === "tool_result" ? [p.output] : []))).toEqual([{ count: 1 }, null]);
+    const replay = w.app.runs!.eventsAfter(run.id, 0).map((e) => e.data);
+    expect(replay.flatMap((e) => (e.type === "tool_end" ? [e.output] : []))).toEqual([{ count: 1 }, null]);
+    expect(live.match(/"tool_end"/g)).toHaveLength(2);
+    expect(live).not.toContain('"count":2');
+    expect(w.held('{"count":2}')).toEqual([]);
+  });
+
   it("has its title masked as any tool's answer has", async () => {
     const w = await world();
     const title = `키 ${secret} api_key=synthetic0123456789`;

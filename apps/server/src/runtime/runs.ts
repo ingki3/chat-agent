@@ -76,7 +76,7 @@ import { EVENT_RETENTION_MS } from "./retention.js";
 import { classifyError, runFailureCategory, type ErrorLog } from "../observability/errors.js";
 import { registerToolNames, toolLabel } from "../observability/policy.js";
 import { OUR_TOOL_PREFIX } from "./lockdown.js";
-import { callShown, kindIn, readRecorded } from "../artifacts/shown.js";
+import { callShown, kindIn, readRecorded, takeCall } from "../artifacts/shown.js";
 import {
   assembleInstructions,
   defaultTemplates,
@@ -1010,7 +1010,10 @@ export class RunManager {
           return { ...e, data: { ...e.data, input: callShown(e.data.name, e.data.input, kindOf) } };
         // An answer to a call that read a document goes without its text (#545), one whose call is not here too.
         if (e.data.type === "tool_end" && stored.type === "tool_end")
-          return { ...e, data: { ...e.data, output: readRecorded(names.get(stored.callId), e.data.output) } };
+          return {
+            ...e,
+            data: { ...e.data, output: readRecorded(takeCall(names, stored.callId), e.data.output) },
+          };
         const part = stored.type === "part_update" ? shown(stored) : undefined;
         return part ? { ...e, data: { ...e.data, part } as StreamEvent } : e;
       })
@@ -1720,9 +1723,7 @@ export class RunManager {
     }
   }
 
-  private toolEnded(run: RunRow, live: Live, callId: string, isError: boolean): void {
-    const t = live.tools.get(callId);
-    live.tools.delete(callId);
+  private toolEnded(run: RunRow, t: { name: string; startedAt: number } | undefined, isError: boolean): void {
     const ids = {
       userId: run.userId,
       conversationId: run.conversationId,
@@ -2340,11 +2341,9 @@ export class RunManager {
           flush(true);
         } else if (ev.type === "tool_end") {
           const extra = ev.isError ? { isError: true } : {};
-          const output = readRecorded(
-            live.tools.get(ev.callId)?.name,
-            redactSecrets(scrubKnownDeep(ev.output ?? null)),
-          );
-          this.toolEnded(run, live, ev.callId, ev.isError === true);
+          const call = takeCall(live.tools, ev.callId);
+          const output = readRecorded(call?.name, redactSecrets(scrubKnownDeep(ev.output ?? null)));
+          this.toolEnded(run, call, ev.isError === true);
           parts.push({ type: "tool_result", callId: ev.callId, output, ...extra });
           this.emit(runId, { type: "tool_end", messageId, callId: ev.callId, output, ...extra });
           // An artifact tool has written by now: its card shows while the reply goes on (#28).
