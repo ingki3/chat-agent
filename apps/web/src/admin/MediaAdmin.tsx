@@ -347,6 +347,7 @@ function SettingsForm({
         ok: false,
         // Not only refusals: an answer this page cannot read keeps what it was (another build: reload, #262).
         code: errorCode(e),
+        text: errorText(e),
         kind: e instanceof ApiError ? (e.body as { kind?: string } | undefined)?.kind : undefined,
       }),
     onSettled: screen.refresh,
@@ -467,7 +468,7 @@ function SettingsForm({
             {failedKind && `${MEDIA_KIND_LABEL[failedKind]}: `}
             {/* Until a read started after the refusal is shown, the latest values are not here yet. */}
             {(failed === "media_settings_changed" && conflictNotice(refreshed, read)) ||
-              errorText(new ApiError(0, failed))}
+              (pending?.phase === "failed" && pending.text)}
           </p>
         )}
         {saved && (

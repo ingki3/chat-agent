@@ -1,0 +1,119 @@
+import { createElement as h, type ReactNode } from "react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { afterEach, expect, it, vi } from "vitest";
+import { DEFAULT_MEDIA_SETTINGS } from "@agentlee/shared";
+import { MediaAdmin } from "../src/admin/MediaAdmin.js";
+import { access, admin, ApiError } from "../src/api.js";
+import { UserAdmin } from "../src/UserAdmin.js";
+import { FakeElement, stage } from "./helpers/fake-page.js";
+
+/** #570: the two screens that keep a failure and draw it later say what its status said, not its code. */
+type Node = FakeElement & { kids: Node[]; nodeValue?: string };
+type Props = Record<string, (e?: object) => void>;
+let page: ReturnType<typeof stage> | undefined;
+afterEach(() => {
+  page?.unmount();
+  page = undefined;
+  vi.restoreAllMocks();
+});
+
+async function show(view: ReactNode) {
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  Object.defineProperty(navigator, "onLine", { value: true, configurable: true });
+  // React DOM reads a <select>'s options as it mounts.
+  Object.assign(FakeElement.prototype, { options: [] });
+  page = stage(() => h(QueryClientProvider, { client: qc }, view));
+  const doc = page.win.document as unknown as { createTextNode: (s: string) => unknown };
+  doc.createTextNode = (s: string) =>
+    Object.assign(new FakeElement("span", page!.win.document as never), { nodeType: 3, nodeValue: s });
+  Object.assign(page.win, { location: { pathname: "/admin" } });
+  const tick = async () => {
+    for (let i = 0; i < 4; i++) {
+      await page!.caughtUp();
+      await new Promise((r) => setTimeout(r, 5));
+    }
+  };
+  const all = (n: Node): Node[] => [n, ...n.kids.flatMap(all)];
+  const said = (n: Node) =>
+    all(n)
+      .map((x) => x.nodeValue ?? x.textContent)
+      .join("");
+  const nodes = () => all(page!.box as unknown as Node);
+  /** Does `what` of the element found, as its event would. */
+  const act = async (what: string, find: (n: Node) => boolean) => {
+    const el = nodes().find(find)! as unknown as Record<string, Props>;
+    el[Object.keys(el).find((x) => x.startsWith("__reactProps"))!]![what]!({ preventDefault: () => {} });
+    await tick();
+  };
+  const click = (label: string) => act("onClick", (n) => n.nodeName === "BUTTON" && said(n) === label);
+  await tick();
+  return { act, click, text: () => said(page!.box as unknown as Node) };
+}
+
+it("media settings: a save answered 502 from in front of the server", async () => {
+  vi.spyOn(admin, "media").mockResolvedValue({
+    key: {
+      source: "none",
+      last4: null,
+      limitUsd: null,
+      limitRemainingUsd: null,
+      usageUsd: null,
+      checkedAt: null,
+      generation: "g:1",
+    },
+    settings: DEFAULT_MEDIA_SETTINGS,
+    settingsRevision: "R1",
+    youthStrictModeration: true,
+    compose: { ready: true, checkedAt: 1 },
+  });
+  const save = vi.spyOn(admin, "saveMediaSettings").mockRejectedValue(new ApiError(502, "unknown"));
+  const s = await show(h(MediaAdmin));
+  await s.act("onSubmit", (n) => n.attrs.get("aria-label") === "미디어 생성 설정");
+  expect(save).toHaveBeenCalledTimes(1);
+  expect(s.text()).toContain("서버가 잠시 답하지 않아요. 잠시 뒤 다시 확인해 주세요.");
+  expect(s.text()).not.toContain("unknown");
+});
+
+/** The family screen, a deactivation confirmed: what its Access result says. */
+async function deactivated() {
+  vi.stubGlobal("confirm", () => true);
+  vi.spyOn(admin, "users").mockResolvedValue([
+    { id: "u2", name: "Test", email: "t@example.com", role: "member", youth: false, active: true },
+  ] as never);
+  const off = vi.spyOn(admin, "deactivate").mockResolvedValue(undefined as never);
+  const s = await show(h(UserAdmin, { selfId: "u1" }));
+  await s.click("비활성화");
+  return { ...s, off };
+}
+const preview = {
+  mode: "auto",
+  revision: "r",
+  final: [],
+  add: [],
+  remove: [],
+  drift: null,
+  policyName: null,
+};
+
+it.each([
+  [500, "internal_error", "서버에서 문제가 생겼어요. 잠시 뒤 다시 확인해 주세요."],
+  [504, "unknown", "서버의 답이 늦어 결과를 확인하지 못했어요. 잠시 뒤 다시 확인해 주세요."],
+])("family accounts: saved, then the Access list answered %i", async (status, code, words) => {
+  vi.spyOn(access, "preview").mockResolvedValue(preview as never);
+  vi.spyOn(access, "apply").mockRejectedValue(new ApiError(status, code));
+  const s = await deactivated();
+  await s.click("확인하고 저장·반영");
+  expect(s.off).toHaveBeenCalledTimes(1);
+  expect(s.text()).toContain(
+    `저장했지만 Access에 반영 안 됨 — ${words} 관리자 → Access 탭에서 다시 시도하세요.`,
+  );
+  expect(s.text()).not.toContain(code);
+});
+
+it("family accounts: saved with no preview, nothing more to say", async () => {
+  vi.spyOn(access, "preview").mockRejectedValue(new ApiError(502, "unknown"));
+  const s = await deactivated();
+  expect(s.text()).toContain("Access 목록을 읽지 못했어요(서버가 잠시 답하지 않아요.");
+  await s.click("저장");
+  expect(s.text()).toContain("저장했지만 Access에 반영 안 됨. 관리자 → Access 탭에서 다시 시도하세요.");
+});

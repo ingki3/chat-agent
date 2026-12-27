@@ -301,7 +301,7 @@ describe("media admin screen rules (#238)", () => {
     expect(shown(again, twenty, again.reads.start()).locked).toBe(false);
     // Refused: the form mounted now shows the error, the values stay as the draft with their own base.
     const no = again.beginSave(twenty, "R5")!;
-    again.settleSave(no, { ok: false, code: "media_settings_changed" });
+    again.settleSave(no, { ok: false, code: "media_settings_changed", text: "" });
     expect(shown(again, fifty, again.reads.current())).toEqual({
       values: twenty,
       locked: false,
@@ -362,7 +362,7 @@ describe("media admin screen rules (#238)", () => {
   it("r8: a late answer of an older operation is ignored — save then reload", () => {
     const t = store();
     const save = t.st.beginSave(twenty, "R2")!;
-    t.st.settleSave(save, { ok: false, code: "media_settings_changed" });
+    t.st.settleSave(save, { ok: false, code: "media_settings_changed", text: "" });
     const reload = t.st.beginReload()!;
     expect(t.st.settleSave(save, { ok: true })).toBe(false);
     expect(t.st.op).toBe("reload");
@@ -388,7 +388,7 @@ describe("media admin screen rules (#238)", () => {
   it("r9: a new edit replacing a failed draft also clears the reload-failure note", () => {
     const t = store();
     const save = t.st.beginSave(twenty, "R1")!;
-    t.st.settleSave(save, { ok: false, code: "media_settings_changed" });
+    t.st.settleSave(save, { ok: false, code: "media_settings_changed", text: "" });
     t.st.settleReload(t.st.beginReload()!, false);
     expect(t.st.reloadFailed).toBe(true);
     t.st.clearSave(); // the admin edits
@@ -400,7 +400,7 @@ describe("media admin screen rules (#238)", () => {
     const t = store();
     const before = t.st.reads.start(); // the read shown at the refusal
     const id = t.st.beginSave(twenty, "R1")!;
-    t.st.settleSave(id, { ok: false, code: "media_settings_changed" });
+    t.st.settleSave(id, { ok: false, code: "media_settings_changed", text: "" });
     // Still the old read: "불러오는 중…", no re-save yet.
     expect(shown(t.st, fifty, before)).toMatchObject({ failed: "media_settings_changed", refreshed: false });
     // The recovery read (started after the refusal) arrives: the latest values are here, re-save may go.
@@ -424,7 +424,7 @@ describe("media admin screen rules (#238)", () => {
     const t = store();
     const before = t.st.reads.start();
     const id = t.st.beginSave(twenty, "R1")!;
-    t.st.settleSave(id, { ok: false, code: "media_settings_changed" });
+    t.st.settleSave(id, { ok: false, code: "media_settings_changed", text: "" });
     expect(shown(t.st, fifty, before).refreshed).toBe(false);
   });
 

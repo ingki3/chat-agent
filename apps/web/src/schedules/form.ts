@@ -9,6 +9,7 @@ import type {
 } from "@agentlee/shared";
 import { ApiError, errorCode, errorText } from "../api.js";
 import { runtimeLimit } from "../chat/chip.js";
+import { firstOutcome } from "../chat/outbox.js";
 
 /**
  * The schedule form's pure parts (#55): what a save sends, what it says when it fails, the line next to the runtime
@@ -33,7 +34,7 @@ const asRequest = (c: ChatSettings): ChangeSettingsRequest => ({
   useShared: c.useShared,
 });
 
-/** A create that was sent and never answered (#326): the server may have made the schedule. */
+/** A create that was sent and not known to be refused (#326, #570): the server may have made the schedule. */
 class CreateUnanswered extends Error {}
 
 /**
@@ -65,7 +66,9 @@ export async function saveSchedule(
         ...picked,
       })
       .catch((e: unknown) => {
-        throw errorCode(e) === "connection_failed" ? new CreateUnanswered() : e;
+        throw errorCode(e) === "connection_failed" || (e instanceof ApiError && firstOutcome(e) === "unknown")
+          ? new CreateUnanswered()
+          : e;
       });
   const body: UpdateScheduleRequest = { ...picked };
   if (v.name.trim() !== editing.name) body.name = v.name;
