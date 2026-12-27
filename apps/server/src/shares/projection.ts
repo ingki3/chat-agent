@@ -355,15 +355,16 @@ export class SharePolicy {
    * so the document can be downloaded — no other file of the conversation.
    */
   artifactSnapshot(artifactId: string, conversationId: string): SnapshotItem[] {
-    const versions = this.artifacts.versions(artifactId);
-    const out: SnapshotItem[] = versions.map((v) => ({
+    const out: SnapshotItem[] = this.artifacts.versionNumbers(artifactId).map((version) => ({
       itemType: "artifact_version" as const,
       itemId: artifactId,
-      revision: v.version,
+      revision: version,
       digest: null,
     }));
+    // Made at every read of a shared artifact: only a document's texts are read, as they name its files.
     const isDocument = this.artifacts.get(artifactId)?.kind === "document";
-    for (const f of this.filesOf(conversationId, isDocument ? versions.map((v) => fileNamed(v.content)) : []))
+    const named = isDocument ? this.artifacts.versions(artifactId).map((v) => fileNamed(v.content)) : [];
+    for (const f of this.filesOf(conversationId, named))
       out.push({ itemType: "file", itemId: f.id, revision: 0, digest: f.sha256 });
     return out;
   }
