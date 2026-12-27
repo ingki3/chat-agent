@@ -2115,6 +2115,7 @@ function Composer(props: {
         draft: out.draft,
         text: q.text.trim(),
         input: q.text,
+        speech: speechNote,
         fileIds,
         attachments: chips,
         composer: composerId,
@@ -2205,6 +2206,7 @@ function Composer(props: {
       outbox.markRestored(e.key, composerId);
       setDeferred(IDLE);
       setText(e.input);
+      setSpeechNote(!!e.speech);
       attach.restore(chips);
       setError(note || null, notes);
       return true;
