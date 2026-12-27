@@ -296,7 +296,8 @@ const forItsForm: Refused[] = [
 const forItsLength: Refused[] = [
   [
     "over the characters, at its start",
-    { kind: "markdown", content: `${at}\n\n${fill("text \\* more\n", max)}` },
+    // Few marks: read by the Markdown reader, half a megabyte of them came near the time limit in CI.
+    { kind: "markdown", content: `${at}\n\n${fill(`${"text ".repeat(200)}\\* more\n\n`, max)}` },
     /-32602.* at content$/,
   ],
   ["over the characters, at its end", { kind: "html", content: html + page }, /-32602.* at content$/],
