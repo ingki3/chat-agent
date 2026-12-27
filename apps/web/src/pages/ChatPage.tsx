@@ -2038,14 +2038,15 @@ function Composer(props: {
   const [checking, setChecking] = useState(false);
   /** Enter pressed while the new chat's target is read: said beside the composer until it is known. */
   const [targetHint, setTargetHint] = useState(false);
-  const textRef = useRef(text);
+  // With its notice (#514): cleared and the same words typed again is another text — the user's own.
+  const textRef = useRef({ text, speechNote });
   const attachRef = useRef(attach);
   useEffect(() => {
-    textRef.current = text;
+    textRef.current = { text, speechNote };
     attachRef.current = attach;
   });
   const composerNow = () =>
-    `${textRef.current}\u0000${attachRef.current.ready.join(",")}\u0000${attachRef.current.items
+    `${textRef.current.text}\u0000${textRef.current.speechNote}\u0000${attachRef.current.ready.join(",")}\u0000${attachRef.current.items
       .map((x) => `${x.key}:${x.status}`)
       .join(",")}`;
   /**
@@ -2115,6 +2116,7 @@ function Composer(props: {
         draft: out.draft,
         text: q.text.trim(),
         input: q.text,
+        speech: speechNote,
         fileIds,
         attachments: chips,
         composer: composerId,
@@ -2205,6 +2207,7 @@ function Composer(props: {
       outbox.markRestored(e.key, composerId);
       setDeferred(IDLE);
       setText(e.input);
+      setSpeechNote(!!e.speech);
       attach.restore(chips);
       setError(note || null, notes);
       return true;
