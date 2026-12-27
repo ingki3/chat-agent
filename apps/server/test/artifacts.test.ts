@@ -25,6 +25,7 @@ import {
   CHART_READY_HASH,
   ESCAPE_BRIDGE,
   ESCAPE_BRIDGE_HASH,
+  HTML_ESCAPE_BRIDGE,
   artifactCsp,
   attachment,
   chartSvg,
@@ -1317,27 +1318,17 @@ describe("artifact panel, cards and list (#28)", () => {
     const id = app.artifacts!.create(scope, { kind: "html", title: "h", content: html }).artifact.id;
     const raw = await get(app, `/a/${id}/v/1/raw`, f.cookies.owner);
     // Appended after the document (never before its doctype), its hash in policy A; policy B unchanged.
-    expect(raw.body).toBe(html + ESCAPE_BRIDGE);
+    expect(raw.body).toBe(html + HTML_ESCAPE_BRIDGE);
     const [a, b] = (raw.headers as Record<string, string | string[] | undefined>)[
       "content-security-policy"
     ] as string[];
-    const bridge = /<script>(.*)<\/script>$/.exec(ESCAPE_BRIDGE)![1]!;
+    const bridge = /<script>(.*)<\/script>$/.exec(HTML_ESCAPE_BRIDGE)![1]!;
     expect(a).toContain(sha(bridge));
     expect(a).toContain(sha("go()"));
     expect(b).not.toContain("sha256-");
     // The bridge sends one fixed message and nothing else.
     expect(bridge).toContain(`postMessage({type:"${ARTIFACT_ESCAPE_MESSAGE}"},"*")`);
     expect(bridge).not.toMatch(/document\.|innerHTML|location|cookie|fetch/);
-    // Only for a new Escape, not one still held, nor one the document used (#478).
-    const sent: unknown[] = [];
-    let onKey: (e: object) => void = () => {};
-    const listen = (_type: string, fn: typeof onKey) => (onKey = fn);
-    new Function("addEventListener", "window", bridge)(listen, {
-      parent: { postMessage: (m: unknown) => sent.push(m) },
-    });
-    for (const e of [{ repeat: true }, { defaultPrevented: true }, { key: "a" }, {}])
-      onKey({ key: "Escape", repeat: false, defaultPrevented: false, ...e });
-    expect(sent).toEqual([{ type: ARTIFACT_ESCAPE_MESSAGE }]);
     // Not in the downloaded file; not in other kinds (no scripts there at all).
     expect((await get(app, `/a/${id}/v/1/download`, f.cookies.owner)).body).toBe(html);
     const svg = app.artifacts!.create(scope, {
@@ -1362,9 +1353,57 @@ describe("artifact panel, cards and list (#28)", () => {
     const t = await get(app, `/a/${table}/v/1/raw`, f.cookies.owner);
     expect(t.headers["content-security-policy"]).toBe(artifactCsp([ESCAPE_BRIDGE_HASH]));
     expect(t.body.endsWith(ESCAPE_BRIDGE)).toBe(true);
-    expect(ESCAPE_BRIDGE_HASH).toBe(sha(bridge));
+    expect(ESCAPE_BRIDGE_HASH).toBe(sha(/<script>(.*)<\/script>$/.exec(ESCAPE_BRIDGE)![1]!));
     expect((await get(app, `/a/${table}/v/1/download?format=html`, f.cookies.owner)).body).not.toContain(
       "<script",
     );
+  });
+
+  it("an HTML original's bridge leaves out an Escape still held; the other kinds keep theirs, each by its own hash (#478)", async () => {
+    const { app, f } = await newApp();
+    const cv = app.conversations!.create(f.users.owner.id);
+    const scope = { userId: f.users.owner.id, conversationId: cv.id, runId: "r" };
+    const served = async (input: Parameters<NonNullable<typeof app.artifacts>["create"]>[1]) => {
+      const r = await get(
+        app,
+        `/a/${app.artifacts!.create(scope, input).artifact.id}/v/1/raw`,
+        f.cookies.owner,
+      );
+      const script = /<script>([^<]*)<\/script>$/.exec(r.body)![1]!;
+      const csp = [(r.headers as Record<string, string | string[] | undefined>)["content-security-policy"]!];
+      // The keys it tells the app of, of: still held, used by the document, another key, a new Escape.
+      const told: number[] = [];
+      let onKey: (e: object) => void = () => {};
+      let at = 0;
+      new Function("addEventListener", "window", script)((_type: string, fn: typeof onKey) => (onKey = fn), {
+        parent: { postMessage: () => told.push(at) },
+      });
+      for (const e of [{ repeat: true }, { defaultPrevented: true }, { key: "a" }, {}]) {
+        onKey({ key: "Escape", repeat: false, defaultPrevented: false, ...e });
+        at++;
+      }
+      return { script, policyA: csp.flat()[0]!, told };
+    };
+    const old = /<script>(.*)<\/script>$/.exec(ESCAPE_BRIDGE)![1]!;
+    const html = await served({ kind: "html", title: "h", content: "<p>문서</p>" });
+    expect(html.told).toEqual([3]);
+    expect(html.policyA).toContain(sha(html.script));
+    expect(html.policyA).not.toContain(sha(old));
+    for (const input of [
+      { kind: "markdown", title: "m", content: "# m" },
+      { kind: "code", title: "c", content: "x = 1" },
+      { kind: "table", title: "t", table: { columns: ["a"], rows: [["b"]] } },
+      {
+        kind: "chart",
+        title: "g",
+        chart: { type: "bar", labels: ["a"], series: [{ name: "s", values: [1] }] },
+      },
+    ] as const) {
+      const other = await served(input as never);
+      expect(other.script, input.kind).toBe(old);
+      expect(other.told, input.kind).toEqual([0, 3]);
+      expect(other.policyA, input.kind).toContain(sha(old));
+      expect(other.policyA, input.kind).not.toContain(sha(html.script));
+    }
   });
 });

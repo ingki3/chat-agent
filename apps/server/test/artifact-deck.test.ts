@@ -14,7 +14,7 @@ import {
 import { ARTIFACT_CREATE_TOOL, ARTIFACT_UPDATE_TOOL } from "@agentlee/mcp-tools/artifacts";
 import { buildApp } from "../src/app.js";
 import { deckHtml } from "../src/artifacts/deck.js";
-import { ESCAPE_BRIDGE, serveVersion } from "../src/artifacts/serve.js";
+import { HTML_ESCAPE_BRIDGE, serveVersion } from "../src/artifacts/serve.js";
 import { loadConfig } from "../src/config.js";
 import { createTestDb } from "../src/db/client.js";
 import { RuntimeRegistry, type RuntimeSession, type StartContext } from "../src/runtime/adapter.js";
@@ -420,7 +420,7 @@ describe("a deck as the app, a share and a public link serve it (#478 C8)", () =
 
     const app = await w.owner.get(`/a/${id}/v/1/raw`);
     const inApp = serveVersion("html", "발표", content, { escapeBridge: true })!;
-    expect(app.body).toBe(content + ESCAPE_BRIDGE);
+    expect(app.body).toBe(content + HTML_ESCAPE_BRIDGE);
     expect([app.headers["content-security-policy"]].flat()).toEqual([...inApp.csp]);
     const { path } = (await w.link(id)).body;
     const out = await w.as().get(`${path}/raw`);
@@ -456,7 +456,7 @@ describe("a deck as the app, a share and a public link serve it (#478 C8)", () =
       target: { audience: "users", userIds: [w.f.users.shared.id] },
       mode: "live",
     });
-    expect((await viewer.get(`/a/${id}/v/1/raw`)).body).toBe(content + ESCAPE_BRIDGE);
+    expect((await viewer.get(`/a/${id}/v/1/raw`)).body).toBe(content + HTML_ESCAPE_BRIDGE);
     const r = await viewer.post(`/api/shares/${s.json<{ id: string }>().id}/fork`);
     const copy = w.store.list(r.json<{ conversation: { id: string } }>().conversation.id)[0]!;
     expect(w.store.version(copy.id, 1)!.content).toBe(content);

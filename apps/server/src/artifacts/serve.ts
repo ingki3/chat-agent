@@ -896,13 +896,19 @@ export type Served = { type: string; body: string; csp: readonly string[]; diagr
  * only — an HTML original and the server-drawn chart and table pages; not to downloads or exports — as an inline
  * script allowed by its hash (policy A for HTML; the chart and table pages allow that hash and nothing else). It
  * carries nothing but its type; the app accepts it only from the frame it shows, in exactly this shape, and only
- * closes. An artifact that handles Escape itself (`preventDefault`) keeps it. One still held sends nothing: the browser
- * keeps the Escape that ends full view (#478) to itself, and only its repeats come here.
+ * closes. An artifact that handles Escape itself (`preventDefault`) keeps it.
  */
-const ESCAPE_SCRIPT = `addEventListener("keydown",function(e){if(e.key==="Escape"&&!e.repeat&&!e.defaultPrevented&&window.parent!==window)window.parent.postMessage({type:"${ARTIFACT_ESCAPE_MESSAGE}"},"*")})`;
+const escapeScript = (but = "") =>
+  `addEventListener("keydown",function(e){if(e.key==="Escape"${but}&&!e.defaultPrevented&&window.parent!==window)window.parent.postMessage({type:"${ARTIFACT_ESCAPE_MESSAGE}"},"*")})`;
+const ESCAPE_SCRIPT = escapeScript();
 export const ESCAPE_BRIDGE = `<script>${ESCAPE_SCRIPT}</script>`;
 /** The bridge's `script-src` source. */
 export const ESCAPE_BRIDGE_HASH = hashOf(ESCAPE_SCRIPT);
+/**
+ * An HTML original's own (its hash in policy A like any script's): an Escape still held sends nothing. Only HTML has full
+ * view (#478): the browser keeps the Escape that ends it to itself, and only that one's repeats come to the frame.
+ */
+export const HTML_ESCAPE_BRIDGE = `<script>${escapeScript("&&!e.repeat")}</script>`;
 /**
  * A chart page in the app's frame says it has loaded (#306, `ARTIFACT_CHART_READY_MESSAGE`): the answer's chart frame
  * shows only a page that said so — a refused original (403, 404, 409: no such script) becomes its notice. One fixed
@@ -934,7 +940,7 @@ export function serveVersion(
   switch (kind) {
     case "html": {
       // Appended at the end: parsed into the body, never before a doctype (no quirks mode).
-      const { body, csp } = prepareHtml(opts.escapeBridge ? content + ESCAPE_BRIDGE : content);
+      const { body, csp } = prepareHtml(opts.escapeBridge ? content + HTML_ESCAPE_BRIDGE : content);
       return { type: "text/html; charset=utf-8", body, csp };
     }
     case "svg":
