@@ -2,7 +2,15 @@ import { createContext, useState } from "react";
 
 /** px from the bottom that still counts as "at the bottom". */
 export const NEAR = 80;
-/** A user's gesture lasts this long after its last input, or after the last scroll it made (a wheel's animation, a fling). */
+/**
+ * One gesture's move of up to this many px is a slip, not meant (#485) — and this near the bottom is the very end. Chosen,
+ * not measured: over the 12 px a send's buttons take with them, under an arrow key's 40 px.
+ */
+export const SLIP = 16;
+/**
+ * A user's gesture lasts this long after its last input, or after the last scroll it made (a wheel's animation, a fling) was
+ * first seen.
+ */
 export const GESTURE_MS = 300;
 /**
  * A scroll seen before any input is kept this long for the input it may belong to (the browser can apply a wheel's or a
@@ -66,8 +74,8 @@ type Phase = "idle" | "loose" | "gesture";
 /**
  * The thread's following (FR-3.1, #279).
  *
- * **Movement.** At every scroll event, change of size and input the follower sees how far the thread moved since it
- * last looked (+: the content down on screen, the view up). It counts a move only as far as two measures agree — the
+ * **Movement.** At every scroll event, change of size and input, and as a timer falls due, the follower sees how far the
+ * thread moved since it last looked (+: the content down on screen, the view up). It counts a move only as far as two measures agree — the
  * scroll position, and the place on screen of a piece of the content (the first one at or below the thread's top
  * edge, below the browser's anchor; re-found by its message's key when React replaces it) — so a change of height,
  * which moves only one of them (anchoring moves the scroll position and keeps the content; a change between the anchor
@@ -82,14 +90,16 @@ type Phase = "idle" | "loose" | "gesture";
  * how far it has risen (from its lowest point) and come down (from its highest) since its segment started — a gesture,
  * a stop or a resume starts one.
  *
- * **Decisions — the only ones.** Stop following: a gesture's rise over NEAR, ending more than NEAR from the bottom, or
- * the page's move on purpose (`release`: a result link, a jump to a paragraph). Follow again: a gesture's way down
- * ending within NEAR of the bottom, or `toBottom` (a send, "↓ 맨 아래로", a thread just bound). Nothing else changes it
+ * **Decisions — the only ones.** Stop following: a gesture's rise over SLIP, ending more than SLIP from the bottom
+ * (#485: at the first small move up, so none is ever added up over gestures), or the page's move on purpose (`release`: a
+ * result link, a jump to a paragraph). Follow again: a gesture's way down over SLIP ending within NEAR of the bottom, or
+ * any way down ending within SLIP of it (2 px back as a finger lifts, 40 px up, is neither), or `toBottom` (a send,
+ * "↓ 맨 아래로", a thread just bound). Nothing else changes it
  * — no scroll event, change of size or input on its own.
  *
  * **Following.** At every change of size (the content's or the thread's own) the thread goes to its end, at once —
  * unless the user's real move up is under way (a gesture's rise of REAL px or more), a loose move up would stop the
- * following once an input claims it (a rise over NEAR, kept up to LOOSE_MS), or for a short while that never outlasts
+ * following once an input claims it (a rise over SLIP, kept up to LOOSE_MS), or for a short while that never outlasts
  * GESTURE_MS: an input that says "up" has not moved anything yet (a key's or a wheel's scroll starts a frame later), or
  * a press is down (a mouse button, a finger on the thread — and CLICK_MS after it is let go: a click or a tap lands
  * where it was pressed). Inputs that move nothing — or move it down — never hold it longer, nor does a smaller loose
@@ -235,7 +245,11 @@ export class Follower {
     this.cancelGrace();
   }
 
-  private look(kind: "scroll" | "size" | "input") {
+  /**
+   * Sees and judges what moved since last seen — before anything else moves the thread, so that it does not matter whether
+   * its scroll event, the observer, an input or a timer (`time`) comes first.
+   */
+  private look(kind: "scroll" | "size" | "input" | "time") {
     const m = this.take();
     if (this.phase === "idle" && m !== 0) {
       this.begin("loose", false);
@@ -243,8 +257,9 @@ export class Follower {
     }
     if (this.phase !== "idle") {
       this.add(m);
-      // A wheel's animation, a fling: the movement goes on while it scrolls.
-      if (kind === "scroll" && m !== 0) this.hold(this.phase === "gesture" ? GESTURE_MS : LOOSE_MS);
+      // A wheel's animation, a fling: the gesture goes on while it moves, whoever saw it; a loose wait, by its event only.
+      if (m !== 0 && this.phase === "gesture") this.hold(GESTURE_MS);
+      else if (m !== 0 && kind === "scroll") this.hold(LOOSE_MS);
       if (this.phase === "gesture") this.decide();
     }
     if (kind === "size") this.follow();
@@ -293,11 +308,11 @@ export class Follower {
     this.tell();
     const d = distance(this.box);
     if (this.follows) {
-      if (this.moved - this.low > NEAR && d > NEAR) {
+      if (this.moved - this.low > SLIP && d > SLIP) {
         this.follows = false;
         this.segment();
       }
-    } else if (this.high - this.moved > 0 && d <= NEAR) {
+    } else if (this.high - this.moved > (d <= SLIP ? 0 : SLIP) && d <= NEAR) {
       this.follows = true;
       this.segment();
     }
@@ -313,7 +328,7 @@ export class Follower {
     this.userMoved();
   }
 
-  /** Whether the thread is held: the user's move up under way, may be (loose, over NEAR), about to be, or a click. */
+  /** Whether the thread is held: the user's move up under way, may be (loose, over SLIP), about to be, or a click. */
   private held() {
     const rise = this.moved - this.low;
     const now = this.clock.now();
@@ -321,7 +336,7 @@ export class Follower {
       // A press's click, whatever phase the movement is in (its gesture may be over before the click comes).
       now < this.still ||
       (this.phase === "gesture" && (rise >= REAL || now < this.wants)) ||
-      (this.phase === "loose" && rise > NEAR)
+      (this.phase === "loose" && rise > SLIP)
     );
   }
 
@@ -358,6 +373,7 @@ export class Follower {
     if (at <= now) return;
     this.graceTimer = this.clock.later(() => {
       this.graceTimer = null;
+      this.look("time");
       this.catchUp();
       this.show();
     }, at - now);
@@ -379,15 +395,16 @@ export class Follower {
   }
 
   /**
-   * The phase's time is up: the movement is over — what it moved and was not seen yet is its own (the page's move whose
-   * event did not come in time stays the page's); still following, the thread catches up with what came meanwhile.
+   * The phase's time is up: the movement is over — unless its gesture moved the thread since last seen: it goes on, as with
+   * its scroll event (the page's move whose event did not come in time stays the page's). Still following, the thread
+   * catches up with what came meanwhile.
    */
   private settle() {
     this.timer = null;
     if (this.pressed) return;
     if (this.clock.now() < this.until) return this.arm();
-    this.add(this.take());
-    if (this.phase === "gesture") this.decide();
+    this.look("time");
+    if (this.clock.now() < this.until) return;
     this.phase = "idle";
     this.page = false;
     this.wants = Number.NEGATIVE_INFINITY;
