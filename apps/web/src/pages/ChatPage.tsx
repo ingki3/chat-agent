@@ -198,9 +198,9 @@ export function ChatPage() {
     [qc],
   );
   const { state: navState, pathname, search: query, hash: navHash } = useLocation();
-  // Opened with a request for speech (#478 C3): what was known of a run here may be from before another screen started
+  // Opened with an artifact page's request (#478 C3): what was known of a run here may be from before another screen started
   // one — read again now, and until that answer an Enter is taken as while a reply is written.
-  const [runUnread, setRunUnread] = useState(() => !!handoverOf(navState)?.speech);
+  const [runUnread, setRunUnread] = useState(() => !!handoverOf(navState)?.ask);
   const active = useQuery({
     queryKey: ["active-run", id],
     refetchOnMount: runUnread ? "always" : true,
@@ -1747,8 +1747,9 @@ function Composer(props: {
     };
   }, [outbox, voice]);
   const tookInitial = !!props.initial;
-  // …from an artifact's "음성으로 만들기" (#478): what sending it means, said until that text is sent or cleared.
-  const [speechNote, setSpeechNote] = useState(() => !!props.initial?.speech);
+  // …from an artifact's "다른 형식으로" (#478). Speech: what sending it means, said until that text is sent or cleared.
+  const asked = props.initial?.ask;
+  const [speechNote, setSpeechNote] = useState(() => asked === "speech");
   if (speechNote && !text.trim()) setSpeechNote(false);
   const box = useRef<HTMLTextAreaElement>(null);
   const { onInitialTaken } = props;
@@ -1760,8 +1761,8 @@ function Composer(props: {
     for (const k of initialRestored) outbox.markRestored(k, composerId);
     if (tookInitial) onInitialTaken?.();
     // Asked for on an artifact's page (#478): the user writes on at the end of what it filled in.
-    if (speechNote) box.current?.setSelectionRange(text.length, text.length);
-    if (speechNote) box.current?.focus();
+    if (asked) box.current?.setSelectionRange(text.length, text.length);
+    if (asked) box.current?.focus();
     // Once, on mount: the hand-over is this composer's from now on.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);

@@ -13,7 +13,7 @@ import {
   type ArtifactViewer,
   useArtifactViewer,
 } from "../src/artifacts/viewer.js";
-import { speechRequest } from "../src/artifacts/SpeechButton.js";
+import { convertAsks, convertRequest } from "../src/artifacts/ConvertMenu.js";
 import { splitBlocks } from "../src/chat/blocks.js";
 import { loadRenderer } from "../src/chat/RichText.js";
 import { AFTER_RUN_LIMITS, afterSize, clearAfter, keepAfter, takeAfter } from "../src/chat/after-run.js";
@@ -49,7 +49,7 @@ describe("the artifact page body (#29, review #117)", () => {
   });
 });
 
-describe('"음성으로 만들기" (#478 C1, T1)', () => {
+describe('"다른 형식으로" (#478 C1, T1)', () => {
   const version = (n: number, redacted?: true) => ({
     version: n,
     contentHash: "h",
@@ -90,31 +90,50 @@ describe('"음성으로 만들기" (#478 C1, T1)', () => {
         null,
         createElement(QueryClientProvider, { client: new QueryClient() }, createElement(ViewerBody, { v })),
       ),
-    ).includes('data-testid="artifact-speech"');
+    ).includes('data-testid="artifact-convert"');
   };
+  const asks = (kind: string, speech: boolean, owner: boolean) =>
+    convertAsks({ kind, ...(speech ? { speech } : {}) } as never, owner);
 
-  it("shows for the four kinds with something to tell — not for code, SVG or a document's file", () => {
-    const shown = ["markdown", "html", "table", "chart", "code", "svg", "document"].filter((kind) =>
-      page({ kind, speech: true }),
-    );
-    expect(shown).toEqual(["markdown", "html", "table", "chart"]);
+  it("is there for the four kinds with something to tell — not for code, SVG or a document's file", () => {
+    for (const speech of [true, undefined]) {
+      const shown = ["markdown", "html", "table", "chart", "code", "svg", "document"].filter((kind) =>
+        page({ kind, ...(speech ? { speech } : {}) }),
+      );
+      expect(shown).toEqual(["markdown", "html", "table", "chart"]);
+    }
   });
 
-  it("only from a detail confirmed for this version that says speech can be made, never on a redacted one", () => {
+  it("only from a detail confirmed for this version, never on a redacted one, nor for someone it is shared with", () => {
     expect(page({ speech: true })).toBe(true);
-    // Not offered now — or someone else's: their detail never says it.
-    expect(page({})).toBe(false);
+    // Speech off: slides are still there.
+    expect(page({})).toBe(true);
     expect(page({ owner: false })).toBe(false);
-    // Being read again, or that read failed.
-    expect(page({ speech: true, confirmed: false })).toBe(false);
-    expect(page({ speech: true, at: 2 })).toBe(false);
+    for (const speech of [{ speech: true } as const, {}]) {
+      // Being read again, or that read failed.
+      expect(page({ ...speech, confirmed: false })).toBe(false);
+      expect(page({ ...speech, at: 2 })).toBe(false);
+    }
+  });
+
+  it("offers speech when the detail says it can be made, and slides to the owner", () => {
+    for (const kind of ["markdown", "html", "table", "chart"]) {
+      expect(asks(kind, true, true)).toEqual(["speech", "slides"]);
+      expect(asks(kind, false, true)).toEqual(["slides"]);
+      expect(asks(kind, true, false)).toEqual(["speech"]);
+      expect(asks(kind, false, false)).toEqual([]);
+    }
+    for (const kind of ["code", "svg", "document"]) expect(asks(kind, true, true)).toEqual([]);
   });
 
   it("T4: the request names the id and version on screen — a copy's own after a fork —, and ends for the user to go on", () => {
-    expect(speechRequest("abc-1", 3)).toBe(
+    expect(convertRequest("speech", "abc-1", 3)).toBe(
       "아티팩트 /a/abc-1?v=3 (버전 3)을 음성으로 만들어 줘. 풀어서 5분 안팎으로.\n추가 지시: ",
     );
-    expect(speechRequest("copy-9", 1)).toContain("/a/copy-9?v=1 (버전 1)");
+    expect(convertRequest("slides", "abc-1", 3)).toBe(
+      "아티팩트 /a/abc-1?v=3 (버전 3)을 화면에서 넘겨 보는 HTML 발표 자료로 만들어 줘. 10장 안팎으로.\n추가 지시: ",
+    );
+    expect(convertRequest("speech", "copy-9", 1)).toContain("/a/copy-9?v=1 (버전 1)");
   });
 });
 
