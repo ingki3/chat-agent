@@ -1745,7 +1745,7 @@ function Composer(props: {
       }),
   );
   const talking = useSyncExternalStore(voice.subscribe, () => voice.busy());
-  useSendPresses(talking);
+  useSendPresses(talking || !!props.onStop);
   useEffect(() => {
     const stop = outbox.subscribe(() => {
       if (outbox.locked) voice.cancel();
