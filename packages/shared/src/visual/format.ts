@@ -193,8 +193,9 @@ export const formatTotal = (u: bigint, unit?: string): string =>
 /**
  * The width of a text in a system sans font at `size` px, estimated (Hangul and CJK near a full em, Latin and digits
  * about half): enough to keep labels apart and inside the drawing. Generous rather than tight.
+ * `wide` (the waterfall's, #412): the most it takes, by Apple's small digits (0.643 em) or a Hangul a full em wide.
  */
-export function textWidth(s: string, size: number): number {
+export function textWidth(s: string, size: number, wide = false): number {
   let w = 0;
   for (const ch of s) {
     const c = ch.codePointAt(0)!;
@@ -207,30 +208,31 @@ export function textWidth(s: string, size: number): number {
         (c >= 0xff00 && c <= 0xffef) ||
         c >= 0x1f000)
     )
-      w += 0.95;
+      w += wide ? 1 : 0.95;
+    else if (wide && c >= 0x2000) w += 1;
     else if (ch === " ") w += 0.3;
     else if (/[il.,:;'|!()[\]]/.test(ch)) w += 0.32;
-    else if (/[MWmw%@]/.test(ch)) w += 0.85;
-    else if (/[A-Z]/.test(ch)) w += 0.66;
-    else w += 0.57;
+    else if (/[MWmw%@]/.test(ch)) w += wide ? 0.98 : 0.85;
+    else if (/[A-Z]/.test(ch)) w += wide ? 0.78 : 0.66;
+    else w += wide ? 0.65 : 0.57;
   }
   return w * size;
 }
 
 /** `s` cut with "…" to fit `max` px. */
-export function fitText(s: string, size: number, max: number): string {
-  if (textWidth(s, size) <= max) return s;
+export function fitText(s: string, size: number, max: number, wide = false): string {
+  if (textWidth(s, size, wide) <= max) return s;
   const chars = [...s];
-  while (chars.length > 1 && textWidth(`${chars.join("")}…`, size) > max) chars.pop();
+  while (chars.length > 1 && textWidth(`${chars.join("")}…`, size, wide) > max) chars.pop();
   return `${chars.join("")}…`;
 }
 
 /** `s` in lines of at most `max` px (at spaces where it can, anywhere where it must), at most `lines` of them. */
-export function wrapText(s: string, size: number, max: number, lines: number): string[] {
+export function wrapText(s: string, size: number, max: number, lines: number, wide = false): string[] {
   const out: string[] = [];
   let rest = s.trim();
   while (rest && out.length < lines) {
-    if (textWidth(rest, size) <= max) {
+    if (textWidth(rest, size, wide) <= max) {
       out.push(rest);
       rest = "";
       break;
@@ -238,13 +240,14 @@ export function wrapText(s: string, size: number, max: number, lines: number): s
     const chars = [...rest];
     let n = 0;
     let w = 0;
-    while (n < chars.length && w + textWidth(chars[n]!, size) <= max) w += textWidth(chars[n++]!, size);
+    while (n < chars.length && w + textWidth(chars[n]!, size, wide) <= max)
+      w += textWidth(chars[n++]!, size, wide);
     n = Math.max(1, n);
     const space = chars.slice(0, n).join("").lastIndexOf(" ");
     const cut = space > n * 0.4 ? [...chars.slice(0, n).join("").slice(0, space)].length : n;
     out.push(chars.slice(0, cut).join("").trimEnd());
     rest = chars.slice(cut).join("").trimStart();
   }
-  if (rest && out.length) out[out.length - 1] = fitText(`${out.at(-1)!}${rest}`, size, max);
+  if (rest && out.length) out[out.length - 1] = fitText(`${out.at(-1)!}${rest}`, size, max, wide);
   return out;
 }

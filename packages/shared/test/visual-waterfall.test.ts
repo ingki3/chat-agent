@@ -66,10 +66,23 @@ const ends = (l: ChartLayout) =>
     .filter((s) => s.anchor === "end" && s.x === l.width - 12)
     .map((s) => s.t);
 
-/** Texts that lie on each other (the layout's own estimate: 80% of the size over the baseline, 20% under it). */
+/**
+ * A text's width where it is widest (review 1 P1), as browsers drew each kind of letter at 11px: Hangul and "…" a full em
+ * on a device without the fonts the drawing names, digits in Apple's, capitals in Arial's.
+ */
+const EM: [RegExp, number][] = [
+  [/[가-힣…]/, 1],
+  [/[MWmw%]/, 0.974],
+  [/[A-Z]/, 0.778],
+  [/[ilr.,:() ]/, 0.32],
+  [/./, 0.643],
+];
+const widest = (s: string, size: number) =>
+  size * [...s].reduce((w, ch) => w + EM.find(([kind]) => kind.test(ch))![1], 0);
+/** Texts that lie on each other, drawn that wide (80% of the size over the baseline, 20% under it). */
 function overlaps(l: ChartLayout): string[] {
   const box = texts(l).map((s) => {
-    const w = textWidth(s.t, s.size);
+    const w = widest(s.t, s.size);
     const x0 = s.anchor === "start" ? s.x : s.anchor === "end" ? s.x - w : s.x - w / 2;
     return { t: s.t, x0, x1: x0 + w, y0: s.y - s.size * 0.8, y1: s.y + s.size * 0.2 };
   });
@@ -80,6 +93,16 @@ function overlaps(l: ChartLayout): string[] {
       .filter((q) => p.x0 < q.x1 - 0.1 && q.x0 < p.x1 - 0.1 && p.y0 < q.y1 && q.y0 < p.y1)
       .map((q) => `${p.t} × ${q.t}`),
   ]);
+}
+
+/** Whether two shown ticks of the value axis lie on each other, drawn that wide. */
+function ticksTouch(l: ChartLayout): boolean {
+  const { ticks, px, labels, show } = l.axes[0]!;
+  const at = ticks.map((_, i) => i).filter((i) => show![i]);
+  return at.some(
+    (i, k) =>
+      k > 0 && px[i]! - px[at[k - 1]!]! < (widest(labels[i]!, 11) + widest(labels[at[k - 1]!]!, 11)) / 2,
+  );
 }
 
 describe("what a waterfall says (#412 C1)", () => {
@@ -339,10 +362,55 @@ describe("a waterfall can be read at every width (#412 C5)", () => {
             const own = texts(l).filter((s) => s.fill === "fg" && s.size === 11);
             const [first] = own;
             const tall = first!.anchor === "start";
-            const room = tall ? width - 24 - 8 - textWidth(ends(l)[0]!, 11) : width * 0.34;
-            expect(first!.t === name, `${width} ${name} ${values[0]}`).toBe(textWidth(name, 11) <= room);
+            // Beside its value a name has what the value leaves, both measured as wide as they may be.
+            const fits = tall
+              ? textWidth(name, 11, true) <= width - 24 - 8 - textWidth(ends(l)[0]!, 11, true)
+              : textWidth(name, 11) <= width * 0.34;
+            expect(first!.t === name, `${width} ${name} ${values[0]}`).toBe(fits);
           }
         }
+  });
+
+  it("review 1 P1: a full line stays in the drawing and off its value where Hangul and `…` are a full em wide", () => {
+    const long = "대중교통과자동차에쓴돈".repeat(4).slice(0, 40);
+    const end = (s: Text) => s.x + widest(s.t, s.size);
+    // An axis name of 40 characters at 360: 31 letters and "…" would end at 364.
+    const axis = texts(chartLayout(of([1, 2], { xLabel: long }), 360)).find((s) => s.t.startsWith("대중"))!;
+    expect(axis.t).toMatch(/…$/);
+    expect(end(axis)).toBeLessThanOrEqual(348);
+    // Two lines a row: a name of 40 characters beside the value `0` would run 5px into it.
+    const l = chartLayout(of([999_999_999_999_999, 0], { labels: ["처음", long] }), 360);
+    const name = texts(l).find((s) => s.t.startsWith("대중"))!;
+    const zero = texts(l).find((s) => s.anchor === "end" && s.y === name.y)!;
+    expect([name.anchor, name.t.at(-1), zero.t]).toEqual(["start", "…", "0"]);
+    expect(end(name)).toBeLessThanOrEqual(zero.x - widest("0", 11) - 8 + 0.1);
+    // The words around the rows as well: title, series name, source and note.
+    const words = { title: "제목".repeat(50), source: "출처".repeat(100), note: "설명".repeat(150) };
+    // And names of digits or capitals, which every chart's estimate takes for narrower than most fonts draw them.
+    for (const n of [long, "2026".repeat(10), "CNGOQ".repeat(8)])
+      for (const values of [
+        [1, 2],
+        [-888_888_888_888_888, 0.000000001],
+      ])
+        for (const width of WIDTHS) {
+          const names = { labels: [n, "나"], totalLabel: n, xLabel: n, yLabel: n };
+          const l = chartLayout(of(values, { ...words, ...names, series: [{ name: n, values }] }), width);
+          expect(overlaps(l), `${n} ${width}`).toEqual([]);
+        }
+  });
+
+  it("review 1 P2: the room of the bars is what the axis leaves them, a long first label's half taken off", () => {
+    const spec = of([-999_999_999_999_999, 1], { labels: ["가", "나"], unit: "만 원" });
+    const area = (width: number) => chartLayout(spec, width).hits[0]!.area as { w: number; h: number };
+    expect(area(280).h).toBe(40); // in one line the bars had 71px
+    const heights = new Set<number>();
+    for (let width = 280; width <= 760; width++) {
+      const { w, h } = area(width);
+      heights.add(h);
+      expect(w, `${width}`).toBeGreaterThanOrEqual(96);
+      expect(ticksTouch(chartLayout(spec, width)), `${width}`).toBe(false);
+    }
+    expect(heights).toEqual(new Set([40, 28]));
   });
 
   it("two lines a row where the bars would have under 96px, for every row; the grid keeps off the words there", () => {
@@ -399,12 +467,9 @@ describe("a waterfall can be read at every width (#412 C5)", () => {
         if (shown.length !== n + 1 || !total.startsWith(shown.at(-1)!)) bad.push(`${where}: values`);
         const unit = (spec as { unit?: string }).unit;
         if (unit && !said(l).includes(`단위: ${unit}`)) bad.push(`${where}: unit`);
-        const { ticks, px, labels, show } = l.axes[0]!;
-        const at = ticks.map((_, i) => i).filter((i) => show![i]);
-        for (let i = 1; i < at.length; i++) {
-          const half = (textWidth(labels[at[i]!]!, 11) + textWidth(labels[at[i - 1]!]!, 11)) / 2;
-          if (px[at[i]!]! - px[at[i - 1]!]! < half) bad.push(`${where}: ticks touch`);
-        }
+        const area = l.hits[0]!.area as { w: number; h: number };
+        if (area.h === 28 && area.w < 96) bad.push(`${where}: bars of ${area.w}px in one line`);
+        if (ticksTouch(l)) bad.push(`${where}: ticks touch`);
         if (said(l).some((t) => t.endsWith("…"))) cut++;
       }
     }

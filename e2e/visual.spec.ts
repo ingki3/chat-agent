@@ -464,18 +464,16 @@ test("waterfall: no letter on another at the narrowest, in either form; the tota
   baseURL,
   isMobile,
 }) => {
-  // The letters as this browser draws them, not as the layout estimates them (#412 C5). The estimate every chart shares
-  // takes a Hangul letter for 0.95 em and "…" for 0.57: enough for the fonts the drawing names. CI's Linux has none of
-  // them, and draws both a full em wide: a full line may leave the drawing (a bar chart's does too) or run into the next
-  // text by that much there, and by nothing where the letters are as wide as estimated.
+  // The letters as this browser draws them, not as the layout estimates them (#412 C5): CI's Linux has none of the fonts
+  // the drawing names, and draws Hangul and "…" a full em wide; Apple's font draws digits wider than most.
   const long = "대중교통과자동차에쓴돈".repeat(4).slice(0, 40);
   const crowded = {
     type: "waterfall",
-    labels: [long, "통신", `가${long.slice(1)}`],
+    labels: [long, "통신", "2026".repeat(10)],
     series: [{ name: long, values: [999_999_999_999_999, 0.123456789, -98_765_432.123456] }],
     totalLabel: long,
-    xLabel: long,
-    yLabel: `값${long.slice(1)}`,
+    xLabel: "CNGOQ".repeat(8),
+    yLabel: long,
     unit: "가나다라마바사아자차카타파하거너더러머버",
   };
   await page.setViewportSize({ width: 320, height: 800 });
@@ -497,16 +495,8 @@ test("waterfall: no letter on another at the narrowest, in either form; the tota
               .getByTestId("chart-svg")
               .evaluate((svg) => {
                 const box = svg.getBoundingClientRect();
-                const g = document.createElement("canvas").getContext("2d")!;
                 const texts = [...svg.querySelectorAll("text")].map((t) => {
                   const r = t.getBoundingClientRect();
-                  const { fontFamily, fontSize } = getComputedStyle(t);
-                  g.font = `100px ${fontFamily}`;
-                  const over = (c: string, em: number) =>
-                    Math.max(0, g.measureText(c).width / 100 - em) * parseFloat(fontSize);
-                  const hangul = t.textContent!.match(/[가-힣]/g)?.length ?? 0;
-                  const wide = over("가", 0.95);
-                  const more = wide && hangul * wide + (t.textContent!.endsWith("…") ? over("…", 0.57) : 0);
                   // Without the room over and under the letters.
                   return {
                     t: t.textContent!,
@@ -514,22 +504,13 @@ test("waterfall: no letter on another at the narrowest, in either form; the tota
                     x1: r.right,
                     y0: r.top + 2,
                     y1: r.bottom - 2,
-                    more,
                   };
                 });
                 return texts.flatMap((p, k) => [
-                  ...(p.x0 < box.left - 0.5 - p.more || p.x1 > box.right + 0.5 + p.more
-                    ? [`${p.t} is out`]
-                    : []),
+                  ...(p.x0 < box.left || p.x1 > box.right ? [`${p.t} is out`] : []),
                   ...texts
                     .slice(k + 1)
-                    .filter(
-                      (q) =>
-                        p.x0 + p.more + q.more < q.x1 &&
-                        q.x0 + p.more + q.more < p.x1 &&
-                        p.y0 < q.y1 &&
-                        q.y0 < p.y1,
-                    )
+                    .filter((q) => p.x0 < q.x1 && q.x0 < p.x1 && p.y0 < q.y1 && q.y0 < p.y1)
                     .map((q) => `${p.t} × ${q.t}`),
                 ]);
               }),

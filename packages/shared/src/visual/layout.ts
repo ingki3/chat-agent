@@ -155,11 +155,12 @@ function header(
   width: number,
   head: { title?: string; subtitle?: string },
   legend: readonly LegendItem[],
+  wide = false,
 ): number {
   let y = PAD;
   const { title, subtitle } = head;
   if (title) {
-    for (const line of wrapText(title, TITLE, width - 2 * PAD, 2)) {
+    for (const line of wrapText(title, TITLE, width - 2 * PAD, 2, wide)) {
       shapes.push({
         k: "text",
         x: PAD,
@@ -179,7 +180,7 @@ function header(
       k: "text",
       x: PAD,
       y: n1(y + LEGEND),
-      t: fitText(subtitle, LEGEND, width - 2 * PAD),
+      t: fitText(subtitle, LEGEND, width - 2 * PAD, wide),
       size: LEGEND,
       fill: "muted",
       anchor: "start",
@@ -217,10 +218,10 @@ function header(
 }
 
 /** Source and note lines under the plot; returns the bottom of the drawing. */
-function footer(shapes: VzShape[], width: number, y: number, spec: InlineChart): number {
+function footer(shapes: VzShape[], width: number, y: number, spec: InlineChart, wide = false): number {
   const lines = [
-    ...(spec.source ? wrapText(`출처: ${spec.source}`, TICK, width - 2 * PAD, 3) : []),
-    ...(spec.note ? wrapText(spec.note, TICK, width - 2 * PAD, 3) : []),
+    ...(spec.source ? wrapText(`출처: ${spec.source}`, TICK, width - 2 * PAD, 3, wide) : []),
+    ...(spec.note ? wrapText(spec.note, TICK, width - 2 * PAD, 3, wide) : []),
   ];
   if (!lines.length) return y + PAD;
   y += 6;
@@ -246,12 +247,13 @@ function spreadTicks(
   count: number,
   unit: string | undefined,
   span: (labels: readonly string[]) => number,
+  wide = false,
 ): { t: Ticks; labels: string[]; show: boolean[] } {
+  const need = (a: string, b: string) =>
+    (textWidth(a, TICK, wide) + textWidth(b, TICK, wide)) / 2 + LABEL_GAP;
   const fits = (t: Ticks, labels: string[]) => {
     const gap = span(labels) / Math.max(1, t.ticks.length - 1);
-    return labels.every(
-      (l, i) => i === 0 || gap >= (textWidth(l, TICK) + textWidth(labels[i - 1]!, TICK)) / 2 + LABEL_GAP,
-    );
+    return labels.every((l, i) => i === 0 || gap >= need(l, labels[i - 1]!));
   };
   let last: { t: Ticks; labels: string[] } | null = null;
   for (let c = count; c >= 1; c--) {
@@ -265,8 +267,7 @@ function spreadTicks(
   const show: boolean[] = [];
   let prev = -1;
   labels.forEach((l, i) => {
-    const ok =
-      prev < 0 || (i - prev) * gap >= (textWidth(l, TICK) + textWidth(labels[prev]!, TICK)) / 2 + LABEL_GAP;
+    const ok = prev < 0 || (i - prev) * gap >= need(l, labels[prev]!);
     show.push(ok);
     if (ok) prev = i;
   });
@@ -1180,7 +1181,8 @@ const ROW_PLOT_MIN = 96;
 /**
  * A chart of one row an item (#412): its name, its bar on the one value axis, its value as text at the right edge. All
  * on one line where the bars keep `ROW_PLOT_MIN` px, else the name and the value over the bar. The values and the unit
- * are always whole (the longest is about 200px, the narrowest drawing 280): only a name without the room is cut.
+ * are always whole (the longest is about 220px, the narrowest drawing 280): only a name without the room is cut. Texts
+ * have the room they take in a wide font (`textWidth`'s `wide`), so each stays in the drawing and off the next.
  */
 function rowsChart(
   spec: WaterfallChart,
@@ -1203,27 +1205,34 @@ function rowsChart(
     anchor: "start" | "middle" | "end",
     fill: Paint = "muted",
   ) => shapes.push({ k: "text", x: n1(x), y: n1(y), t, size: TICK, fill, anchor });
-  const top = header(shapes, width, heading(spec), rows.legend);
+  const top = header(shapes, width, heading(spec), rows.legend, true);
   const inner = width - 2 * PAD;
-  const endW = Math.max(...ends.map((t) => textWidth(t, TICK))) + 8;
-  // The names' room is kept as it was measured: worked back from a sum, the widest name would miss it by a rounding.
-  const nameRoom = Math.min(width * 0.34, Math.max(...names.map((l) => textWidth(l, TICK))));
-  const tall = inner - (nameRoom + 10) - endW < ROW_PLOT_MIN;
+  const room = (t: string) => textWidth(t, TICK, true);
+  const endW = Math.max(...ends.map(room)) + 8;
+  // A name is whole up to 34% of the width as every chart measures it; its room, kept as it was measured (worked back
+  // from a sum, the widest name would miss it by a rounding), is what it takes where it is widest.
+  const cap = width * 0.34;
+  const nameRoom = Math.max(...names.map((l) => (textWidth(l, TICK) <= cap ? room(l) : cap)));
+  const half = (l: string) => room(l) / 2;
+  const across = (before: number, after: number) => {
+    // Half of the first and the last tick label stick out of the plot.
+    const leftOf = (labels: readonly string[]) => PAD + Math.max(before, half(labels[0]!));
+    const rightOf = (labels: readonly string[]) => PAD + Math.max(after, half(labels.at(-1)!));
+    const axis = spreadTicks(
+      (count) => niceTicks(...rows.range, count, true),
+      tickCount(width - before - after, 90),
+      spec.unit,
+      (ls) => width - rightOf(ls) - leftOf(ls),
+      true,
+    );
+    const plotL = leftOf(axis.labels);
+    return { ...axis, plotL, plotW: width - rightOf(axis.labels) - plotL };
+  };
+  const beside = across(nameRoom + 10, endW);
+  const tall = beside.plotW < ROW_PLOT_MIN;
+  const { t, labels, show, plotL, plotW } = tall ? across(0, 0) : beside;
   const [rowH, barY, barH] = tall ? [40, 20, 14] : [28, 6, 16];
-  const [before, after] = tall ? [0, 0] : [nameRoom + 10, endW];
-  // Half of the first and the last tick label stick out of the plot.
-  const half = (l: string) => textWidth(l, TICK) / 2;
-  const leftOf = (labels: readonly string[]) => PAD + Math.max(before, half(labels[0]!));
-  const rightOf = (labels: readonly string[]) => PAD + Math.max(after, half(labels.at(-1)!));
-  const { t, labels, show } = spreadTicks(
-    (count) => niceTicks(...rows.range, count, true),
-    tickCount(width - before - after, 90),
-    spec.unit,
-    (ls) => width - rightOf(ls) - leftOf(ls),
-  );
-  const plotL = leftOf(labels);
-  const plotW = width - rightOf(labels) - plotL;
-  if (spec.xLabel) small(PAD, top + 11, fitText(spec.xLabel, TICK, inner), "start");
+  if (spec.xLabel) small(PAD, top + 11, fitText(spec.xLabel, TICK, inner, true), "start");
   const plotTop = top + (spec.xLabel ? 20 : 4);
   const plotBottom = plotTop + rowH * names.length;
   const f: RowFrame = {
@@ -1257,15 +1266,15 @@ function rowsChart(
   names.forEach((l, i) => {
     const y = f.top(i) + (tall ? 14 : rowH / 2 + 4);
     const end = ends[i]!;
-    if (tall) small(PAD, y, fitText(l, TICK, inner - 8 - textWidth(end, TICK)), "start", "fg");
-    else small(plotL - 8, y, fitText(l, TICK, nameRoom), "end", "fg");
+    if (tall) small(PAD, y, fitText(l, TICK, inner - 8 - room(end), true), "start", "fg");
+    else small(plotL - 8, y, fitText(l, TICK, nameRoom, true), "end", "fg");
     small(width - PAD, y, end, "end", "fg");
   });
   const hits = draw(f, shapes);
   // Under the ticks what the values are, then their unit on a line of its own: cut with a long name, it would be lost.
   let bottom = plotBottom + 22;
   for (const line of [
-    spec.yLabel && fitText(spec.yLabel, TICK, inner),
+    spec.yLabel && fitText(spec.yLabel, TICK, inner, true),
     spec.unit && axisCaption(undefined, spec.unit),
   ])
     if (line) {
@@ -1279,7 +1288,7 @@ function rowsChart(
     }
   return {
     width,
-    height: Math.ceil(footer(shapes, width, bottom, spec)),
+    height: Math.ceil(footer(shapes, width, bottom, spec, true)),
     shapes,
     hits,
     label: chartLabel(spec, rows.what),

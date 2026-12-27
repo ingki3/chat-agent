@@ -10,6 +10,7 @@ import {
   type MessagePart,
   type PublicLinkCheck,
   type Run,
+  VISUAL_LIMITS,
 } from "@agentlee/shared";
 import { ARTIFACT_CREATE_TOOL, ARTIFACT_UPDATE_TOOL } from "@agentlee/mcp-tools/artifacts";
 import { buildApp } from "../src/app.js";
@@ -40,7 +41,7 @@ const FENCE = "```";
 const chart = (title: string) =>
   `${FENCE}chart\n{"type":"bar","title":"${title}","labels":["1월","2월"],"series":[{"name":"값","values":[310,295]}]}\n${FENCE}`;
 
-/** The largest waterfall (#412): 20 items, every text as long as it may be. */
+/** A waterfall of 20 items with every text as long as it may be (#412). */
 const waterfall = (values: (number | null)[] = Array.from({ length: 20 }, (_, i) => 99_999_990 + i)) =>
   `${FENCE}chart\n${JSON.stringify({
     type: "waterfall",
@@ -269,7 +270,7 @@ describe("a deck's slides over the real MCP path (#478 C3)", () => {
       "차트를 그리지 못했어요: series[0].values[1]: 형식이 맞지 않아요 (숫자 필요, null은 쓸 수 없어요)",
     );
     expect(content.split('data-chart="waterfall"')).toHaveLength(2);
-    // The largest waterfall there can be is well under an eighth of what a deck may be.
+    // This one, as long as every text may be, is under a sixth of what a deck may be.
     expect(Buffer.byteLength(deckHtml("발표", [waterfall()]))).toBeLessThan(ARTIFACT_LIMITS.contentBytes / 6);
   });
 
@@ -531,7 +532,7 @@ describe("what the model is told of decks (#478 C9)", () => {
     ["the sources", 'The last slide is "## 출처"'],
     ["the reply", "give the number of slides, what you left out and the new address"],
     ["a change", "call artifact_update with ALL its slides again"],
-    ["a waterfall's limit", "a waterfall: 20 items and 1 series"],
+    ["a waterfall's limit", `a waterfall: ${VISUAL_LIMITS.waterfall} items and 1 series`],
     [
       "too large (#412)",
       "If a call is refused with Too big or artifact_too_large, nothing was saved: make it again with that slide or its large charts smaller or split up, and if that is refused too, tell the user.",
