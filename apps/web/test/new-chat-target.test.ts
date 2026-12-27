@@ -361,6 +361,34 @@ describe("NewChatTarget — each state's lifetime (#376 review 4)", () => {
     expect(t.state.kind).toBe("own");
   });
 
+  it.each([
+    ["refused", false, "own"],
+    ["refused", true, "own"],
+    ["open again", false, "goesOn"],
+    ["open again", true, "goesOn"],
+  ] as const)(
+    "the conversation closed to this account while its messages are read (#499): the files listed before that decide nothing — read again, %s (an upload under way: %s): %s",
+    async (then, underWay, decided) => {
+      const m = held(false);
+      const again = vi.fn(async () => {
+        if (then === "refused") throw new ApiError(403, "forbidden");
+        return [file({ id: "F9", uploadId: "u1" })];
+      });
+      const { t } = target({
+        files: [async () => [file({ uploadId: "u1" })], again],
+        messages: m.read,
+        underWay: () => (underWay ? ["u1"] : []),
+      });
+      t.open();
+      await until(() => lists.latest(C) !== undefined);
+      lists.drop(C);
+      m.go();
+      await until(() => t.state.kind !== "reading");
+      expect([again.mock.calls.length, t.state.kind]).toEqual([1, decided]);
+      if (decided === "goesOn") expect(lists.latest(C)!.map((f) => f.id)).toEqual(["F9"]);
+    },
+  );
+
   it("a file's read answered after a newer one applied (a send's check: a message there now): the newer view decides — its own", async () => {
     const f1 = file({ uploadId: "u1" });
     const r = held<readonly UploadedFile[]>([f1]);

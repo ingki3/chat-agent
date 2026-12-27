@@ -238,7 +238,7 @@ const errorField = (body: unknown): string | undefined => {
 
 /** Called when a request finds the session gone (401) — the app re-checks login and shows the login screen. */
 let onUnauthenticated: () => void = () => {};
-/** #308: the account a refused write was made for (`account_mismatch`): that account's screens lock at once. */
+/** #308: the account a refused write was made for (`account_mismatch`; none: any): its screens lock at once. */
 let onAccountMismatch: (account: string | undefined) => void = () => {};
 export const setAccountMismatchHandler = (fn: (account: string | undefined) => void) => {
   onAccountMismatch = fn;
@@ -280,6 +280,21 @@ async function checkOuterRedirect(signal?: AbortSignal) {
   } catch {
     // really offline / server down: nothing to re-authenticate
   }
+}
+
+/**
+ * An answer of the app's own (JSON) that says nobody, another email in front, or another account (#308) is signed in
+ * now: the screens are covered until who it is has been read again — they stay after a failed read (#499), so the
+ * answer alone does not take them away. One rule for every request that reads its answer's code.
+ */
+function sessionRefused(status: number, error: string | undefined, url: string, account?: string) {
+  if (
+    error !== "account_mismatch" &&
+    ((status !== 401 && error !== "access_email_mismatch") || url.startsWith("/api/auth/"))
+  )
+    return;
+  onAccountMismatch(error === "account_mismatch" ? account : undefined);
+  onUnauthenticated();
 }
 
 async function ask(
@@ -365,12 +380,7 @@ async function ask(
   if (!res.ok) {
     const error = unreadable ? undefined : errorField(json);
     if (error && OUTER_AUTH.has(error)) reauthenticateOuter();
-    else if (res.status === 401 && !url.startsWith("/api/auth/")) onUnauthenticated();
-    // #308: this session is another account's now: who is signed in is read again (nothing was written).
-    else if (error === "account_mismatch") {
-      onAccountMismatch(headers[ACCOUNT_HEADER]);
-      onUnauthenticated();
-    }
+    else sessionRefused(res.status, error, url, headers[ACCOUNT_HEADER]);
     // Only JSON gets here (above): a body that never came whole is told apart from one that says nothing we know.
     throw new ApiError(
       res.status,
@@ -431,7 +441,7 @@ async function sendLiveFrame(
  * Speech into the composer (#477): a request of its own, apart from `ask()`, as a live frame's is — whatever refused it
  * (the outer login ran out, the network failed, another address it was sent on to: never followed, the sound goes
  * nowhere else) is only this request's error; no reload, no look at the outer login, so what is typed stays. The
- * account's own rules are `ask()`'s: another account's session locks the screens, a signed-out one shows the login.
+ * account's own rules are `ask()`'s (`sessionRefused`): the screens lock until the sign-in is read again.
  */
 async function askDictation<T>(
   schema: { parse: (v: unknown) => T },
@@ -454,8 +464,8 @@ async function askDictation<T>(
   const json: unknown = await res.json();
   if (res.ok) return schema.parse(json);
   const code = errorField(json) ?? "unknown";
-  if (code === "account_mismatch") onAccountMismatch(sent?.account);
-  if (code === "account_mismatch" || code === "unauthenticated") onUnauthenticated();
+  // (The outer login ran out: only an error here, as above.)
+  if (!OUTER_AUTH.has(code)) sessionRefused(res.status, code, "/api/dictation", sent?.account);
   throw new ApiError(res.status, code, json);
 }
 export const dictationApi = {
@@ -1458,9 +1468,13 @@ export const references = {
     if (!res.ok) {
       // Only a JSON refusal's body is read (its code); any other is decided by its status at once.
       let json: unknown = {};
-      if (isJsonResponse(res)) json = await res.json().catch(() => ({}));
-      else void res.body?.cancel().catch(() => {});
-      if (res.status === 401) onUnauthenticated();
+      if (isJsonResponse(res)) {
+        json = await res.json().catch(() => ({}));
+        sessionRefused(res.status, errorField(json), url);
+      } else {
+        void res.body?.cancel().catch(() => {});
+        if (res.status === 401) onUnauthenticated();
+      }
       throw new ApiError(res.status, errorField(json) ?? "unknown", json);
     }
     const name = servedName(res) ?? `참고문헌.${format}`;

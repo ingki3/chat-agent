@@ -1,9 +1,10 @@
 import { useEffect, useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { VIDEO_ENDED, videoEndText, VideoJob, VideoJobRefusal } from "@agentlee/shared";
 import { ApiError, errorText, files, videoJobs } from "../api.js";
 import { audioText, canPlayMp4, newestJob, usdText, VIDEO_STATUS_TEXT, videoPollMs } from "./video-card.js";
 import { onStreamOpen } from "../build-version.js";
+import { usePart } from "../closed.js";
 
 const key = (id: string) => ["video-job", id] as const;
 
@@ -26,7 +27,7 @@ function useOnline(): boolean {
 function useVideoJob(id: string) {
   const qc = useQueryClient();
   const [polling, setPolling] = useState(false);
-  const q = useQuery({
+  const q = usePart({
     queryKey: key(id),
     queryFn: () => videoJobs.get(id),
     structuralSharing: (old: unknown, next: unknown) =>
@@ -129,6 +130,7 @@ export function VideoCard({ jobId }: { jobId: string }) {
           {VIDEO_STATUS_TEXT[job.status]}
         </span>
       </div>
+      {q.note}
       <p className="video-prompt small">{job.prompt}</p>
       <dl className="sched-facts small">
         <dt>모델</dt>

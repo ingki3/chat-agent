@@ -1253,7 +1253,7 @@ for (const kind of ["refused", "unknown"] as const)
     await page.unrouteAll({ behavior: "ignoreErrors" });
   });
 
-test("handed over once: the conversation read again (503 → 200) never brings the handed text back", async ({
+test("handed over once: the conversation closed (403) and open again never brings the handed text back", async ({
   page,
 }) => {
   await useAccount(page, SON);
@@ -1283,7 +1283,7 @@ test("handed over once: the conversation read again (503 → 200) never brings t
   let fail = true;
   await page.route(`**/api/conversations/${id}`, (route) =>
     fail && route.request().method() === "GET"
-      ? route.fulfill({ status: 503, json: { error: "unavailable" } })
+      ? route.fulfill({ status: 403, json: { error: "forbidden" } })
       : route.fallback(),
   );
   await page.waitForTimeout(5_500);
@@ -1652,13 +1652,16 @@ test("a proxy's 404 page for the conversation is not a deletion: the refused mes
   );
   await page.waitForTimeout(5_500);
   await refocus(page);
-  await expect(page.getByText("대화를 열 수 없어요")).toBeVisible();
+  await expect(page.getByTestId("read-failed")).toBeVisible();
   await openNewChat(page, isMobile);
   await expect(box(page)).toHaveValue("");
-  proxy = false;
-  // Still its own: back on it, its composer (empty now) takes it back.
-  // Not deleted: in the tray (its composer went with the error page), taken back on its own conversation.
+  // Not deleted: back on it — it says it is not read, until it is, on the same screen — its composer (empty: the one
+  // before went with the screen left) takes the message back from the tray.
   await openFromSidebar(page, isMobile, c.id);
+  await expect(page.getByTestId("read-failed")).toHaveText("최신 내용을 읽지 못했어요.");
+  proxy = false;
+  await refocus(page);
+  await expect(page.getByTestId("read-failed")).toHaveCount(0);
   await fromTray(page, "프록시 뒤에 남을 글");
   await page.unrouteAll({ behavior: "ignoreErrors" });
 });

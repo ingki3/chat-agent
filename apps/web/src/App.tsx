@@ -290,7 +290,7 @@ function AccountData({
   });
   useEffect(() => {
     setAccountMismatchHandler((claimed) => {
-      if (claimed !== account) return;
+      if (claimed !== undefined && claimed !== account) return;
       outbox.mismatch();
       confirmSame();
     });
