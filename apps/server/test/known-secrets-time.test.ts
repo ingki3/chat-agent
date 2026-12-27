@@ -29,7 +29,7 @@ describe("scrubContent: a table with matches across JSON syntax, timed", () => {
     annotate,
   }) => {
     // Slower by the same factor at every size: seen neither by the test above nor by the count in
-    // known-secrets.test.ts. 2.5–4× measured, fast core or slow.
+    // known-secrets.test.ts. 3–4× measured on a Mac, 5.2× in CI.
     const table = across(500);
     let seen = 0;
     const reads = () => {
