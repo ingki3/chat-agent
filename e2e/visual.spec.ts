@@ -497,17 +497,12 @@ test("waterfall: no letter on another at the narrowest, in either form; the tota
                 const box = svg.getBoundingClientRect();
                 const texts = [...svg.querySelectorAll("text")].map((t) => {
                   const r = t.getBoundingClientRect();
-                  // Without the room over and under the letters.
-                  return {
-                    t: t.textContent!,
-                    x0: r.left,
-                    x1: r.right,
-                    y0: r.top + 2,
-                    y1: r.bottom - 2,
-                  };
+                  return { t: t.textContent!, x0: r.left, x1: r.right, y0: r.top, y1: r.bottom };
                 });
                 return texts.flatMap((p, k) => [
-                  ...(p.x0 < box.left || p.x1 > box.right ? [`${p.t} is out`] : []),
+                  ...(p.x0 < box.left || p.x1 > box.right || p.y0 < box.top || p.y1 > box.bottom
+                    ? [`${p.t} is out`]
+                    : []),
                   ...texts
                     .slice(k + 1)
                     .filter((q) => p.x0 < q.x1 && q.x0 < p.x1 && p.y0 < q.y1 && q.y0 < p.y1)

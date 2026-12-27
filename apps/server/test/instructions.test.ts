@@ -477,8 +477,9 @@ describe("templates", () => {
       return found[0]!;
     };
     expect(of("- 차트 `type`:")).toContain("`waterfall`(폭포 — 처음 값이 왜 달라졌나)");
+    const series = ["하나", "둘"][VISUAL_LIMITS.waterfallSeries - 1];
     expect(of("- 차트 `type`:")).toContain(
-      `분류 60개, 계열 8개, 점 500개까지(폭포는 처음 값을 넣어 항목 2~${VISUAL_LIMITS.waterfall}개, 계열 하나)`,
+      `분류 60개, 계열 8개, 점 500개까지(폭포는 처음 값을 넣어 항목 2~${VISUAL_LIMITS.waterfall}개, 계열 ${series})`,
     );
     expect(of("- **숫자는 자료")).toContain(
       "모르는 값은 `null`로 둔다(폭포에는 `null`을 쓸 수 없다 — 모르는 값이 있으면 표로 쓴다)",

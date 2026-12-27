@@ -413,6 +413,31 @@ describe("a waterfall can be read at every width (#412 C5)", () => {
     expect(heights).toEqual(new Set([40, 28]));
   });
 
+  it("review 2 P2: a wider drawing never goes back from one line to two", () => {
+    /** Each width at which the rows change, and to what: one layout a width. */
+    const turns = (spec: InlineChart) => {
+      const at: [number, number][] = [];
+      let before = 0;
+      for (let width = 280; width <= 760; width++) {
+        const { h } = chartLayout(spec, width).hits[0]!.area as { h: number };
+        if (before && h !== before) at.push([width, h]);
+        before = h;
+      }
+      return at;
+    };
+    // The first: one line at 307 and two again at 308, where the name of ten letters first was whole.
+    for (const [name, values] of [
+      ["가".repeat(10), [10_000_000, 0]],
+      ["가".repeat(16), [55_996.754576, 444]],
+      ["A".repeat(16), [10_000_000, 0]],
+      ["8".repeat(20), [-91_827_889.764, 717_097_524.298]],
+      ["a1 ".repeat(10).trim(), [10_000_000, 0]],
+      ["가".repeat(40), [10_000_000, 0]],
+      ["가", [-999_999_999_999_999, 0.000000001]],
+    ] as const)
+      expect(turns(of([...values], { labels: [name, "나"] })), name).toEqual([[expect.any(Number), 28]]);
+  });
+
   it("two lines a row where the bars would have under 96px, for every row; the grid keeps off the words there", () => {
     const wide = chartLayout(chart(COST), 640);
     const rows = (l: ChartLayout) => new Set(l.hits.map((h) => (h.area as { h: number }).h));

@@ -532,7 +532,10 @@ describe("what the model is told of decks (#478 C9)", () => {
     ["the sources", 'The last slide is "## 출처"'],
     ["the reply", "give the number of slides, what you left out and the new address"],
     ["a change", "call artifact_update with ALL its slides again"],
-    ["a waterfall's limit", `a waterfall: ${VISUAL_LIMITS.waterfall} items and 1 series`],
+    [
+      "a waterfall's limit",
+      `a waterfall: ${VISUAL_LIMITS.waterfall} items and ${VISUAL_LIMITS.waterfallSeries} series`,
+    ],
     [
       "too large (#412)",
       "If a call is refused with Too big or artifact_too_large, nothing was saved: make it again with that slide or its large charts smaller or split up, and if that is refused too, tell the user.",

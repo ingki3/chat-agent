@@ -1210,9 +1210,10 @@ function rowsChart(
   const room = (t: string) => textWidth(t, TICK, true);
   const endW = Math.max(...ends.map(room)) + 8;
   // A name is whole up to 34% of the width as every chart measures it; its room, kept as it was measured (worked back
-  // from a sum, the widest name would miss it by a rounding), is what it takes where it is widest.
+  // from a sum, the widest name would miss it by a rounding), is what it takes where it is widest. A cut one has its
+  // share of that: the room grows with the width without a jump, so a wider drawing never goes back to two lines.
   const cap = width * 0.34;
-  const nameRoom = Math.max(...names.map((l) => (textWidth(l, TICK) <= cap ? room(l) : cap)));
+  const nameRoom = Math.max(...names.map((l) => room(l) * Math.min(1, cap / textWidth(l, TICK))));
   const half = (l: string) => room(l) / 2;
   const across = (before: number, after: number) => {
     // Half of the first and the last tick label stick out of the plot.

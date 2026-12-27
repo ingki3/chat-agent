@@ -61,6 +61,8 @@ export const VISUAL_LIMITS = {
   series: CHART_SERIES_MAX,
   /** Items of a waterfall: its start value and the changes (#412) — the total the app adds is not one of them. */
   waterfall: 20,
+  /** Series of a waterfall. */
+  waterfallSeries: 1,
   /** Slices of a pie or donut. */
   slices: CHART_SERIES_MAX,
   /** Points of a scatter chart, all series together. */
@@ -181,7 +183,7 @@ const Waterfall = z.strictObject({
   labels: z.array(text(L.label)).min(2).max(L.waterfall),
   totalLabel: text(L.label).optional(),
   // No `null`: a level after a missing value would be made up. As many values as labels: `chartShape`.
-  series: z.array(z.strictObject({ name: text(L.name), values: z.array(num) })).length(1),
+  series: z.array(z.strictObject({ name: text(L.name), values: z.array(num) })).length(L.waterfallSeries),
 });
 
 export type BarLikeChart = z.infer<typeof BarLike>;
