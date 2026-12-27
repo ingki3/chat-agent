@@ -14,7 +14,7 @@ import {
 } from "@agentlee/shared";
 import { workFolders, type AudioRunner } from "../src/audio/runner.js";
 import { AudioFallbackSwitch, AudioTranscriber } from "../src/audio/service.js";
-import { createTestDb } from "../src/db/client.js";
+import { createTestDb, openDb, runMigrations } from "../src/db/client.js";
 import { meetingPieces, meetings } from "../src/db/schema.js";
 import { msBytes, placeSegments, quietestCut, readWavPcm, wavOf } from "../src/meetings/pcm.js";
 import { speechInput } from "../src/meetings/provisional.js";
@@ -848,7 +848,13 @@ describe("owner only (확정 사항 7) and deleting", () => {
   it("deleting the conversation stops its step and removes its folder (the deletion job checks again)", async () => {
     let release!: () => void;
     const block = new Promise<void>((r) => (release = r));
-    const t = await start({ script: { block } });
+    // The data folder's own database file: deletion jobs run on no other (#470).
+    const dataDir = path.join(tmp(), "data");
+    fs.mkdirSync(dataDir);
+    const db = openDb(path.join(dataDir, "agentlee.db"));
+    closers.push(() => db.$client.close());
+    runMigrations(db);
+    const t = await start({ script: { block }, dataDir, db });
     const m = await t.create();
     const id = m.conversation.id;
     await t.upload(m, 1, piece(SPEECH(100)));

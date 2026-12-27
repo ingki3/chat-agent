@@ -12,6 +12,7 @@ import {
 } from "@agentlee/shared";
 import type { Db } from "../db/client.js";
 import { conversations, messages, runtimeSessions } from "../db/schema.js";
+import { createShown } from "../artifacts/shown.js";
 import {
   knownSecrets,
   PartsScrubCache,
@@ -27,6 +28,11 @@ import { EVENT_RETENTION_MS } from "../runtime/retention.js";
 export type ConversationRow = typeof conversations.$inferSelect;
 export type MessageRow = typeof messages.$inferSelect;
 export type SessionRow = typeof runtimeSessions.$inferSelect;
+
+/** How long after its start a runtime session is kept — and resumed (#470): 48 hours, one limit for both. */
+export const SESSION_KEEP_MS = 48 * 60 * 60_000;
+/** A session started at this instant or before is over: never resumed (`openSession`), and retired (`retire`). */
+export const sessionCutoff = (now: number): number => now - SESSION_KEEP_MS;
 
 export const DEFAULT_TITLE = "새 대화";
 
@@ -212,7 +218,11 @@ export class ConversationStore {
           look: this.unsettled(),
         })
       : scrubParts(publicParts(parts));
-    return { ...shell.before, parts: served, ...shell.after } as Message;
+    // A call that made a document shows what the document may (#533).
+    const shown = served.map((p) =>
+      p.type === "tool_call" ? { ...p, input: createShown(p.name, p.input) } : p,
+    );
+    return { ...shell.before, parts: shown, ...shell.after } as Message;
   }
 
   onDelete(hook: DeleteHook): void {

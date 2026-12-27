@@ -32,6 +32,7 @@ import {
   type ConversationStore,
   type MessageRow,
   type SessionRow,
+  sessionCutoff,
 } from "../conversations/store.js";
 import type { StartSettings } from "../users/defaults.js";
 import type { Db } from "../db/client.js";
@@ -54,7 +55,6 @@ import {
 import type { UsageAttempt, UsagePurpose } from "../usage/store.js";
 import { logEvent, type EventLogger } from "../logging.js";
 import {
-  KNOWN_PLACEHOLDER,
   knownSecrets,
   scrubEventSequence,
   scrubKnown,
@@ -76,6 +76,7 @@ import { EVENT_RETENTION_MS } from "./retention.js";
 import { classifyError, runFailureCategory, type ErrorLog } from "../observability/errors.js";
 import { registerToolNames, toolLabel } from "../observability/policy.js";
 import { OUR_TOOL_PREFIX } from "./lockdown.js";
+import { createShown, withoutDocument } from "../artifacts/shown.js";
 import {
   assembleInstructions,
   defaultTemplates,
@@ -87,7 +88,7 @@ import { financeNote } from "../finance/checker.js";
 import { citationNote, ownsNumbers, type CitationCarry } from "../citations/checker.js";
 import { CitationStore } from "../citations/store.js";
 import { ArtifactStore } from "../artifacts/store.js";
-import { ARTIFACT_CREATE_TOOL, ARTIFACT_UPDATE_TOOL } from "@agentlee/mcp-tools/artifacts";
+import { ARTIFACT_UPDATE_TOOL } from "@agentlee/mcp-tools/artifacts";
 import { FINANCE_CHART_TOOL } from "@agentlee/mcp-tools/finance";
 import { SummaryStore } from "../conversations/summaries.js";
 import { MEETING_NOTE_MAX } from "../meetings/live.js";
@@ -1002,6 +1003,8 @@ export class RunManager {
     const shown = this.placeListsShown();
     return scrubEventSequence(all)
       .map((e, k) => {
+        if (e.data.type === "tool_start")
+          return { ...e, data: { ...e.data, input: createShown(e.data.name, e.data.input) } };
         const stored = all[k]!.data;
         const part = stored.type === "part_update" ? shown(stored) : undefined;
         return part ? { ...e, data: { ...e.data, part } as StreamEvent } : e;
@@ -1227,13 +1230,9 @@ export class RunManager {
   /** A tool call's input as recorded: a document that would show a known value (#423) leaves its text out. */
   private withoutShown(run: RunRow, name: string, input: unknown): unknown {
     const tool = name.replace(OUR_TOOL_PREFIX, "");
-    if (tool !== ARTIFACT_CREATE_TOOL.name && tool !== ARTIFACT_UPDATE_TOOL.name) return input;
+    if (tool !== ARTIFACT_UPDATE_TOOL.name) return createShown(name, input);
     if (!input || typeof input !== "object" || !this.artifacts.callShowsKnown(run, input)) return input;
-    return {
-      ...input,
-      ...("content" in input ? { content: KNOWN_PLACEHOLDER } : {}),
-      ...("slides" in input ? { slides: [KNOWN_PLACEHOLDER] } : {}),
-    };
+    return withoutDocument(input);
   }
 
   /**
@@ -2114,6 +2113,7 @@ export class RunManager {
       : this.conversations.sessions(run.conversationId).find(
           (s) =>
             s.runtime === run.runtime &&
+            s.createdAt > sessionCutoff(this.now()) && // past its limit it is being forgotten (#470, `retire`)
             (s.connectionId ?? null) === (run.connectionId ?? null) &&
             s.conversationRevision === conv.revision &&
             s.lastMessageId === lastSeen &&
@@ -2130,14 +2130,21 @@ export class RunManager {
     if (prev && context.trimmed) this.conversations.invalidateSession(prev.id);
     else if (prev) {
       let resumed: RuntimeSession | undefined;
+      let exited: (() => Promise<void>) | undefined;
       try {
-        resumed = await adapter.resume(prev.externalSessionId, rescrub(ctx));
+        resumed = await adapter.resume(prev.externalSessionId, {
+          ...rescrub(ctx),
+          sessionStarted: (_id, done) => void (exited = done),
+        });
         if (prev.model !== null && prev.model !== run.model) {
           await resumed.setModel(run.model);
           this.conversations.setSessionModel(prev.id, run.model);
         }
         return { session: resumed, sessionRowId: prev.id, revision: conv.revision };
       } catch (e) {
+        // Its process counts until it has really exited, like a failed start's: its records are not removed before (#470).
+        exited = resumed?.exited?.bind(resumed) ?? exited;
+        if (exited) live.exits.push(exited());
         if (resumed) await resumed.close().catch(() => {});
         // Gone, or the model could not be switched in it: a fresh session (any other failure fails the run).
         if (!(e instanceof SessionGoneError) && !resumed) throw e;

@@ -73,7 +73,8 @@ export type StartContext = {
    * Called with the session's id as soon as it exists — before the adapter writes anything of it to disk (#54). A
    * `start()` that fails after this left state the caller must have forgotten (RunManager hands it to the deletion
    * jobs); one that succeeds returns the same id. `exited`, when the session already has a process: settles once
-   * that process has really exited (a failed `start()` may stop waiting for it before).
+   * that process has really exited (a failed `start()` may stop waiting for it before). A `resume()` that starts a
+   * process calls it too (#470).
    */
   sessionStarted?: ((externalSessionId: string, exited?: () => Promise<void>) => void) | undefined;
   /**

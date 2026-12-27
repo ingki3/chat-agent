@@ -128,6 +128,7 @@ export type CodexChild = {
   readonly stdout: NodeJS.ReadableStream;
   readonly pid?: number | undefined;
   once(event: "exit", listener: (code: number | null, signal: NodeJS.Signals | null) => void): unknown;
+  once(event: "error", listener: (e: Error) => void): unknown;
   kill(signal?: NodeJS.Signals): boolean;
 };
 
@@ -802,13 +803,20 @@ export class CodexAdapter implements RuntimeAdapter {
         child.kill("SIGKILL");
       }
     };
-    /** Resolves when the process has exited (or after `ms` — it was SIGKILLed, so it is going). */
-    const exitedP = new Promise<void>((resolve) => child.once("exit", () => resolve()));
+    /** Resolves when the process has exited. One that was never created has no `exit`: its error is the end (#470). */
+    const exitedP = new Promise<void>((resolve) => {
+      child.once("exit", () => resolve());
+      child.once("error", () => {
+        if (child.pid === undefined) resolve(); // with a pid it started: an error is not its end
+      });
+    });
     // A resumed thread is live from its process's start until that process has exited, like a new one (#54 r4).
     if (resumeId !== undefined) {
       noteStarted(resumeId);
       void exitedP.then(() => noteEnded(resumeId));
+      ctx.sessionStarted?.(resumeId, () => exitedP); // a failed resume stops waiting for it, the caller does not (#470)
     }
+    /** Waits for the exit, but no longer than `ms`: it may settle with the process still there — `exitedP` tells. */
     const gone = (ms = 2000) => Promise.race([exitedP, new Promise<void>((r) => setTimeout(r, ms).unref())]);
     // A cancel while the session opens kills the process: the pending request fails, the open throws below.
     const onAbort = () => kill();
@@ -1020,7 +1028,7 @@ export class CodexAdapter implements RuntimeAdapter {
     } catch (e) {
       kill();
       ctx.signal?.removeEventListener("abort", onAbort);
-      await gone(); // the open has failed only once the process is gone
+      await gone(); // for at most 2 s: a thread already told of by `sessionStarted` is still followed to its exit (#470)
       if (e instanceof RpcError)
         throw new RuntimeFailure(e.method === "account/login/start" ? "runtime_auth" : "runtime_error");
       throw e;

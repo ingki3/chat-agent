@@ -155,7 +155,6 @@ import {
 } from "./workers/selfcheck.js";
 import { AccountSelfCheckGate, selfCheckAccount, type SelfCheckResult } from "./python/selfcheck.js";
 import { storagePaths } from "./storage/paths.js";
-import { isInside } from "./fs-safety.js";
 import type { Db } from "./db/client.js";
 import { SettingsStore } from "./db/settings-store.js";
 import { KEY_LEN } from "./crypto/secrets.js";
@@ -172,11 +171,11 @@ import { isGatePath, registerGate, type GateOptions } from "./gate.js";
 import { BASE_HEADERS } from "./headers.js";
 import { logEvent, loggerOptions, rotatingFile } from "./logging.js";
 import { ErrorLog } from "./observability/errors.js";
-import { registerRoutePattern } from "./observability/policy.js";
+import { classifyError, registerRoutePattern } from "./observability/policy.js";
 import { registerErrorHandling, registerErrorRoutes } from "./observability/routes.js";
 import { registerResponseScrub, scrubResponse } from "./secrets/http.js";
 import { StoredRescrub, type RescrubOptions } from "./secrets/rescrub.js";
-import { ConversationPurge, type PurgeOptions } from "./conversations/purge.js";
+import { ConversationPurge, JOBS_START_MS, type PurgeOptions } from "./conversations/purge.js";
 import { MeetingService, MeetingSwitch, type MeetingLimits } from "./meetings/service.js";
 import { registerMeetingRoutes } from "./meetings/routes.js";
 import { fixtureAudioState, fixtureLiveWorker, fixtureMeetingRunner } from "./meetings/fixture.js";
@@ -512,8 +511,8 @@ export type BuildOptions = {
    * with it and stops as soon as it is no longer held — it never runs on storage that is not this process's.
    */
   dataLock?: { held: () => boolean };
-  /** Tests: the deletion jobs' retry timings and clock (#54). */
-  purge?: Pick<PurgeOptions, "retryMs" | "maxRetryMs" | "now">;
+  /** Tests: the deletion jobs' retry timings and clock (#54), and their wait after the start (#470). */
+  purge?: Pick<PurgeOptions, "retryMs" | "maxRetryMs" | "now" | "startMs">;
   /** Tests: public link rate limits and clock (#204). */
   publicLinks?: { limits?: Partial<PublicLinkLimits>; now?: () => number };
   /** Tests: the background rescrub's retry timings (the compaction's `VACUUM` retry included). */
@@ -559,17 +558,17 @@ function heldForE2e(runner: ExtractRunner, on: boolean, stored: (fileId: string)
 }
 
 /**
- * The database is DATA_DIR's own `agentlee.db`: the opened file itself, links resolved (review #102 — an
- * `agentlee.db` that is a link to another database is not this folder's), is the real `<DATA_DIR>/agentlee.db`.
+ * The database is DATA_DIR's own `agentlee.db`: the opened file, links resolved, is the plain file at that place
+ * (review #102 — an `agentlee.db` that is a link to another database is not this folder's). Both as the disk spells
+ * them: a name in other letter case is the same file (#470). By path, not inode: a hard link elsewhere is not it.
  * "memory" for an in-memory database, "other" for any other file.
  */
 function databaseOf(db: Db, dataDir: string): "own" | "memory" | "other" {
   if (db.$client.memory) return "memory";
   try {
-    const opened = fs.realpathSync.native(db.$client.name);
-    // The folder resolved, the file name not: a link named agentlee.db resolves to somewhere else than this.
-    const own = path.join(fs.realpathSync.native(dataDir), path.basename(storagePaths(dataDir).db));
-    return opened === own && isInside(opened, dataDir) ? "own" : "other";
+    const own = storagePaths(dataDir).db;
+    const real = fs.realpathSync.native;
+    return fs.lstatSync(own).isFile() && real(db.$client.name) === real(own) ? "own" : "other";
   } catch {
     return "other";
   }
@@ -1469,8 +1468,14 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
     app.decorate("meetings", meetings);
     if (opts.dataLock || opts.meetings?.start) app.addHook("onReady", async () => meetings.start());
     app.addHook("preClose", async () => meetings.close());
+    // Left-overs of the last run (cut-off uploads, files whose row never came) — only on the data folder's own
+    // database: an app on another database (tests on the default folder) must not judge this folder's files.
+    // Its deletion jobs neither: another database's may name sessions this folder still uses (#470). So with a database
+    // in memory (tests) a deleted conversation's runtime records stay; the real server always opens the folder's file.
+    const which = databaseOf(opts.db!, config.dataDir);
     const deletion = new ConversationPurge(opts.db!, app.conversations!, {
       dataDir: config.dataDir,
+      foreign: which !== "own",
       runtimes,
       runs: runManager,
       // The conversation's uploads (inside the file-write lock) and a meeting's own folder (#273).
@@ -1480,6 +1485,7 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
       cleanup: () => storedRescrub.cleanup(),
       evictFiles: (ids) => fileExtracts.evict(ids),
       log: app.log,
+      ...(opts.dataLock ? { startMs: JOBS_START_MS } : {}),
       ...opts.purge,
     });
     later.purge = deletion;
@@ -1519,12 +1525,25 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
     app.addHook("onClose", async () => mcp.close());
     app.decorate("mcp", mcp);
     app.decorate("runs", runManager);
-    // Left-overs of the last run (cut-off uploads, files whose row never came) — only on the data folder's own
-    // database: an app on another database (tests on the default folder) must not judge this folder's files.
-    const which = databaseOf(opts.db!, config.dataDir);
     // Session state no conversation owns (a crash between a runtime writing it and its row, #54): found now, before
     // anything can open a session, and forgotten by the jobs — only on this folder's own database, like the sweep.
-    if (which === "own") deletion.reconcile();
+    if (which === "own") {
+      deletion.reconcile();
+      // Sessions no question can resume any more (#470): a few at a time, so a backlog never holds up a chat.
+      const retire = () => {
+        try {
+          const count = deletion.retire();
+          if (count) logEvent(app.log, "info", "conversation.sessions_retired", { count });
+        } catch (e) {
+          // Tried again at the next tick; a fixed code only.
+          logEvent(app.log, "warn", "conversation.forget_failed", { errorCode: classifyError(e).code });
+        }
+      };
+      app.addHook("onReady", async () => retire());
+      const retiring = setInterval(retire, 10 * 60_000);
+      retiring.unref();
+      app.addHook("onClose", async () => clearInterval(retiring));
+    }
     if (which === "own")
       app.addHook("onReady", async () => {
         // Big uploads cut off by the last stop (#376 Q3 A): counted before the sweep below empties `uploads-tmp/`.
