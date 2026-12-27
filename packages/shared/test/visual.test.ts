@@ -22,6 +22,7 @@ import {
   formatNumber,
   niceTicks,
   parseVisualBlock,
+  runningTotals,
   svgMarkup,
   textWidth,
   uncitedUnits,
@@ -115,6 +116,12 @@ const SPECS: Record<string, unknown> = {
     ],
     unit: "억 원",
     unit2: "%",
+  },
+  waterfall: {
+    type: "waterfall",
+    labels: ["10월", "식비", "통신"],
+    series: [{ name: "생활비", values: [234, 26, -3] }],
+    unit: "만 원",
   },
 };
 
@@ -737,10 +744,11 @@ describe("#265 review: precision, dense bars, missing slices, tiny and narrow ra
         tokens.push(token(neg));
         return `§${tokens.length - 1}§`;
       };
-      const value = (neg: boolean) => (rnd() < 0.1 ? null : always(neg));
+      const fall = type === "waterfall"; // every value there, one series
+      const value = (neg: boolean) => (!fall && rnd() < 0.1 ? null : always(neg));
       const pie = type === "pie" || type === "donut";
-      const n = pie ? int(1, 8) : int(1, 60);
-      const m = pie ? 1 : int(type === "combo" ? 2 : 1, 8);
+      const n = pie ? int(1, 8) : fall ? int(2, 20) : int(1, 60);
+      const m = pie || fall ? 1 : int(type === "combo" ? 2 : 1, 8);
       const spec =
         type === "scatter"
           ? {
@@ -845,12 +853,24 @@ describe("#265 review: precision, dense bars, missing slices, tiny and narrow ra
                       .filter((s) => (s.axis ?? "left") === side)
                       .flatMap((s) => s.values.filter((v): v is number => v !== null)),
                   }))
-                : [
-                    {
-                      side: c.type === "hbar" ? "x" : "left",
-                      vs: c.series.flatMap((s) => s.values.filter((v): v is number => v !== null)),
-                    },
-                  ];
+                : c.type === "waterfall"
+                  ? [
+                      {
+                        side: "x",
+                        vs: [
+                          0,
+                          ...runningTotals(c.series[0]!.values).map((u) =>
+                            Number(formatUnits(u).replaceAll(",", "")),
+                          ),
+                        ],
+                      },
+                    ]
+                  : [
+                      {
+                        side: c.type === "hbar" ? "x" : "left",
+                        vs: c.series.flatMap((s) => s.values.filter((v): v is number => v !== null)),
+                      },
+                    ];
           for (const { side, vs } of sides) {
             const a = l.axes.find((x) => x.side === side);
             if (!a || !vs.length) continue;

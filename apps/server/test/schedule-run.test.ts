@@ -493,6 +493,20 @@ describe("schedule runs in the result conversation (#56)", () => {
     expect(t.notes(t.f!.users.owner.id).map((n) => n.kind)).toEqual(["schedule_failed"]);
   });
 
+  it("visual blocks: a scheduled run and a youth account have their instructions, and its answer keeps the block as written (#412 C9)", async () => {
+    const block =
+      '```chart\n{"type":"waterfall","labels":["10월","식비"],"series":[{"name":"생활비","values":[234,26]}]}\n```';
+    const t = await world({ script: () => reply(block) });
+    t.app.users!.setYouth(t.f!.users.owner.id, true);
+    const { s, run } = await runNow(t);
+    await until(() => t.finished(run.id));
+    expect(t.runRow(run.id).status).toBe("succeeded");
+    expect(t.runtime.systemPrompts).toHaveLength(1);
+    expect(t.runtime.systemPrompts[0]).toContain("\n## 시각 요소\n");
+    expect(t.runtime.systemPrompts[0]).toContain("`waterfall`(폭포");
+    expect(t.text(t.messagesOf(await conversationOf(t, s.id)).at(-1)!.parts)).toBe(block);
+  });
+
   it("a stored conversation that is not the owner's schedule conversation is never written to", async () => {
     const t = await world({ script: () => reply("ok") });
     const made = Schedule.parse((await t.req("owner", "POST", "/api/schedules", create)).json());

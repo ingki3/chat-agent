@@ -1,12 +1,13 @@
 import { PLACE_LIMITS } from "./places.js";
+import { VISUAL_LANGS } from "./visual/spec.js";
 
 /**
  * 답변 구성 요소 레지스트리 (#367 규약 v1 — docs/decisions/answer-components.md). A component made to the convention
  * has an entry here: where it lives in a message (F2), whose values it draws (F3), its policies (F7), the security
  * bounds it is an agreed exception to (F6), and the tests behind each line of the common test template T1–T6 (F9) —
  * checked by apps/server/test/answer-components.test.ts. The first entry is the map (#362), the second the finance
- * chart (#306, #402); the other three earlier components are in the document's gap table and come in when they are
- * next changed (#367 Q1·Q2). Kept small on purpose: what the code can check, not the whole document.
+ * chart (#306, #402), the third the visual blocks (#265, #412); the other two earlier components are in the document's
+ * gap table and come in when they are next changed (#367 Q1·Q2). Kept small on purpose: what the code can check, not the whole document.
  */
 export const ANSWER_COMPONENT_CONVENTION = "v1";
 
@@ -20,11 +21,12 @@ export type AnswerComponent = {
   id: string;
   name: string;
   issue: number;
-  /** F2: (가) an optional field of an existing part (M2), or (나) a fenced block in a text part. */
-  message: { kind: "optional-field"; part: string; field: string } | { kind: "fence"; lang: string };
+  /** F2: (가) an optional field of an existing part (M2), or (나) a fenced block in a text part, by its languages. */
+  message:
+    { kind: "optional-field"; part: string; field: string } | { kind: "fence"; langs: readonly string[] };
   /** F3: (가) only values the server checked from a tool's result, or (나) values the model wrote. */
   values: "server" | "model";
-  /** F7: P1 youth accounts, P2 scheduled runs, P3 most per answer and who enforces it, P4 the switches (any one on). */
+  /** F7: P1 youth accounts, P2 scheduled runs, P3 most per answer and who enforces it, P4 the switches (any one on; none — always on). */
   policy: {
     youth: "on" | "hidden" | "off";
     scheduled: "on" | "chosen" | "off";
@@ -191,5 +193,90 @@ export const FINANCE_CHART_COMPONENT: AnswerComponent = {
   },
 };
 
+/**
+ * `visual` — 시각 블록 (#265): charts and cards the model writes as JSON in a fenced block, one component whatever the
+ * block's language. A chart type (the waterfall, #412) is a part of it: a new one adds its tests to T1 and T6 here.
+ */
+export const VISUAL_COMPONENT: AnswerComponent = {
+  id: "visual",
+  name: "시각 블록",
+  issue: 265,
+  message: { kind: "fence", langs: VISUAL_LANGS },
+  values: "model",
+  policy: {
+    youth: "on",
+    scheduled: "on",
+    maxPerAnswer: 3,
+    enforcedBy: "instructions",
+    switchNames: [],
+  },
+  exceptions: [],
+  tests: {
+    // T1 every surface: the chat, desktop and phone (S1, S7), shares and forks (S2, S3), a Markdown artifact's page,
+    // original and public link (S4, S5), PDF and PNG (S6), a deck, a build from before (S8).
+    T1: [
+      { file: "e2e/visual.spec.ts", test: "every chart type, the four cards and five callouts" },
+      { file: "e2e/visual.spec.ts", test: "at 390px: charts are laid out for the column" },
+      { file: "e2e/visual.spec.ts", test: "waterfall: no letter on another at the narrowest" },
+      { file: "e2e/visual.spec.ts", test: "only answers and markdown artifacts draw" },
+      { file: "e2e/visual.spec.ts", test: "public link and PDFs draw the same blocks" },
+      {
+        file: "apps/server/test/visual-blocks-runs.test.ts",
+        test: "the same block in a live share and a fork",
+      },
+      { file: "apps/server/test/visual-blocks-runs.test.ts", test: "original and its public link draw it" },
+      {
+        file: "apps/server/test/artifact-deck-export.test.ts",
+        test: "a waterfall of the most items is as high as",
+      },
+    ],
+    // T2 the code and why in its place: refused, left open, masked. A block is text: no access or load of its own.
+    T2: [
+      { file: "e2e/visual.spec.ts", test: "an invalid block stays code with one reason" },
+      { file: "e2e/visual.spec.ts", test: "streaming: a placeholder while a block is open" },
+      { file: "apps/server/test/artifact-visual.test.ts", test: "a block that is not drawn keeps its code" },
+      { file: "apps/server/test/artifact-deck.test.ts", test: "a block that is not drawn refuses no deck" },
+      { file: "apps/server/test/visual-blocks-runs.test.ts", test: "is masked in the answer" },
+    ],
+    // T3 a build from before the waterfall: the message is text to it, the type none of its nine.
+    T3: [
+      {
+        file: "apps/server/test/visual-blocks-runs.test.ts",
+        test: "a build from before the waterfall reads both",
+      },
+    ],
+    // T4 the drawing's name, the table by keyboard.
+    T4: [
+      { file: "e2e/visual.spec.ts", test: "표로 보기 by keyboard" },
+      { file: "apps/web/test/visual.test.ts", test: "draws a chart as SVG with its tools" },
+    ],
+    // T5 no request outside, text escaped, no formula in a CSV, masks and the public link's check, youth and schedules.
+    T5: [
+      { file: "e2e/visual.spec.ts", test: "every chart type, the four cards and five callouts" },
+      { file: "apps/server/test/artifact-visual.test.ts", test: "escapes every text from the spec" },
+      {
+        file: "packages/shared/test/visual-waterfall.test.ts",
+        test: "that would run as a formula is defused",
+      },
+      {
+        file: "apps/server/test/visual-blocks-runs.test.ts",
+        test: "one registered later stops the public link",
+      },
+      { file: "apps/server/test/schedule-run.test.ts", test: "a scheduled run and a youth account" },
+    ],
+    // T6 what is not drawn, and why: syntax, fields, limits, each type's own rules.
+    T6: [
+      { file: "packages/shared/test/visual.test.ts", test: "says in one Korean line why" },
+      { file: "packages/shared/test/visual.test.ts", test: "per type: what each type needs and refuses" },
+      { file: "packages/shared/test/visual.test.ts", test: "the supported range" },
+      { file: "packages/shared/test/visual-waterfall.test.ts", test: "2 to 20 items" },
+    ],
+  },
+};
+
 /** The registry: components made to the convention. */
-export const ANSWER_COMPONENTS: readonly AnswerComponent[] = [MAP_COMPONENT, FINANCE_CHART_COMPONENT];
+export const ANSWER_COMPONENTS: readonly AnswerComponent[] = [
+  MAP_COMPONENT,
+  FINANCE_CHART_COMPONENT,
+  VISUAL_COMPONENT,
+];

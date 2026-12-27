@@ -163,4 +163,18 @@ describe.skipIf(!BROWSER)("a deck's files (real headless shell)", { timeout: 120
     expect(rows.length).toBeLessThan(RENDER_LIMITS.maxHeight * 2);
     expect(rows.slice(-900, -4).some((dark) => dark > 0)).toBe(true);
   });
+
+  it("a waterfall of the most items is as high as its letters need too (#412 C3)", async () => {
+    // Long values, so each row has two lines.
+    const waterfall = `## waterfall\n\n${"```"}chart\n${JSON.stringify({
+      type: "waterfall",
+      labels: Array.from({ length: 20 }, (_, i) => `item ${i + 1} with a longer name`),
+      series: [
+        { name: "v", values: Array.from({ length: 20 }, (_, i) => 123_456_789.012345 * (i % 3 ? 1 : -1)) },
+      ],
+    })}\n${"```"}`;
+    await render("png", [waterfall, "## last"]);
+    expect(measured[0]!.letters).toBeGreaterThanOrEqual(10);
+    expect(measured[0]!.chart).toBeGreaterThan(21 * 40);
+  });
 });
