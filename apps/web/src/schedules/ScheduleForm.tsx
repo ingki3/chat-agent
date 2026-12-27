@@ -1,4 +1,4 @@
-import { useEffect, useId, useState, type FormEvent } from "react";
+import { useEffect, useEffectEvent, useId, useState, type FormEvent } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
   SCHEDULE_DEFAULT_TIME_ZONE,
@@ -10,6 +10,7 @@ import {
 import { errorText, schedules, settings as settingsApi } from "../api.js";
 import { ChipChoice } from "../chat/chip.js";
 import { useOutbox } from "../chat/outbox.js";
+import { holdReload } from "../outer-login.js";
 import { RuntimeChip } from "../chat/RuntimeChip.js";
 import { TYPE_LABEL, WEEKDAY_NAMES, whenText } from "./format.js";
 import { formNotes, nextLimitEnd, saveSchedule, skillRows, type Failure } from "./form.js";
@@ -58,6 +59,10 @@ function draftOf(s: Schedule | undefined): Draft {
     notify: s?.notify ?? true,
   };
 }
+
+/** What a draft says, whatever order its days and skills were ticked in. */
+const said = (d: Draft) =>
+  JSON.stringify({ ...d, weekdays: [...d.weekdays].sort(), skills: [...d.skills].sort() });
 
 function timingOf(d: Draft): ScheduleTiming {
   switch (d.type) {
@@ -124,6 +129,15 @@ export function ScheduleForm(props: {
   const { account } = useOutbox();
   const base = editing?.settings ?? defaults.data?.start ?? null;
   const shown = pending?.early ?? chosen ?? base;
+  // Changed since it opened (#499): loading the page again would lose it.
+  const [opened] = useState(() => said(d));
+  const changed = useEffectEvent(
+    () =>
+      said(d) !== opened ||
+      pending !== null ||
+      (chosen !== null && JSON.stringify(chosen) !== JSON.stringify(base)),
+  );
+  useEffect(() => holdReload(() => changed()), []);
   const [failure, setFailure] = useState<Failure | null>(null);
   // Usage limits end on their own (#326): the lines about the runtime follow them, drawn again when the next one does.
   const [clock, setClock] = useState(() => Date.now());

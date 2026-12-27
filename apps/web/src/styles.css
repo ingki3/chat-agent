@@ -2308,6 +2308,16 @@ fieldset.plain {
   font-weight: 600;
   cursor: pointer;
 }
+/* #499: the login in front is over — the way back in stands out, loading the page again does not. */
+.build-banner a.btnlink {
+  padding: 2px 10px;
+}
+.build-banner button.ghost,
+.auth-lock button.ghost {
+  background: transparent;
+  border-color: var(--line);
+  color: var(--fg);
+}
 
 /* ---- 회의록 모드 (#273) ---- */
 .meeting-start {
