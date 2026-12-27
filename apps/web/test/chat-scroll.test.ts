@@ -1688,16 +1688,238 @@ describe("reading up a little at a time (#485): one move over SLIP stops it", ()
       expect([t.f.following, t.box.gap]).toEqual([true, 16]);
     });
 
-    it("an input more than LOOSE_MS after its scroll: not the user's, brought down", () => {
+    it("an input more than LOOSE_MS after its scroll (101 ms): not the user's, brought down — at 99 ms it is in time", () => {
+      for (const [late, stopped] of [
+        [LOOSE_MS - 1, true],
+        [LOOSE_MS + 1, false],
+      ] as const) {
+        const t = following();
+        t.box.move(-40);
+        t.f.scrolled();
+        grows(t, 24);
+        t.clock.tick(late);
+        expect(t.box.gap, `${late} ms`).toBe(stopped ? 64 : 0);
+        t.f.input("up", true);
+        expect(t.f.following, `${late} ms`).toBe(!stopped);
+      }
+    });
+
+    it("an input at LOOSE_MS exactly: whichever of the wait's timer and the input runs first decides", () => {
+      for (const timerFirst of [true, false]) {
+        const t = following();
+        t.box.move(-40);
+        t.f.scrolled();
+        grows(t, 24);
+        if (timerFirst) t.clock.tick(LOOSE_MS);
+        else t.clock.t += LOOSE_MS; // the time has come, its timer has not run yet
+        t.f.input("up", true);
+        expect([t.f.following, t.box.gap]).toEqual(timerFirst ? [true, 0] : [false, 64]);
+      }
+    });
+  });
+});
+
+/**
+ * Whoever sees a move first — its scroll event, the observer, a timer falling due before the event comes — the outcome is
+ * the same (review of #548): every place that moves the thread sees and judges what moved before it does.
+ */
+describe("one outcome whoever sees a move first (#485)", () => {
+  type First = "event" | "observer" | "timer";
+  const FIRST: readonly First[] = ["event", "observer", "timer"];
+  /** The thread moved by `dy`, 5 ms before a timer falls due; its scroll event comes 5 ms after that when not first. */
+  const seen = (t: Bound, dy: number, first: First) => {
+    t.box.move(dy);
+    if (first === "event") t.f.scrolled();
+    if (first === "observer") t.f.resized();
+    t.clock.tick(10);
+    if (first !== "event") t.f.scrolled();
+  };
+  const state = (t: Bound) => [t.f.following, t.box.gap, t.away()];
+
+  for (const sizeFirst of [false, true])
+    it(`review ①: a fling back down, 5 + 5 + 10 px, the answer growing 8 px at the second — ${sizeFirst ? "the observer" : "the event"} first: following again`, () => {
       const t = following();
-      t.box.move(-40);
-      t.f.scrolled();
-      grows(t, 24);
-      t.clock.tick(LOOSE_MS);
-      expect(t.box.gap).toBe(0);
+      const { box, clock, f } = t;
+      turn(t, -90);
+      clock.tick(REST);
+      f.touch(true);
+      f.input(null, true);
+      box.move(5);
+      f.scrolled();
+      f.touch(false);
+      clock.tick(80);
+      box.move(5);
+      if (!sizeFirst) f.scrolled();
+      grows(t, 8);
+      if (sizeFirst) f.scrolled();
+      clock.tick(240);
+      box.move(10);
+      f.scrolled();
+      expect(f.following).toBe(true); // 78 px from the end, 20 px down in one gesture
+      grows(t, 60);
+      expect(state(t)).toEqual([true, 0, false]);
+    });
+
+  for (const first of FIRST) {
+    for (const by of ["the mouse button", "a finger"] as const)
+      it(`review ②: ${by} down, 60 px grown at 150 ms, 40 px up at 295 ms, the stillness over at 300 — the ${first} first: stopped, the place kept`, () => {
+        const t = following();
+        if (by === "the mouse button") t.f.press(true);
+        else t.f.touch(true);
+        t.clock.tick(150);
+        if (by === "a finger") t.f.input(null, true); // moved too little to scroll: its gesture goes on
+        grows(t, 60);
+        t.clock.tick(145);
+        seen(t, -40, first);
+        expect(state(t)).toEqual([false, 100, true]);
+        t.clock.tick(REST);
+        expect(state(t)).toEqual([false, 100, true]);
+      });
+
+    it(`a click let go, 40 px up 5 ms before its stillness is over — the ${first} first: stopped, the place kept`, () => {
+      const t = following();
+      t.f.press(true);
+      t.f.press(false);
+      t.clock.tick(50);
+      grows(t, 60);
+      t.clock.tick(CLICK_MS - 55);
+      seen(t, -40, first);
+      expect(state(t)).toEqual([false, 100, true]);
+    });
+
+    it(`an "up" that moved 10 px and back, 40 px up 5 ms before its wait is over — the ${first} first: stopped, the place kept`, () => {
+      const t = following();
       t.f.input("up", true);
+      t.clock.tick(50);
+      scroll(t.box, t.f, -10);
+      scroll(t.box, t.f, 10);
+      grows(t, 60);
+      expect(t.box.gap).toBe(60); // kept back: the "up" may still move it
+      t.clock.tick(GESTURE_MS - 55);
+      seen(t, -40, first);
+      expect(state(t)).toEqual([false, 100, true]);
+    });
+
+    it(`a tap's stillness outlasting its gesture, 40 px up 5 ms before it is over, the finger's event after — the ${first} first: stopped`, () => {
+      const t = following();
+      t.f.touch(true);
+      t.clock.tick(250);
+      t.f.touch(false);
+      t.clock.tick(60); // the gesture is over (300 ms), the stillness not (350 ms)
+      grows(t, 60);
+      expect(t.box.gap).toBe(60);
+      t.clock.tick(35);
+      seen(t, -40, first);
+      expect(t.f.following).toBe(true); // loose: no input yet
+      t.clock.tick(45);
+      t.f.input(null, true);
+      expect(state(t)).toEqual([false, 100, true]);
+    });
+
+    it(`a fling's 10 px up 5 ms before its gesture's end, 10 more 240 ms later — the ${first} first: one gesture, stopped`, () => {
+      const t = following();
+      t.f.input(null, true);
+      t.clock.tick(GESTURE_MS - 5);
+      seen(t, -10, first);
+      t.clock.tick(230);
+      t.box.move(-10);
+      t.f.scrolled();
+      expect(state(t)).toEqual([false, 20, false]);
+    });
+
+    it(`the same way down, 10 + 10 px — the ${first} first: following again`, () => {
+      const t = following();
+      turn(t, -90);
+      t.clock.tick(REST);
+      t.f.input(null, true);
+      t.clock.tick(GESTURE_MS - 5);
+      seen(t, 10, first);
+      t.clock.tick(230);
+      t.box.move(10);
+      t.f.scrolled();
       expect(t.f.following).toBe(true);
     });
+  }
+
+  it("changes of size the user did not move in never make a gesture longer", () => {
+    const changes: Record<string, (b: Box) => void> = {
+      "grown below": (b) => b.grow(8),
+      "grown above, anchored": (b) => b.growAbove(8),
+      "grown between": (b) => b.shift(8),
+      "the thread shorter": (b) => b.stretch(-8),
+      "a piece drawn again": (b) => b.replace(6),
+    };
+    for (const [name, change] of Object.entries(changes)) {
+      const t = following();
+      turn(t, -10);
+      for (let i = 0; i < 3; i++) {
+        t.clock.tick(90);
+        change(t.box);
+        t.f.resized();
+        t.f.scrolled();
+      }
+      expect(t.box.gap, name).toBeGreaterThanOrEqual(10); // held: the move up is under way
+      t.clock.tick(GESTURE_MS - 270);
+      expect(t.box.gap, `${name}: over, caught up`).toBe(0);
+      expect(t.clock.pending, name).toBe(0);
+    }
+  });
+
+  /**
+   * Walks whose moves and growths are fixed and whose events come in other orders. Left out, as the order does matter there
+   * by decision: a move with no input yet (its wait is made longer by its scroll event only), content getting shorter
+   * or the thread taller in a gesture that came back a little, and a time within a frame of a gesture's end.
+   */
+  it("300 walks, the same moves and growths, their events in every order: the same end", () => {
+    type Step = { wait: number; input: boolean; dy: number; grow: number; press: boolean | null };
+    const ARRIVALS: Record<string, (t: Bound) => void> = {
+      "event, observer": ({ f, clock }) => (f.scrolled(), f.resized(), clock.tick(10)),
+      "observer, event": ({ f, clock }) => (f.resized(), f.scrolled(), clock.tick(10)),
+      "observer, timers, event": ({ f, clock }) => (f.resized(), clock.tick(10), f.scrolled()),
+      "timers, event, observer": ({ f, clock }) => (clock.tick(10), f.scrolled(), f.resized()),
+      "timers, observer, event": ({ f, clock }) => (clock.tick(10), f.resized(), f.scrolled()),
+    };
+    const ends = { following: 0, stopped: 0 };
+    for (let seed = 1; seed <= 300; seed++) {
+      const r = seeded(seed);
+      const pick = <T>(xs: readonly T[]) => xs[Math.floor(r() * xs.length)]!;
+      const mouse = r() < 0.5;
+      const steps: Step[] = [];
+      let down = false;
+      let quiet = 1000; // since what surely made the gesture last: an input, a move up (one down may move nothing)
+      for (let i = 0; i < 12; i++) {
+        // No sum of these is a gesture's end (300 ms) or in the 10 ms after it; a 295 has its end before a late event.
+        const wait = pick([70, 140, 250, 295, 500]);
+        quiet += wait;
+        const press = r() < 0.3 ? (down = !down) : null;
+        if (press || (press === false && mouse)) quiet = 0; // a finger lifting is no input
+        const dy = r() < 0.7 ? pick([-40, -20, -10, -6, 6, 10, 20, 40]) : 0;
+        const input = !(down && mouse) && dy !== 0 && (quiet >= 296 || r() < 0.3);
+        if (dy < 0 || input) quiet = 0;
+        steps.push({ wait, input, dy, grow: r() < 0.5 ? pick([8, 24, 60]) : 0, press });
+      }
+      const outcomes = Object.entries(ARRIVALS).map(([name, arrive]) => {
+        const t = following();
+        for (const s of steps) {
+          t.clock.tick(s.wait - 10);
+          if (s.press !== null) {
+            if (mouse) t.f.press(s.press);
+            else t.f.touch(s.press);
+          }
+          if (s.input) t.f.input(null, true);
+          t.box.move(s.dy);
+          t.box.grow(s.grow);
+          arrive(t);
+        }
+        t.f.press(false);
+        t.f.touch(false);
+        t.clock.tick(REST);
+        return [name, ...state(t)];
+      });
+      ends[outcomes[0]![1] ? "following" : "stopped"]++;
+      for (const o of outcomes) expect(o.slice(1), `walk ${seed}: ${o[0]}`).toEqual(outcomes[0]!.slice(1));
+    }
+    expect(Math.min(ends.following, ends.stopped)).toBeGreaterThan(50); // both ends come up
   });
 });
 

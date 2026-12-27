@@ -129,7 +129,8 @@ for (const { input, project } of INPUTS)
         await settled(page, id);
         const r = await place.until(await pageNow(page));
         const log = (await logSince(page, t0)).filter((f) => f.t >= t0);
-        // "↓ 맨 아래로": within 0.5 s of the first frame stopped and over 80 px from the end, and in every frame from then on.
+        // "↓ 맨 아래로": within 0.5 s of the first frame stopped and over 80 px from the end, and in every frame from then on
+        // — and never gone again once it came, those first 0.5 s too (`turns`).
         const far = log.findIndex((f) => f.gap > 80);
         const late = log.filter((f) => far >= 0 && f.t >= log[far]!.t + 500 && !f.jump);
         const turns = log.filter((f, i) => i > 0 && f.jump !== log[i - 1]!.jump).length;
@@ -148,6 +149,7 @@ for (const { input, project } of INPUTS)
         expect(r.max, "the reading place's largest move until the answer's end (px)").toBeLessThanOrEqual(2);
         expect(far, "the answer's end went over 80 px away").toBeGreaterThanOrEqual(0);
         expect(late.length, "frames without the button, 0.5 s after it was due").toBe(0);
+        expect(turns, "times the button came or went: once there, it never goes").toBe(1);
         await expect(jumpButton(page)).toBeVisible();
       });
 

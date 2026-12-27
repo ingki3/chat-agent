@@ -71,8 +71,8 @@ type Phase = "idle" | "loose" | "gesture";
 /**
  * The thread's following (FR-3.1, #279).
  *
- * **Movement.** At every scroll event, change of size and input the follower sees how far the thread moved since it
- * last looked (+: the content down on screen, the view up). It counts a move only as far as two measures agree — the
+ * **Movement.** At every scroll event, change of size and input, and as a timer falls due, the follower sees how far the
+ * thread moved since it last looked (+: the content down on screen, the view up). It counts a move only as far as two measures agree — the
  * scroll position, and the place on screen of a piece of the content (the first one at or below the thread's top
  * edge, below the browser's anchor; re-found by its message's key when React replaces it) — so a change of height,
  * which moves only one of them (anchoring moves the scroll position and keeps the content; a change between the anchor
@@ -242,7 +242,11 @@ export class Follower {
     this.cancelGrace();
   }
 
-  private look(kind: "scroll" | "size" | "input") {
+  /**
+   * Sees and judges what moved since last seen — before anything else moves the thread, so that it does not matter whether
+   * its scroll event, the observer, an input or a timer (`time`) comes first.
+   */
+  private look(kind: "scroll" | "size" | "input" | "time") {
     const m = this.take();
     if (this.phase === "idle" && m !== 0) {
       this.begin("loose", false);
@@ -250,8 +254,9 @@ export class Follower {
     }
     if (this.phase !== "idle") {
       this.add(m);
-      // A wheel's animation, a fling: the movement goes on while it scrolls.
-      if (kind === "scroll" && m !== 0) this.hold(this.phase === "gesture" ? GESTURE_MS : LOOSE_MS);
+      // A wheel's animation, a fling: the gesture goes on while it moves, whoever saw it; a loose wait, by its event only.
+      if (m !== 0 && this.phase === "gesture") this.hold(GESTURE_MS);
+      else if (m !== 0 && kind === "scroll") this.hold(LOOSE_MS);
       if (this.phase === "gesture") this.decide();
     }
     if (kind === "size") this.follow();
@@ -365,6 +370,7 @@ export class Follower {
     if (at <= now) return;
     this.graceTimer = this.clock.later(() => {
       this.graceTimer = null;
+      this.look("time");
       this.catchUp();
       this.show();
     }, at - now);
@@ -386,15 +392,16 @@ export class Follower {
   }
 
   /**
-   * The phase's time is up: the movement is over — what it moved and was not seen yet is its own (the page's move whose
-   * event did not come in time stays the page's); still following, the thread catches up with what came meanwhile.
+   * The phase's time is up: the movement is over — unless its gesture moved the thread since last seen: it goes on, as with
+   * its scroll event (the page's move whose event did not come in time stays the page's). Still following, the thread
+   * catches up with what came meanwhile.
    */
   private settle() {
     this.timer = null;
     if (this.pressed) return;
     if (this.clock.now() < this.until) return this.arm();
-    this.add(this.take());
-    if (this.phase === "gesture") this.decide();
+    this.look("time");
+    if (this.clock.now() < this.until) return;
     this.phase = "idle";
     this.page = false;
     this.wants = Number.NEGATIVE_INFINITY;
