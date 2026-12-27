@@ -1208,15 +1208,19 @@ describe("the one-time compaction is done only when the file is clean (review #1
   function full(db: Db) {
     const exec = db.$client.exec.bind(db.$client);
     let attempts = 0;
+    const at: number[] = [];
     db.$client.exec = ((text: string) => {
       if (text.trim().toUpperCase() === "VACUUM") {
         attempts++;
+        at.push(performance.now());
         throw new Database.SqliteError("database or disk is full", "SQLITE_FULL");
       }
       return exec(text);
     }) as typeof db.$client.exec;
     return {
       attempts: () => attempts,
+      /** The time between each refused `VACUUM` and the next, ms. */
+      gaps: () => at.slice(1).map((t, k) => t - at[k]!),
       lift: () => {
         db.$client.exec = ((text: string) => {
           if (text.trim().toUpperCase() === "VACUUM") attempts++;
@@ -1244,13 +1248,15 @@ describe("the one-time compaction is done only when the file is clean (review #1
     expect(l.key(COMPACTED_KEY)).toBe("needed");
     let done = false;
     const idle = app.storedRescrub!.idle().then(() => (done = true));
-    await new Promise((r) => setTimeout(r, 400));
+    // Retried in the running server, with backoff (40, 80, 160, 160 ms), one log line each. A slow machine only makes the
+    // gaps longer (#571): each is at least its own (1 ms for the timers' rounding).
+    await vi.waitFor(() => expect(disk.attempts()).toBeGreaterThanOrEqual(5), { timeout: 4000, interval: 5 });
     expect(done).toBe(false); // still needed: idle() waits
     expect(l.has()).toBe(true);
-    // Retried in the running server, with backoff (40, 80, 160, 160… ms): a handful, not a flood — one log line each.
+    const gaps = disk.gaps();
+    for (const [k, least] of [40, 80, 160, 160].entries())
+      expect(gaps[k], `gap ${k} of ${gaps.map(Math.round).join(", ")}`).toBeGreaterThanOrEqual(least - 1);
     const failures = logs.filter((x) => (JSON.parse(x) as { msg: string }).msg === "storage.compact_failed");
-    expect(disk.attempts()).toBeGreaterThanOrEqual(3);
-    expect(disk.attempts()).toBeLessThanOrEqual(6);
     expect(failures).toHaveLength(disk.attempts());
     for (const f of failures) {
       expect(JSON.parse(f)).toMatchObject({ err: { type: "SqliteError" } });
