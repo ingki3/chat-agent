@@ -1,6 +1,9 @@
 import crypto from "node:crypto";
+import { and, eq } from "drizzle-orm";
 import type { ArtifactKind } from "@agentlee/shared";
-import { ARTIFACT_CREATE_TOOL } from "@agentlee/mcp-tools/artifacts";
+import { ARTIFACT_CREATE_TOOL, ARTIFACT_UPDATE_TOOL } from "@agentlee/mcp-tools/artifacts";
+import type { Db } from "../db/client.js";
+import { artifacts, conversations } from "../db/schema.js";
 import { readHtml, type HtmlSink } from "../public-links/html-links.js";
 import { readMarkdown } from "../public-links/markdown-links.js";
 import { readSvg } from "../public-links/svg-links.js";
@@ -58,7 +61,7 @@ export const slidesShowKnown = (slides: readonly string[], shows = showsKnown): 
   slides.some((s) => shows("markdown", s));
 
 /** A document tool's call without its document: the one form a withheld call is recorded and given in. */
-export const withoutDocument = (input: object): object => ({
+const withoutDocument = (input: object): object => ({
   ...input,
   ...("content" in input ? { content: KNOWN_PLACEHOLDER } : {}),
   ...("slides" in input ? { slides: [KNOWN_PLACEHOLDER] } : {}),
@@ -84,20 +87,45 @@ const textShowsKnown = (kind: ArtifactKind | undefined, content: string): boolea
 
 const READ_KINDS: readonly ArtifactKind[] = ["html", "svg", "markdown"];
 
+/** The kind (it never changes) of an artifact of this conversation, its owner's own; of any other id, none (#543). */
+export const kindIn =
+  (db: Db, conversationId: string) =>
+  (artifactId: string): ArtifactKind | undefined =>
+    db
+      .select({ kind: artifacts.kind })
+      .from(artifacts)
+      .innerJoin(
+        conversations,
+        and(eq(conversations.id, artifacts.conversationId), eq(conversations.ownerId, artifacts.userId)),
+      )
+      .where(and(eq(artifacts.id, artifactId), eq(artifacts.conversationId, conversationId)))
+      .get()?.kind;
+
 /**
- * A call that makes a document (#533), as it is recorded, streamed and read — whenever the value was registered; a
- * stored row stays. Its text is judged by the kind the call gives, however long it is; where that kind takes no text
- * or is none (such a call was refused: there is no document), by every kind that is read. `input`: what the scrub left.
+ * A call that makes or changes a document (#533, #543), as it is recorded, streamed and read — whenever the value was
+ * registered; a stored row stays. Its text is judged, however long it is, by the kind a new document's call gives, or
+ * by the changed document's own (`kindOf`). Where that kind takes no text or is not known, by every kind that is read:
+ * such a call was refused, or is a copied conversation's, whose calls name the original's artifacts. `input`: what the
+ * scrub left.
  */
-export function createShown(name: string, input: unknown): unknown {
-  const tool = ARTIFACT_CREATE_TOOL.name;
-  if (name !== tool && name !== `${OUR_TOOL_PREFIX}${tool}`) return input; // these two names, no other tool's
+export function callShown(
+  name: string,
+  input: unknown,
+  kindOf: (artifactId: string) => ArtifactKind | undefined,
+): unknown {
+  const tool = name.startsWith(OUR_TOOL_PREFIX) ? name.slice(OUR_TOOL_PREFIX.length) : name;
+  const makes = tool === ARTIFACT_CREATE_TOOL.name;
+  if (!makes && tool !== ARTIFACT_UPDATE_TOOL.name) return input; // these two names, no other tool's
   if (!input || typeof input !== "object" || !knownSecrets.size()) return input;
-  const call = input as { kind?: unknown; content?: unknown; slides?: unknown };
-  const given = READ_KINDS.filter((k) => k === call.kind);
-  const kinds = given.length ? given : call.kind === "code" ? [] : READ_KINDS;
+  const call = input as { kind?: unknown; artifactId?: unknown; content?: unknown; slides?: unknown };
+  const texts = textsOf(call.content).filter((t) => /[&\\]/.test(t));
+  // A change that gives a kind was refused: its artifact is not asked for.
+  const asks = !makes && texts.length > 0 && !("kind" in call) && typeof call.artifactId === "string";
+  const kind = makes ? call.kind : asks ? kindOf(call.artifactId as string) : undefined;
+  const given = READ_KINDS.filter((k) => k === kind);
+  const kinds = given.length ? given : kind === "code" ? [] : READ_KINDS;
   const shows =
     slidesShowKnown(textsOf(call.slides), textShowsKnown) ||
-    textsOf(call.content).some((t) => kinds.some((k) => textShowsKnown(k, t)));
+    texts.some((t) => kinds.some((k) => textShowsKnown(k, t)));
   return shows ? withoutDocument(input) : input;
 }

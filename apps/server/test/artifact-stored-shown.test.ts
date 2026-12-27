@@ -23,7 +23,7 @@ import { SettingsStore } from "../src/db/settings-store.js";
 import { TURN_MARK } from "../src/research/prompts.js";
 import { RuntimeRegistry } from "../src/runtime/adapter.js";
 import { OUR_TOOL_PREFIX } from "../src/runtime/lockdown.js";
-import { FakeRuntime, type FakeStep } from "../src/runtime/fake.js";
+import { FakeRuntime, releaseGate, type FakeStep } from "../src/runtime/fake.js";
 import { fixturePlacesSkill } from "../src/runtime/fake-places.js";
 import { researchSteps } from "../src/runtime/fake-research.js";
 import { KNOWN_PLACEHOLDER, knownSecrets, REDACTED_CONTENT } from "../src/secrets/known.js";
@@ -33,8 +33,8 @@ import { begin, closers, scripted, start, statusIs } from "./helpers/research.js
 /**
  * #423, stored documents: a version whose page would show a registered value is given to nobody — by the app, a file, a
  * share or its copy, or a public link — from the next request on, whenever the value was registered; its row stays as
- * it is, and a new version can be written without the value. #533: the stored call that made a document is read by the
- * same judgement. Every value here is made up for the test.
+ * it is, and a new version can be written without the value. #533, #543: the stored call that made or changed a
+ * document is read by the same judgement. Every value here is made up for the test.
  */
 afterEach(() => knownSecrets.clear());
 
@@ -625,10 +625,11 @@ async function calls() {
     was.replaced = true;
     return was.message;
   };
-  const share = async () => {
+  const share = async (mode: "live" | "snapshot" = "live") => {
     const r = await w.owner.post(`/api/conversations/${w.c.id}/shares`, {
       target: { audience: "users", userIds: [w.f.users.shared.id] },
-      mode: "live",
+      mode,
+      ...(mode === "snapshot" ? { boundaryMessageId: answered.at(-1)!.message } : {}),
     });
     expect(r.statusCode, r.body).toBe(201);
     return r.json<{ id: string }>().id;
@@ -686,6 +687,7 @@ async function calls() {
     copy,
     read,
     everywhere,
+    inputs,
     inputsOf,
     partsOf,
     own,
@@ -868,22 +870,346 @@ describe("the stored calls of the document tools (#533)", () => {
       expect(await same([stored, now])).toBe(true);
     });
   });
+});
 
-  // 별도 이슈(#543)에서 바꿀 기대값.
-  it("that change a document are read as before", async () => {
-    const w = await calls();
+/** The calls that change a document (#543): the kind it is of, and what the call gives besides its id. */
+const CHANGES = (secret: string): [ArtifactKind, Record<string, unknown>][] => [
+  ...KINDS.map(([kind, text]): [ArtifactKind, Record<string, unknown>] => [
+    kind,
+    { content: text(refs(secret)) },
+  ]),
+  ["markdown", { content: `| 값 |\n|---|\n| ${slashes(secret)} |` }],
+  ["html", { slides: ["# 하나", `## 둘\n\n${refs(secret)}`] }],
+];
+/** Which of them one test takes: every one is in one of the two. */
+const CHANGES_IN_TWO = [
+  ["a page and a deck", [0, 4]],
+  ["a picture and both markdowns", [1, 2, 3]],
+] as const;
+
+/** `calls`, with what the tests of a changed document share. */
+async function changes() {
+  const w = await calls();
+  const change = (...inputs: Record<string, unknown>[]) =>
+    w.say(inputs.map((input): FakeStep => ({ call: "artifact_update", input })));
+  /** The calls of `taken`, each of a document of this conversation. */
+  const given = (secret: string, taken: readonly number[]) => {
+    const every = CHANGES(secret);
+    expect(every).toHaveLength(CHANGES_IN_TWO.flatMap(([, x]) => x).length);
+    const plain = (kind: ArtifactKind) => (kind === "svg" ? svg("처음") : "처음");
+    return taken.map((i) => ({ artifactId: w.make(every[i]![0], plain(every[i]![0])), ...every[i]![1] }));
+  };
+  /** What the document tools' calls of a conversation's rows hold. */
+  const stored = (conversationId = w.c.id) =>
+    (
+      w.db.$client
+        .prepare("select parts from messages where conversation_id = ? order by seq")
+        .pluck()
+        .all(conversationId) as string[]
+    ).flatMap((parts) => w.inputs(JSON.parse(parts) as MessagePart[]));
+  const readBy = async (who: World["owner"], conversationId: string) =>
+    w.inputsOf(await w.read(who, `/api/conversations/${conversationId}/messages`));
+  /** A conversation given to the other of the two people, who copies it. */
+  const passOn = async (from: "owner" | "viewer", conversationId: string) => {
+    const { owner, shared } = w.f.users;
+    const [giver, taker, to] = from === "owner" ? [w.owner, w.viewer, shared] : [w.viewer, w.owner, owner];
+    const r = await giver.post(`/api/conversations/${conversationId}/shares`, {
+      target: { audience: "users", userIds: [to.id] },
+      mode: "live",
+    });
+    expect(r.statusCode, r.body).toBe(201);
+    const copied = await taker.post(`/api/shares/${r.json<{ id: string }>().id}/fork`);
+    expect(copied.statusCode, copied.body).toBe(201);
+    return copied.json<{ conversation: { id: string } }>().conversation.id;
+  };
+  const erase = async () => {
+    const r = await w.app.inject({
+      method: "DELETE",
+      url: `/api/conversations/${w.c.id}`,
+      headers: { ...WRITE, cookie: w.f.cookies.owner },
+    });
+    expect(r.statusCode).toBeLessThan(300);
+    expect((await w.owner.get(w.messages)).statusCode).toBe(404);
+  };
+  return { ...w, change, given, stored, readBy, passOn, erase };
+}
+
+describe.each(CHANGES_IN_TWO)("a stored call that changed a document: %s (#543)", (_which, taken) => {
+  it.each(["live", "snapshot"] as const)(
+    "is read without the text: its owner, a version of the answer, a %s share, a replay",
+    async (mode) => {
+      const w = await changes();
+      const secret = synthetic();
+      const all = w.given(secret, taken);
+      for (const input of all) await w.change(input);
+      const last = all.at(-1)!;
+      const replaced = await w.again([{ call: "artifact_update", input: last }]);
+      const id = await w.share(mode);
+      const open = await w.everywhere(id);
+      expect(holding(open, secret)).toHaveLength(Object.keys(open).length);
+      const [mine, theirs] = [`owner ${w.messages}`, `other ${w.messages}`];
+      expect(w.inputsOf(open[mine]!)).toEqual(all);
+      const kept = w.rows();
+
+      knownSecrets.add(secret);
+      for (const settled of [false, true]) {
+        if (settled) await w.app.storedRescrub!.idle();
+        const now = await w.everywhere(id);
+        expect(holding(now, secret)).toEqual([]);
+        for (const who of [mine, theirs]) expect(w.inputsOf(now[who]!)).toEqual(all.map(withheld));
+        expect(w.inputsOf(now[`owner ${w.versions(replaced)}`]!)).toEqual([last, last].map(withheld));
+      }
+      // Reading them, and the rescrub, changed no row; forgotten, all is as it was.
+      expect(w.rows()).toEqual(kept);
+      knownSecrets.remove(secret);
+      expect(await w.everywhere(id)).toEqual(open);
+    },
+  );
+
+  it("is read without the text in a copy and in a copy of it, the first conversation gone or not", async () => {
+    const w = await changes();
     const secret = synthetic();
-    const artifactId = w.make("html", "<p>처음</p>");
-    const inputs = [
-      { artifactId, content: `<p>${refs(secret)}</p>` },
-      { artifactId, slides: ["# 표지", refs(secret)] },
-    ];
-    for (const input of inputs) await w.say([{ call: "artifact_update", input }]);
-    const id = await w.share();
-    const open = await w.everywhere(id);
+    const all = w.given(secret, taken);
+    for (const input of all) await w.change(input);
+    const early = await w.passOn("owner", w.c.id);
+    const kept = w.rows(early);
+    expect(w.stored(early)).toEqual(all);
+
     knownSecrets.add(secret);
     await w.app.storedRescrub!.idle();
-    expect(await w.everywhere(id)).toEqual(open);
+    const late = await w.passOn("owner", w.c.id);
+    const twice = await w.passOn("viewer", early);
+    const copies = [
+      [w.viewer, early],
+      [w.viewer, late],
+      [w.owner, twice],
+    ] as const;
+    // What is copied meanwhile has the text in no row.
+    for (const id of [late, twice]) expect(holding(w.rows(id), secret)).toEqual([]);
+    const closed = async () => {
+      for (const [who, id] of copies) expect(await w.readBy(who, id)).toEqual(all.map(withheld));
+    };
+    await closed();
+    await w.erase();
+    await closed();
+    expect(w.rows(early)).toEqual(kept);
+
+    knownSecrets.remove(secret);
+    expect(await w.readBy(w.viewer, early)).toEqual(all);
+    expect(await w.readBy(w.viewer, late)).toEqual(all.map(withheld));
+    expect(await w.readBy(w.owner, twice)).toEqual(all.map(withheld));
+  });
+});
+
+describe("the kind a change is judged by (#543)", () => {
+  it.each<[string, boolean, (w: Awaited<ReturnType<typeof changes>>) => string]>([
+    ["its own, where the document is this conversation's", false, (w) => w.make("code", "가")],
+    [
+      "every one, where it is another conversation's of the same person",
+      true,
+      (w) => {
+        const conversationId = w.app.conversations!.create(w.f.users.owner.id).id;
+        return w.store.create({ ...w.scope, conversationId }, { kind: "code", title: "딴", content: "가" })
+          .artifact.id;
+      },
+    ],
+    [
+      "every one, where it is this conversation's and another person's",
+      true,
+      (w) => {
+        // No request makes such a row.
+        const id = w.make("code", "가");
+        w.db.$client.prepare("update artifacts set user_id = ? where id = ?").run(w.f.users.stranger.id, id);
+        return id;
+      },
+    ],
+  ])("is %s", async (_which, hidden, of) => {
+    const w = await changes();
+    const secret = synthetic();
+    const input = { artifactId: of(w), content: `<p>${refs(secret)}</p>` };
+    const as = hidden ? withheld(input) : input;
+    await w.change(input);
+    knownSecrets.add(secret);
+    expect(await w.own()).toEqual([as]);
+    await w.change(input);
+    expect(w.stored()).toEqual([input, as]);
+    expect(await w.own()).toEqual([as, as]);
+  });
+
+  it("is a slide's own: each is read by itself", async () => {
+    const w = await changes();
+    const secret = synthetic();
+    const artifactId = w.make("html", "<p>가</p>");
+    const inputs = [
+      // The slide before leaves its code open.
+      { artifactId, slides: ["```\n글", `값 ${slashes(secret)}`] },
+      { artifactId, slides: ["# 표지 &amp; 차례", `\`${refs(secret)}\``] },
+    ];
+    for (const input of inputs) await w.change(input);
+    knownSecrets.add(secret);
+    for (const input of inputs) await w.change(input);
+    const [first, second] = inputs;
+    expect(w.stored()).toEqual([first, second, withheld(first!), second]);
+    expect(await w.own()).toEqual([withheld(first!), second, withheld(first!), second]);
+  });
+
+  it("is asked under the tool's two names only", async () => {
+    const w = await changes();
+    const secret = synthetic();
+    const input = { artifactId: w.make("html", "<p>가</p>"), content: `<p>${refs(secret)}</p>` };
+    const ours = ["artifact_update", `${OUR_TOOL_PREFIX}artifact_update`];
+    const others = [
+      `artifact_update${OUR_TOOL_PREFIX}`,
+      `artifact_${OUR_TOOL_PREFIX}update`,
+      `x${OUR_TOOL_PREFIX}artifact_update`,
+      `${OUR_TOOL_PREFIX}${OUR_TOOL_PREFIX}artifact_update`,
+      "artifact_update_2",
+    ];
+    const steps = [...ours, ...others].map((tool): FakeStep => ({ tool, ms: 0, input }));
+    await w.say(steps);
+    knownSecrets.add(secret);
+    const now = [...ours.map(() => withheld(input)), ...others.map(() => input)];
+    expect(await w.own()).toEqual(now);
+    await w.say(steps);
+    expect(await w.own()).toEqual([...now, ...now]);
+  });
+});
+
+describe("a change's two fields (#543)", () => {
+  it.each([
+    ["the text", (at: string) => ({ content: `<p>${at}</p>`, slides: ["보통"] })],
+    ["a slide", (at: string) => ({ content: "<p>보통</p>", slides: ["보통", at] })],
+  ])("are withheld together, where %s alone would show the value", async (_which, fields) => {
+    const w = await changes();
+    const secret = synthetic();
+    const input = { artifactId: w.make("html", "<p>가</p>"), ...fields(refs(secret)) };
+    await w.change(input);
+    knownSecrets.add(secret);
+    await w.change(input);
+    expect(w.stored()).toEqual([input, withheld(input)]);
+    expect(await w.own()).toEqual([withheld(input), withheld(input)]);
+  });
+});
+
+describe("a call that changes a document and shows no whole value (#543)", () => {
+  it.each([
+    ["one half", 0],
+    ["the other half", 1],
+  ])("is read and recorded byte for byte — %s", async (_half, which) => {
+    const w = await changes();
+    const secret = synthetic();
+    const at = refs(secret);
+    const cut = refs(secret.slice(0, 8));
+    const rest = refs(secret.slice(8));
+    const [html, picture, markdown, code] = [
+      w.make("html", "<p>가</p>"),
+      w.make("svg", svg("가")),
+      w.make("markdown", "가"),
+      w.make("code", "가"),
+    ];
+    const every = [
+      { artifactId: html, content: `<p>${refs(secret.slice(0, -1))} 끝 &copy; &lt;b&gt;</p>` },
+      { artifactId: html, content: `<script>const a = "${at}";</script><!-- ${at} -->` },
+      { artifactId: html, title: "새 이름", content: `<p>${cut}<b>${rest}</b></p>` },
+      { artifactId: picture, content: svg(`<![CDATA[${at}]]>&amp;<!-- ${at} -->`) },
+      { artifactId: markdown, content: `\`${at}\` &amp;\n\n\`\`\`\n${at}\n\`\`\`\n\n1 \\* 2` },
+      { artifactId: code, content: `<p>${at}</p>` },
+      { artifactId: html, slides: ["# 표지 &amp; 차례", `\`${at}\``, cut, `${rest} 1 \\* 2`] },
+      // Of no known kind, and nothing of the value in it.
+      { artifactId: "none-1", content: "<p>글 &amp; 값</p> 1 \\* 2 a@out.example" },
+      { artifactId: code, kind: "html", content: `<p>${cut}</p>` },
+      { content: "<p>글 &amp; 값</p>" },
+    ];
+    const inputs = every.filter((_, i) => i % 2 === which);
+    for (const input of inputs) await w.change(input);
+    const id = await w.share();
+    const open = await w.everywhere(id);
     expect(await w.own()).toEqual(inputs);
+    knownSecrets.add(secret);
+    expect(await w.everywhere(id)).toEqual(open);
+    await w.app.storedRescrub!.idle();
+    expect(await w.everywhere(id)).toEqual(open);
+    for (const input of inputs) await w.change(input);
+    expect(w.stored()).toEqual([...inputs, ...inputs]);
+    expect(await w.own()).toEqual([...inputs, ...inputs]);
+    // To the letter, the order of the fields too.
+    const same = JSON.stringify([...inputs, ...inputs]);
+    expect(JSON.stringify(w.stored())).toBe(same);
+    expect(JSON.stringify(await w.own())).toBe(same);
+  });
+
+  it("is so where only the document's kind tells, in its conversation; a copy of a copy has the versions its cards name", async () => {
+    const w = await changes();
+    const secret = synthetic();
+    const artifactId = w.make("code", "하나");
+    const [second, third, fourth] = [`둘 ${refs(secret)}`, "셋", `넷 ${refs(secret)}`];
+    const inputs = [second, third, fourth].map((content) => ({ artifactId, content }));
+    // One answer writes two versions, its card names the last; another writes one.
+    await w.change(inputs[0]!, inputs[1]!);
+    await w.change(inputs[2]!);
+    knownSecrets.add(secret);
+    const once = await w.passOn("owner", w.c.id);
+    const twice = await w.passOn("viewer", once);
+    const texts = (id: string) => w.store.versions(w.store.list(id)[0]!.id).map((v) => v.content);
+    expect(w.stored()).toEqual(inputs);
+    expect(w.stored(once)).toEqual(inputs);
+    expect(w.stored(twice)).toEqual([withheld(inputs[0]!), inputs[1], withheld(inputs[2]!)]);
+    expect(await w.own()).toEqual(inputs);
+    expect(texts(w.c.id)).toEqual(["하나", second, third, fourth]);
+    expect(texts(once)).toEqual([second, third, fourth]);
+    expect(texts(twice)).toEqual([third, fourth]);
+  });
+});
+
+describe.each<[string, FakeStep[]]>([
+  ["an answer", []],
+  [
+    "an answer with a list of places",
+    [{ call: `skill_${MAP_PLACES_SKILL.name}`, input: { query: "서울역 근처 카페" } }, { showPlaces: "all" }],
+  ],
+])("a document tool's call in %s, the registry changing while it goes on (#543)", (_what, between) => {
+  it.each([
+    ["artifact_create", "registered"],
+    ["artifact_create", "forgotten"],
+    ["artifact_update", "registered"],
+    ["artifact_update", "forgotten"],
+  ])("is judged once as it is recorded, and at every read: %s, a value %s", async (tool, now) => {
+    const w = await changes();
+    const secret = synthetic();
+    const content = `<p>${refs(secret)}</p>`;
+    const input =
+      tool === "artifact_create"
+        ? { kind: "html", title: "글", content }
+        : { artifactId: w.make("html", "<p>가</p>"), content };
+    if (now === "forgotten") knownSecrets.add(secret);
+    const recorded = now === "forgotten" ? withheld(input) : input;
+    const gate = `543-${crypto.randomUUID()}`;
+    w.script([
+      { call: tool, input },
+      ...between,
+      { tool: "before the gate", ms: 0, input: {} },
+      { gate },
+      { text: "하나" },
+      { tool: "after the gate", ms: 0, input: {} },
+      { text: "둘" },
+    ]);
+    const r = await w.owner.post(w.messages, { text: "문서" });
+    expect(r.statusCode, r.body).toBe(201);
+    const { run } = r.json<{ run: Run }>();
+    const holds = (text: string) => w.rows().some((x) => x.startsWith("[") && x.includes(text));
+    await expect.poll(() => holds("before the gate"), { timeout: 4_000 }).toBe(true);
+    expect(w.stored()).toEqual([recorded]);
+    if (now === "forgotten") knownSecrets.remove(secret);
+    else knownSecrets.add(secret);
+    expect(await w.own()).toEqual([withheld(input)]);
+    releaseGate(gate);
+    await expect.poll(() => w.app.runs!.get(run.id)!.endedAt, { timeout: 4_000 }).not.toBeNull();
+    // Saved again with what came after, and the same call.
+    expect(holds("after the gate")).toBe(true);
+    expect(w.stored()).toEqual([recorded]);
+    expect(await w.own()).toEqual([withheld(input)]);
+    const replay = await w.read(w.owner, `/api/runs/${run.id}/events`);
+    expect(replay).toContain(JSON.stringify(KNOWN_PLACEHOLDER));
+    expect(holding([replay], secret)).toEqual([]);
   });
 });

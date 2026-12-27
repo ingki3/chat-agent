@@ -76,7 +76,7 @@ import { EVENT_RETENTION_MS } from "./retention.js";
 import { classifyError, runFailureCategory, type ErrorLog } from "../observability/errors.js";
 import { registerToolNames, toolLabel } from "../observability/policy.js";
 import { OUR_TOOL_PREFIX } from "./lockdown.js";
-import { createShown, withoutDocument } from "../artifacts/shown.js";
+import { callShown, kindIn } from "../artifacts/shown.js";
 import {
   assembleInstructions,
   defaultTemplates,
@@ -88,7 +88,6 @@ import { financeNote } from "../finance/checker.js";
 import { citationNote, ownsNumbers, type CitationCarry } from "../citations/checker.js";
 import { CitationStore } from "../citations/store.js";
 import { ArtifactStore } from "../artifacts/store.js";
-import { ARTIFACT_UPDATE_TOOL } from "@agentlee/mcp-tools/artifacts";
 import { FINANCE_CHART_TOOL } from "@agentlee/mcp-tools/finance";
 import { SummaryStore } from "../conversations/summaries.js";
 import { MEETING_NOTE_MAX } from "../meetings/live.js";
@@ -1001,10 +1000,11 @@ export class RunManager {
       .map((e) => ({ seq: e.seq, data: e.data as StreamEvent }));
     // A place list's update carries the part its message holds as read (#362 round 4: the one judgement).
     const shown = this.placeListsShown();
+    const kindOf = kindIn(this.db, this.get(id)?.conversationId ?? "");
     return scrubEventSequence(all)
       .map((e, k) => {
         if (e.data.type === "tool_start")
-          return { ...e, data: { ...e.data, input: createShown(e.data.name, e.data.input) } };
+          return { ...e, data: { ...e.data, input: callShown(e.data.name, e.data.input, kindOf) } };
         const stored = all[k]!.data;
         const part = stored.type === "part_update" ? shown(stored) : undefined;
         return part ? { ...e, data: { ...e.data, part } as StreamEvent } : e;
@@ -1229,10 +1229,7 @@ export class RunManager {
 
   /** A tool call's input as recorded: a document that would show a known value (#423) leaves its text out. */
   private withoutShown(run: RunRow, name: string, input: unknown): unknown {
-    const tool = name.replace(OUR_TOOL_PREFIX, "");
-    if (tool !== ARTIFACT_UPDATE_TOOL.name) return createShown(name, input);
-    if (!input || typeof input !== "object" || !this.artifacts.callShowsKnown(run, input)) return input;
-    return withoutDocument(input);
+    return callShown(name, input, kindIn(this.db, run.conversationId));
   }
 
   /**

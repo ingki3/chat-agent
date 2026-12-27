@@ -12,7 +12,7 @@ import {
 } from "@agentlee/shared";
 import type { Db } from "../db/client.js";
 import { conversations, messages, runtimeSessions } from "../db/schema.js";
-import { createShown } from "../artifacts/shown.js";
+import { callShown, kindIn } from "../artifacts/shown.js";
 import {
   knownSecrets,
   PartsScrubCache,
@@ -218,9 +218,10 @@ export class ConversationStore {
           look: this.unsettled(),
         })
       : scrubParts(publicParts(parts));
-    // A call that made a document shows what the document may (#533).
+    // A call that made or changed a document shows what the document may (#533, #543).
+    const kindOf = kindIn(this.db, m.conversationId);
     const shown = served.map((p) =>
-      p.type === "tool_call" ? { ...p, input: createShown(p.name, p.input) } : p,
+      p.type === "tool_call" ? { ...p, input: callShown(p.name, p.input, kindOf) } : p,
     );
     return { ...shell.before, parts: shown, ...shell.after } as Message;
   }

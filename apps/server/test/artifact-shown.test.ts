@@ -4,7 +4,7 @@ import type { ArtifactKind } from "@agentlee/shared";
 import { parse } from "parse5";
 import { SaxesParser } from "saxes";
 import { markdownHtml } from "../src/artifacts/markdown.js";
-import { showsKnown as judged, versionShowsKnown } from "../src/artifacts/shown.js";
+import { callShown, showsKnown as judged, versionShowsKnown } from "../src/artifacts/shown.js";
 import { knownMasks, knownSecrets, MAX_KNOWN_LENGTH, scrubKnown } from "../src/secrets/known.js";
 
 /**
@@ -320,5 +320,32 @@ describe("a stored version's judgement is remembered (#423)", () => {
     versionShowsKnown("html", texts[0]!);
     expect(read).toHaveBeenCalledTimes(4099);
     read.mockRestore();
+  });
+});
+
+describe("the kind of the document a call changes (#543)", () => {
+  it("is asked for once, and only where the call's text could be read by it", () => {
+    register(VALUES[0]!);
+    const kindOf = vi.fn<(id: string) => ArtifactKind | undefined>(() => "html");
+    const at = decimal(VALUES[0]!);
+    const asked = (name: string, input: object) => {
+      kindOf.mockClear();
+      const shown = callShown(name, input, kindOf);
+      return [shown !== input, kindOf.mock.calls];
+    };
+    const of = { artifactId: "a" };
+    expect(asked("artifact_update", { ...of, content: `<p>${at}</p>` })).toEqual([true, [["a"]]]);
+    expect(asked("artifact_update", { ...of, content: "<p>가 &amp; 나</p>" })).toEqual([false, [["a"]]]);
+    expect(asked("artifact_update", { ...of, content: "<p>가</p>" })).toEqual([false, []]);
+    expect(asked("artifact_update", { ...of, slides: ["가 &amp; 나", "```\n글", at] })).toEqual([true, []]);
+    expect(asked("artifact_update", { ...of, slides: ["가 &amp; 나", `\`${at}\``] })).toEqual([false, []]);
+    // Such calls are refused: every kind that is read.
+    expect(asked("artifact_update", { ...of, kind: "code", content: at })).toEqual([true, []]);
+    expect(asked("artifact_update", { artifactId: ["a"], content: at })).toEqual([true, []]);
+    expect(asked("artifact_create", { ...of, kind: "code", content: at })).toEqual([false, []]);
+    expect(asked("artifact_create", { ...of, kind: "html", content: at })).toEqual([true, []]);
+    expect(asked("artifact_read", { ...of, content: at })).toEqual([false, []]);
+    knownSecrets.clear();
+    expect(asked("artifact_update", { ...of, content: at })).toEqual([false, []]);
   });
 });
