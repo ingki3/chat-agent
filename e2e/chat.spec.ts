@@ -624,6 +624,44 @@ test("editing with the keyboard: Escape returns focus to ✎ 수정, sending mov
   await expect(reply(page)).toContainText("고친 질문");
 });
 
+test("a changed message on its way takes no typing, no 취소 and no Esc until it is answered: refused, lost or taken (#570)", async ({
+  page,
+  baseURL,
+}) => {
+  await openChat(page, baseURL!, "수정 잠금");
+  await send(page, "처음 질문");
+  await expect(reply(page)).toHaveAttribute("data-status", "complete");
+  let go = () => {};
+  let answer: "refused" | "lost" | "taken" = "refused";
+  await page.route("**/api/conversations/*/messages/*/edit", async (route) => {
+    const how = answer;
+    await new Promise<void>((done) => (go = done));
+    if (how === "taken") return route.fallback();
+    if (how === "refused") return route.fulfill({ status: 409, json: { error: "conversation_busy" } });
+    return route.abort("failed");
+  });
+  await page.getByTestId("user-message").getByRole("button", { name: "✎ 수정" }).click();
+  const box = page.getByLabel("메시지 수정");
+  await box.fill("고친 질문");
+  for (const how of ["refused", "lost", "taken"] as const) {
+    answer = how;
+    await box.press("Enter");
+    await expect(box).not.toBeEditable();
+    await page.keyboard.type("더 쓴 글");
+    await page.keyboard.press("Escape");
+    await expect(box).toHaveValue("고친 질문");
+    await expect(page.locator(".editbox").getByRole("button", { name: "취소" })).toBeDisabled();
+    go();
+    if (how === "taken") continue;
+    await expect(box).toBeEditable();
+    await expect(page.locator(".editbox").getByRole("alert")).toBeVisible();
+    await expect(box).toHaveValue("고친 질문");
+  }
+  await expect(box).toHaveCount(0);
+  await expect(page.getByTestId("user-message")).toContainText("고친 질문");
+  await expect(reply(page)).toContainText("고친 질문");
+});
+
 test("follows the reply at the bottom, stops when scrolled up, ↓ brings it back", async ({
   page,
   baseURL,

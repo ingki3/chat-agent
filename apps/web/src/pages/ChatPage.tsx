@@ -106,7 +106,7 @@ import { readOpen, retryUnlessClosed, useClosed } from "../closed.js";
 import { FileViewContext } from "../files/context.js";
 import { DiagramFixContext, type DiagramFix } from "../chat/diagram-fix.js";
 import { MeetingPanel, MeetingStart } from "../meeting/Meeting.js";
-import { holdReload } from "../outer-login.js";
+import { holdReload, useHoldReload } from "../outer-login.js";
 import { recorder } from "../meeting/recorder.js";
 
 /**
@@ -533,7 +533,8 @@ export function ChatPage() {
   const conversationId = useCallback(async () => id, [id]);
   // Stable callbacks: messages are memoised and must not re-render on every streamed frame.
   const edit = useCallback(
-    (messageId: string, text: string) => start(() => conversations.edit(id, messageId, text)),
+    (messageId: string, text: string, stored: () => void) =>
+      start(() => conversations.edit(id, messageId, text).then((r) => (stored(), r))),
     [id, start],
   );
   const regenerate = useCallback(
@@ -1465,7 +1466,8 @@ const UserMessage = memo(function UserMessage({
 }: {
   m: Message;
   canEdit: boolean;
-  onEdit: (messageId: string, text: string) => Promise<void>;
+  /** `stored`: told once the server took it, before the list is read again. */
+  onEdit: (messageId: string, text: string, stored: () => void) => Promise<void>;
   /** #308: the send's answer, shown until the list has it. */
   pending?: "sent";
   /** …and its send's tag (`sendTagOfKey`): the bubble it replaced is found again by it (#279 `threadBox`). */
@@ -1489,21 +1491,24 @@ const UserMessage = memo(function UserMessage({
     refocus.current = true;
     setEditing(null);
   };
-  const [saving, setSaving] = useState(false);
+  // Locked until the list is read again too: that closes this box. Nothing is lost any more once it is stored.
+  const [step, setStep] = useState<"asked" | "stored" | null>(null);
+  const saving = step !== null;
+  useHoldReload(editing !== null && editing !== text && step !== "stored");
   const [error, setError] = useState<string | null>(null);
   const submit = async () => {
     const t = editing?.trim();
     if (!t || saving) return;
-    setSaving(true);
+    setStep("asked");
     setError(null);
     try {
-      await onEdit(m.id, t);
+      await onEdit(m.id, t, () => setStep("stored"));
       setEditing(null);
       document.getElementById(COMPOSER_INPUT)?.focus();
     } catch (e) {
       setError(errorText(e));
     } finally {
-      setSaving(false);
+      setStep(null);
     }
   };
   if (editing !== null)
@@ -1515,12 +1520,14 @@ const UserMessage = memo(function UserMessage({
             value={editing}
             rows={3}
             autoFocus
+            readOnly={saving}
+            aria-busy={saving}
             onChange={(e) => setEditing(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
                 e.preventDefault();
                 void submit();
-              } else if (e.key === "Escape") cancel();
+              } else if (e.key === "Escape" && !saving) cancel();
             }}
           />
           <div className="small muted">수정하면 이 메시지 뒤의 대화는 새 답으로 바뀌어요.</div>
@@ -1531,7 +1538,7 @@ const UserMessage = memo(function UserMessage({
           )}
           <div className="row">
             <span className="grow" />
-            <button type="button" className="ghost" onClick={cancel}>
+            <button type="button" className="ghost" disabled={saving} onClick={cancel}>
               취소
             </button>
             <button

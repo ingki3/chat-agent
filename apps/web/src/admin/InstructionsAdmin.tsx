@@ -1,6 +1,6 @@
 import { useState } from "react";
-import { useQuery } from "@tanstack/react-query";
 import { adminInstructions, ADMIN_INSTRUCTIONS_KEY, errorText } from "../api.js";
+import { usePart } from "../closed.js";
 import { DocEditor } from "../instructions/DocEditor.js";
 
 /**
@@ -8,13 +8,14 @@ import { DocEditor } from "../instructions/DocEditor.js";
  * their own) and each account's AGENT.md. Never anyone's SOUL / USER / MEMORY — the server refuses those (403).
  */
 export function InstructionsAdmin() {
-  const data = useQuery({ queryKey: ADMIN_INSTRUCTIONS_KEY, queryFn: adminInstructions.get });
+  const data = usePart({ queryKey: ADMIN_INSTRUCTIONS_KEY, queryFn: adminInstructions.get });
   const [account, setAccount] = useState<string>();
   const d = data.data;
   const chosen = d?.accounts.find((a) => a.userId === account) ?? d?.accounts[0];
   return (
     <div className="admin-instructions">
       {data.isError && <p className="error">{errorText(data.error)}</p>}
+      {data.note}
       {d && (
         <>
           <section className="panel" aria-labelledby="ins-common-h">

@@ -92,3 +92,53 @@ test("the admin edits the default SOUL; a member without their own sees it as th
   await expect(panel.getByRole("status")).toContainText("저장했어요");
   await expect(page.getByTestId("doc-default")).toHaveCount(0);
 });
+
+test("a document being saved or restored takes no typing until it is answered: taken, refused or lost (#570)", async ({
+  page,
+  browser,
+  baseURL,
+}) => {
+  await signIn(page, baseURL!, await newMember(browser, baseURL!, "doc-lock"));
+  let go = () => {};
+  let answer: "taken" | "refused" | "lost" = "taken";
+  await page.route("**/api/instructions/soul{,/versions/*/restore}", async (route) => {
+    if (route.request().method() === "GET") return route.fallback();
+    const how = answer;
+    await new Promise<void>((done) => (go = done));
+    if (how === "taken") return route.fallback();
+    if (how === "refused") return route.fulfill({ status: 400, json: { error: "doc_rule_change" } });
+    return route.abort("failed");
+  });
+  await page.goto("/settings/instructions");
+  const panel = page.getByRole("tabpanel");
+  const text = panel.getByLabel("SOUL.md 내용");
+  const button = (name: string) => panel.getByRole("button", { name, exact: true });
+  /** Pressed, typed into while it is on its way, and answered. */
+  const press = async (name: string, how: typeof answer) => {
+    answer = how;
+    const before = await text.inputValue();
+    await button(name).click();
+    await expect(text).not.toBeEditable();
+    await text.focus();
+    await page.keyboard.type("더 쓴 글");
+    await expect(text).toHaveValue(before);
+    for (const b of ["취소", "저장"]) await expect(button(b)).toBeDisabled();
+    go();
+    await expect(text).toBeEditable();
+    if (how === "taken") return;
+    await expect(panel.getByRole("alert")).toBeVisible();
+    await expect(text).toHaveValue(before);
+    await expect(button("저장")).toBeEnabled();
+  };
+  await text.fill("첫 글");
+  for (const how of ["refused", "lost", "taken"] as const) await press("저장", how);
+  await expect(panel.getByRole("status")).toContainText("저장했어요");
+  await text.fill("둘째 글");
+  await press("저장", "taken");
+  await panel.getByText("버전 (2)").click();
+  await button("v1").click();
+  await text.fill("쓰던 글");
+  for (const how of ["refused", "lost", "taken"] as const) await press("v1으로 되돌리기", how);
+  await expect(panel.getByRole("status")).toContainText("되돌렸어요");
+  await expect(text).toHaveValue("첫 글");
+});

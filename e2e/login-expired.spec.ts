@@ -779,3 +779,163 @@ test("the session is another account's by then: whatever is saved from these scr
   expect(messages.items).toEqual([]);
   await Promise.all([mine.close(), them.close()]);
 });
+
+/** 내 지침 → SOUL.md, saved once as `A`. */
+async function openSoul(page: Page, baseURL: string) {
+  const saved = await page.request.put("/api/instructions/soul", {
+    data: { content: "A", baseVersion: 0 },
+    headers: csrf(baseURL),
+  });
+  expect(saved.ok()).toBe(true);
+  await page.clock.install();
+  const f = await front(page);
+  await page.goto("/settings/instructions");
+  const panel = page.getByRole("tabpanel");
+  const text = panel.getByLabel("SOUL.md 내용");
+  await expect(text).toHaveValue("A");
+  f.loads = 0;
+  return {
+    f,
+    panel,
+    text,
+    press: (name: string) => panel.getByRole("button", { name, exact: true }).click(),
+  };
+}
+
+test("a document of 내 지침 being changed: it stays, is gone on with and saved once signed in again; saved, it holds no more (#570)", async ({
+  page,
+  baseURL,
+  isMobile,
+}) => {
+  if (isMobile) await page.setViewportSize({ width: 390, height: 740 });
+  const { f, panel, text, press } = await openSoul(page, baseURL!);
+  await text.fill("고치던 지침");
+  await runsOut(page, f);
+  for (let i = 0; i < 3; i++) await minute(page);
+  await expect(notice(page).locator("span")).toHaveText(SAID);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(0);
+  // Not saved while it is over: it says so, and the text is there.
+  await press("저장");
+  await expect(panel.getByRole("alert")).toBeVisible();
+  await expect(text).toHaveValue("고치던 지침");
+  await expect(text).toBeEditable();
+  f.over = null;
+  await check(page).click();
+  await expect(notice(page)).toHaveCount(0);
+  await expect(lock(page)).toHaveCount(0);
+  await text.press("End");
+  await text.pressSequentially(" 이어서");
+  await runsOut(page, f);
+  await expect(text).toHaveValue("고치던 지침 이어서");
+  expect(f.loads).toBe(0);
+  f.over = null;
+  await check(page).click();
+  await expect(notice(page)).toHaveCount(0);
+  await press("저장");
+  await expect(panel.getByRole("status")).toContainText("저장했어요");
+  f.over = loginPage;
+  await loadedOnce(page, f);
+  await expect(text).toHaveValue("고치던 지침 이어서");
+});
+
+test("saved B, restored A, B typed again: it stays; taken back to A, the page is loaded again once (#570)", async ({
+  page,
+  baseURL,
+}) => {
+  const { f, panel, text, press } = await openSoul(page, baseURL!);
+  await text.fill("B");
+  await press("저장");
+  await expect(panel.getByRole("status")).toContainText("저장했어요");
+  await panel.getByText("버전 (2)").click();
+  await press("v1");
+  await press("v1으로 되돌리기");
+  await expect(panel.getByRole("status")).toContainText("되돌렸어요");
+  await expect(text).toHaveValue("A");
+  await expect(panel.getByText("버전 (3)")).toBeVisible();
+  await text.fill("B");
+  await runsOut(page, f);
+  await minute(page);
+  await expect(text).toHaveValue("B");
+  expect(f.loads).toBe(0);
+  await press("취소");
+  await expect(text).toHaveValue("A");
+  await loadedOnce(page, f);
+});
+
+/** A conversation with a message of it being changed to `고친 말`. */
+async function openEdit(page: Page, baseURL: string) {
+  const { id, f } = await open(page, baseURL, "수정");
+  const thread = page.getByTestId("thread");
+  await box(page).fill("보낸 말");
+  await box(page).press("Enter");
+  await expect(thread.getByRole("button", { name: "↻ 다시 생성" })).toBeVisible();
+  await userMessages(page).getByRole("button", { name: "✎ 수정" }).click();
+  const text = page.getByLabel("메시지 수정");
+  await text.fill("고친 말");
+  return { id, f, text };
+}
+
+test("a sent message being changed: it stays, is gone on with and sent once signed in again; cancelled, it holds no more (#570)", async ({
+  page,
+  baseURL,
+}) => {
+  const { f, text } = await openEdit(page, baseURL!);
+  await runsOut(page, f);
+  for (let i = 0; i < 3; i++) await minute(page);
+  await expect(text).toHaveValue("고친 말");
+  expect(f.loads).toBe(0);
+  f.over = null;
+  await check(page).click();
+  await expect(notice(page)).toHaveCount(0);
+  await text.press("End");
+  await text.pressSequentially(" 이어서");
+  await text.press("Enter");
+  await expect(text).toHaveCount(0);
+  await expect(userMessages(page)).toHaveText(/고친 말 이어서/);
+  const again = userMessages(page).getByRole("button", { name: "✎ 수정" });
+  await again.click();
+  await text.fill("또 고친 말");
+  await runsOut(page, f);
+  await expect(text).toHaveValue("또 고친 말");
+  expect(f.loads).toBe(0);
+  await page.locator(".editbox").getByRole("button", { name: "취소" }).click();
+  await loadedOnce(page, f);
+});
+
+for (const what of ["a document", "a sent message"] as const)
+  test(`${what} being changed, the window left while it is over: covered and nothing saved until it is known who it is — another account: gone (#570)`, async ({
+    page,
+    baseURL,
+  }) => {
+    const { f, text } = await (what === "a document" ? openSoul : openEdit)(page, baseURL!);
+    const typed = "떠날 때 가려질 글";
+    await text.fill(typed);
+    await runsOut(page, f);
+    for (const who of ["the same account", "another account"]) {
+      await window_(page, "hidden");
+      await expect(lock(page)).toBeVisible();
+      const seen = await bare(page, typed);
+      f.over = null;
+      if (who === "another account")
+        f.who = (s) => ({ ...s, user: { ...(s as { user: object }).user, id: "someone-else" } });
+      f.hold = true;
+      f.writes.length = 0;
+      const before = f.asked.length;
+      await window_(page, "visible");
+      await expect.poll(() => f.asked.length).toBe(before + 1);
+      await minute(page);
+      await expect(lock(page)).toHaveCount(1);
+      expect([await seen(), f.writes]).toEqual([0, []]);
+      f.hold = false;
+      f.asked.at(-1)!.go();
+      await expect(lock(page)).toHaveCount(0);
+      if (who === "the same account") {
+        await expect(text).toHaveValue(typed);
+        await runsOut(page, f);
+      } else {
+        await drawn(page);
+        expect(await seen()).toBe(0);
+      }
+    }
+    expect(f.loads).toBe(0);
+  });
