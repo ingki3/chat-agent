@@ -1,7 +1,16 @@
 import { useEffect, useRef, useState } from "react";
 import type { ChangeSettingsRequest, ChatSettings, RuntimeOption } from "@agentlee/shared";
 import { errorText } from "../api.js";
-import { canChooseShared, chipLabel, modelLimit, RUNTIME_NAME, runtimeLimit, untilText } from "./chip.js";
+import {
+  canChooseShared,
+  chipLabel,
+  modelLimit,
+  readsSay,
+  RUNTIME_NAME,
+  runtimeLimit,
+  untilText,
+  type ChipRead,
+} from "./chip.js";
 
 const dotClass = (r: string | null | undefined) =>
   r === "codex" ? "codex" : r === "claude-code" ? "claude" : "none";
@@ -14,11 +23,15 @@ const dotClass = (r: string | null | undefined) =>
  */
 export function RuntimeChip(props: {
   settings: ChatSettings | null;
-  /** What `settings` come from is being read, with nothing read yet (#326). */
-  reading: boolean;
+  /** Where the read stands that `settings` come from (#326, #515). */
+  from: ChipRead;
   /** Said instead of "쓸 수 있는 런타임 없음": one is to be picked here (#480). */
   none?: string | undefined;
   options: RuntimeOption[] | undefined;
+  /** Where the read of `options` stands (#515). */
+  list: ChipRead;
+  /** "다시 시도": those of the two reads that failed are made again (#515). */
+  onReadAgain: () => void;
   onChange: (change: ChangeSettingsRequest) => Promise<void>;
   notice?: string | null | undefined;
   /** "다음 메시지부터 …": the next reply differs from the last one. */
@@ -35,6 +48,7 @@ export function RuntimeChip(props: {
   const busy = changing || props.locked === true;
   const [error, setError] = useState<string | null>(null);
   const wrap = useRef<HTMLSpanElement>(null);
+  const pop = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (!open) return;
     const onDown = (e: PointerEvent) => {
@@ -70,7 +84,8 @@ export function RuntimeChip(props: {
       setChanging(false);
     }
   };
-  const label = (!s && props.none) || chipLabel(s, options, props.reading);
+  const label = (!s && props.from === "read" && props.none) || chipLabel(s, options, props.from);
+  const says = readsSay({ shown: s !== null, options, list: props.list, from: props.from, now });
 
   return (
     <span className="chipwrap" ref={wrap}>
@@ -91,21 +106,39 @@ export function RuntimeChip(props: {
         disabled={props.locked}
         aria-haspopup="dialog"
         aria-expanded={open}
-        aria-label={`런타임·모델: ${label}`}
+        aria-label={`런타임·모델: ${!s && props.from === "failed" ? "기본값을 " : ""}${label}`}
         onClick={() => {
           setNow(Date.now());
           setOpen((o) => !o);
         }}
       >
         <span className={`dot ${dotClass(s?.runtime)}`} />
-        <span className={`rt-name${!s && props.reading ? " reading" : ""}`}>{label}</span>
+        <span className={`rt-name${!s && props.from === "reading" ? " reading" : ""}`}>{label}</span>
       </button>
       {open && (
-        <div className="pop open small" role="dialog" aria-label="런타임·모델 선택">
-          {!options ? (
-            <p className="muted">불러오는 중…</p>
-          ) : options.length === 0 ? (
-            <p>쓸 수 있는 런타임이 없어요 — 관리자에게 문의하세요.</p>
+        <div className="pop open small" role="dialog" aria-label="런타임·모델 선택" tabIndex={-1} ref={pop}>
+          <div role="status">
+            {says === "reading" && <p className="muted">불러오는 중…</p>}
+            {(says === "no list" || says === "no defaults") && (
+              <p>
+                {says === "no list" ? "런타임 목록을" : "기본값을"} 불러오지 못했어요.{" "}
+                <button
+                  type="button"
+                  className="small"
+                  onClick={() => {
+                    // The button goes while they are read: the keyboard stays in the popover.
+                    pop.current?.focus();
+                    props.onReadAgain();
+                  }}
+                >
+                  다시 시도
+                </button>
+              </p>
+            )}
+          </div>
+          {!options?.length ? (
+            // An empty list counts once it is known to be so now.
+            says === "nothing to pick" && <p>쓸 수 있는 런타임이 없어요 — 관리자에게 문의하세요.</p>
           ) : (
             <>
               <fieldset className="chipfield" disabled={busy}>

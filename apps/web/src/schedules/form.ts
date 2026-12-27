@@ -8,7 +8,7 @@ import type {
   UpdateScheduleRequest,
 } from "@agentlee/shared";
 import { ApiError, errorCode, errorText } from "../api.js";
-import { runtimeLimit } from "../chat/chip.js";
+import { nothingToPick, readsSay, runtimeLimit, type Reads } from "../chat/chip.js";
 import { firstOutcome } from "../chat/outbox.js";
 
 /**
@@ -91,32 +91,24 @@ export type Failure = { error: unknown; at: number };
  * next to the chip — why there is no runtime yet and what to do about it — and `failed`, what the last failure says
  * under the form. A create refused with nothing to start on says the chip's line, whatever it becomes.
  */
-export function formNotes(q: {
-  /** The chip shows a runtime. */
-  shown: boolean;
-  options: RuntimeOption[] | undefined;
-  /** The latest read of `options` failed (the ones read before it may still be there). */
-  optionsFailed: boolean;
-  /**
-   * The defaults: being read, not readable, or read with something to start on now or not — there may still be
-   * something to pick then: the shared connection while one's own is at its limit.
-   */
-  start: "loading" | "failed" | "none" | "ready";
-  failure: Failure | null;
-  now: number;
-}): { chip: string | null; failed: string | null } {
+export function formNotes(q: Reads & { failure: Failure | null }): {
+  chip: string | null;
+  failed: string | null;
+} {
   const { failure } = q;
   const code = failure && errorCode(failure.error);
   // The server's word on the defaults, before whatever is read of them: said until the next save or pick, which start
   // with no failure (`failure` null).
   const refused = code === NO_RUNTIME;
   const chip = () => {
-    if (q.optionsFailed) return "런타임 목록을 불러오지 못했어요 — 화면을 새로 고쳐 주세요.";
-    if (q.shown && !refused) return null;
-    if (q.options?.every((o) => runtimeLimit(o, q.now).blocked))
-      return errorText(new ApiError(0, NO_RUNTIME));
-    if (!refused && (!q.options || q.start === "loading")) return null;
-    return !refused && q.start === "failed"
+    const says = readsSay(q);
+    if (says === "no list")
+      return "런타임 목록을 불러오지 못했어요 — 위의 런타임·모델을 눌러 다시 시도해 주세요.";
+    // A refusal stays while they are read again; nothing else is said then.
+    if (!refused && (q.shown || says === "reading")) return null;
+    if (nothingToPick(q.options, q.now)) return errorText(new ApiError(0, NO_RUNTIME));
+    // Without defaults there may still be something to pick: the shared connection while one's own is at its limit.
+    return !refused && says === "no defaults"
       ? "기본값을 불러오지 못했어요 — 런타임을 골라 주세요."
       : "기본값을 지금 쓸 수 없어요 — 런타임을 골라 주세요.";
   };

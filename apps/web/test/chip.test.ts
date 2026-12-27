@@ -4,8 +4,11 @@ import {
   ChipChoice,
   canChooseShared,
   chipLabel,
+  chipRead,
   differs,
   modelLimit,
+  readAgain,
+  readsSay,
   runtimeLimit,
   noticeText,
   takeFallbackNotice,
@@ -61,11 +64,12 @@ describe("the chip's label and choices (#19)", () => {
     expect(chipLabel({ runtime: "codex", model: "x" }, options)).toBe("Codex · x");
     expect(chipLabel(null)).toBe("쓸 수 있는 런타임 없음");
   });
-  it("#326 with none to show: 불러오는 중… while it is being read, else that there is none; a value is shown either way", () => {
-    expect(chipLabel(null, options, true)).toBe("불러오는 중…");
-    expect(chipLabel(null, options, false)).toBe("쓸 수 있는 런타임 없음");
-    for (const reading of [true, false])
-      expect(chipLabel(opus, options, reading)).toBe("Claude Code · Opus 5.5");
+  it("with none to show: where the read it comes from stands (#326, #515); a value is shown whatever it is", () => {
+    expect(chipLabel(null, options, "reading")).toBe("불러오는 중…");
+    expect(chipLabel(null, options, "failed")).toBe("불러오지 못함");
+    expect(chipLabel(null, options, "read")).toBe("쓸 수 있는 런타임 없음");
+    for (const from of ["reading", "failed", "read"] as const)
+      expect(chipLabel(opus, options, from)).toBe("Claude Code · Opus 5.5");
   });
   it("offers 공용으로 쓰기 only with both a personal and a shared connection", () => {
     expect(canChooseShared(options[0])).toBe(true);
@@ -256,5 +260,74 @@ describe("ChipChoice: a send waits for the preview (review #101 4차)", () => {
     await expect(picked).rejects.toThrow("connection_failed");
     await expect(c.settled()).rejects.toThrow("connection_failed");
     expect(await c.settled()).toBeNull();
+  });
+});
+
+describe("the reads the chip depends on (#515)", () => {
+  const asked = (isPending: boolean, isError: boolean, isFetching: boolean) => ({
+    isPending,
+    isError,
+    isFetching,
+  });
+  it("on its way — the first time, after a failure, behind what was read before —, failed, or read", () => {
+    expect(chipRead(asked(true, false, true))).toBe("reading");
+    expect(chipRead(asked(false, true, true))).toBe("reading");
+    expect(chipRead(asked(false, false, true))).toBe("reading");
+    expect(chipRead(asked(false, true, false))).toBe("failed");
+    expect(chipRead(asked(false, false, false))).toBe("read");
+    // Never read, and waiting for the connection: nothing to tell yet.
+    expect(chipRead(asked(true, false, false))).toBe("reading");
+  });
+  it("다시 시도 asks for what failed only: not for what is there, nor again for what is on its way", () => {
+    const again: string[] = [];
+    const q = (name: string, ...a: Parameters<typeof asked>) => ({
+      ...asked(...a),
+      refetch: () => again.push(name),
+    });
+    readAgain(q("failed", false, true, false), q("read", false, false, false));
+    readAgain(q("first", true, false, true), q("again", false, true, true), q("behind", false, false, true));
+    expect(again).toEqual(["failed"]);
+  });
+
+  const at = (until: number): RuntimeOption => ({
+    ...options[0]!,
+    connections: [{ ...conn("shared"), limits: [{ scope: "all", until }] }],
+  });
+  const [free, none, limited] = [[options[1]!], [], [at(2)]];
+  const states = ["reading", "failed", "read"] as const;
+  const say = (
+    list: (typeof states)[number],
+    from: (typeof states)[number],
+    o?: RuntimeOption[],
+    shown = false,
+  ) => readsSay({ shown, options: o, list, from, now: 1 });
+
+  it("one of them on its way: only that, whatever the other did and whatever was read before", () => {
+    for (const o of [undefined, free, none, limited])
+      for (const other of states) {
+        expect(say("reading", other, o)).toBe("reading");
+        expect(say(other, "reading", o)).toBe("reading");
+      }
+  });
+  it("both over: nothing to pick, then the list that failed, then the defaults that did", () => {
+    for (const from of ["failed", "read"] as const) {
+      expect(say("read", from, none)).toBe("nothing to pick");
+      expect(say("read", from, limited)).toBe("nothing to pick");
+      // An older list with nothing in it, not read again: not known to be so now.
+      for (const o of [undefined, free, none, limited]) expect(say("failed", from, o)).toBe("no list");
+    }
+    expect(say("read", "failed", free)).toBe("no defaults");
+    expect(say("read", "read", free)).toBeNull();
+    expect(readsSay({ shown: false, options: limited, list: "read", from: "failed", now: 2 })).toBe(
+      "no defaults",
+    );
+  });
+  it("a runtime shown: the defaults do not count", () => {
+    for (const from of states) {
+      expect(say("read", from, free, true)).toBeNull();
+      expect(say("read", from, none, true)).toBe("nothing to pick");
+      expect(say("reading", from, free, true)).toBe("reading");
+      expect(say("failed", from, free, true)).toBe("no list");
+    }
   });
 });

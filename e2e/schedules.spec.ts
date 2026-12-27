@@ -446,7 +446,9 @@ test("폼: 목록을 다시 읽다 실패하면 고른 값과 예전 목록이 �
   const me = await newMember(browser, baseURL!, "schedrelist");
   await signIn(page, baseURL!, me);
   await page.clock.install();
-  const failed = page.getByText("런타임 목록을 불러오지 못했어요 — 화면을 새로 고쳐 주세요.");
+  const failed = page.getByText(
+    "런타임 목록을 불러오지 못했어요 — 위의 런타임·모델을 눌러 다시 시도해 주세요.",
+  );
   await fillNew(page, "목록 다시 읽기 실패");
   await expect(chip(page)).toContainText("Claude Code");
   await pickCodex(page);
@@ -617,7 +619,7 @@ test("폼: 시작할 기본값이 없다고 읽은 뒤 다시 읽기에 실패�
   const failed = page.getByText("기본값을 불러오지 못했어요 — 런타임을 골라 주세요.");
   await expect(failed).toBeVisible({ timeout: 10_000 });
   await expect(page.getByText(PICK_ONE)).toHaveCount(0);
-  await expect(chip(page)).toHaveText("쓸 수 있는 런타임 없음");
+  await expect(chip(page)).toHaveText("불러오지 못함");
   await pickCodex(page);
   await expect(failed).toHaveCount(0);
 });

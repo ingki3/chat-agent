@@ -133,10 +133,10 @@ const picked = async (page: Page, name: string) => {
   await page.keyboard.press("Escape");
 };
 /** Nothing can be sent, and the screen says why, once. */
-async function blocked(page: Page, text: string) {
+async function blocked(page: Page, text: string, says = "런타임 고르기") {
   await expect(note(page)).toBeVisible();
   await saidTimes(page, 1);
-  await expect(chip(page)).toHaveAccessibleName("런타임·모델: 런타임 고르기");
+  await expect(chip(page)).toHaveAccessibleName(`런타임·모델: ${says}`);
   await expect(send(page)).toBeDisabled();
   await expect(send(page)).toHaveAttribute("title", new RegExp(`^${WHY}`));
   await expect(research(page)).toBeDisabled();
@@ -210,7 +210,8 @@ test.describe("nothing to start on by default: what was put in stays, nothing go
     await page.route(DEFAULTS, (r) => r.fulfill({ status: 503, json: { error: "unavailable" } }));
     await lookAgain(page);
     await page.clock.fastForward(3_000);
-    await blocked(page, "글");
+    // The chip says it of the last read (#515); why nothing goes stays.
+    await blocked(page, "글", "기본값을 불러오지 못함");
     expect(log).toEqual([]);
   });
 
