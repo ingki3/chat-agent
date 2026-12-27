@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import {
   RESEARCH_ENDED,
   RESEARCH_LIMITS,
@@ -12,6 +12,7 @@ import {
 import { errorText, research } from "../api.js";
 import "./research.css";
 import { onStreamOpen } from "../build-version.js";
+import { usePart } from "../closed.js";
 
 /**
  * The 깊이 조사 card (#211) in its conversation: the plan to approve, edit or cancel (nothing is searched before 승인),
@@ -123,7 +124,7 @@ const minutes = (ms: number) => {
 function useResearch(id: string) {
   const qc = useQueryClient();
   const [polling, setPolling] = useState(false);
-  const q = useQuery({
+  const q = usePart({
     queryKey: key(id),
     queryFn: () => research.get(id),
     // A read that comes back older than what the stream already showed does not replace it.
@@ -182,6 +183,7 @@ export function ResearchCard({ jobId }: { jobId: string }) {
           {STATUS_TEXT[job.status]}
         </span>
       </div>
+      {q.note}
       <Body job={job} />
     </div>
   );

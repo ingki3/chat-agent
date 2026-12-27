@@ -1,10 +1,11 @@
 import { useEffect, useState } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQueryClient } from "@tanstack/react-query";
 import { COMPOSE_ENDED, COMPOSE_JOB_CODE_TEXT, ComposeJob } from "@agentlee/shared";
 import { ApiError, composeJobs, errorText, files } from "../api.js";
 import { canPlayMp4 } from "./video-card.js";
 import { COMPOSE_STATUS_TEXT, composePollMs, durationText, newestComposeJob } from "./compose-card.js";
 import { onStreamOpen } from "../build-version.js";
+import { usePart } from "../closed.js";
 
 const key = (id: string) => ["compose-job", id] as const;
 
@@ -12,7 +13,7 @@ const key = (id: string) => ["compose-job", id] as const;
 function useComposeJob(id: string) {
   const qc = useQueryClient();
   const [polling, setPolling] = useState(false);
-  const q = useQuery({
+  const q = usePart({
     queryKey: key(id),
     queryFn: () => composeJobs.get(id),
     structuralSharing: (old: unknown, next: unknown) =>
@@ -85,6 +86,7 @@ export function ComposeCard({ jobId }: { jobId: string }) {
           {COMPOSE_STATUS_TEXT[job.status]}
         </span>
       </div>
+      {q.note}
       <dl className="sched-facts small">
         <dt>길이</dt>
         <dd data-testid="compose-card-duration">{durationText(job)}</dd>

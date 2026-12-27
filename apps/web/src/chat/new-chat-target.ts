@@ -314,7 +314,7 @@ export class NewChatTarget {
         const both = Promise.all([this.d.lists.read(c, signal), this.d.readHasMessages(c, signal)]);
         // Cut (nothing waits for it any more): over at once, whether its requests stop or not.
         both.catch(() => {});
-        const [got, hasMessages] = await (signal
+        const [, hasMessages] = await (signal
           ? Promise.race([
               both,
               new Promise<never>((_, reject) =>
@@ -326,8 +326,11 @@ export class NewChatTarget {
           : both);
         if (signal?.aborted) return undefined;
         // Decided on the newest list there is (#376 U3: one that landed while this read waited for its other half — a
-        // file removed or sent there since), never on this read's own if it is older.
-        read = { gone: false, list: this.d.lists.latest(c) ?? got, hasMessages };
+        // file removed or sent there since), never on this read's own if it is older — none: closed to this account since
+        // (#499), as a break: read again, and that answer decides.
+        const list = this.d.lists.latest(c);
+        if (!list) throw new ApiError(0, "unknown");
+        read = { gone: false, list, hasMessages };
       } catch (e) {
         // Cut (nothing waits for it any more): no answer, not read again.
         if (signal?.aborted) return undefined;

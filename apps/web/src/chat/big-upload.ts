@@ -281,6 +281,10 @@ export class FileLists {
     // The account closed meanwhile (`clear`, #376 U3 review 7): its answer is given back, never taken in — the lists,
     // the names and the cache it emptied stay empty.
     if (generation !== this.generation) return got;
+    // The conversation closed meanwhile (`drop`, #499) and not read since: not taken in, nor given to who waits for it
+    // — as a read never answered (`isBreak`): whoever needs the list reads it again, and that answer decides.
+    const dropped = this.held.get(conversationId);
+    if (dropped && !dropped.list && dropped.seq > seq) throw new ApiError(0, "unknown");
     const came = this.tick();
     let renamed = false;
     for (const f of got)
@@ -429,6 +433,15 @@ export class FileLists {
   sent(conversationId: string, fileIds: readonly string[], messageId: string): void {
     if (!fileIds.length) return;
     this.at(conversationId).changes.push({ seq: this.tick(), sent: new Set(fileIds), messageId });
+    this.publish(conversationId);
+  }
+
+  /**
+   * The conversation is closed to this account (its read said so, #499): its list goes, and no read started before now
+   * is taken in or given to its caller — one started after it (it is open again) is.
+   */
+  drop(conversationId: string): void {
+    this.held.set(conversationId, { seq: this.tick(), list: undefined, changes: [] });
     this.publish(conversationId);
   }
 

@@ -6,6 +6,7 @@ import { errorText, schedules, SCHEDULES_KEY, settings as settingsApi } from "..
 import { TopBar } from "../Shell.js";
 import { CONVERSATIONS_KEY } from "../Sidebar.js";
 import { chipLabel } from "../chat/chip.js";
+import { readOpen, retryUnlessClosed, useClosed, usePart } from "../closed.js";
 import { ScheduleForm } from "../schedules/ScheduleForm.js";
 import {
   CODE_LABEL,
@@ -28,7 +29,7 @@ const useUsable = () => useQuery({ queryKey: ["runtimes", "usable"], queryFn: se
 export function SchedulesPage({ creating = false }: { creating?: boolean }) {
   const navigate = useNavigate();
   const qc = useQueryClient();
-  const list = useQuery({ queryKey: SCHEDULES_KEY, queryFn: schedules.list });
+  const list = usePart({ queryKey: SCHEDULES_KEY, queryFn: schedules.list });
   return (
     <>
       <TopBar title="⏰ 예약">
@@ -51,6 +52,7 @@ export function SchedulesPage({ creating = false }: { creating?: boolean }) {
             />
           </section>
         )}
+        {list.note}
         {list.isError ? (
           <div className="notice err" role="alert">
             목록을 불러오지 못했어요. {errorText(list.error)}
@@ -209,20 +211,30 @@ export function ScheduleDetailPage() {
   const [params, setParams] = useSearchParams();
   const qc = useQueryClient();
   const editing = params.get("edit") === "1";
-  const one = useQuery({ queryKey: scheduleKey(id), queryFn: () => schedules.get(id) });
+  const one = useQuery({
+    queryKey: scheduleKey(id),
+    queryFn: () => readOpen(qc, scheduleKey(id), id, () => schedules.get(id)),
+    retry: retryUnlessClosed,
+  });
   const s = one.data;
+  const closed = useClosed(one);
   return (
     <>
       <TopBar title={<Link to="/schedules">⏰ 예약</Link>} />
       <div className="page wide">
-        {one.isError ? (
+        {closed || (one.isError && !s) ? (
           <div className="notice err" role="alert">
-            예약을 불러오지 못했어요. {errorText(one.error)}
+            예약을 불러오지 못했어요. {errorText(closed ?? one.error)}
           </div>
         ) : !s ? (
           <div className="empty muted">불러오는 중…</div>
         ) : (
           <>
+            {one.isError && (
+              <p className="notice warn small" role="status" data-testid="read-failed">
+                최신 내용을 읽지 못했어요.
+              </p>
+            )}
             <ScheduleItem schedule={s} detail />
             {editing && (
               <section className="panel" aria-labelledby="sched-edit-h">
@@ -257,7 +269,7 @@ export function ScheduleDetailPage() {
 const unfinished = (r: ScheduleRun) => r.status === "pending" || r.status === "running";
 
 function RunHistory({ scheduleId, timeZone }: { scheduleId: string; timeZone: string }) {
-  const runs = useQuery({
+  const runs = usePart({
     queryKey: runsKey(scheduleId),
     queryFn: () => schedules.runs(scheduleId),
     // While a run is going, look again every 2 s (the engine moves it on its own).
@@ -274,6 +286,7 @@ function RunHistory({ scheduleId, timeZone }: { scheduleId: string; timeZone: st
   return (
     <section className="panel" aria-labelledby="sched-runs-h">
       <h2 id="sched-runs-h">실행 이력</h2>
+      {runs.note}
       {runs.isError ? (
         <p className="error small" role="alert">
           {errorText(runs.error)}

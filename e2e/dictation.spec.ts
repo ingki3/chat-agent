@@ -961,6 +961,250 @@ test.describe("a press begun while it is held", () => {
       });
 });
 
+/**
+ * #550: 보내기 and 깊이 조사 come where ■ 중지 stood as a reply ends (done, failed or stopped). When a press is made is
+ * given to the browser with it, on the page's own clock: how fast the test itself runs does not matter.
+ */
+test.describe("a press as a reply ends", () => {
+  test.use({ hasTouch: true });
+  type Heard = { by: string; made: number; heard: number; on: string };
+  type Watched = { over: number; downs: Heard[]; clicks: Heard[] };
+
+  /**
+   * `text` sent and answered (`status`), the read that confirms the end held until `end`: ■ 중지 still stands, and
+   * something is typed. The page notes the presses it hears of, and when the buttons that send came — kept busy for
+   * `late` ms from then on.
+   */
+  async function ending(page: Page, baseURL: string, text = "안녕하세요", status = "complete", late = 0) {
+    const c = await open(page, baseURL);
+    let end!: () => void;
+    const gate = new Promise<void>((r) => (end = r));
+    await page.route(`**/api/conversations/${c.id}/active-run`, async (route) => {
+      await gate;
+      await route.continue().catch(() => undefined); // given up on meanwhile
+    });
+    await box(page).fill(text);
+    await box(page).press("Enter");
+    await expect(page.getByTestId("assistant").last()).toHaveAttribute("data-status", status);
+    await expect(button(page, "■ 중지")).toBeVisible();
+    await box(page).fill("쓰던 글");
+    await page.evaluate((late) => {
+      const w = Object.assign(window as unknown as Watched, { over: 0, downs: [], clicks: [] });
+      const heard = (list: Heard[]) => (e: Event) =>
+        list.push({
+          by: (e as PointerEvent).pointerType,
+          made: e.timeStamp,
+          heard: performance.now(),
+          on:
+            (e.target as Element).closest("button")?.getAttribute("aria-label") ??
+            (e.target as Element).textContent!,
+        });
+      window.addEventListener("pointerdown", heard(w.downs), true);
+      window.addEventListener("click", heard(w.clicks), true);
+      new MutationObserver((_, o) => {
+        if (!document.querySelector("[data-sends]")) return;
+        o.disconnect();
+        w.over = performance.now();
+        while (performance.now() < w.over + late);
+      }).observe(document.querySelector(".composer")!, { childList: true, subtree: true });
+    }, late);
+    return { end, seen: await countedSends(page) };
+  }
+  const watched = (page: Page) =>
+    page.evaluate(() => {
+      const { over, downs, clicks } = window as unknown as Watched;
+      return { over, downs, clicks };
+    });
+  const over = async (page: Page) => {
+    await page.waitForFunction(() => (window as unknown as Watched).over > 0);
+    return (await watched(page)).over;
+  };
+
+  /** Pressed at `at`, `after` ms after the end: heard of as such, a click on `name`. */
+  async function pressAt(page: Page, at: At, after: number, name: string, by = "touch") {
+    const when = (await over(page)) + after;
+    const n = (await watched(page)).clicks.length;
+    await page.waitForFunction((t) => performance.now() > t, when + 20);
+    if (by === "touch") await (await finger(page)).tapAt(at, when);
+    else {
+      const cdp = await page.context().newCDPSession(page);
+      const timestamp = ((await page.evaluate(() => performance.timeOrigin)) + when) / 1000;
+      const it = {
+        x: at.x,
+        y: at.y,
+        button: "left",
+        clickCount: 1,
+        pointerType: by as "mouse" | "pen",
+        timestamp,
+      } as const;
+      await cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", ...it });
+      await cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", ...it });
+    }
+    await expect.poll(async () => (await watched(page)).clicks.length).toBe(n + 1);
+    const { downs, clicks } = await watched(page);
+    expect(downs.at(-1)!.by).toBe(by);
+    expect(Math.abs(downs.at(-1)!.made - when)).toBeLessThan(20);
+    expect(clicks.at(-1)!.on).toBe(name);
+  }
+  async function sentNothing(page: Page, seen: string[], text = "쓰던 글") {
+    await page.waitForTimeout(300);
+    expect(seen).toEqual([]);
+    await expect(box(page)).toHaveValue(text);
+  }
+  /** One request, and the one of the button `name`. */
+  async function sentOnce(page: Page, seen: string[], name = "보내기") {
+    await expect.poll(() => seen.length).toBe(1);
+    await page.waitForTimeout(300);
+    expect(seen).toHaveLength(1);
+    expect(new URL(seen[0]!).pathname).toMatch(name === "보내기" ? /\/messages$/ : /\/research[^/]*$/);
+  }
+
+  // The page is held in the very change that takes ■ 중지 away, until the finger has come and gone.
+  for (const [name, late] of [
+    ["보내기", 700],
+    ["깊이 조사", 100],
+  ] as const)
+    test(`C1–C3: a finger down before the reply's end, heard of ${late} ms after it, does not press ${name}; one down 0.4 s after it neither, 0.6 s does`, async ({
+      page,
+      baseURL,
+      isMobile,
+    }) => {
+      test.skip(!isMobile, PHONE);
+      const { end, seen } = await ending(page, baseURL!, undefined, undefined, late);
+      let at = await middle(button(page, "■ 중지"));
+      if (name === "깊이 조사") {
+        at = { x: 50, y: 135 };
+        await page.addStyleTag({
+          content: `.composer .research-start {
+            position: fixed; left: 20px; top: 120px; width: 60px; height: 30px; z-index: 40 }`,
+        });
+      }
+      const f = await finger(page);
+      let tapped: Promise<unknown> | undefined;
+      await page.route("**/api/held", async (route) => {
+        tapped = Promise.all([f.down(at), f.up()]); // (Answered by the page only once it is free again.)
+        await new Promise((r) => setTimeout(r, 100));
+        await route.fulfill({ body: "" });
+      });
+      await page.evaluate(() => {
+        const bar = document.querySelector(".composer .bar")!;
+        bar.removeChild = <T extends Node>(child: T) => {
+          if (child.textContent === "■ 중지") {
+            const held = new XMLHttpRequest();
+            held.open("GET", "/api/held", false);
+            held.send();
+          }
+          return Node.prototype.removeChild.call(bar, child) as T;
+        };
+      });
+      end();
+      await over(page);
+      await tapped;
+      await expect.poll(async () => (await watched(page)).clicks.length).toBe(1);
+      const w = await watched(page);
+      // It was so: down before the end, heard of after, and given to the button that came.
+      expect(w.downs).toHaveLength(1);
+      expect(w.downs[0]!.made).toBeLessThan(w.over);
+      expect(w.downs[0]!.heard).toBeGreaterThanOrEqual(w.over + late);
+      expect(w.clicks[0]!.on).toBe(name);
+      await sentNothing(page, seen);
+      await pressAt(page, at, 400, name);
+      await sentNothing(page, seen);
+      await pressAt(page, at, 600, name);
+      await sentOnce(page, seen, name);
+    });
+
+  for (const [what, by, ...reply] of [
+    ["a finger down 0.4 s after a reply failed", "touch", "/error", "error"],
+    ["a pen down 0.4 s after a reply's end", "pen"],
+  ] as const)
+    test(`C2, C3: ${what} sends nothing, 0.6 s does`, async ({ page, baseURL, isMobile }) => {
+      test.skip(isMobile !== (by === "touch"), "on the other project");
+      const { end, seen } = await ending(page, baseURL!, ...reply);
+      end();
+      await over(page);
+      const at = await middle(button(page, "보내기"));
+      await pressAt(page, at, 400, "보내기", by);
+      await sentNothing(page, seen);
+      await pressAt(page, at, 600, "보내기", by);
+      await sentOnce(page, seen);
+    });
+
+  test("C2, C3: 중지 tapped twice, the second on 보내기 come in its place, sends nothing; a tap 0.6 s after does", async ({
+    page,
+    baseURL,
+    isMobile,
+  }) => {
+    test.skip(!isMobile, PHONE);
+    const { end, seen } = await ending(page, baseURL!, `/gate twice-${Date.now()}`, "streaming");
+    end();
+    const at = await middle(button(page, "■ 중지"));
+    const f = await finger(page);
+    await f.down(at);
+    await f.up();
+    await pressAt(page, at, 150, "보내기");
+    await sentNothing(page, seen);
+    await pressAt(page, at, 600, "보내기");
+    await sentOnce(page, seen);
+  });
+
+  for (const way of ["the mouse", "Enter in the text"])
+    test(`C4: ${way} 0.2 s after a reply's end sends, once`, async ({ page, baseURL, isMobile }) => {
+      test.skip(isMobile, "a mouse and keys: on the desktop");
+      const { end, seen } = await ending(page, baseURL!);
+      end();
+      const when = (await over(page)) + 200;
+      if (way === "the mouse")
+        await pressAt(page, await middle(button(page, "보내기")), 200, "보내기", "mouse");
+      else {
+        await page.waitForFunction((t) => performance.now() > t, when);
+        const cdp = await page.context().newCDPSession(page);
+        const timestamp = ((await page.evaluate(() => performance.timeOrigin)) + when) / 1000;
+        const enter = { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, timestamp };
+        await box(page).focus();
+        await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", text: "\r", ...enter });
+        await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", ...enter });
+      }
+      await sentOnce(page, seen);
+    });
+
+  for (const last of ["the words", "the reply's end"])
+    test(`C5: said while a reply was on its way, ${last} last: a finger down 0.4 s after that sends nothing, 0.6 s does`, async ({
+      page,
+      baseURL,
+      isMobile,
+    }) => {
+      test.skip(!isMobile, PHONE);
+      const { end, seen } = await ending(page, baseURL!);
+      const answer = await madeUpAnswer(page);
+      await listen(page);
+      await button(page, "끝내기").click();
+      await expect(page.getByTestId("voice")).toContainText("글로 바꾸는 중");
+      const steps = [
+        async () => {
+          end();
+          await expect(button(page, "■ 중지")).toHaveCount(0);
+        },
+        async () => {
+          answer.go();
+          await expect(box(page)).toHaveValue("쓰던 글 말한 글");
+        },
+      ];
+      if (last !== "the words") steps.reverse();
+      await steps[0]!();
+      expect((await watched(page)).over).toBe(0);
+      // Long enough for a finger to be taken again, were the first of the two all there is.
+      await page.waitForTimeout(600);
+      await steps[1]!();
+      await over(page);
+      const at = await middle(button(page, "보내기"));
+      await pressAt(page, at, 400, "보내기");
+      await sentNothing(page, seen, "쓰던 글 말한 글");
+      await pressAt(page, at, 600, "보내기");
+      await sentOnce(page, seen);
+    });
+});
+
 test.describe("what a finger does in the composer otherwise", () => {
   test.use({ hasTouch: true });
   const popover = (page: Page) => page.getByRole("dialog", { name: "런타임·모델 선택" });

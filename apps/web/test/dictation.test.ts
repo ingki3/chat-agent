@@ -380,7 +380,7 @@ describe("T13: its own requests — no reload, no look at the outer login (#477,
     vi.stubGlobal("fetch", async () => json(401, { error: "unauthenticated" }));
     await expect(write()).rejects.toMatchObject({ code: "unauthenticated" });
     expect(login).toHaveBeenCalledTimes(2);
-    expect(mismatch).toHaveBeenCalledTimes(1);
+    expect(mismatch).toHaveBeenCalledTimes(2);
     expect(reload).not.toHaveBeenCalled();
   });
 });
