@@ -124,8 +124,8 @@ describe("what a failure without words of its own says (#570)", () => {
     const { failed } = formNotes({
       shown: true,
       options: [],
-      optionsFailed: false,
-      start: "ready",
+      list: "read",
+      from: "read",
       failure: { error, at: 0 },
       now: 0,
     });
