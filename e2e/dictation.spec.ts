@@ -1051,10 +1051,12 @@ test.describe("a press as a reply ends", () => {
     expect(seen).toEqual([]);
     await expect(box(page)).toHaveValue(text);
   }
-  async function sentOnce(page: Page, seen: string[]) {
+  /** One request, and the one of the button `name`. */
+  async function sentOnce(page: Page, seen: string[], name = "보내기") {
     await expect.poll(() => seen.length).toBe(1);
     await page.waitForTimeout(300);
     expect(seen).toHaveLength(1);
+    expect(new URL(seen[0]!).pathname).toMatch(name === "보내기" ? /\/messages$/ : /\/research[^/]*$/);
   }
 
   // The page is held in the very change that takes ■ 중지 away, until the finger has come and gone.
@@ -1109,7 +1111,7 @@ test.describe("a press as a reply ends", () => {
       await pressAt(page, at, 400, name);
       await sentNothing(page, seen);
       await pressAt(page, at, 600, name);
-      await sentOnce(page, seen);
+      await sentOnce(page, seen, name);
     });
 
   for (const [what, by, ...reply] of [
