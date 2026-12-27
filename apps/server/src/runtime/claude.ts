@@ -163,6 +163,37 @@ function ensureDirs(dir: string) {
     fs.mkdirSync(d, { recursive: true, mode: 0o700 });
 }
 
+/** Where the CLI (macOS) keeps its caches: the folders on the way, from the connection folder's `home` down. */
+function cliCaches(dir: string): string[] {
+  const home = connectionPaths(dir).home;
+  const parts = ["Library", "Caches", "claude-cli-nodejs"];
+  return [home, ...parts.map((_, i) => path.join(home, ...parts.slice(0, i + 1)))];
+}
+/** One log per CLI process, named after its start: `<work folder>/mcp-logs-<server>/<time>.jsonl`. */
+const TOOL_LOG = /^\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-\d{3}Z\.jsonl$/;
+
+/**
+ * The CLI's tool connection logs (tool names, times, a failed tool's text; #470) with the sessions each one names:
+ * every line has its `sessionId` (inside a logged text the quotes are escaped). Processes of two sessions started in
+ * the same millisecond share a file. Plain folders and files of the CLI's own naming only; nothing through a link.
+ */
+function toolLogs(dir: string): { file: string; ids: string[] }[] {
+  const chain = cliCaches(dir);
+  if (!chain.every(plainDir)) return [];
+  const entries = (d: string) =>
+    fs.readdirSync(d, { withFileTypes: true }).map((e) => ({ e, p: path.join(d, e.name) }));
+  return entries(chain.at(-1)!)
+    .filter(({ e }) => e.isDirectory())
+    .flatMap(({ p }) => entries(p).filter(({ e }) => e.isDirectory() && e.name.startsWith("mcp-logs-")))
+    .flatMap(({ p }) => entries(p).filter(({ e }) => e.isFile() && TOOL_LOG.test(e.name)))
+    .map(({ p }) => ({
+      file: p,
+      ids: [...fs.readFileSync(p, "utf8").matchAll(/"sessionId":"([^"\\]*)"/g)]
+        .map((m) => m[1]!)
+        .filter((id) => SESSION_ID.test(id)),
+    }));
+}
+
 /** The child's whole environment. The credential appears only here. */
 export function claudeEnv(conn: ClaudeConnection): Record<string, string> {
   const p = connectionPaths(conn.dir);
@@ -258,7 +289,8 @@ export class ClaudeAdapter implements RuntimeAdapter {
    * The session's files go (#54): Claude keeps a session as `<config>/projects/<cwd>/<id>.jsonl` (with `<id>/` for its
    * tool results and sub-agents) and a few per-session files elsewhere in the config folder (todos, file history,
    * session environment, debug log) — all named after the id. Plus our own note (`<dir>-meta/<id>.json`: the start
-   * prompt with the history it was given). Plain files only: nothing to start.
+   * prompt with the history it was given), and the tool connection logs that name it (#470; a log shared with another
+   * session goes whole). Plain files only: nothing to start.
    */
   async forget(externalSessionId: string, dir: string, opts: ForgetOptions = {}): Promise<void> {
     if (!SESSION_ID.test(externalSessionId)) return;
@@ -267,13 +299,23 @@ export class ClaudeAdapter implements RuntimeAdapter {
     assertNoLinks(connectionChain(dir, [connectionPaths(dir).config]));
     if (plainDir(dir)) removeNamed(connectionPaths(dir).config, namedAfter(externalSessionId), 3);
     removeMeta(dir, externalSessionId);
+    // Last, with their own link check: logs that cannot be removed never keep the records and the note.
+    assertNoLinks(cliCaches(dir));
+    for (const l of toolLogs(dir)) if (l.ids.includes(externalSessionId)) fs.rmSync(l.file, { force: true });
   }
 
-  /** Sessions with state here: transcripts under `config/projects/` and our notes (written first, at the start). */
+  /**
+   * Sessions with state here: transcripts under `config/projects/`, our notes (written first, at the start) and those
+   * a tool connection log names (#470). The notes count only next to a `config` folder: without one they may be another
+   * runtime's.
+   */
   storedSessions(dir: string): string[] {
-    if (!plainDir(dir) || !plainDir(connectionPaths(dir).config)) return [];
-    const projects = path.join(connectionPaths(dir).config, "projects");
-    return [...new Set([...idsNamed(projects, ownName, 1), ...metaIds(dir)])];
+    if (!plainDir(dir)) return [];
+    const { config } = connectionPaths(dir);
+    const own = plainDir(config)
+      ? [...idsNamed(path.join(config, "projects"), ownName, 1), ...metaIds(dir)]
+      : [];
+    return [...new Set([...own, ...toolLogs(dir).flatMap((l) => l.ids)])];
   }
 
   private connectionFor(ctx: StartContext): ClaudeConnection {
