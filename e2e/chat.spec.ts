@@ -697,11 +697,28 @@ test("a changed message taken after the user went on: the focus stays where it i
     await new Promise<void>((done) => asked.push(done));
     return route.fallback();
   });
+  // Counts the answers the page is done with: the body read whole, then a new task — what the page does with a change
+  // taken, the focus too, follows that read with no task in between.
+  await page.evaluate(() => {
+    const done = window as unknown as { __edits: number };
+    done.__edits = 0;
+    const text = Response.prototype.text;
+    Response.prototype.text = async function (this: Response) {
+      const body = await text.call(this);
+      if (this.url.endsWith("/edit")) setTimeout(() => done.__edits++);
+      return body;
+    };
+  });
+  const edits = () => page.evaluate(() => (window as unknown as { __edits: number }).__edits);
   const go = async () => {
     await expect.poll(() => asked.length).toBe(1);
+    const before = await edits();
     const answered = page.waitForResponse((r) => r.url().endsWith("/edit"));
     asked.pop()!();
-    expect((await answered).status()).toBe(200);
+    const answer = await answered;
+    expect(answer.status()).toBe(200);
+    await answer.finished();
+    await expect.poll(edits).toBe(before + 1);
   };
   const messages = page.getByTestId("user-message");
   const box = (n: number) => messages.nth(n).getByLabel("메시지 수정");
@@ -726,7 +743,6 @@ test("a changed message taken after the user went on: the focus stays where it i
   await expect(page.locator("#composer-input")).toBeEditable();
   await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
   await go();
-  await page.evaluate(() => new Promise((done) => setTimeout(done, 300)));
   await expect(page.locator("#composer-input")).not.toBeFocused();
 });
 
