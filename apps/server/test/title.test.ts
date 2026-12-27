@@ -317,17 +317,106 @@ describe("a title from the first question (#557)", () => {
     expect(t.fake.contexts.at(-1)!.signal!.aborted).toBe(true);
   });
 
-  it("a server stop is bounded when the title's session does not close", async () => {
+  it("a server stop waits 2 seconds, no more and no less, for a title's session that does not close", async () => {
     const t = await start({ script: script(T, 4000) });
-    titleSession(t, () => ({ close: () => new Promise<void>(() => {}) }));
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    titleSession(t, (s) => ({ close: () => held.then(() => s.close()) }));
     const c = t.conversation();
     await t.waitRun((await t.send(c.id, Q)).json().run.id);
     await until(() => asks(t) === 1);
-    const at = Date.now();
-    await t.app.runs!.shutdown();
-    expect(Date.now() - at).toBeLessThan(3500);
-    expect(t.fake.contexts.at(-1)!.signal!.aborted).toBe(true);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      let over = false;
+      void t.app.runs!.shutdown().then(() => (over = true));
+      await vi.advanceTimersByTimeAsync(1999);
+      expect([t.fake.contexts.at(-1)!.signal!.aborted, over]).toEqual([true, false]);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(over).toBe(true);
+    } finally {
+      vi.useRealTimers();
+      release();
+    }
     expect(t.app.conversations!.get(c.id)!.title).toBe(Q);
+  });
+
+  // Everything of the title's, failing one at a time. `now` is true from the turn's start until the answer's first
+  // text has been handled: what is looked up then is looked up for the title.
+  it.each<[string, (t: App, now: () => boolean, hit: () => never) => void]>([
+    [
+      "whether it is the first question",
+      (t, now, hit) => {
+        const store = t.app.conversations!;
+        const real = store.firstUserMessageId.bind(store);
+        store.firstUserMessageId = (id) => (now() ? hit() : real(id));
+      },
+    ],
+    [
+      "the conversation's name and kind",
+      (t, now, hit) => {
+        const store = t.app.conversations!;
+        const real = store.get.bind(store);
+        store.get = (id) => (now() ? hit() : real(id));
+      },
+    ],
+    [
+      "the model",
+      (t, now, hit) => {
+        const real = t.fake.capabilities.bind(t.fake);
+        t.fake.capabilities = () => (now() ? hit() : real());
+      },
+    ],
+    [
+      "its session",
+      (t, _, hit) => {
+        const real = t.fake.start.bind(t.fake);
+        t.fake.start = async (ctx) => (ctx.ephemeral ? hit() : real(ctx));
+      },
+    ],
+    ["its request", (t, _, hit) => titleSession(t, () => ({ turn: () => hit() }))],
+    ["its close", (t, _, hit) => titleSession(t, () => ({ close: async () => hit() }))],
+    ["forgetting its session", (t, _, hit) => void (t.app.purge!.orphan = () => hit())],
+    ["storing it", (t, _, hit) => void (t.app.conversations!.setAutoTitle = () => hit())],
+  ])("a failure of its own never reaches the answer: %s", async (_, breaks) => {
+    const t = await start({ script: script(T, 0, [{ text: "답" }, { delayMs: 40 }, { text: "변" }]) });
+    let [now, hits] = [false, 0];
+    const real = t.fake.start.bind(t.fake);
+    t.fake.start = async (ctx) => {
+      const s = await real(ctx);
+      if (ctx.ephemeral) return s;
+      const turn: typeof s.turn = (input) => {
+        const of = s.turn(input);
+        now = true;
+        const events = (async function* () {
+          for await (const ev of of.events) {
+            yield ev;
+            await idle(0);
+            now = false;
+          }
+        })();
+        return { events, interrupt: () => of.interrupt() };
+      };
+      return { ...s, turn };
+    };
+    breaks(
+      t,
+      () => now,
+      () => {
+        hits++;
+        throw new Error("synthetic");
+      },
+    );
+    const c = t.conversation();
+    const r = (await t.send(c.id, Q)).json();
+    // Read from the store: a request would look the conversation up too.
+    await until(() => !!t.app.runs!.get(r.run.id)?.endedAt);
+    const run = t.app.runs!.get(r.run.id)!;
+    await until(() => hits > 0);
+    await idle();
+    expect([run.status, run.errorCode]).toEqual(["done", null]);
+    expect(await t.app.runs!.quiet(c.id, 500)).toBe(true);
+    const reply = t.app.conversations!.messages(c.id, { limit: 10 }).at(-1)!;
+    expect(reply.parts).toEqual([{ type: "text", text: "답변" }]);
   });
 
   it("a stop after the answer began keeps the title coming", async () => {
@@ -413,6 +502,9 @@ describe("cleanTitle (#557)", () => {
     ["\ufeff삼성\u200b전자\u0007 비교", "삼성전자 비교"],
     ["가".repeat(40), "가".repeat(40)],
     [`"${"가".repeat(40)}."`, "가".repeat(40)],
+    // blanks inside are put together last, for the title that is shown: the line was counted as it came
+    [`계획${" ".repeat(196)}정리`, "계획 정리"],
+    [`${"가".repeat(20)}  ${"가".repeat(19)}`, `${"가".repeat(20)} ${"가".repeat(19)}`],
   ])("%j → %j", (raw, title) => expect(cleanTitle(raw)).toBe(title));
 
   it.each([
@@ -441,13 +533,20 @@ describe("cleanTitle (#557)", () => {
     "가".repeat(41),
     // too long a line, whatever would come off it
     `${"#".repeat(200)}비교`,
+    `계획${" ".repeat(197)}정리`,
+    `계획 정리${" ".repeat(196)}`,
+    // the first step looks at the line as it came
+    " # 비교",
     DEFAULT_TITLE,
     `"${DEFAULT_TITLE}"`,
+    DEFAULT_TITLE.replace(" ", "  "),
     "죄송하지만 어려움",
     "미안, 그건 어려움",
     "Sorry, no title",
     "I can't do that",
     "I can’t do that",
+    "SorryAboutThat",
+    "I can'tHelp",
     "표로 정리했습니다",
     "내용을 알려 주세요",
     "비교할 수 있어요",
@@ -455,7 +554,18 @@ describe("cleanTitle (#557)", () => {
     "표로 정리해요",
   ])("%j is not used", (raw) => expect(cleanTitle(raw)).toBeUndefined());
 
-  it("a question of 15 characters or fewer is its own title", () => {
-    expect([wantsTitle("가".repeat(16)), wantsTitle(` ${"가".repeat(15)}\n`)]).toEqual([true, false]);
-  });
+  it.each([
+    ["가".repeat(15), false],
+    ["가".repeat(16), true],
+    // The ends do not count, what is between does, as it was written.
+    [` \n${"가".repeat(15)}\n `, false],
+    [` \n${"가".repeat(16)}\n `, true],
+    ["1234567 1234567", false],
+    ["1234567  1234567", true],
+    ["1234567\n\n1234567", true],
+    ["😀".repeat(15), false],
+    ["😀".repeat(16), true],
+  ])("a question of 15 characters or fewer is its own title: %j → %s", (question, wants) =>
+    expect(wantsTitle(question)).toBe(wants),
+  );
 });

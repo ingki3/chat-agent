@@ -29,8 +29,8 @@ export const TITLE_TIMEOUT_MS = 30_000;
 const flat = (s: string) => s.replace(/\s+/g, " ").trim();
 const chars = (s: string) => Array.from(s);
 
-/** Whether a first question is worth a title of its own: a short one is its own. */
-export const wantsTitle = (question: string): boolean => chars(flat(question)).length > TITLE_SKIP_CHARS;
+/** Whether a first question is worth a title of its own: a short one is its own. Counted as written but for its ends. */
+export const wantsTitle = (question: string): boolean => chars(question.trim()).length > TITLE_SKIP_CHARS;
 
 /** What may wrap a whole title: one pair of it comes off. */
 const PAIRS: [string, string][] = ['""', "''", "``", "“”", "‘’", "「」", "『』", "《》", "<>"].map((p) => [
@@ -67,7 +67,7 @@ const REFUSED: ((t: string) => boolean)[] = [
   (t) => chars(t).length > TITLE_MAX_CHARS,
   (t) => t === DEFAULT_TITLE,
   // An apology or a refusal; a sentence of an answer.
-  (t) => /^(?:죄송|미안|sorry\b|i can['’]t\b)/i.test(t),
+  (t) => /^(?:죄송|미안|sorry|i can['’]t)/i.test(t),
   (t) => /(?:니다|세요|어요|아요|해요)$/.test(t),
 ];
 
@@ -80,10 +80,11 @@ export function cleanTitle(raw: string): string | undefined {
       "",
     )
     .split(/[\r\n\u2028\u2029]+/)
-    .map(flat)
-    .filter(Boolean);
+    .filter((l) => l.trim());
+  // The line as it came: its blanks count.
   if (lines.length !== 1 || chars(lines[0]!).length > TITLE_LINE_CHARS) return undefined;
-  const t = STEPS.reduce((x, step) => step(x).trim(), lines[0]!);
+  // Blanks inside are put together last; what is judged is what would be stored.
+  const t = flat(STEPS.reduce((x, step) => step(x).trim(), lines[0]!));
   return REFUSED.some((no) => no(t)) ? undefined : t;
 }
 

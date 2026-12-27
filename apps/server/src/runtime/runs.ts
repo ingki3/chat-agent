@@ -595,13 +595,10 @@ export class RunManager {
 
   /**
    * A title from the conversation's first question (#557, FR-2.2), beside the answer: a session of its own with the
-   * summary's model on the run's connection. Never breaks, delays or fails the run; not made → the title stays.
+   * summary's model on the run's connection. Never breaks, delays or fails the run; not made → the title stays. So all
+   * of it, from whether to ask on, is in the one chain below.
    */
-  private writeTitle(run: RunRow, live: Live, adapter: RuntimeAdapter, question: string): void {
-    // Looked at now, not when the run began: a stop asked for or a name given before the answer began wins.
-    const conv = this.conversations.get(run.conversationId);
-    if (live.interruptRequested || conv?.kind !== "normal" || conv.titleSource !== "auto") return;
-    if (!wantsTitle(question)) return;
+  private writeTitle(run: RunRow, live: Live, question: string): void {
     const abort = new AbortController();
     const entry = {
       conversationId: run.conversationId,
@@ -612,8 +609,16 @@ export class RunManager {
     };
     let closed: Promise<void> = Promise.resolve();
     entry.work = Promise.resolve()
-      .then(() =>
-        askTitle(
+      .then(() => {
+        // Looked at now, not when the run began: a stop asked for or a name given before the answer began wins.
+        const conv = this.conversations.get(run.conversationId);
+        if (live.interruptRequested || conv?.kind !== "normal" || conv.titleSource !== "auto")
+          return undefined;
+        // Only the conversation's first question, as it is first sent.
+        if (run.userMessageId !== this.conversations.firstUserMessageId(run.conversationId)) return undefined;
+        if (!wantsTitle(question)) return undefined;
+        const adapter = this.registry.get(run.runtime as RuntimeId)!;
+        return askTitle(
           {
             stepId: `title:${run.id}`,
             userId: run.userId,
@@ -630,10 +635,10 @@ export class RunManager {
             usage: this.opts.usage,
             forgetSession: this.opts.forgetSession,
             log: this.opts.log,
-            track: (p) => (closed = p),
+            track: (p) => (closed = p.catch(() => {})),
           },
-        ),
-      )
+        );
+      })
       .then((title) => {
         if (title && !abort.signal.aborted)
           this.conversations.setAutoTitle(run.conversationId, run.userMessageId!, title);
@@ -2397,15 +2402,13 @@ export class RunManager {
         effort: run.effort ?? undefined,
       });
       live.turn = turn;
-      // A conversation's first question, as it is first sent (#557): a title is asked for once the answer has begun.
-      let titling =
-        run.userMessageId !== null &&
-        run.userMessageId === this.conversations.firstUserMessageId(run.conversationId);
+      // A title (#557) is asked for once the answer has begun.
+      let titling = run.userMessageId !== null;
       for await (const ev of turn.events) {
         if (live.settled) break; // force-stopped or deleted: whatever arrives now is ignored
         if (titling && (ev.type === "tool_start" || (ev.type === "text_delta" && ev.text.trim()))) {
           titling = false;
-          this.writeTitle(run, live, this.registry.get(run.runtime as RuntimeId)!, typed ?? "");
+          this.writeTitle(run, live, typed ?? "");
         }
         // Known secrets (round 23): text streams through a holdback scrubber, so a secret split across chunks
         // never goes out in pieces. What it holds stays held across tool events, usage and notices (round 24: a
