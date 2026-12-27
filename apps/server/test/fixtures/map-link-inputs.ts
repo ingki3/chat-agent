@@ -334,9 +334,21 @@ export const URL_ATTRIBUTES = ["href", "src", "action", "formaction", "poster", 
 export const ADOPTED_LINKS = `<b><div><a href="${G}">1</a><a href="${G}/2">2</a></b>z</div>`;
 /** #362 U6: two links, then `n` formatting elements reconstructed after each of `n` paragraphs, then one link. */
 export const METERED_BEFORE = `<a href="${G}">a</a><a href="${G}/b">b</a>`;
-export const METERED_HEAVY = (n: number) =>
-  `<p>${Array.from({ length: n }, (_, i) => `<b id=${i}>`).join("")}</p>${"<p>x</p>".repeat(n)}`;
+export const METERED_HEAVY = (n: number, paragraphs = n) =>
+  `<p>${Array.from({ length: n }, (_, i) => `<b id=${i}>`).join("")}</p>${"<p>x</p>".repeat(paragraphs)}`;
 export const METERED_AFTER = `<a href="${G}/c">c</a>`;
+
+/**
+ * Row 43's worst families of HTML (#362, design v5 3.2), by their size: near 512 KiB for what is read of them, smaller
+ * for the time it takes (#571).
+ */
+export const WORST_HTML = {
+  title: (n: number) => `<b title="${"x".repeat(4096)}">${"<div>".repeat(n)}${"</b>".repeat(n)}`,
+  attributes: (n: number) =>
+    `<b ${Array.from({ length: 64 }, (_, i) => `data-${"p".repeat(64)}${i}="v"`).join(" ")}>${"<div>".repeat(n)}${"</b>".repeat(n)}`,
+  distinct: METERED_HEAVY,
+  four: (n: number) => "<b><i><u><s>x<p>".repeat(n),
+};
 
 /**
  * HTML versions and how many of their URL attributes a browser reads as a Google map — no map address in their text,

@@ -14,6 +14,7 @@ import {
   markdownDocuments,
   G,
   SVG_ROWS,
+  WORST_HTML,
 } from "./fixtures/map-link-inputs.js";
 import { expectLinear } from "./helpers/linear.js";
 import {
@@ -221,17 +222,16 @@ describe("the HTML meter: reading stops between two tokens (#362 U6, design rows
     });
   });
 
-  it("row 43: the meter's limit, and the worst markup measured at 512 KiB within it", () => {
+  // Its time (1,500 ms on the clock before #571): public-links-html-time.test.ts.
+  it("row 43: the meter's limit, and the worst markup measured at 512 KiB stopped a token past it", () => {
     expect(HTML_WORK_LIMIT).toBe(1_500_000);
     const page = `${METERED_BEFORE}${METERED_HEAVY(25_000)}`;
     expect(Buffer.byteLength(page)).toBeGreaterThan(512 * 1024 * 0.9);
-    const t = performance.now();
     const r = read(page);
     expect(r.capped).toBe(true);
     expect(r.n).toBe(2);
     // The work past the limit is one token's (a paragraph's reconstruction): at most the formatting elements open.
     expect(r.work - HTML_WORK_LIMIT).toBeLessThan(25_000 * 8);
-    expect(performance.now() - t).toBeLessThan(1500);
   });
 });
 
@@ -471,21 +471,21 @@ describe("round 7 (#362): the meters' units on small inputs (design rows 39, 43�
 
   // Row 43's rule (design v5 3.2): the worst family's time a unit × the limit within 1,500 ms. The design's 310 ns was
   // that rule at the first limit (4,000,000 units — 1.25 s); the limit set by it (1,500,000) gives 1,500 ms / limit.
-  it("row 43: each unit's time — the worst families at 512 KiB take at most 1,500 ms / HTML_WORK_LIMIT a unit", () => {
-    const families = [
-      `<b title="${"x".repeat(4096)}">${"<div>".repeat(57_000)}${"</b>".repeat(57_000)}`,
-      `<b ${Array.from({ length: 64 }, (_, i) => `data-${"p".repeat(64)}${i}="v"`).join(" ")}>${"<div>".repeat(57_000)}${"</b>".repeat(57_000)}`,
-      `<p>${Array.from({ length: 25_000 }, (_, i) => `<b id=${i}>`).join("")}</p>${"<p>x</p>".repeat(25_000)}`,
-      "<b><i><u><s>x<p>".repeat(32_000),
-    ];
-    for (const markup of families) {
+  // Here how much of them is read; a unit's time is held to parse5's own in public-links-html-time.test.ts (#571: 1 µs on
+  // the clock was the machine's speed too).
+  it("row 43: the worst families at 512 KiB — three read to their end, one stopped a token past the limit", () => {
+    expect(HTML_WORK_LIMIT).toBe(1_500_000);
+    for (const [markup, capped] of [
+      [WORST_HTML.title(57_000), false],
+      [WORST_HTML.attributes(57_000), false],
+      [WORST_HTML.distinct(25_000), true],
+      [WORST_HTML.four(32_000), false],
+    ] as const) {
       expect(Buffer.byteLength(markup)).toBeGreaterThan(400 * 1024);
-      const t = performance.now();
       const r = readHtml(markup, sink);
-      const ns = ((performance.now() - t) * 1e6) / r.work;
+      expect(r.capped, markup.slice(0, 40)).toBe(capped);
       expect(r.work).toBeGreaterThan(HTML_WORK_LIMIT / 4);
-      expect(HTML_WORK_LIMIT).toBe(1_500_000);
-      expect(ns, markup.slice(0, 40)).toBeLessThan(1_500e6 / HTML_WORK_LIMIT);
+      expect(r.work).toBeLessThan(HTML_WORK_LIMIT + 25_000 * 8);
     }
   });
 
