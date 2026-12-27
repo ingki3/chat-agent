@@ -217,6 +217,63 @@ test("the button on the notice loads the page again (#499)", async ({ page }) =>
   await expect(box(page)).toHaveValue("");
 });
 
+for (const what of ["text", "a file"] as const)
+  test(`a new chat with nothing to start on once signed in again: ${what} put in stays, and still holds the page (#499, #480)`, async ({
+    page,
+  }) => {
+    await page.clock.install();
+    const f = await front(page);
+    let nothing = false;
+    await page.route("**/api/settings/defaults", async (route) => {
+      if (!nothing || f.over || route.request().method() !== "GET") return route.fallback();
+      const now = (await (await route.fetch()).json()) as object;
+      return json(200, { ...now, start: null })(route);
+    });
+    const note = page.getByTestId("no-start-note");
+    const chip = page.locator('[data-testid="attachment"][data-status="done"]');
+    const there = async () => {
+      if (what === "text") await expect(box(page)).toHaveValue("새 대화에 쓰던 글");
+      else await expect(chip).toHaveCount(1);
+      expect(f.loads).toBe(0);
+    };
+    /** Signed in again, and back on the window: the defaults are read again. */
+    const back = async (blocked: boolean) => {
+      nothing = blocked;
+      f.over = null;
+      await expect(async () => {
+        await window_(page, "hidden");
+        await page.clock.fastForward(6_000);
+        await window_(page, "visible");
+        await expect(note).toHaveCount(blocked ? 1 : 0, { timeout: 500 });
+      }).toPass({ timeout: 5_000 });
+      await expect(lock(page)).toHaveCount(0);
+      await expect(notice(page)).toHaveCount(0);
+      await there();
+    };
+    await page.goto("/");
+    await expect(page.locator("#runtime-chip")).toContainText("Claude Code");
+    if (what === "text") await box(page).fill("새 대화에 쓰던 글");
+    else
+      await page
+        .getByTestId("file-input")
+        .setInputFiles({ name: "a.txt", mimeType: "text/plain", buffer: Buffer.from("x") });
+    if (what === "a file") await expect(chip).toHaveCount(1);
+    f.loads = 0;
+    await runsOut(page, f);
+    await there();
+    await back(true);
+    await expect(page.getByRole("button", { name: "보내기", exact: true })).toBeDisabled();
+    // Over again while nothing can be sent: held all the same.
+    await runsOut(page, f);
+    await there();
+    await back(false);
+    // Taken out: nothing is held any more.
+    if (what === "text") await box(page).fill("");
+    else await chip.getByRole("button", { name: /빼기$/ }).click();
+    f.over = loginPage;
+    await loadedOnce(page, f);
+  });
+
 test("a file alone, on its way up or there, holds the page; taken out, it does not (#499)", async ({
   page,
   baseURL,
