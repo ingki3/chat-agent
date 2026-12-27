@@ -1,10 +1,11 @@
 import { exportJWK, generateKeyPair, SignJWT, createLocalJWKSet, type JWK } from "jose";
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
-import { CSRF_HEADER, type AuthState } from "@agentlee/shared";
+import { ACCOUNT_HEADER, CSRF_HEADER, type AuthState } from "@agentlee/shared";
 import { buildApp } from "../src/app.js";
 import { loadConfig } from "../src/config.js";
 import { createTestDb } from "../src/db/client.js";
 import { hashPassword } from "../src/auth/passwords.js";
+import { SESSION_COOKIE } from "../src/auth/plugin.js";
 import type { UserAccessChanged } from "../src/events.js";
 
 const TEAM = "example-team.cloudflareaccess.com";
@@ -272,6 +273,46 @@ describe("login and sessions", () => {
     expect(mixed.json()).toEqual({ error: "access_email_mismatch" });
     // At home (no Access) the same cookie works.
     expect((await app.inject({ url: "/api/test/user", headers: { ...local, cookie } })).statusCode).toBe(200);
+  });
+
+  it("a write with several reasons to refuse it: one answer, in a fixed order, and nothing written (#510)", async () => {
+    const { app, db } = await start();
+    await setup(app);
+    const users = app.users!;
+    const admin = users.byEmail(ADMIN)!;
+    const email = "member@example.com";
+    const member = users.create({
+      email,
+      name: "합성",
+      role: "member",
+      passwordHash: await hashPassword(PW),
+    });
+    const session = (mustChange: boolean) => {
+      users.setPassword(member.id, "synthetic-hash", { mustChange });
+      return { cookie: `${SESSION_COOKIE}=${users.createSession(member.id)}` };
+    };
+    const changes = () => db.$client.prepare("SELECT total_changes() AS n").get();
+    // An admin's write, made for the admin. Each request has one reason less than the one before it.
+    const refused = async (headers: Record<string, string>, account = admin.id) => {
+      const before = changes();
+      const r = await app.inject({
+        method: "POST",
+        url: "/api/admin/users",
+        headers: { ...headers, [ACCOUNT_HEADER]: account },
+        payload: { email: "new@example.com", name: "합성", role: "member" },
+      });
+      expect(changes()).toEqual(before);
+      return `${r.statusCode} ${r.json<{ error: string }>().error}`;
+    };
+    expect(await refused(await edgeWrite())).toBe("401 unauthenticated");
+    const temporary = session(true);
+    expect(await refused({ ...(await edgeWrite()), ...temporary })).toBe("403 access_email_mismatch");
+    expect(await refused({ ...localWrite, ...temporary })).toBe("403 password_change_required");
+    // Through Access the password plays no part.
+    expect(await refused({ ...(await edgeWrite(email)), ...temporary })).toBe("409 account_mismatch");
+    const own = session(false);
+    expect(await refused({ ...localWrite, ...own })).toBe("409 account_mismatch");
+    expect(await refused({ ...localWrite, ...own }, member.id)).toBe("403 forbidden");
   });
 
   it("enforces roles", async () => {

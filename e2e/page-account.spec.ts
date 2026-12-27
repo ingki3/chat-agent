@@ -52,16 +52,17 @@ async function goOffline(w: Who) {
 
 const whoami = (page: Page) => page.getByTestId("whoami");
 const panel = (page: Page) => page.getByRole("tabpanel");
-const doc = (page: Page) => page.getByLabel("USER.md 내용");
+const doc = (page: Page, name = "USER.md") => page.getByLabel(`${name} 내용`);
 async function openDoc(page: Page) {
   await page.goto("/settings/instructions");
   await page.getByRole("tab", { name: "USER.md" }).click();
   await expect(doc(page)).toBeEditable();
 }
 const pressSave = (page: Page) => panel(page).getByRole("button", { name: "저장" }).click();
-async function save(page: Page, text: string) {
-  await openDoc(page);
-  await doc(page).fill(text);
+/** Saves on the instructions page as it is — never a reload before it, which would forget the last account. */
+async function saveHere(page: Page, text: string, name = "USER.md") {
+  await page.getByRole("tab", { name }).click();
+  await doc(page, name).fill(text);
   await pressSave(page);
   await expect(panel(page).getByRole("status")).toContainText("저장했어요");
 }
@@ -102,7 +103,7 @@ test.describe("the session is another account's, and the page does not know", ()
     expect(await holds(b)).toBe(false);
     expect(await (await other.request.get("/api/instructions")).text()).not.toContain(TEXT.slice(2));
     // And the new account's own save goes through on this page.
-    await save(a.page, TEXT);
+    await saveHere(a.page, TEXT);
     expect(seen.at(-1)).toEqual({ account: b.id, status: 200 });
     expect(await holds(b)).toBe(true);
   });
@@ -184,20 +185,13 @@ test.describe("ordinary saves go through", () => {
       await page.getByLabel("비밀번호").fill(password);
       await page.getByRole("button", { name: "로그인" }).click();
     };
-    // On the address the login leaves it at — never a reload in between, which would forget the last account.
-    const saveHere = async (text: string) => {
-      await page.getByRole("tab", { name: "USER.md" }).click();
-      await doc(page).fill(text);
-      await pressSave(page);
-      await expect(panel(page).getByRole("status")).toContainText("저장했어요");
-    };
     const leave = async () => {
       if (isMobile) await page.getByRole("button", { name: "메뉴 열기" }).click();
       await page.getByRole("button", { name: "로그아웃" }).click();
     };
     await page.goto("/settings/instructions");
     await enter(a.email, PASSWORD);
-    await saveHere("- 하나");
+    await saveHere(page, "- 하나");
     await leave();
     await enter(b.email, b.temporaryPassword);
     await page.getByLabel("현재 비밀번호").fill(b.temporaryPassword);
@@ -205,11 +199,11 @@ test.describe("ordinary saves go through", () => {
     await page.getByLabel("새 비밀번호 확인").fill(PASSWORD);
     await page.getByRole("button", { name: "변경", exact: true }).click();
     await expect(whoami(page)).toHaveText(b.name);
-    await saveHere("- 둘");
+    await saveHere(page, "- 둘");
     await leave();
     await enter(a.email, PASSWORD);
     await expect(whoami(page)).toHaveText(a.name);
-    await saveHere("- 셋");
+    await saveHere(page, "- 셋");
     expect(seen).toEqual([a.id, b.id, a.id].map((account) => ({ account, status: 200 })));
   });
 
@@ -217,14 +211,15 @@ test.describe("ordinary saves go through", () => {
     const [a, b] = [await member(browser, baseURL!, "pa-k"), await member(browser, baseURL!, "pa-l")];
     const second = await a.ctx.newPage();
     const seen = [writes(a.page, DOC), writes(second, DOC)];
-    await openDoc(a.page);
-    await save(second, "- 하나");
-    await save(a.page, "- 둘");
+    // A document each: a tab that has not read the other's newer version may not save over it.
+    for (const page of [a.page, second]) await page.goto("/settings/instructions");
+    await saveHere(second, "- 하나", "SOUL.md");
+    await saveHere(a.page, "- 둘");
     await become(a.ctx, b);
     await notice(a.ctx);
     for (const page of [a.page, second]) await expect(whoami(page)).toHaveText(b.name);
-    await save(a.page, "- 셋");
-    await save(second, "- 넷");
+    await saveHere(a.page, "- 셋");
+    await saveHere(second, "- 넷", "SOUL.md");
     expect(seen).toEqual([1, 2].map(() => [a.id, b.id].map((account) => ({ account, status: 200 }))));
   });
 
