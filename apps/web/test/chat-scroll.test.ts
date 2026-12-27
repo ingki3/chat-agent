@@ -1716,6 +1716,34 @@ describe("reading up a little at a time (#485): one move over SLIP stops it", ()
         expect([t.f.following, t.box.gap]).toEqual(timerFirst ? [true, 0] : [false, 64]);
       }
     });
+
+    it("a gesture lasts GESTURE_MS after its move was first seen: two a bit further apart are one when seen late", () => {
+      /** Moves a bit over GESTURE_MS apart, each seen `late` ms after it was made; then the answer grows. */
+      const moves = (t: Bound, late: number, dy: number, times: number) => {
+        for (let i = 0; i < times; i++) {
+          t.f.input(dy < 0 ? "up" : "down", true);
+          t.box.move(dy);
+          t.clock.tick(late);
+          t.f.resized();
+          t.clock.tick(GESTURE_MS + 5 - late);
+        }
+        grows(t, 60);
+        return [t.f.following, t.box.gap];
+      };
+      // Up 2 px nine times: slips, each on its own; one move of 18 px when seen 10 ms late.
+      expect(moves(following(), 0, -2, 9)).toEqual([true, 0]);
+      expect(moves(following(), 10, -2, 9)).toEqual([false, 78]);
+      // Down 10 px twice, reading 90 px up: the same, the other way.
+      for (const [late, after] of [
+        [0, [false, 130]],
+        [10, [true, 0]],
+      ] as const) {
+        const t = following();
+        turn(t, -90);
+        t.clock.tick(REST);
+        expect(moves(t, late, 10, 2), `${late} ms`).toEqual(after);
+      }
+    });
   });
 });
 

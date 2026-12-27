@@ -7,7 +7,10 @@ export const NEAR = 80;
  * not measured: over the 12 px a send's buttons take with them, under an arrow key's 40 px.
  */
 export const SLIP = 16;
-/** A user's gesture lasts this long after its last input, or after the last scroll it made (a wheel's animation, a fling). */
+/**
+ * A user's gesture lasts this long after its last input, or after the last scroll it made (a wheel's animation, a fling) was
+ * first seen.
+ */
 export const GESTURE_MS = 300;
 /**
  * A scroll seen before any input is kept this long for the input it may belong to (the browser can apply a wheel's or a
