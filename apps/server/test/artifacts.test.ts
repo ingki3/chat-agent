@@ -39,6 +39,7 @@ import { RAW_HEADERS } from "../src/artifacts/routes.js";
 import { EXPORT_FORMATS } from "../src/artifacts/export.js";
 import { knownSecrets, KNOWN_PLACEHOLDER, REDACTED_CONTENT } from "../src/secrets/known.js";
 import { createFamily } from "./helpers/permission-matrix.js";
+import { ARTIFACT_TOO_LARGE, HINT_WORDS } from "./helpers/too-large.js";
 import { PRODUCTION_SETTINGS } from "./setup/production-settings.js";
 
 type App = Awaited<ReturnType<typeof buildApp>>;
@@ -419,8 +420,68 @@ describe("artifact tools over MCP (#27)", () => {
       }),
     ).toEqual({
       isError: true,
-      out: { error: "artifact_too_large" },
+      out: ARTIFACT_TOO_LARGE,
     });
+  });
+
+  it("too large to store (#569 C7): made or changed, the limit and what to do are told, and nothing is saved", async () => {
+    const { app, f, db } = await newApp();
+    const c = app.conversations!.create(f.users.owner.id);
+    const scope = { userId: f.users.owner.id, conversationId: c.id, runId: "r0" };
+    const { url } = await app.mcp!.endpoint();
+    const client = new Client({ name: "t", version: "0" });
+    await client.connect(
+      new StreamableHTTPClientTransport(new URL(url), {
+        requestInit: { headers: { Authorization: `Bearer ${app.runs!.mcpTokens.issue(scope)}` } },
+      }),
+    );
+    closers.push(() => client.close());
+    const call = async (name: string, args: Record<string, unknown>) => {
+      const r = (await client.callTool({ name, arguments: args })) as {
+        content: { text: string }[];
+        isError?: boolean;
+      };
+      expect(r.isError).toBe(true);
+      return r.content[0]!.text;
+    };
+    const rows = () =>
+      ["artifacts", "artifact_versions"].map((t) => db.$client.prepare(`select * from ${t}`).raw().all());
+    const small = { markdown: { content: "하나" }, table: { table: { columns: ["가"], rows: [["하나"]] } } };
+    const over = ARTIFACT_LIMITS.contentBytes + 1;
+    for (const [kind, body, stored] of [
+      ["markdown", { content: "가".repeat(over / 3) }, true],
+      ["table", { table: { columns: ["가"], rows: Array(250).fill(["가".repeat(700)]) } }, true],
+      // Refused before that, by the input's own check: it names the limit and the field, and not this hint.
+      ["markdown", { content: "a".repeat(over) }, false],
+    ] as const) {
+      const { id } = app.artifacts!.create(scope, { kind, title: "t", ...small[kind] }).artifact;
+      const before = rows();
+      for (const text of [
+        await call("artifact_create", { kind, title: "t", ...body }),
+        await call("artifact_update", { artifactId: id, ...body }),
+      ])
+        if (stored) expect(JSON.parse(text)).toEqual(ARTIFACT_TOO_LARGE);
+        else {
+          expect(text).toMatch(/Too big: expected string to have <=524288 characters/);
+          expect(text).not.toContain("Nothing was saved");
+        }
+      expect(rows()).toEqual(before);
+    }
+    // Another refusal of the store has no such hint.
+    expect(JSON.parse(await call("artifact_update", { artifactId: "none", content: "x" }))).toEqual({
+      error: "artifact_not_found",
+    });
+    // Masking first: a registered value in the hint is not sent, the code still is.
+    knownSecrets.add(HINT_WORDS);
+    closers.push(async () => knownSecrets.remove(HINT_WORDS));
+    const masked = await call("artifact_create", {
+      kind: "markdown",
+      title: "t",
+      content: "가".repeat(over / 3),
+    });
+    expect(masked).not.toContain(HINT_WORDS);
+    expect(masked).toContain(KNOWN_PLACEHOLDER);
+    expect(JSON.parse(masked)).toMatchObject({ error: "artifact_too_large" });
   });
 
   it("artifact_read (#53): the token's own conversation only, any version, framed, paged, secrets known now", async () => {

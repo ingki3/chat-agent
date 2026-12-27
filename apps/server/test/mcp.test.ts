@@ -1,5 +1,7 @@
 import crypto from "node:crypto";
 import http from "node:http";
+import v8 from "node:v8";
+import vm from "node:vm";
 import { afterEach, describe, expect, it } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { FINANCE_TOOLS } from "@agentlee/mcp-tools/finance";
@@ -32,8 +34,10 @@ import {
   codexRunConfig,
   mcpLoopbackPort,
 } from "../src/runtime/lockdown.js";
+import { knownSecrets } from "../src/secrets/known.js";
 import { WORKER_LIMITS } from "../src/web/service.js";
 import { createFamily } from "./helpers/permission-matrix.js";
+import { CALL_TOO_LARGE, HINT_WORDS } from "./helpers/too-large.js";
 
 const isMac = process.platform === "darwin";
 const closers: (() => Promise<unknown>)[] = [];
@@ -97,7 +101,10 @@ function raw(
       (res) => {
         let body = "";
         res.on("data", (c) => (body += c));
-        res.on("end", () => resolve({ status: res.statusCode ?? 0, body, headers: res.headers }));
+        // An answer can come before the whole body is sent (a refusal): done once both are, or the connection still
+        // writes after the test.
+        const done = () => resolve({ status: res.statusCode ?? 0, body, headers: res.headers });
+        res.on("end", () => (req.writableFinished ? done() : req.once("finish", done)));
       },
     );
     req.on("error", (e: NodeJS.ErrnoException) =>
@@ -243,10 +250,127 @@ describe("common MCP server (#43)", () => {
       headers: { ...base, host: `127.0.0.1:${port}` },
       body: Buffer.alloc(1024 * 1024 + 10, 0x20),
     });
-    expect([0, 413]).toContain(big.status);
+    expect(big.status).toBe(413);
     expect(
       (await raw(url, { headers: { ...base, host: `127.0.0.1:${port}` }, body: "{not json" })).status,
     ).toBe(400);
+  });
+
+  describe("a call over 1 MB is not run, and says why (#569 C6)", () => {
+    const MB = 1024 * 1024;
+    /** A server whose one skill counts its runs, and a valid call of it padded to `bytes`. */
+    async function counted() {
+      let runs = 0;
+      const { svc, issue } = setup({
+        runSkill: async () => {
+          runs++;
+          return { ok: true, output: { done: true } };
+        },
+      });
+      const { url, port } = await svc.endpoint();
+      const headers = {
+        host: `127.0.0.1:${port}`,
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+        authorization: `Bearer ${issue()}`,
+      };
+      const call = JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "skill_selftest", arguments: { text: "a" } },
+      });
+      const padded = (bytes: number) => Buffer.concat([Buffer.from(call), Buffer.alloc(bytes, 0x20)], bytes);
+      return { url, headers, padded, call, runs: () => runs };
+    }
+
+    it.each([
+      ["its length declared", {}],
+      ["in chunks", { "transfer-encoding": "chunked" }],
+    ])("at each size's edge, %s", async (_how, extra) => {
+      const s = await counted();
+      const send = (body: string | Buffer) => raw(s.url, { headers: { ...s.headers, ...extra }, body });
+      const runsSmall = async (runs: number) => {
+        const r = await send(s.call);
+        expect(r.status).toBe(200);
+        expect(r.body).toContain("done");
+        expect(s.runs()).toBe(runs);
+      };
+      const whole = await send(s.padded(MB));
+      expect(whole.status).toBe(200);
+      expect(whole.body).toContain("done");
+      expect(s.runs()).toBe(1);
+      for (const [i, bytes] of [MB + 1, 16 * MB].entries()) {
+        const r = await send(s.padded(bytes));
+        expect(r.status, `${bytes}`).toBe(413);
+        expect(JSON.parse(r.body), `${bytes}`).toEqual(CALL_TOO_LARGE);
+        await runsSmall(2 + i);
+      }
+      // Over 16 MB: cut off, as before.
+      expect((await send(s.padded(16 * MB + 1))).status).toBe(0);
+      await runsSmall(4);
+    });
+
+    it("only once every other check has passed: their answers are the same as for a small call", async () => {
+      const s = await counted();
+      const body = s.padded(2 * MB);
+      const port = new URL(s.url).port;
+      for (const [status, error, o] of [
+        [404, "not_found", { path: "/other" }],
+        [403, "forbidden_host", { headers: { host: `evil.example:${port}` } }],
+        [403, "forbidden_origin", { headers: { origin: "http://evil.example" } }],
+        [405, "method_not_allowed", { method: "PUT" }],
+        [401, "unauthorized", { headers: { authorization: "Bearer wrong" } }],
+      ] as [number, string, { path?: string; method?: string; headers?: Record<string, string> }][]) {
+        const r = await raw(s.url.replace("/mcp", o.path ?? "/mcp"), {
+          method: o.method ?? "POST",
+          headers: { ...s.headers, ...o.headers },
+          body,
+        });
+        expect([r.status, r.body]).toEqual([status, JSON.stringify({ error })]);
+      }
+      expect(s.runs()).toBe(0);
+    });
+
+    it("masking first: a registered value in the hint, and the answer has no body; other refusals keep theirs", async () => {
+      const s = await counted();
+      knownSecrets.add(HINT_WORDS);
+      closers.push(async () => knownSecrets.remove(HINT_WORDS));
+      const big = await raw(s.url, { headers: s.headers, body: s.padded(MB + 1) });
+      expect([big.status, big.body]).toEqual([413, ""]);
+      const token = await raw(s.url, {
+        headers: { ...s.headers, authorization: "Bearer wrong" },
+        body: s.call,
+      });
+      expect([token.status, token.body]).toEqual([401, '{"error":"unauthorized"}']);
+      const other = await raw(s.url.replace("/mcp", "/other"), { headers: s.headers, body: s.call });
+      expect([other.status, other.body]).toEqual([404, '{"error":"not_found"}']);
+      expect(s.runs()).toBe(0);
+    });
+
+    it("what comes over 1 MB is dropped as it comes, never held", async () => {
+      const s = await counted();
+      v8.setFlagsFromString("--expose_gc");
+      const gc = vm.runInNewContext("gc") as () => void;
+      const held = () => {
+        gc();
+        return process.memoryUsage().arrayBuffers;
+      };
+      const piece = Buffer.alloc(64 * 1024, 0x20);
+      const answer = Promise.withResolvers<http.IncomingMessage>();
+      const req = http.request(s.url, { method: "POST", headers: s.headers }, answer.resolve);
+      req.on("error", answer.reject);
+      const before = held();
+      // Each piece handed to the system before the next: by the last, the server has read all but what a socket holds.
+      for (let i = 0; i < 15 * 16; i++)
+        await new Promise<void>((ok, no) => req.write(piece, (e) => (e ? no(e) : ok())));
+      // Asked again until then: what the collector let go is given back a little later. What is kept never is.
+      await expect.poll(() => held() - before, { timeout: 3000 }).toBeLessThan(4 * MB);
+      req.end();
+      const res = await answer.promise;
+      res.resume();
+      expect(res.statusCode).toBe(413);
+    });
   });
 
   it("drops a tool result when the run ended while the tool was working", async () => {

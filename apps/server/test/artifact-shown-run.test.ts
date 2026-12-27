@@ -19,6 +19,7 @@ import { FakeRuntime, releaseGate, type FakeStep } from "../src/runtime/fake.js"
 import { OUR_TOOL_PREFIX } from "../src/runtime/lockdown.js";
 import { isRedactedContent, KNOWN_PLACEHOLDER, knownSecrets } from "../src/secrets/known.js";
 import { createFamily } from "./helpers/permission-matrix.js";
+import { CALL_TOO_LARGE } from "./helpers/too-large.js";
 
 /**
  * #423: a document tool call whose document shows a registered value written with character references (Markdown: with
@@ -320,7 +321,7 @@ const forItsLength: Refused[] = [
   [
     "a call too long to send",
     { kind: "html", content: fill("<p>가나다라 &amp;</p>", 2 * max) + page },
-    /^mcp_unreachable$/,
+    /^too_large$/,
   ],
 ];
 
@@ -359,6 +360,8 @@ async function refused(
   const result = parts.find((p) => p.type === "tool_result")!;
   expect(result.isError).toBe(true);
   expect((result.output as { error: string }).error).toMatch(error);
+  // A call over 1 MB: the hint too, whole (#569 C6).
+  if (error.test(CALL_TOO_LARGE.error)) expect(result.output).toEqual(CALL_TOO_LARGE);
   const recorded = {
     ...input,
     ...("content" in input ? { content: KNOWN_PLACEHOLDER } : {}),

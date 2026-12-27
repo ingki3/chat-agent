@@ -26,7 +26,7 @@ export async function serveLocal(handler: LocalHandler) {
 /** One streamed Messages API answer: a tool call, or text. */
 export function streamMessage(
   res: http.ServerResponse,
-  block: { tool: string; input?: unknown } | { text: string },
+  block: { tool: string; input?: unknown; id?: string } | { text: string },
 ) {
   const isTool = "tool" in block;
   const events = [
@@ -47,7 +47,7 @@ export function streamMessage(
       type: "content_block_start",
       index: 0,
       content_block: isTool
-        ? { type: "tool_use", id: "toolu_1", name: block.tool, input: {} }
+        ? { type: "tool_use", id: block.id ?? "toolu_1", name: block.tool, input: {} }
         : { type: "text", text: "" },
     },
     {

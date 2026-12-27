@@ -35,6 +35,7 @@ import { serializeCredential, type ChatgptCredential } from "../src/connections/
 import type { PushTarget } from "../src/notifications/service.js";
 import { createFamily, fastifyRoutes } from "./helpers/permission-matrix.js";
 import { meterWork } from "./helpers/work-meter.js";
+import { across, decided } from "./fixtures/across-table.js";
 
 /**
  * Review round 23: a secret value the server knows never reaches a stored row, the messages API, a live
@@ -1879,18 +1880,25 @@ describe("scrubContent: a secret across JSON syntax (#53 review)", () => {
     expect(row.content_hash).toBe(crypto.createHash("sha256").update(REDACTED_CONTENT, "utf8").digest("hex"));
   });
 
-  it("stays linear: a 0.5 MB table with 50,000 matches across syntax is decided at once", () => {
-    const reg = new KnownSecrets();
-    reg.add('a",12345');
-    const row = Array.from({ length: 25 }, () => ["a", 12345]).flat();
-    const table = JSON.stringify({
-      columns: row.map((_, i) => `c${i}`),
-      rows: Array.from({ length: 2000 }, () => row),
-    });
-    expect(Buffer.byteLength(table)).toBeGreaterThan(400_000);
-    const t0 = performance.now();
-    expect(scrubContent(table, { registry: reg })).toBe(REDACTED_CONTENT);
-    expect(performance.now() - t0).toBeLessThan(1000);
+  // A table with a match across syntax in every other cell is decided in time linear in its size: here the work
+  // counted, the times compared in known-secrets-time.test.ts (#571; it was 1,000 ms on the clock for 0.5 MB).
+  it("stays linear, counted: 8× the matches across syntax are 8× the work, the text scanned less than four times over", () => {
+    const work = (rows: number) => {
+      const table = across(rows);
+      const chars = scanStats.chars;
+      const w = meterWork(() => decided(table));
+      return { w, passes: (scanStats.chars - chars) / table.length };
+    };
+    const small = work(62);
+    const big = work(496);
+    expect(small.w, "the meter saw the work").toBeGreaterThan(across(62).length);
+    expect(big.w / small.w, `${small.w} → ${big.w}`).toBeGreaterThan(6);
+    expect(big.w / small.w, `${small.w} → ${big.w}`).toBeLessThan(10);
+    // The text, its values one by one, and the masked text's own rounds.
+    for (const x of [small, big]) {
+      expect(x.passes, "the scans were counted").toBeGreaterThan(1);
+      expect(x.passes).toBeLessThan(4);
+    }
   });
 });
 
