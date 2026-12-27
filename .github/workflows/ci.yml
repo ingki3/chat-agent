@@ -166,13 +166,17 @@ jobs:
       # A new row: docs/ops.md §57.2.
       matrix:
         include:
-          # desktop and mobile, without the tests over 20 s (T6, tag `@slow`), a sixth each.
-          - { id: "1-of-6", args: "--project=desktop --project=mobile --grep-invert @slow --shard=1/6" }
-          - { id: "2-of-6", args: "--project=desktop --project=mobile --grep-invert @slow --shard=2/6" }
-          - { id: "3-of-6", args: "--project=desktop --project=mobile --grep-invert @slow --shard=3/6" }
-          - { id: "4-of-6", args: "--project=desktop --project=mobile --grep-invert @slow --shard=4/6" }
-          - { id: "5-of-6", args: "--project=desktop --project=mobile --grep-invert @slow --shard=5/6" }
-          - { id: "6-of-6", args: "--project=desktop --project=mobile --grep-invert @slow --shard=6/6" }
+          # desktop and mobile, without the tests over 20 s (T6, tag `@slow`), a tenth each.
+          - { id: "1-of-10", args: "--project=desktop --project=mobile --grep-invert @slow --shard=1/10" }
+          - { id: "2-of-10", args: "--project=desktop --project=mobile --grep-invert @slow --shard=2/10" }
+          - { id: "3-of-10", args: "--project=desktop --project=mobile --grep-invert @slow --shard=3/10" }
+          - { id: "4-of-10", args: "--project=desktop --project=mobile --grep-invert @slow --shard=4/10" }
+          - { id: "5-of-10", args: "--project=desktop --project=mobile --grep-invert @slow --shard=5/10" }
+          - { id: "6-of-10", args: "--project=desktop --project=mobile --grep-invert @slow --shard=6/10" }
+          - { id: "7-of-10", args: "--project=desktop --project=mobile --grep-invert @slow --shard=7/10" }
+          - { id: "8-of-10", args: "--project=desktop --project=mobile --grep-invert @slow --shard=8/10" }
+          - { id: "9-of-10", args: "--project=desktop --project=mobile --grep-invert @slow --shard=9/10" }
+          - { id: "10-of-10", args: "--project=desktop --project=mobile --grep-invert @slow --shard=10/10" }
           # desktop and mobile, the tests over 20 s (T6, tag `@slow`, each with its own time limit).
           - { id: "slow", args: "--project=desktop --project=mobile --grep @slow" }
           # The @heavy tests on a server of their own (they never share it with the timing-sensitive specs, #150).
