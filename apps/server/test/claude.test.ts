@@ -737,9 +737,11 @@ describe.skipIf(!isMac || !realBin)("Claude adapter (#527, #569): our tools on t
       expect(ends[0]).toMatchObject({ isError: true });
       expect(ends[1]).toMatchObject({ output: { userName: "엄마" } });
       expect(ran).toBe(1);
-      // The hint to its last word, as the request after the call has it.
+      // The hint to its last word, in the very next request: the first with the big call, before the small one.
       type Block = { type: string; tool_use_id?: string; content?: unknown };
-      const { messages } = JSON.parse(seen.at(-1)!) as { messages: { content: Block[] | string }[] };
+      const next = seen.find((b) => b.includes("toolu_big"))!;
+      expect(next).not.toContain("toolu_small");
+      const { messages } = JSON.parse(next) as { messages: { content: Block[] | string }[] };
       const told = messages
         .flatMap((m) => (typeof m.content === "string" ? [] : m.content))
         .filter((b) => b.type === "tool_result" && b.tool_use_id === "toolu_big");

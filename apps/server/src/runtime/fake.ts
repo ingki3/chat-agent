@@ -300,7 +300,8 @@ async function callOurTool(
       result?: { content?: { text?: string }[]; isError?: boolean };
       error?: unknown;
     };
-    // Refused before any tool: the answer itself, as both runtimes give it to the model (#569).
+    // Refused before any tool (#569): as with both runtimes, the model gets the hint and the call counts as failed. No
+    // more than that is alike: the shape of the output they record may differ.
     if (!res.ok) return { output: j, isError: true };
     const text = j.result?.content?.[0]?.text;
     return {
