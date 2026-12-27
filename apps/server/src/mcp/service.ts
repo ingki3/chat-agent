@@ -1745,7 +1745,10 @@ export class McpService {
         },
       };
     } catch (e) {
-      if (e instanceof ArtifactError) return { ok: false, code: e.code };
+      if (e instanceof ArtifactError)
+        return e.code === "artifact_too_large"
+          ? { ok: false, code: e.code, hint: ARTIFACT_TOO_LARGE_HINT }
+          : { ok: false, code: e.code };
       throw e;
     }
   }
@@ -2406,6 +2409,10 @@ export class McpService {
     await this.web?.close();
   }
 }
+
+/** What the model is told of content over what one version may hold, measured as it is stored (#569). */
+const ARTIFACT_TOO_LARGE_HINT =
+  "Nothing was saved (an artifact being changed stays as it was): as stored, the content is over 512 KB (about 170,000 Korean characters). Do not send it again as it is: make it smaller (shorter text, fewer rows, fewer or shorter slides), or tell the user it is too long.";
 
 /** What the model is told of a document not saved because it would show a known value (#423): never which one. */
 const ARTIFACT_SECRET_HINT = `Not saved: the document shows a secret value this server protects, written with character references or backslash escapes. Write ${KNOWN_PLACEHOLDER} in place of that value and call the tool again with the whole document. Do not write the value in any other form, and do not repeat it in your answer. If you cannot tell which value it is, tell the user why the document could not be saved.`;
