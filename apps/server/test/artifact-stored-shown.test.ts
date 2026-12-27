@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { MAP_PLACES_SKILL, SELFTEST_SKILL } from "@agentlee/mcp-tools/skills";
 import {
   ARTIFACT_EXPORTS,
@@ -588,12 +588,11 @@ const MADE = (secret: string): Record<string, unknown>[] => [
   // A slide is read by itself: the one before it leaves its code open.
   { kind: "html", title: "발표", slides: ["```\n글", `값 ${slashes(secret)}`] },
 ];
-/** Every other one of them: the tests that read many calls in every way take them in two, each near half the time. */
-const HALVES = [
-  ["one half", 0],
-  ["the other half", 1],
+/** Which of them a test that reads its calls in every way takes: with its last answer replaced, a deck stays in both. */
+const MADE_IN_TWO = [
+  ["a page and both decks", [0, 4, 5]],
+  ["a picture and both markdowns", [1, 2, 3]],
 ] as const;
-const half = <T>(all: readonly T[], which: 0 | 1): T[] => all.filter((_, i) => i % 2 === which);
 const withheld = (input: object) => ({
   ...input,
   ...("content" in input ? { content: KNOWN_PLACEHOLDER } : {}),
@@ -705,13 +704,14 @@ describe.each<[string, FakeStep[]]>([
     [{ call: `skill_${MAP_PLACES_SKILL.name}`, input: { query: "서울역 근처 카페" } }, { showPlaces: "all" }],
   ],
 ])("a stored call that made a document, in %s (#533)", (_what, before) => {
-  it.each(HALVES)(
+  it.each(MADE_IN_TWO)(
     "is read without the text from the next request on: its owner, a version of the answer, a share, a replay, a copy — %s",
-    async (_half, which) => {
+    async (_which, taken) => {
       const w = await calls();
       const secret = synthetic();
-      const made = half(MADE(secret), which);
-      expect(made.length).toBeGreaterThan(1);
+      const every = MADE(secret);
+      expect(every).toHaveLength(MADE_IN_TWO.flatMap(([, x]) => x).length);
+      const made = taken.map((i) => every[i]!);
       for (const input of made) await w.say([...before, { call: "artifact_create", input }]);
       // The last one answered again: the answer it was stays readable as its version.
       const last = made.at(-1)!;
@@ -803,57 +803,66 @@ describe("the stored calls of the document tools (#533)", () => {
     expect(await w.own()).toEqual(made.flatMap((x) => names.map(() => x)));
   });
 
-  it.each(HALVES)(
-    "are read and recorded byte for byte where no whole value would show — %s",
-    async (_half, which) => {
-      const w = await calls();
-      const secret = synthetic();
-      const at = refs(secret);
-      const cut = refs(secret.slice(0, 8));
-      const rest = refs(secret.slice(8));
-      const every: Record<string, unknown>[] = [
-        { kind: "html", content: `<p>${refs(secret.slice(0, -1))} 끝 &copy; &lt;b&gt;</p>` },
-        { kind: "html", content: `<p>${cut}<b>${rest}</b></p><i a="${cut}" b="${rest}">가</i>` },
-        {
-          kind: "html",
-          content: `<script>const a = "${at}";</script><style>/* ${at} */</style><!-- ${at} -->`,
-        },
-        { kind: "html", content: `<p>${at.replaceAll("&", "&amp;")}</p>` },
-        { kind: "svg", content: svg(`<![CDATA[${at}]]>&amp;<!-- ${at} -->`) },
-        { kind: "markdown", content: `\`${at}\` &amp;\n\n\`\`\`\n${at}\n\`\`\`\n\n1 \\* 2` },
-        { kind: "code", language: "html", content: `<p>${at}</p>` },
-        { kind: "table", table: { columns: ["키"], rows: [[at]] } },
-        { kind: "html", slides: ["# 표지 &amp; 차례", `## 코드\n\n\`${at}\``, `${cut}`, `${rest} 1 \\* 2`] },
-      ].map((x) => ({ title: "문서", ...x }));
-      const inputs = half(every, which);
-      for (const input of inputs) await w.say([{ call: "artifact_create", input }]);
-      const id = await w.share();
-      const open = await w.everywhere(id);
-      expect(await w.own()).toEqual(inputs);
-      knownSecrets.add(secret);
-      expect(await w.everywhere(id)).toEqual(open);
-      await w.app.storedRescrub!.idle();
-      expect(await w.everywhere(id)).toEqual(open);
-      for (const input of inputs) await w.say([{ call: "artifact_create", input }]);
-      expect(await w.own()).toEqual([...inputs, ...inputs]);
-    },
-  );
-
   it.each([
-    ["stored before", false],
-    ["recorded since", true],
-  ])("are so as well when refused for their length alone: %s", async (_when, known) => {
+    ["one half", 0],
+    ["the other half", 1],
+  ])("are read and recorded byte for byte where no whole value would show — %s", async (_half, which) => {
     const w = await calls();
     const secret = synthetic();
-    const long = "<p>text &amp; more</p>\n".repeat(24_000);
-    expect(long.length).toBeGreaterThan(ARTIFACT_LIMITS.contentBytes);
-    const input = known
-      ? { kind: "code", title: "문서", content: `${long}<p>${refs(secret)}</p>` }
-      : { kind: "html", title: "문서", content: long };
-    if (known) knownSecrets.add(secret);
-    await w.say([{ call: "artifact_create", input }]);
+    const at = refs(secret);
+    const cut = refs(secret.slice(0, 8));
+    const rest = refs(secret.slice(8));
+    const every: Record<string, unknown>[] = [
+      { kind: "html", content: `<p>${refs(secret.slice(0, -1))} 끝 &copy; &lt;b&gt;</p>` },
+      { kind: "html", content: `<p>${cut}<b>${rest}</b></p><i a="${cut}" b="${rest}">가</i>` },
+      {
+        kind: "html",
+        content: `<script>const a = "${at}";</script><style>/* ${at} */</style><!-- ${at} -->`,
+      },
+      { kind: "html", content: `<p>${at.replaceAll("&", "&amp;")}</p>` },
+      { kind: "svg", content: svg(`<![CDATA[${at}]]>&amp;<!-- ${at} -->`) },
+      { kind: "markdown", content: `\`${at}\` &amp;\n\n\`\`\`\n${at}\n\`\`\`\n\n1 \\* 2` },
+      { kind: "code", language: "html", content: `<p>${at}</p>` },
+      { kind: "table", table: { columns: ["키"], rows: [[at]] } },
+      { kind: "html", slides: ["# 표지 &amp; 차례", `## 코드\n\n\`${at}\``, `${cut}`, `${rest} 1 \\* 2`] },
+    ].map((x) => ({ title: "문서", ...x }));
+    const inputs = every.filter((_, i) => i % 2 === which);
+    for (const input of inputs) await w.say([{ call: "artifact_create", input }]);
+    const id = await w.share();
+    const open = await w.everywhere(id);
+    expect(await w.own()).toEqual(inputs);
     knownSecrets.add(secret);
-    expect(JSON.stringify(await w.own()) === JSON.stringify([input])).toBe(true);
+    expect(await w.everywhere(id)).toEqual(open);
+    await w.app.storedRescrub!.idle();
+    expect(await w.everywhere(id)).toEqual(open);
+    for (const input of inputs) await w.say([{ call: "artifact_create", input }]);
+    expect(await w.own()).toEqual([...inputs, ...inputs]);
+  });
+
+  describe("refused for their length alone", () => {
+    const long = "<p>text &amp; more</p>\n".repeat(24_000);
+    const stored = { kind: "html", title: "문서", content: long };
+    let w: Awaited<ReturnType<typeof calls>>;
+    /** The whole texts, without a difference of half a megabyte in the report. */
+    const same = async (inputs: object[]) => JSON.stringify(await w.own()) === JSON.stringify(inputs);
+    beforeEach(async () => {
+      expect(long.length).toBeGreaterThan(ARTIFACT_LIMITS.contentBytes);
+      w = await calls();
+      await w.say([{ call: "artifact_create", input: stored }]);
+    });
+
+    it("are read so as well once a value is registered", async () => {
+      knownSecrets.add(synthetic());
+      expect(await same([stored])).toBe(true);
+    });
+
+    it("are recorded so as well since, after those stored before", async () => {
+      const secret = synthetic();
+      const now = { kind: "code", title: "문서", content: `${long}<p>${refs(secret)}</p>` };
+      knownSecrets.add(secret);
+      await w.say([{ call: "artifact_create", input: now }]);
+      expect(await same([stored, now])).toBe(true);
+    });
   });
 
   // 별도 이슈(#543)에서 바꿀 기대값.
