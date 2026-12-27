@@ -44,23 +44,27 @@ export function GoingButton(look: ComponentProps<"button">) {
   return <button {...look} ref={self} type="button" />;
 }
 
-/** How long after the end of a dictation a finger that comes down sends nothing yet (ms): its words are to be seen. */
+/**
+ * How long after the end of a dictation or a reply a finger or a pen that comes down sends nothing yet (ms): the words
+ * are to be seen, and ■ 중지 stood where 보내기 comes (#550).
+ */
 const SEEN_MS = 500;
 
 /**
- * The two buttons that send what the composer holds (`data-sends`: 보내기, 깊이 조사) are not pressed by a finger that
- * came down before a dictation was over, or within `SEEN_MS` after (#477): the browser gives a tap to whatever is there
- * by then, and that button came under it with the words. Nor by one whose own button went meanwhile (■ 중지, the reply
- * over). When it came down is the event's own time, and which one it was its `pointerId`: a busy page hears of both
- * later, and of two taps' clicks after the second came down. Every other button is pressed as ever, and so are these by
- * the mouse, a key and a screen reader. (A tap's click calls itself the mouse's in Safari: not asked.)
+ * The two buttons that send what the composer holds (`data-sends`: 보내기, 깊이 조사) are not pressed by a finger or a
+ * pen that came down while `held` — dictated into (#477), or a reply on its way (#550) — or within `SEEN_MS` after: the
+ * browser gives a tap to whatever is there by then, and that button came under it as that ended. Nor by one whose own
+ * button went meanwhile (■ 중지, the reply over). When it came down is the event's own time, and which one it was its
+ * `pointerId`: a busy page hears of both later, and of two taps' clicks after the second came down. Every other button is
+ * pressed as ever, and so are these by the mouse, a key and a screen reader. (A tap's click calls itself the mouse's in
+ * Safari: not asked.)
  */
-export function useSendPresses(talking: boolean) {
+export function useSendPresses(held: boolean) {
   const over = useRef(-Infinity);
   // Over as the buttons that send are put there.
   useLayoutEffect(() => {
-    if (talking) return () => void (over.current = performance.now());
-  }, [talking]);
+    if (held) return () => void (over.current = performance.now());
+  }, [held]);
   useEffect(() => {
     const fingers = new Map<number, PointerEvent>();
     const down = (e: PointerEvent) => {
