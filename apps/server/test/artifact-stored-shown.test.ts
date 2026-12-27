@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { MAP_PLACES_SKILL, SELFTEST_SKILL } from "@agentlee/mcp-tools/skills";
 import {
   ARTIFACT_EXPORTS,
@@ -588,6 +588,14 @@ const MADE = (secret: string): Record<string, unknown>[] => [
   // A slide is read by itself: the one before it leaves its code open.
   { kind: "html", title: "발표", slides: ["```\n글", `값 ${slashes(secret)}`] },
 ];
+/**
+ * Which of them a test that reads its calls in every way takes, and which its last answer is made again with: a deck
+ * stays in an answer and in one that was replaced, and so does the table.
+ */
+const MADE_IN_TWO = [
+  ["a page and both decks", [0, 4, 5], 0],
+  ["a picture and both markdowns", [1, 2, 3], 3],
+] as const;
 const withheld = (input: object) => ({
   ...input,
   ...("content" in input ? { content: KNOWN_PLACEHOLDER } : {}),
@@ -699,65 +707,71 @@ describe.each<[string, FakeStep[]]>([
     [{ call: `skill_${MAP_PLACES_SKILL.name}`, input: { query: "서울역 근처 카페" } }, { showPlaces: "all" }],
   ],
 ])("a stored call that made a document, in %s (#533)", (_what, before) => {
-  it("is read without the text from the next request on: its owner, a version of the answer, a share, a replay, a copy", async () => {
-    const w = await calls();
-    const secret = synthetic();
-    const made = MADE(secret);
-    for (const input of made) await w.say([...before, { call: "artifact_create", input }]);
-    // The last one answered again: the answer it was stays readable as its version.
-    const last = made.at(-1)!;
-    const replaced = await w.again([...before, { call: "artifact_create", input: made[0]! }]);
-    const all = [...made.slice(0, -1), made[0]!];
-    const id = await w.share();
-    const early = await w.copy(id);
-    const copied = (c: string) => w.read(w.viewer, `/api/conversations/${c}/messages`);
-    const open = await w.everywhere(id);
-    const [mine, theirs] = [`owner ${w.messages}`, `other ${w.messages}`];
-    expect(holding(open, secret)).toHaveLength(Object.keys(open).length);
-    expect(w.inputsOf(open[mine]!)).toEqual(all);
-    const lists = w.partsOf(open[mine]!).items.flatMap((m) => m.parts.filter((p) => p.type === "table"));
-    expect(lists).toHaveLength(before.length ? all.length : 0);
-    const kept = [...w.rows(), ...w.rows(early)];
+  it.each(MADE_IN_TWO)(
+    "is read without the text from the next request on: its owner, a version of the answer, a share, a replay, a copy — %s",
+    async (_which, taken, again) => {
+      const w = await calls();
+      const secret = synthetic();
+      const every = MADE(secret);
+      expect(every).toHaveLength(MADE_IN_TWO.flatMap(([, x]) => x).length);
+      const made = taken.map((i) => every[i]!);
+      for (const input of made) await w.say([...before, { call: "artifact_create", input }]);
+      // The last one answered again: the answer it was stays readable as its version.
+      const last = made.at(-1)!;
+      const remade = every[again]!;
+      const replaced = await w.again([...before, { call: "artifact_create", input: remade }]);
+      const all = [...made.slice(0, -1), remade];
+      const id = await w.share();
+      const early = await w.copy(id);
+      const copied = (c: string) => w.read(w.viewer, `/api/conversations/${c}/messages`);
+      const open = await w.everywhere(id);
+      const [mine, theirs] = [`owner ${w.messages}`, `other ${w.messages}`];
+      expect(holding(open, secret)).toHaveLength(Object.keys(open).length);
+      expect(w.inputsOf(open[mine]!)).toEqual(all);
+      const lists = w.partsOf(open[mine]!).items.flatMap((m) => m.parts.filter((p) => p.type === "table"));
+      expect(lists).toHaveLength(before.length ? all.length : 0);
+      const kept = [...w.rows(), ...w.rows(early)];
 
-    knownSecrets.add(secret);
-    for (const settled of [false, true]) {
-      if (settled) await w.app.storedRescrub!.idle();
-      const now = await w.everywhere(id);
-      expect(holding(now, secret)).toEqual([]);
-      for (const who of [mine, theirs]) expect(w.inputsOf(now[who]!)).toEqual(all.map(withheld));
-      expect(w.inputsOf(now[`owner ${w.versions(replaced)}`]!)).toEqual([last, made[0]!].map(withheld));
-      const body = await copied(early);
-      expect(holding([body], secret)).toEqual([]);
-      expect(w.inputsOf(body)).toEqual(all.map(withheld));
-    }
-    // Reading them, and the rescrub, changed no row.
-    expect([...w.rows(), ...w.rows(early)]).toEqual(kept);
-    // A copy made now has the text in no row.
-    const late = await w.copy(id);
-    expect(holding(w.rows(late), secret)).toEqual([]);
-    expect(w.inputsOf(await copied(late))).toEqual(all.map(withheld));
+      knownSecrets.add(secret);
+      for (const settled of [false, true]) {
+        if (settled) await w.app.storedRescrub!.idle();
+        const now = await w.everywhere(id);
+        expect(holding(now, secret)).toEqual([]);
+        for (const who of [mine, theirs]) expect(w.inputsOf(now[who]!)).toEqual(all.map(withheld));
+        expect(w.inputsOf(now[`owner ${w.versions(replaced)}`]!)).toEqual([last, remade].map(withheld));
+        const body = await copied(early);
+        expect(holding([body], secret)).toEqual([]);
+        expect(w.inputsOf(body)).toEqual(all.map(withheld));
+      }
+      // Reading them, and the rescrub, changed no row.
+      expect([...w.rows(), ...w.rows(early)]).toEqual(kept);
+      // A copy made now has the text in no row.
+      const late = await w.copy(id);
+      expect(holding(w.rows(late), secret)).toEqual([]);
+      expect(w.inputsOf(await copied(late))).toEqual(all.map(withheld));
 
-    // Forgotten: all is as it was, but in the copy made meanwhile.
-    knownSecrets.remove(secret);
-    expect(await w.everywhere(id)).toEqual(open);
-    expect(w.inputsOf(await copied(early))).toEqual(all);
-    expect(w.inputsOf(await copied(late))).toEqual(all.map(withheld));
+      // Forgotten: all is as it was, but in the copy made meanwhile.
+      knownSecrets.remove(secret);
+      expect(await w.everywhere(id)).toEqual(open);
+      expect(w.inputsOf(await copied(early))).toEqual(all);
+      expect(w.inputsOf(await copied(late))).toEqual(all.map(withheld));
 
-    // Known again, and the conversation it was copied from gone.
-    knownSecrets.add(secret);
-    const gone = await w.app.inject({
-      method: "DELETE",
-      url: `/api/conversations/${w.c.id}`,
-      headers: { ...WRITE, cookie: w.f.cookies.owner },
-    });
-    expect(gone.statusCode).toBeLessThan(300);
-    expect((await w.owner.get(w.messages)).statusCode).toBe(404);
-    for (const c of [early, late]) {
-      const body = await copied(c);
-      expect(holding([body], secret)).toEqual([]);
-      expect(w.inputsOf(body)).toEqual(all.map(withheld));
-    }
-  });
+      // Known again, and the conversation it was copied from gone.
+      knownSecrets.add(secret);
+      const gone = await w.app.inject({
+        method: "DELETE",
+        url: `/api/conversations/${w.c.id}`,
+        headers: { ...WRITE, cookie: w.f.cookies.owner },
+      });
+      expect(gone.statusCode).toBeLessThan(300);
+      expect((await w.owner.get(w.messages)).statusCode).toBe(404);
+      for (const c of [early, late]) {
+        const body = await copied(c);
+        expect(holding([body], secret)).toEqual([]);
+        expect(w.inputsOf(body)).toEqual(all.map(withheld));
+      }
+    },
+  );
 });
 
 describe("the stored calls of the document tools (#533)", () => {
@@ -793,13 +807,16 @@ describe("the stored calls of the document tools (#533)", () => {
     expect(await w.own()).toEqual(made.flatMap((x) => names.map(() => x)));
   });
 
-  it("are read and recorded byte for byte where no whole value would show", async () => {
+  it.each([
+    ["one half", 0],
+    ["the other half", 1],
+  ])("are read and recorded byte for byte where no whole value would show — %s", async (_half, which) => {
     const w = await calls();
     const secret = synthetic();
     const at = refs(secret);
     const cut = refs(secret.slice(0, 8));
     const rest = refs(secret.slice(8));
-    const inputs: Record<string, unknown>[] = [
+    const every: Record<string, unknown>[] = [
       { kind: "html", content: `<p>${refs(secret.slice(0, -1))} 끝 &copy; &lt;b&gt;</p>` },
       { kind: "html", content: `<p>${cut}<b>${rest}</b></p><i a="${cut}" b="${rest}">가</i>` },
       {
@@ -813,6 +830,7 @@ describe("the stored calls of the document tools (#533)", () => {
       { kind: "table", table: { columns: ["키"], rows: [[at]] } },
       { kind: "html", slides: ["# 표지 &amp; 차례", `## 코드\n\n\`${at}\``, `${cut}`, `${rest} 1 \\* 2`] },
     ].map((x) => ({ title: "문서", ...x }));
+    const inputs = every.filter((_, i) => i % 2 === which);
     for (const input of inputs) await w.say([{ call: "artifact_create", input }]);
     const id = await w.share();
     const open = await w.everywhere(id);
@@ -825,17 +843,30 @@ describe("the stored calls of the document tools (#533)", () => {
     expect(await w.own()).toEqual([...inputs, ...inputs]);
   });
 
-  it("are so as well when refused for their length alone", async () => {
-    const w = await calls();
-    const secret = synthetic();
+  describe("refused for their length alone", () => {
     const long = "<p>text &amp; more</p>\n".repeat(24_000);
-    expect(long.length).toBeGreaterThan(ARTIFACT_LIMITS.contentBytes);
     const stored = { kind: "html", title: "문서", content: long };
-    const now = { kind: "code", title: "문서", content: `${long}<p>${refs(secret)}</p>` };
-    await w.say([{ call: "artifact_create", input: stored }]);
-    knownSecrets.add(secret);
-    await w.say([{ call: "artifact_create", input: now }]);
-    expect(JSON.stringify(await w.own()) === JSON.stringify([stored, now])).toBe(true);
+    let w: Awaited<ReturnType<typeof calls>>;
+    /** The whole texts, without a difference of half a megabyte in the report. */
+    const same = async (inputs: object[]) => JSON.stringify(await w.own()) === JSON.stringify(inputs);
+    beforeEach(async () => {
+      expect(long.length).toBeGreaterThan(ARTIFACT_LIMITS.contentBytes);
+      w = await calls();
+      await w.say([{ call: "artifact_create", input: stored }]);
+    });
+
+    it("are read so as well once a value is registered", async () => {
+      knownSecrets.add(synthetic());
+      expect(await same([stored])).toBe(true);
+    });
+
+    it("are recorded so as well since, after those stored before", async () => {
+      const secret = synthetic();
+      const now = { kind: "code", title: "문서", content: `${long}<p>${refs(secret)}</p>` };
+      knownSecrets.add(secret);
+      await w.say([{ call: "artifact_create", input: now }]);
+      expect(await same([stored, now])).toBe(true);
+    });
   });
 
   // 별도 이슈(#543)에서 바꿀 기대값.
