@@ -18,9 +18,13 @@ import { fakeMic } from "./helpers/fake-mic.js";
  */
 
 const run = vi.hoisted(() => ({ live: null as unknown }));
+/** The chip as the page gives it (#480): what it shows, and a change made on it. */
+const chip = vi.hoisted(() => ({ props: null as unknown }));
 vi.mock("../src/Shell.js", () => ({ TopBar: () => null }));
 vi.mock("../src/Sidebar.js", () => ({ CONVERSATIONS_KEY: ["convs"], ConvMenu: () => null }));
-vi.mock("../src/chat/RuntimeChip.js", () => ({ RuntimeChip: () => null }));
+vi.mock("../src/chat/RuntimeChip.js", () => ({
+  RuntimeChip: (props: unknown) => ((chip.props = props), null),
+}));
 vi.mock("../src/chat/stream.js", async (orig) => ({
   ...(await orig<object>()),
   useRunStream: () => ({ live: run.live, reconnect: () => {} }),
@@ -692,6 +696,34 @@ describe("#480: the new chat's defaults come with nothing to start on", () => {
     expect([track.stopped, make.mock.calls.length, said(t)]).toEqual([true, 0, 1]);
     await nothing(t, { runtime: "claude-code", model: "m", effort: null, useShared: false });
     expect(said(t)).toBe(0);
+  });
+
+  it("the chip changed before the conversation is made (the account being checked): made and sent as it was at the Enter", async () => {
+    const [a, b] = (["claude-code", "codex"] as const).map((runtime) => ({
+      runtime,
+      model: runtime,
+      effort: null,
+      useShared: false,
+    }));
+    vi.spyOn(settings, "preview").mockResolvedValue(b as never);
+    const t = await scene("/");
+    await nothing(t, a);
+    const make = vi.spyOn(conversations, "create").mockResolvedValue({ id: "CN", settings: a } as never);
+    const put = vi.spyOn(conversations, "changeSettings");
+    let checked!: (v: boolean) => void;
+    vi.spyOn(t.outbox, "ready").mockReturnValueOnce(new Promise((ok) => (checked = ok)));
+    await t.type("글");
+    t.enter();
+    await t.tick();
+    const shown = () => chip.props as { settings: unknown; onChange: (c: object) => Promise<void> };
+    await shown().onChange({ runtime: "codex" });
+    await t.tick();
+    expect([shown().settings, make.mock.calls.length]).toEqual([b, 0]);
+    checked(true);
+    await t.tick();
+    // Nothing chosen as it was sent: the server's own start, which the chip said.
+    expect(make.mock.calls.map((c) => c[0])).toEqual([undefined]);
+    expect([put.mock.calls.length, t.sent.mock.calls.map((c) => c[0])]).toEqual([0, ["CN"]]);
   });
 
   it("a send stopped for it with something typed since: its reason is not said beside the line, nor left after it", async () => {
