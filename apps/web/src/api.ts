@@ -159,6 +159,16 @@ const enc = encodeURIComponent;
 const accountHeader = (account: string | undefined): Record<string, string> =>
   account ? { [ACCOUNT_HEADER]: account } : {};
 
+/**
+ * The account whose screens this page shows (#510): every write asked here says so, and the server refuses it in another
+ * account's session. Kept when those screens go, so a late write of theirs is still checked; the next account's
+ * screens set their own. The sign-in's own requests never carry it.
+ */
+let pageAccount: string | undefined;
+export const setPageAccount = (account: string) => {
+  pageAccount = account;
+};
+
 /** A send's answer always has the user message it wrote (#308: the composer shows it from this answer). */
 const SendResponse = StartRunResponse.extend({ message: Message });
 
@@ -281,6 +291,8 @@ async function ask(
   /** Refusals whose status alone gives their code (the caller knows its route has one reason for it). */
   byStatus?: Readonly<Record<number, string>>,
 ): Promise<Answer> {
+  if (method !== "GET" && !url.startsWith("/api/auth/"))
+    headers = { ...accountHeader(pageAccount), ...headers };
   let res: Response;
   try {
     res = await fetch(url, {

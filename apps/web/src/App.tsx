@@ -1,8 +1,22 @@
-import { useEffect, useEffectEvent, useState, useSyncExternalStore, type ReactNode } from "react";
+import {
+  useEffect,
+  useEffectEvent,
+  useLayoutEffect,
+  useState,
+  useSyncExternalStore,
+  type ReactNode,
+} from "react";
 import { QueryClient, QueryClientProvider, useQuery, useQueryClient } from "@tanstack/react-query";
 import { BrowserRouter, Navigate, Route, Routes, useLocation, useNavigate, useParams } from "react-router";
 import { SERVICE_NAME, type AuthState } from "@agentlee/shared";
-import { access, auth, errorText, setAccountMismatchHandler, setUnauthenticatedHandler } from "./api.js";
+import {
+  access,
+  auth,
+  errorText,
+  setAccountMismatchHandler,
+  setPageAccount,
+  setUnauthenticatedHandler,
+} from "./api.js";
 import { AccessLogin, AdminEmailConfirm, Card, ChangePassword, Login, Setup } from "./auth-screens.js";
 import { AdminPage } from "./pages/AdminPage.js";
 import { ArtifactPage } from "./pages/ArtifactPage.js";
@@ -123,7 +137,8 @@ function AuthGate() {
   if (data.setupRequired) return <Setup state={data} onDone={set} />;
   if (!data.user)
     return data.accessEmail ? <OuterLogin state={data} onDone={set} /> : <Login state={data} onDone={set} />;
-  if (data.user.mustChangePassword) return <ChangePassword onDone={set} temporary />;
+  // Keyed by account (#510): what one person typed there is never left for the next.
+  if (data.user.mustChangePassword) return <ChangePassword key={data.user.id} onDone={set} temporary />;
   const isAdmin = data.user.role === "admin";
   return (
     // Keyed by account: switching accounts throws away every cached list, message and open stream. A failed re-check
@@ -230,6 +245,8 @@ function AccountData({
   // Big audio and video uploads (#376): this account's only — a sign-out or another account stops them.
   // Its lists of conversations' files are written to this account's cache — one writer (#376 U3).
   const [bigUploads] = useState(() => new BigUploads(account, { cache: client }));
+  // Before any effect of the screens inside (#510): their first write says whose it is too.
+  useLayoutEffect(() => setPageAccount(account), [account]);
   useEffect(() => {
     bigUploads.open();
     return () => bigUploads.close();
