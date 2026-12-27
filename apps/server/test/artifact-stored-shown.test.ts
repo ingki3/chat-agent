@@ -1132,6 +1132,10 @@ describe("a call that changes a document and shows no whole value (#543)", () =>
     for (const input of inputs) await w.change(input);
     expect(w.stored()).toEqual([...inputs, ...inputs]);
     expect(await w.own()).toEqual([...inputs, ...inputs]);
+    // To the letter, the order of the fields too.
+    const same = JSON.stringify([...inputs, ...inputs]);
+    expect(JSON.stringify(w.stored())).toBe(same);
+    expect(JSON.stringify(await w.own())).toBe(same);
   });
 
   it("is so where only the document's kind tells, in its conversation; a copy of a copy has the versions its cards name", async () => {
