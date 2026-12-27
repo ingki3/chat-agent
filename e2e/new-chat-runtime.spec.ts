@@ -425,7 +425,9 @@ test.describe("nothing to start on by default: what was put in stays, nothing go
     await expect(pop(page).getByRole("radio").first()).toBeEnabled();
   });
 
-  test("on narrow screens nothing is cut or scrolls sideways", async ({ page }) => {
+  test("narrow screens: from 340 px nothing scrolls sideways and the line is whole; from 360 px the chip's name too", async ({
+    page,
+  }) => {
     await page.goto("/");
     await box(page).fill("글");
     await nothingToStart(page);

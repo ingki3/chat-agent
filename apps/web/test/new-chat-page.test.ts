@@ -17,7 +17,11 @@ import { FakeElement, stage } from "./helpers/fake-page.js";
 
 vi.mock("../src/Shell.js", () => ({ TopBar: () => null }));
 vi.mock("../src/Sidebar.js", () => ({ CONVERSATIONS_KEY: ["convs"], ConvMenu: () => null }));
-vi.mock("../src/chat/RuntimeChip.js", () => ({ RuntimeChip: () => null }));
+/** The chip as the page gives it (#480): what it shows, and a change made on it. */
+const chipShown = vi.hoisted(() => ({ props: null as unknown }));
+vi.mock("../src/chat/RuntimeChip.js", () => ({
+  RuntimeChip: (props: unknown) => ((chipShown.props = props), null),
+}));
 vi.mock("../src/meeting/Meeting.js", () => ({ MeetingStart: () => null, MeetingPanel: () => null }));
 // The conversation page's thread machinery (only `ChatPage` uses it): no stream, no scrolling, the list shown at once.
 vi.mock("../src/chat/stream.js", async (orig) => ({
@@ -1612,4 +1616,107 @@ describe("#480: going on with a new chat's conversation, set to the chip before 
     expect(order).toEqual(["put CA a", "put CA a", "send CA"]);
     expect(put.mock.calls[0]![1]).toEqual(A);
   });
+
+  // One send, step by step: what it goes with is fixed at its Enter, and nothing goes once the screen has nothing to
+  // start on. Every answer is held and let go in the order the test says.
+  const B = { runtime: "codex", model: "b", effort: "low", useShared: false };
+  type Scene = Awaited<ReturnType<typeof scene>>;
+  const press = {
+    Enter: (t: Scene) => t.enter(),
+    "깊이 조사": (t: Scene) => t.ask(),
+  };
+  const HOW = ["Enter", "깊이 조사"] as const;
+  /** The chip on A, a text typed; `went`: what reached the server, in order. */
+  const typed = async () => {
+    const preview = vi.spyOn(settings, "preview").mockResolvedValue(B as never);
+    const t = await scene();
+    const went: string[] = [];
+    vi.spyOn(conversations, "changeSettings").mockImplementation(async (id, change) => {
+      went.push(`put ${id} ${change.model}`);
+      return { id } as never;
+    });
+    t.sent.mockImplementation(async (id: string) => (went.push(`send ${id}`), new Promise(() => {})));
+    vi.spyOn(research, "start").mockImplementation(
+      async (id: string) => (went.push(`ask ${id}`), new Promise(() => {})),
+    );
+    await chip(t, A);
+    await t.edit("hello");
+    return { t, went, preview };
+  };
+  const pickB = () =>
+    (chipShown.props as { onChange: (c: object) => Promise<void> }).onChange({ runtime: "codex" });
+
+  it.each(HOW)("%s, nothing to start on comes while its settings are set: nothing is sent", async (how) => {
+    const { t, went } = await typed();
+    const set = held<never>();
+    vi.mocked(conversations.changeSettings).mockImplementationOnce(() => set.promise);
+    await press[how](t);
+    await chip(t, null);
+    set.resolve({ id: "CA" } as never);
+    await t.tick();
+    expect(went).toEqual([]);
+    expect([t.props("TEXTAREA").value, t.chips().length]).toEqual(["hello", 1]);
+  });
+
+  it.each(HOW)(
+    "%s, another runtime picked while its target is checked: the one at the press",
+    async (how) => {
+      const { t, went } = await typed();
+      const read = held<UploadedFile[]>();
+      t.list.mockImplementationOnce(() => read.promise);
+      await press[how](t);
+      await pickB();
+      await t.tick();
+      expect((chipShown.props as { settings: unknown }).settings).toEqual(B);
+      read.resolve([FA]);
+      await t.tick();
+      expect(went).toEqual(["put CA a", how === "Enter" ? "send CA" : "ask CA"]);
+    },
+  );
+
+  it("the default another while its target is checked: the one at the Enter", async () => {
+    const { t, went } = await typed();
+    const read = held<UploadedFile[]>();
+    t.list.mockImplementationOnce(() => read.promise);
+    await t.enter();
+    await chip(t, B);
+    read.resolve([FA]);
+    await t.tick();
+    expect(went).toEqual(["put CA a", "send CA"]);
+  });
+
+  it("the defaults read only while its target is checked (nothing on the chip at the Enter): the default", async () => {
+    const { t, went } = await typed();
+    t.qc.setQueryData(["settings", "defaults"], {});
+    await t.tick();
+    const read = held<UploadedFile[]>();
+    t.list.mockImplementationOnce(() => read.promise);
+    await t.enter();
+    await chip(t, B);
+    read.resolve([FA]);
+    await t.tick();
+    expect(went).toEqual(["put CA b", "send CA"]);
+  });
+
+  it.each([
+    ["approved", ["put CA b", "send CA"], "", false],
+    ["refused", [], "hello", true],
+  ] as const)(
+    "a pick being computed at the Enter, then %s while its target is checked: waited for",
+    async (_how, all, left, no) => {
+      const { t, went, preview } = await typed();
+      const answer = held<never>();
+      preview.mockReturnValueOnce(answer.promise);
+      const read = held<UploadedFile[]>();
+      t.list.mockImplementationOnce(() => read.promise);
+      const picking = pickB().catch(() => {});
+      await t.enter();
+      if (no) answer.reject(new ApiError(403, "runtime_not_allowed"));
+      else answer.resolve(B as never);
+      await picking;
+      read.resolve([FA]);
+      await t.tick();
+      expect([went, t.props("TEXTAREA").value]).toEqual([all, left]);
+    },
+  );
 });

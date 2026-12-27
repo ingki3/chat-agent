@@ -192,6 +192,8 @@ async function scene(at = "/c/CA", o: { available?: boolean } = {}) {
   await tick();
   return {
     qc,
+    /** 📎's file input. */
+    input: () => propsOf(nodes().find((x) => x.attrs.get("data-testid") === "file-input")!),
     outbox,
     sent,
     asked,
@@ -747,4 +749,160 @@ describe("#480: the new chat's defaults come with nothing to start on", () => {
     await t.tick();
     expect([t.area()!.value, said(t), t.sent.mock.calls.length]).toEqual(["먼저 보낸 글", 0, 0]);
   });
+
+  // The order a send's steps and the chip's changes come in: every answer is held and let go as the test says.
+  const [A, B] = (["claude-code", "codex"] as const).map((runtime) => ({
+    runtime,
+    model: runtime,
+    effort: null,
+    useShared: false,
+  }));
+  const CHANGED = "런타임이 바뀌어 보내지 않았어요";
+  const later = <T>() => {
+    let ok!: (v: T) => void;
+    let no!: (e: unknown) => void;
+    const p = new Promise<T>((r, j) => ((ok = r), (no = j)));
+    return { p, ok, no };
+  };
+  const shownChip = () => (chip.props as { settings: { runtime: string } | null }).settings?.runtime;
+  const pickB = () =>
+    (chip.props as { onChange: (c: object) => Promise<void> }).onChange({ runtime: "codex" });
+  /** A text sent on A, its account being checked (`checked`). */
+  const checking = async () => {
+    const preview = vi.spyOn(settings, "preview").mockResolvedValue(B as never);
+    const t = await scene("/");
+    await nothing(t, A);
+    const make = vi
+      .spyOn(conversations, "create")
+      .mockImplementation(async (c) => ({ id: "CN", settings: c ?? A }) as never);
+    const checked = later<boolean>();
+    vi.spyOn(t.outbox, "ready").mockReturnValueOnce(checked.p);
+    await t.type("글");
+    t.enter();
+    await t.tick();
+    return { t, make, checked, preview };
+  };
+
+  it("nothing to start on while the account is checked: no conversation is made, the text is back", async () => {
+    const { t, make, checked } = await checking();
+    await nothing(t);
+    checked.ok(true);
+    await t.tick();
+    expect([make.mock.calls.length, t.sent.mock.calls.length]).toEqual([0, 0]);
+    expect([t.area()!.value, said(t)]).toEqual(["글", 1]);
+  });
+
+  it("…and a file put in meanwhile: it goes up, in a conversation of its own", async () => {
+    const { t, make, checked } = await checking();
+    const up = vi.spyOn(files, "upload").mockImplementation(() => new Promise(() => {}));
+    await nothing(t);
+    const input = t.input();
+    (input.onChange as (e: unknown) => void)({ target: { files: [new File(["x"], "b.txt")] } });
+    await t.tick();
+    checked.ok(true);
+    await t.tick();
+    expect([make.mock.calls.length, up.mock.calls.map((c) => c[0]), t.sent.mock.calls.length]).toEqual([
+      1,
+      ["CN"],
+      0,
+    ]);
+  });
+
+  it.each([
+    ["picked", false],
+    ["its pick refused", true],
+  ])("nothing to start on, then another %s: that send stops all the same, and says so", async (_n, no) => {
+    const { t, make, checked, preview } = await checking();
+    if (no) preview.mockRejectedValue(new ApiError(403, "runtime_not_allowed"));
+    await nothing(t);
+    await pickB().catch(() => {});
+    await t.tick();
+    checked.ok(true);
+    await t.tick();
+    expect([make.mock.calls.length, t.sent.mock.calls.length, t.area()!.value]).toEqual([0, 0, "글"]);
+    expect([said(t), t.said().includes(CHANGED)]).toEqual([0, true]);
+  });
+
+  it.each([
+    ["another default", [B], A],
+    ["nothing, then the same again", [null, A], undefined],
+    ["nothing, then another", [null, B], A],
+  ])(
+    "the default changed while the account is checked — %s: made with the one at the Enter",
+    async (_n, steps, as) => {
+      const { t, make, checked } = await checking();
+      for (const start of steps) await nothing(t, start && { ...start });
+      checked.ok(true);
+      await t.tick();
+      const made = as && { runtime: as.runtime, model: as.model, useShared: false };
+      expect(make.mock.calls.map((c) => c[0])).toEqual([made]);
+      expect(t.sent.mock.calls.map((c) => c[0])).toEqual(["CN"]);
+    },
+  );
+
+  it.each([
+    ["approved", false],
+    ["refused", true],
+  ])(
+    "another picked over a default, then nothing to start on: not blocked while it is computed — %s",
+    async (_n, no) => {
+      const answer = later<never>();
+      vi.spyOn(settings, "preview").mockReturnValueOnce(answer.p);
+      const t = await scene("/");
+      await nothing(t, A);
+      const make = vi
+        .spyOn(conversations, "create")
+        .mockImplementation(async (c) => ({ id: "CN", settings: c }) as never);
+      const picking = pickB().catch(() => {});
+      await t.tick();
+      expect(shownChip()).toBe("claude-code");
+      await nothing(t);
+      // Nothing typed yet: the screen waits for the pick as well.
+      expect([t.area() !== undefined, said(t), shownChip()]).toEqual([true, 0, "codex"]);
+      await t.type("글");
+      expect(t.propsOf(t.button("보내기")!).disabled).toBe(false);
+      t.enter();
+      await t.tick();
+      expect(make).not.toHaveBeenCalled();
+      if (no) answer.no(new ApiError(403, "runtime_not_allowed"));
+      else answer.ok(B as never);
+      await picking;
+      await t.tick();
+      expect(make.mock.calls.map((c) => c[0]?.runtime)).toEqual(no ? [] : ["codex"]);
+      expect([t.sent.mock.calls.length, t.area()?.value, said(t)]).toEqual(no ? [0, "글", 1] : [1, "", 0]);
+      expect(t.said().includes("허용되지 않은 런타임")).toBe(no);
+    },
+  );
+
+  it("…refused with nothing typed: the screen stays, for its failure to be seen", async () => {
+    const answer = later<never>();
+    vi.spyOn(settings, "preview").mockReturnValueOnce(answer.p);
+    const t = await scene("/");
+    await nothing(t, A);
+    const picking = pickB().catch(() => {});
+    await nothing(t);
+    answer.no(new ApiError(403, "runtime_not_allowed"));
+    await picking;
+    await t.tick();
+    expect(t.area()).toBeDefined();
+  });
+
+  it.each([
+    ["a runtime picked", () => pickB()],
+    ["the default read", (t) => nothing(t, A)],
+  ] as [string, (t: Awaited<ReturnType<typeof scene>>) => Promise<void>][])(
+    "stopped for it before the defaults came, then %s: its reason goes",
+    async (_n, then) => {
+      vi.spyOn(settings, "preview").mockResolvedValue(B as never);
+      const t = await scene("/");
+      vi.spyOn(conversations, "create").mockResolvedValue({ id: "CN", settings: null } as never);
+      await t.type("글");
+      t.enter();
+      await t.tick();
+      expect([t.area()!.value, said(t)]).toEqual(["글", 1]);
+      await then(t);
+      await t.tick();
+      expect([t.area()!.value, said(t)]).toEqual(["글", 0]);
+    },
+  );
 });

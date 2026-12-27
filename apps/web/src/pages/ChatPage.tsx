@@ -963,15 +963,24 @@ function dropCreated(s: NewChatSlot, p?: NewChatSlot["created"]): void {
 
 const NOT_CHOSEN = "runtime_not_chosen";
 
+/**
+ * What one first send (or 🔬 question) goes with, fixed at its Enter (#480): the choice made here — once the server has
+ * computed it; a refused one is told then — and what the chip said by default. What changes later is not its own.
+ */
+type SendAs = { pick: Promise<ChatSettings | null>; start: ChatSettings | null };
+/** …computed: the choice made here (`chosen`), and what the chip said (`chip`). */
+type Going = { chosen: ChatSettings | null; chip: ChatSettings | null };
+
 export function NewChatPage() {
   const navigate = useNavigate();
   const qc = useQueryClient();
   const defaults = useQuery({ queryKey: ["settings", "defaults"], queryFn: settingsApi.defaults });
   const usable = useUsableRuntimes();
   const [chosen, setChosen] = useState<ChatSettings | null>(null);
-  // A runtime picked before anything was known (#312: nothing chosen, no defaults yet), while the server computes it:
-  // the chip shows it (its model not known yet) — the defaults arriving meanwhile are not the choice.
-  const [picked, setPicked] = useState<ChatSettings | null>(null);
+  // A change of the chip while the server computes it (#480). `early`: picked before anything was known (#312: nothing
+  // chosen, no defaults yet) — the chip shows it (its model not known yet): the defaults arriving meanwhile are not the
+  // choice.
+  const [picked, setPicked] = useState<{ as: ChatSettings; early: boolean } | null>(null);
   // A pick the server refused (or could not be asked about), not told by a send yet: its failure stays on view — the
   // chip's error, what was typed, the send stopped once — even when the defaults turn out to have nothing to start on
   // (#312).
@@ -979,17 +988,22 @@ export function NewChatPage() {
   // Something was put into the composer here, or a runtime picked (#480): this screen keeps it, whatever the defaults
   // say from then on.
   const [used, keepScreen] = useReducer(() => true, false);
-  const start = chosen ?? (picked ? null : (defaults.data?.start ?? null));
-  const shown = picked ?? start;
+  const byDefault = defaults.data?.start ?? null;
+  const known = chosen ?? byDefault;
+  const standIn = picked && (picked.early || !known) ? picked.as : null;
+  const start = standIn ? null : known;
+  const shown = standIn ?? start;
   // Nothing the defaults could start with, and no choice made here either: none still being computed, none the server
   // approved (#312: e.g. only on the shared connection while the personal one is at its limit).
   const nothing = defaults.data?.start === null && !chosen && !picked;
   // Why nothing is started (#480) — 보내기, Enter, 깊이 조사 and a meeting alike — until a runtime is picked. (A pick
   // refused is told by the send it stops once, #312.)
   const blocked = nothing && !pickFailed ? errorText(new ApiError(0, NOT_CHOSEN)) : undefined;
-  const chipNow = useRef({ start, blocked });
+  // …and what of it is over: said by the page's one line, or something can be started (again).
+  const over = blocked || start ? errorText(new ApiError(0, NOT_CHOSEN)) : undefined;
+  const chipNow = useRef({ byDefault, none: defaults.data?.start === null, blocked });
   useLayoutEffect(() => {
-    chipNow.current = { start, blocked };
+    chipNow.current = { byDefault, none: defaults.data?.start === null, blocked };
   });
   // Every chip change is previewed by the server; a send waits for the latest result (review #101 4차).
   const [choice] = useState(() => new ChipChoice<ChatSettings>(settingsApi.preview));
@@ -1002,24 +1016,39 @@ export function NewChatPage() {
           useShared: c.useShared,
         }
       : undefined;
-  /**
-   * What a message, 깊이 조사 or a meeting goes with, as it is sent: the choice made here (`chosen`), and what the chip
-   * says (`chip`). A choice refused is told once (#312), then it is as if it was not made; nothing chosen and nothing to
-   * start on by default: refused here (#480).
-   */
-  const settled = async () => {
-    const chosen = await choice.settled().catch((e: unknown) => {
+  const take = (): SendAs => ({ pick: choice.now(), start: chipNow.current.byDefault });
+  /** A choice refused is told once (#312), then it is as if it was not made. */
+  const settled = async (as: SendAs = take()): Promise<Going> => {
+    const chosen = await choice.settled(as.pick).catch((e: unknown) => {
       setPickFailed(false);
       throw e;
     });
-    if (!chosen && chipNow.current.blocked) throw new ApiError(0, NOT_CHOSEN);
-    return { chosen, chip: chosen ?? chipNow.current.start };
+    return { chosen, chip: chosen ?? as.start };
+  };
+  /**
+   * The one judgement right before each step that cannot be taken back (#480): nothing chosen for it, and nothing to
+   * start on by default any more — it stops. Whatever was picked since is the next send's.
+   */
+  const notBlocked = (sent: Going) => {
+    if (!sent.chosen && chipNow.current.none)
+      throw new ApiError(0, chipNow.current.blocked ? NOT_CHOSEN : "runtime_changed");
   };
   /**
    * Made on the first file (uploads need a conversation) or on send, whichever comes first — once, with the chip's
    * choice at that moment. A failed create is not kept: the next file or send tries again (review #102 4차).
    */
   const outbox = useOutbox();
+  /**
+   * Every write checks the account right before it starts: the sign-in being checked again — it waits (the text
+   * stays stored); signed out or another account — nothing more is written. `sent`: a send's, not blocked either.
+   */
+  const stillHere = useCallback(
+    async (sent?: Going) => {
+      if (!(await outbox.ready())) throw new Error("signed out");
+      if (sent) notBlocked(sent);
+    },
+    [outbox],
+  );
   const big = useBigUploads();
   // A new chat's big upload whose file is under way or unsent (#376 plan v2 P8 — the account's uploads keep its
   // conversation while one is left): this screen may go on with that conversation. One owner decides the pair — the
@@ -1097,8 +1126,8 @@ export function NewChatPage() {
     enabled: listId !== undefined,
   });
   const make = useCallback(
-    /** `chosen`: a send's (null: the server's own start); left out by a file. `mine`: made by this very call. */
-    async (signal?: AbortSignal, chosen?: ChatSettings | null): Promise<MadeChat & { mine?: boolean }> => {
+    /** `sent`: a send's; left out by a file. `mine`: made by this very call. */
+    async (signal?: AbortSignal, sent?: Going): Promise<MadeChat & { mine?: boolean }> => {
       // From its decision through its conversation's making, one run (#376 U3): the slot is kept meanwhile — a screen
       // back joins it, never a second decision or a second conversation.
       slot.making++;
@@ -1118,11 +1147,18 @@ export function NewChatPage() {
           if (!was || !outbox.isDeleted(was.id)) return before;
           dropCreated(slot, before);
         }
+        // Before its making, not within it: a file put in meanwhile makes its own, never stopped with the send (#480).
+        if (sent) await stillHere(sent);
         const mine = !slot.created;
         if (!slot.created) {
           const p = (async () => {
             // A refused pick is not told here (a file's making it): the first send tells it, and fits it (#480).
-            const settings = chosen === undefined ? await choice.last() : chosen;
+            // A send on the default: the server's own start — another default read since: by name.
+            const same = (c: typeof chosen) =>
+              JSON.stringify(asRequest(c)) === JSON.stringify(asRequest(chipNow.current.byDefault));
+            const settings = sent
+              ? (sent.chosen ?? (same(sent.chip) ? null : sent.chip))
+              : await choice.last();
             // Signed out (another account) while the chip's choice was on its way: nothing is made for it; the
             // sign-in being checked again: waits for it (#308).
             if (!(await outbox.ready())) throw new Error("signed out");
@@ -1149,7 +1185,7 @@ export function NewChatPage() {
         big?.settleChat(slot);
       }
     },
-    [big, candidate, choice, qc, outbox, slot, target],
+    [big, candidate, choice, qc, outbox, slot, stillHere, target],
   );
   const conversation = useCallback(async (signal?: AbortSignal) => (await make(signal)).id, [make]);
   // #308: Enter shows the first message here at once (this screen instance's entries: `draft`) while its
@@ -1175,49 +1211,37 @@ export function NewChatPage() {
     };
   }, []);
   /**
-   * Every write checks the account right before it starts: the sign-in being checked again — it waits (the text
-   * stays stored); signed out or another account — nothing more is written.
+   * The conversation set to what the chip said as it was sent, before anything goes to it (#480): every time, but for
+   * one this very send made with it — what it was told before is never relied on. Nothing on the chip then: the default
+   * read since; none, and nothing the server could start it on: not sent. Its last check is the one before the send.
    */
-  const stillHere = async () => {
-    if (!(await outbox.ready())) throw new Error("signed out");
-  };
-  /**
-   * The conversation set to what the chip said as it was sent (`chip`), before anything goes to it (#480): every time,
-   * but for one this very send made with it — what it was told before is never relied on. Nothing on the chip, and
-   * nothing the server could start it on (or nothing any more): not sent.
-   */
-  const fit = async (
-    made: MadeChat & { mine?: boolean },
-    chosen: ChatSettings | null,
-    chip: typeof chosen,
-  ) => {
-    if (!chosen && (chipNow.current.blocked || (!chip && made.none))) {
+  const fit = async (made: MadeChat & { mine?: boolean }, sent: Going) => {
+    await stillHere(sent);
+    const change = asRequest(sent.chip ?? chipNow.current.byDefault);
+    if (!change && made.none) {
       void defaults.refetch();
       throw new ApiError(0, NOT_CHOSEN);
     }
-    const change = asRequest(chip);
     if (!change || (made.mine && !made.none)) return;
-    await stillHere();
     const c = await conversations.changeSettings(made.id, change, outbox.account);
     qc.setQueryData(["conversation", made.id], c);
+    await stillHere(sent);
   };
-  const go = async (key: string) => {
+  const go = async (key: string, as?: SendAs) => {
     // A first message queued: this new chat is the account's no longer — the next one starts afresh (#376 U3).
     big?.releaseChat(slot);
     let id: string;
     try {
       // Waits for a preview still on its way; a failed one stops the send (its error shows under the composer).
-      const { chosen, chip } = await settled();
-      await stillHere();
-      const made = await make(undefined, chosen);
+      const sent = await settled(as);
+      const made = await make(undefined, sent);
       await stillHere();
       id = made.id;
       // Its conversation, as soon as it is known: refused after this (its settings), it comes back with its files
       // there (listed in the sidebar from now on).
       outbox.patch(key, { target: id });
       void qc.invalidateQueries({ queryKey: CONVERSATIONS_KEY });
-      await fit(made, chosen, chip);
-      await stillHere();
+      await fit(made, sent);
     } catch (err) {
       if (outbox.closed) return;
       // Its conversation was deleted meanwhile (the server says so): the next send makes a new one.
@@ -1260,17 +1284,17 @@ export function NewChatPage() {
     });
   }, [goneTarget, slot]);
   /** 🔬 깊이 조사 as the first question (#211): the same conversation creation and chip choice as a send. */
-  const startResearch = async (text: string, fileIds: string[]) => {
+  const startResearch = async (text: string, fileIds: string[], as?: SendAs) => {
     // Before its request (the chip choice, the conversation, its settings): nothing was asked — a `PreSendError`, so a
     // message it took is refused as it was, never "maybe asked" (r12).
     // A first question asked: this new chat is the account's no longer (#376 U3).
     big?.releaseChat(slot);
     let id: string;
     try {
-      const { chosen, chip } = await settled();
-      const made = await make(undefined, chosen);
+      const sent = await settled(as);
+      const made = await make(undefined, sent);
       id = made.id;
-      await fit(made, chosen, chip);
+      await fit(made, sent);
     } catch (e) {
       // Nothing was asked: the next question (or send) of a new chat going on is checked again (#376 review 4).
       target.sendRefused();
@@ -1296,25 +1320,21 @@ export function NewChatPage() {
   // user's own start settings, and a send waits for it — the last choice winning over defaults that come late. Its
   // preview failing: as any failed preview (the chip says why, a send stops once).
   const change = async (c: ChangeSettingsRequest) => {
-    const early: ChatSettings | null =
-      !start && c.runtime
-        ? { runtime: c.runtime, model: "", effort: null, useShared: c.useShared ?? false }
-        : null;
-    if (early) setPicked(early);
+    const early = !start;
+    const as: ChatSettings | null = c.runtime
+      ? { runtime: c.runtime, model: "", effort: null, useShared: c.useShared ?? false }
+      : start;
+    setPicked(as && { as, early });
     try {
       setChosen(await choice.change(start, c));
     } catch (e) {
-      if (early) keepScreen();
+      if (early || chipNow.current.none) keepScreen();
       setPickFailed(true);
       throw e;
     } finally {
-      if (early) setPicked(null);
+      setPicked(null);
     }
   };
-  // Said by the one line from now on, never beside a message it stopped as well.
-  useEffect(() => {
-    if (blocked) for (const e of outgoing) if (e.error === blocked) outbox.patch(e.key, { error: null });
-  }, [blocked, outgoing, outbox]);
   // Nothing to start on, and nothing of the user's here to lose (#480) — nor an early pick refused, whose failure stays
   // on view (#312).
   if (nothing && !used)
@@ -1350,10 +1370,14 @@ export function NewChatPage() {
             <p className="muted">질문을 입력하면 바로 시작해요.</p>
             {/* 회의록 모드 (#273): a meeting conversation of its own — a draft made by a file stays as it is. */}
             <MeetingStart
-              settings={async () => asRequest((await settled()).chosen)}
+              settings={async () => {
+                const sent = await settled();
+                notBlocked(sent);
+                return asRequest(sent.chosen);
+              }}
               runtime={shown?.runtime}
               selection={start}
-              checking={picked !== null}
+              checking={standIn !== null}
               blocked={!!blocked}
             />
           </div>
@@ -1367,9 +1391,11 @@ export function NewChatPage() {
       <Composer
         busy={false}
         outgoing={{ target: null, draft, go }}
+        sendAs={take}
         onDraft={keepDraft}
         onUsed={keepScreen}
         blocked={blocked}
+        over={over}
         autoFocus
         chip={
           <RuntimeChip
@@ -1730,15 +1756,19 @@ function Composer(props: {
     | {
         target: string | null;
         draft: string | null;
-        go: (key: string) => Promise<unknown>;
+        go: (key: string, as?: SendAs) => Promise<unknown>;
       }
     | undefined;
+  /** The new chat's: what a send goes with, taken at its Enter — before anything it waits for (#480). */
+  sendAs?: () => SendAs;
   /** Told what it holds now, unsent (the new chat hands it over when it moves to its conversation). */
   onDraft?: (d: Handover) => void;
   /** Told once it holds anything: text, a file on its way too, the microphone asked for (#480). */
   onUsed?: () => void;
   /** Why nothing can be sent from here now (#480; said beside it by the page): Enter and 보내기 do nothing. */
   blocked?: string | undefined;
+  /** A reason that holds no longer, or that the page says itself (#480): gone from beside it and from its messages. */
+  over?: string | undefined;
   /**
    * Whose conversation this is is not known yet (its read on its way): Enter keeps the text — it goes only once the
    * owner's send can keep its one key from the first attempt (#308).
@@ -1767,7 +1797,10 @@ function Composer(props: {
    * used here (a Codex conversation) — shown on the button. Absent: no button (a shared reader, the new-chat screen).
    */
   research?:
-    | { start: (text: string, fileIds: string[]) => Promise<unknown>; disabled?: string | undefined }
+    | {
+        start: (text: string, fileIds: string[], as?: SendAs) => Promise<unknown>;
+        disabled?: string | undefined;
+      }
     | undefined;
   /**
    * The new chat's target while it may go on with a conversation (#376 reviews 3 and 4, `NewChatTarget`): nothing is
@@ -1886,8 +1919,6 @@ function Composer(props: {
   const [error, setSaid] = useState<{ text: string; files: readonly FileNote[] } | null>(null);
   const setError = (text: string | null, files: readonly FileNote[] = []) =>
     setSaid(text || files.length ? { text: text ?? "", files } : null);
-  // The page says it now, once (#480): gone from here, for good.
-  if (props.blocked && error?.text === props.blocked) setError(null, error.files);
   const held = useCallback(() => outbox.heldFiles(), [outbox]);
   /**
    * Files of a send that are not put back, named when drawn (#376 U3 reviews 2 and 3, S4): each by its id, as the
@@ -1933,6 +1964,12 @@ function Composer(props: {
   const ownSending = () =>
     outbox.snapshot().some((e) => owns(e) && (e.state === "sending" || e.state === "held") && !e.confirmed);
   const outgoing = useSyncExternalStore(outbox.subscribe, outbox.snapshot);
+  // Gone from here, for good, and from the messages it stopped (#480).
+  const { over } = props;
+  if (over && error?.text === over) setError(null, error.files);
+  useEffect(() => {
+    if (over) for (const e of outgoing) if (e.error === over) outbox.patch(e.key, { error: null });
+  }, [over, outgoing, outbox]);
   const sending =
     waiting || outgoing.some((e) => owns(e) && (e.state === "sending" || e.state === "held") && !e.confirmed);
   const heldOne = outgoing.find((e) => owns(e) && e.state === "held");
@@ -2035,11 +2072,12 @@ function Composer(props: {
     }
   };
   const deliver = (q: Queued) => {
-    if (props.target) return void gated(q.fileIds, (sent) => deliverNow(q, sent));
-    deliverNow(q);
+    const as = props.sendAs?.();
+    if (props.target) return void gated(q.fileIds, (sent) => deliverNow(q, as, sent));
+    deliverNow(q, as);
   };
   /** `sent`: told once the message is queued (the new chat's first one: its pair fixed from then on). */
-  const deliverNow = (q: Queued, sent?: () => void) => {
+  const deliverNow = (q: Queued, as?: SendAs, sent?: () => void) => {
     if (inFlight.current || voice.busy()) return;
     // (Its notice beside the composer says why, with 복사·버리기.)
     if (isMaybeAsked(q.text, q.fileIds)) return;
@@ -2079,7 +2117,7 @@ function Composer(props: {
     voice.forget();
     setText("");
     attach.sent(fileIds);
-    if (!hold) void out.go(key);
+    if (!hold) void out.go(key, as);
   };
   // A send the server refused (or that failed before its request) comes back: at once if the composer is empty (no
   // text, no chips), else on "입력창으로" once it is — what was typed or attached since is never mixed in (#308).
@@ -2189,14 +2227,15 @@ function Composer(props: {
   const startResearch = async () => {
     if (!props.research || !text.trim()) return;
     if (isMaybeAsked(text, attach.ready)) return;
+    const as = props.sendAs?.();
     // The new chat's first question: its target checked first, as a send's (#376 review 3).
     if (props.target) {
       if (props.target.reading || !attach.settled()) return setTargetHint(true);
-      return void gated([...attach.ready], (sent) => startResearchNow(sent));
+      return void gated([...attach.ready], (sent) => startResearchNow(as, sent));
     }
-    await startResearchNow();
+    await startResearchNow(as);
   };
-  const startResearchNow = async (sent?: () => void) => {
+  const startResearchNow = async (as?: SendAs, sent?: () => void) => {
     if (!props.research || !text.trim() || voice.busy()) return;
     setWaiting(true);
     setError(null);
@@ -2209,7 +2248,7 @@ function Composer(props: {
     outbox.researching(took);
     sent?.();
     try {
-      await props.research.start(text.trim(), fileIds);
+      await props.research.start(text.trim(), fileIds, as);
       setText((cur) => (cur === asked ? "" : cur));
       attach.sent(fileIds);
       outbox.resent(composerId, took);

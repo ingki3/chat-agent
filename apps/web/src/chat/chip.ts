@@ -159,9 +159,13 @@ export class ChipChoice<S> {
     return this.pending.catch(() => this.good);
   }
 
+  /** The choice as it is now, for one send to settle later: changes made meanwhile are not its own (#480). */
+  now(): Promise<S | null> {
+    return this.pending;
+  }
+
   /** The choice to create the conversation with (null: none made — the server's start settings). */
-  async settled(): Promise<S | null> {
-    const p = this.pending;
+  async settled(p = this.pending): Promise<S | null> {
     try {
       return await p;
     } catch (e) {
