@@ -17,7 +17,11 @@ import { FakeElement, stage } from "./helpers/fake-page.js";
 
 vi.mock("../src/Shell.js", () => ({ TopBar: () => null }));
 vi.mock("../src/Sidebar.js", () => ({ CONVERSATIONS_KEY: ["convs"], ConvMenu: () => null }));
-vi.mock("../src/chat/RuntimeChip.js", () => ({ RuntimeChip: () => null }));
+/** The chip as the page gives it (#480): what it shows, and a change made on it. */
+const chipShown = vi.hoisted(() => ({ props: null as unknown }));
+vi.mock("../src/chat/RuntimeChip.js", () => ({
+  RuntimeChip: (props: unknown) => ((chipShown.props = props), null),
+}));
 vi.mock("../src/meeting/Meeting.js", () => ({ MeetingStart: () => null, MeetingPanel: () => null }));
 // The conversation page's thread machinery (only `ChatPage` uses it): no stream, no scrolling, the list shown at once.
 vi.mock("../src/chat/stream.js", async (orig) => ({
@@ -64,7 +68,7 @@ const bigFile = (name = "more.m4a") => {
   return f;
 };
 
-type Node = FakeElement & { kids: Node[]; attrs: Map<string, string> };
+type Node = FakeElement & { kids: Node[]; attrs: Map<string, string>; nodeValue?: string };
 let page: ReturnType<typeof stage> | undefined;
 const opened: BigUploads[] = [];
 afterEach(() => {
@@ -99,10 +103,12 @@ async function scene(o: { strict?: boolean; first?: Promise<UploadedFile[]>; cha
       async (id: string, _file: File, uploadId: string) =>
         ({ ...FA, id: "FB", conversationId: id, uploadId, name: "b.txt", kind: "txt" }) as UploadedFile,
     );
-  vi.spyOn(conversations, "create").mockResolvedValue({ id: "CB" } as never);
+  const set = { runtime: "claude-code", model: "a", effort: "low", useShared: false };
+  vi.spyOn(conversations, "create").mockResolvedValue({ id: "CB", settings: set } as never);
   // The conversation page (`chat`): its conversation, this account's, no run.
   vi.spyOn(conversations, "get").mockImplementation(
-    async (id: string) => ({ id, owned: true, title: "대화", runtime: "claude-code" }) as never,
+    async (id: string) =>
+      ({ id, owned: true, title: "대화", runtime: "claude-code", settings: set }) as never,
   );
   vi.spyOn(conversations, "activeRun").mockResolvedValue(null as never);
   Object.defineProperty(navigator, "onLine", { value: true, configurable: true });
@@ -180,6 +186,8 @@ async function scene(o: { strict?: boolean; first?: Promise<UploadedFile[]>; cha
     (button as unknown as Record<string, { onClick: () => void }>)[key]!.onClick();
     await tick();
   };
+  const textOf = (n: Node): string => (n.nodeValue ?? n.textContent) + n.kids.map(textOf).join("");
+  const text = () => textOf(page!.box as unknown as Node);
   const route = async (on: boolean) => {
     show = on;
     await tick();
@@ -200,6 +208,7 @@ async function scene(o: { strict?: boolean; first?: Promise<UploadedFile[]>; cha
     chips,
     removeLast,
     ask,
+    text,
     route,
     outbox,
     b,
@@ -596,7 +605,7 @@ describe("U3 — the new chat's slot is let go once nothing of it is under way (
     const create = vi
       .spyOn(conversations, "create")
       .mockResolvedValueOnce({ id: "CB" } as never)
-      .mockResolvedValueOnce({ id: "CC" } as never);
+      .mockResolvedValueOnce({ id: "CC", settings: {} } as never);
     t.db.used = true;
     await t.pick();
     expect(t.uploaded.mock.calls.map((c) => c[0])).toEqual(["CB"]);
@@ -1569,4 +1578,188 @@ it("review7 two conflicts in one list before the recheck starts require only one
     l.nameOf("FA") === second.name,
     l.nameOf("FB") === second.name,
   ]).toEqual([1, true, true]);
+});
+
+describe("#480: going on with a new chat's conversation, set to the chip before every send", () => {
+  const A = { runtime: "claude-code", model: "a", effort: "low", useShared: false };
+  const chip = async (t: Awaited<ReturnType<typeof scene>>, start: unknown) => {
+    t.qc.setQueryData(["settings", "defaults"], { start });
+    await t.tick();
+  };
+
+  it("nothing to start on comes while the first send is checked: nothing is sent, its text stays", async () => {
+    const t = await scene();
+    const put = vi.spyOn(conversations, "changeSettings");
+    await chip(t, A);
+    await t.edit("hello");
+    const read = held<UploadedFile[]>();
+    t.list.mockImplementationOnce(() => read.promise);
+    await t.enter();
+    await chip(t, null);
+    read.resolve([FA]);
+    await t.tick();
+    expect([t.sent.mock.calls.length, put.mock.calls.length]).toEqual([0, 0]);
+    expect(t.props("TEXTAREA").value).toBe("hello");
+    expect(t.chips()).toHaveLength(1);
+  });
+
+  it("set to the chip, then sent; refused: not sent, and set again by the next send", async () => {
+    const t = await scene();
+    const order: string[] = [];
+    const put = vi.spyOn(conversations, "changeSettings").mockImplementation(async (id, change) => {
+      order.push(`put ${id} ${change.model}`);
+      if (order.length === 1) throw new ApiError(403, "connection_limited");
+      return { id, settings: change } as never;
+    });
+    t.sent.mockImplementation(async (id: string) => (order.push(`send ${id}`), new Promise(() => {})));
+    await chip(t, A);
+    await t.edit("hello");
+    await t.enter();
+    expect(t.sent).not.toHaveBeenCalled();
+    expect([t.props("TEXTAREA").value, t.chips().length]).toEqual(["hello", 1]);
+    await t.enter();
+    expect(order).toEqual(["put CA a", "put CA a", "send CA"]);
+    expect(put.mock.calls[0]![1]).toEqual(A);
+  });
+
+  // One send, step by step: what it goes with is fixed at its Enter, and nothing goes once the screen has nothing to
+  // start on. Every answer is held and let go in the order the test says.
+  const B = { runtime: "codex", model: "b", effort: "low", useShared: false };
+  type Scene = Awaited<ReturnType<typeof scene>>;
+  const press = {
+    Enter: (t: Scene) => t.enter(),
+    "깊이 조사": (t: Scene) => t.ask(),
+  };
+  const HOW = ["Enter", "깊이 조사"] as const;
+  /** The chip on A, a text typed; `went`: what reached the server, in order. */
+  const typed = async () => {
+    const preview = vi.spyOn(settings, "preview").mockResolvedValue(B as never);
+    const t = await scene();
+    const went: string[] = [];
+    vi.spyOn(conversations, "changeSettings").mockImplementation(async (id, change) => {
+      went.push(`put ${id} ${change.model}`);
+      return { id, settings: change } as never;
+    });
+    t.sent.mockImplementation(async (id: string) => (went.push(`send ${id}`), new Promise(() => {})));
+    vi.spyOn(research, "start").mockImplementation(
+      async (id: string) => (went.push(`ask ${id}`), new Promise(() => {})),
+    );
+    await chip(t, A);
+    await t.edit("hello");
+    return { t, went, preview };
+  };
+  const pickB = () =>
+    (chipShown.props as { onChange: (c: object) => Promise<void> }).onChange({ runtime: "codex" });
+
+  it.each(HOW)("%s, nothing to start on comes while its settings are set: nothing is sent", async (how) => {
+    const { t, went } = await typed();
+    const set = held<never>();
+    vi.mocked(conversations.changeSettings).mockImplementationOnce(() => set.promise);
+    await press[how](t);
+    await chip(t, null);
+    set.resolve({ id: "CA", settings: A } as never);
+    await t.tick();
+    expect(went).toEqual([]);
+    expect([t.props("TEXTAREA").value, t.chips().length]).toEqual(["hello", 1]);
+  });
+
+  it.each(HOW)(
+    "%s, another runtime picked while its target is checked: the one at the press",
+    async (how) => {
+      const { t, went } = await typed();
+      const read = held<UploadedFile[]>();
+      t.list.mockImplementationOnce(() => read.promise);
+      await press[how](t);
+      await pickB();
+      await t.tick();
+      expect((chipShown.props as { settings: unknown }).settings).toEqual(B);
+      read.resolve([FA]);
+      await t.tick();
+      expect(went).toEqual(["put CA a", how === "Enter" ? "send CA" : "ask CA"]);
+    },
+  );
+
+  it("the default another while its target is checked: the one at the Enter", async () => {
+    const { t, went } = await typed();
+    const read = held<UploadedFile[]>();
+    t.list.mockImplementationOnce(() => read.promise);
+    await t.enter();
+    await chip(t, B);
+    read.resolve([FA]);
+    await t.tick();
+    expect(went).toEqual(["put CA a", "send CA"]);
+  });
+
+  it.each(HOW)("%s, its conversation set to another than asked: nothing is sent", async (how) => {
+    const { t, went } = await typed();
+    vi.mocked(conversations.changeSettings).mockResolvedValueOnce({ id: "CA", settings: B } as never);
+    await press[how](t);
+    expect(went).toEqual([]);
+    expect([t.props("TEXTAREA").value, t.chips().length]).toEqual(["hello", 1]);
+  });
+
+  // Nothing on the chip at the Enter: never set to a default read since; its own settings are looked at.
+  it.each([
+    ["set to A, nothing read since", A, undefined, ["send CA"]],
+    ["set to A, the default A read since", A, A, ["send CA"]],
+    ["set to A, the default B read since", A, B, []],
+    ["set to none, the default B read since", null, B, []],
+    ["set to none, nothing read since", null, undefined, []],
+  ] as const)("nothing on the chip at the Enter, its conversation %s", async (_n, now, since, all) => {
+    const { t, went } = await typed();
+    t.qc.setQueryData(["settings", "defaults"], {});
+    await t.tick();
+    vi.mocked(conversations.get).mockResolvedValue({ id: "CA", settings: now } as never);
+    const read = held<UploadedFile[]>();
+    t.list.mockImplementationOnce(() => read.promise);
+    await t.enter();
+    if (since) await chip(t, since);
+    read.resolve([FA]);
+    await t.tick();
+    expect([went, t.props("TEXTAREA").value]).toEqual([all, all.length ? "" : "hello"]);
+  });
+
+  it("a pick refused, another refused while the first send is checked: each is told by a send of its own", async () => {
+    const { t, went, preview } = await typed();
+    const said = () => t.text();
+    const [first, second] = ["허용되지 않은 런타임이에요", "허용되지 않은 모델이에요"];
+    preview.mockRejectedValueOnce(new ApiError(403, "runtime_not_allowed"));
+    await pickB().catch(() => {});
+    const read = held<UploadedFile[]>();
+    t.list.mockImplementationOnce(() => read.promise);
+    await t.enter();
+    preview.mockRejectedValueOnce(new ApiError(403, "model_not_allowed"));
+    await pickB().catch(() => {});
+    await chip(t, null);
+    read.resolve([FA]);
+    await t.tick();
+    expect([said().includes(first), said().includes(second)]).toEqual([true, false]);
+    await t.enter();
+    expect([said().includes(first), said().includes(second)]).toEqual([false, true]);
+    // Both told: blocked from here.
+    expect((chipShown.props as { none?: string }).none).toBe("런타임 고르기");
+    expect([went, t.props("TEXTAREA").value]).toEqual([[], "hello"]);
+  });
+
+  it.each([
+    ["approved", ["put CA b", "send CA"], "", false],
+    ["refused", [], "hello", true],
+  ] as const)(
+    "a pick being computed at the Enter, then %s while its target is checked: waited for",
+    async (_how, all, left, no) => {
+      const { t, went, preview } = await typed();
+      const answer = held<never>();
+      preview.mockReturnValueOnce(answer.promise);
+      const read = held<UploadedFile[]>();
+      t.list.mockImplementationOnce(() => read.promise);
+      const picking = pickB().catch(() => {});
+      await t.enter();
+      if (no) answer.reject(new ApiError(403, "runtime_not_allowed"));
+      else answer.resolve(B as never);
+      await picking;
+      read.resolve([FA]);
+      await t.tick();
+      expect([went, t.props("TEXTAREA").value]).toEqual([all, left]);
+    },
+  );
 });

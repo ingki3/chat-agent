@@ -16,6 +16,8 @@ export function RuntimeChip(props: {
   settings: ChatSettings | null;
   /** What `settings` come from is being read, with nothing read yet (#326). */
   reading: boolean;
+  /** Said instead of "쓸 수 있는 런타임 없음": one is to be picked here (#480). */
+  none?: string | undefined;
   options: RuntimeOption[] | undefined;
   onChange: (change: ChangeSettingsRequest) => Promise<void>;
   notice?: string | null | undefined;
@@ -68,7 +70,7 @@ export function RuntimeChip(props: {
       setChanging(false);
     }
   };
-  const label = chipLabel(s, options, props.reading);
+  const label = (!s && props.none) || chipLabel(s, options, props.reading);
 
   return (
     <span className="chipwrap" ref={wrap}>

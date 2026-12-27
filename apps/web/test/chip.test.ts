@@ -210,6 +210,23 @@ describe("ChipChoice: a send waits for the preview (review #101 4차)", () => {
     expect(m.calls[2]!.base).toEqual({ runtime: "codex", model: "gpt-6.1-sol" });
   });
 
+  it("#480 the last good choice is read without telling a failed preview: the send is still stopped once by it", async () => {
+    const m = manual();
+    const c = new ChipChoice<S>(m.preview);
+    expect(await c.last()).toBeNull();
+    void c.change(start, { runtime: "codex" });
+    const read = c.last();
+    await new Promise((r) => setTimeout(r, 0));
+    m.calls[0]!.resolve({ runtime: "codex", model: "gpt-6.1-sol" });
+    expect(await read).toEqual({ runtime: "codex", model: "gpt-6.1-sol" });
+    c.change(start, { model: "nope" }).catch(() => undefined);
+    await new Promise((r) => setTimeout(r, 0));
+    m.calls[1]!.reject(new Error("model_not_allowed"));
+    for (let i = 0; i < 2; i++) expect(await c.last()).toEqual({ runtime: "codex", model: "gpt-6.1-sol" });
+    await expect(c.settled()).rejects.toThrow("model_not_allowed");
+    expect(await c.settled()).toEqual({ runtime: "codex", model: "gpt-6.1-sol" });
+  });
+
   it("#312 a change made before anything is known goes in at once with no base (the server's start settings); a send waits for it", async () => {
     const m = manual();
     const c = new ChipChoice<S>(m.preview);

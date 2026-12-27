@@ -154,14 +154,26 @@ export class ChipChoice<S> {
     return next;
   }
 
-  /** The choice to create the conversation with (null: none made — the server's start settings). */
-  async settled(): Promise<S | null> {
-    const p = this.pending;
+  /** The last good choice, once every preview is in: a refused one stays for `settled` to tell (#480). */
+  last(): Promise<S | null> {
+    return this.pending.catch(() => this.good);
+  }
+
+  /** The choice as it is now, for one send to settle later: changes made meanwhile are not its own (#480). */
+  now(): Promise<S | null> {
+    return this.pending;
+  }
+
+  /** The choice to create the conversation with (null: the server's start). `told`: the one refused is the latest. */
+  async settled(p = this.pending, told?: () => void): Promise<S | null> {
     try {
       return await p;
     } catch (e) {
       // Reported once; the next send goes with the last good choice, unless another change came meanwhile.
-      if (this.pending === p) this.pending = Promise.resolve(this.good);
+      if (this.pending === p) {
+        this.pending = Promise.resolve(this.good);
+        told?.();
+      }
       throw e;
     }
   }
