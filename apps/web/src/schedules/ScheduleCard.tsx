@@ -1,9 +1,10 @@
 import { useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link } from "react-router";
 import type { ScheduleProposal } from "@agentlee/shared";
 import { ApiError, errorText, schedules, SCHEDULES_KEY } from "../api.js";
 import { chipLabel } from "../chat/chip.js";
+import { usePart } from "../closed.js";
 import {
   cardNotice,
   changedProposal,
@@ -23,7 +24,7 @@ export const proposalKey = (id: string) => ["schedule-proposal", id] as const;
  */
 export function ScheduleCard({ id }: { id: string }) {
   const qc = useQueryClient();
-  const q = useQuery({ queryKey: proposalKey(id), queryFn: () => schedules.proposal(id) });
+  const q = usePart({ queryKey: proposalKey(id), queryFn: () => schedules.proposal(id) });
   const done = (p: ScheduleProposal) => {
     qc.setQueryData(proposalKey(id), p);
     void qc.invalidateQueries({ queryKey: SCHEDULES_KEY });
@@ -81,6 +82,7 @@ export function ScheduleCard({ id }: { id: string }) {
         {p.status === "dismissed" && <span className="badge gray">취소함</span>}
         {p.status === "proposed" && <span className="badge">확인 필요</span>}
       </div>
+      {q.note}
       <dl className="sched-facts small">
         <dt>언제</dt>
         <dd data-testid="schedule-card-timing">

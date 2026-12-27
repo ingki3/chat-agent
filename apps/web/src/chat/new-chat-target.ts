@@ -327,8 +327,10 @@ export class NewChatTarget {
         if (signal?.aborted) return undefined;
         // Decided on the newest list there is (#376 U3: one that landed while this read waited for its other half — a
         // file removed or sent there since), never on this read's own if it is older — none: closed to this account since
-        // (#499), nothing there is this new chat's to go on with.
-        read = { gone: false, list: this.d.lists.latest(c) ?? [], hasMessages };
+        // (#499), as a break: read again, and that answer decides.
+        const list = this.d.lists.latest(c);
+        if (!list) throw new ApiError(0, "unknown");
+        read = { gone: false, list, hasMessages };
       } catch (e) {
         // Cut (nothing waits for it any more): no answer, not read again.
         if (signal?.aborted) return undefined;

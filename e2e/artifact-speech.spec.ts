@@ -312,7 +312,7 @@ test("the version on screen when it is pressed: an older one, or the newest show
   await button(page).click();
   await expect(box(page)).toHaveValue(request(h.id, 2));
 
-  // 503, then 200: the composer that took it is gone, and the new one starts empty.
+  // Closed (403), then open again: the composer that took it is gone, and the new one starts empty.
   let fail = true;
   await page.route(`**/api/conversations/${h.c.id}`, (route) =>
     fail && route.request().method() === "GET"

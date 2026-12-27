@@ -441,7 +441,7 @@ async function sendLiveFrame(
  * Speech into the composer (#477): a request of its own, apart from `ask()`, as a live frame's is — whatever refused it
  * (the outer login ran out, the network failed, another address it was sent on to: never followed, the sound goes
  * nowhere else) is only this request's error; no reload, no look at the outer login, so what is typed stays. The
- * account's own rules are `ask()`'s: another account's session locks the screens, a signed-out one shows the login.
+ * account's own rules are `ask()`'s (`sessionRefused`): the screens lock until the sign-in is read again.
  */
 async function askDictation<T>(
   schema: { parse: (v: unknown) => T },
@@ -464,8 +464,8 @@ async function askDictation<T>(
   const json: unknown = await res.json();
   if (res.ok) return schema.parse(json);
   const code = errorField(json) ?? "unknown";
-  if (code === "account_mismatch") onAccountMismatch(sent?.account);
-  if (code === "account_mismatch" || code === "unauthenticated") onUnauthenticated();
+  // (The outer login ran out: only an error here, as above.)
+  if (!OUTER_AUTH.has(code)) sessionRefused(res.status, code, "/api/dictation", sent?.account);
   throw new ApiError(res.status, code, json);
 }
 export const dictationApi = {

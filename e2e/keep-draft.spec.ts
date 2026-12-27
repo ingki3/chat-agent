@@ -46,14 +46,26 @@ const isRead = (page: Page) => expect(page.locator("#runtime-chip")).toContainTe
 
 /** The page's own reads of `path` (a conversation or a schedule itself): answered with `answer` (null: as they are). */
 async function reads(page: Page, path: string) {
-  const s = { answer: null as Answer | null, held: Promise.resolve(), asked: 0 };
+  const s = { answer: null as Answer | null, late: null as Answer | null, held: Promise.resolve(), asked: 0 };
   await page.route(`**${path}`, async (route) => {
     if (route.request().method() !== "GET") return route.fallback();
     s.asked++;
+    // `late`: the answer of the one read held next.
+    const late = s.late;
+    s.late = null;
     await s.held;
-    return s.answer ? s.answer(route) : route.fallback();
+    const answer = late ?? s.answer;
+    return answer ? answer(route) : route.fallback();
   });
   return s;
+}
+/** How many requests of `path` the page has the whole answer of. */
+function finished(page: Page, path: string) {
+  let n = 0;
+  page.on("requestfinished", (r) => {
+    if (r.url().endsWith(path)) n++;
+  });
+  return () => n;
 }
 type Reads = Awaited<ReturnType<typeof reads>>;
 /** Holds the reads until the returned function is called. */
@@ -100,6 +112,44 @@ async function watch(page: Page, text: string) {
     }).observe(document.body, { subtree: true, childList: true, attributes: true, characterData: true });
   }, text);
   return () => page.evaluate(() => (window as unknown as { drawnTimes: number }).drawnTimes);
+}
+
+/**
+ * How many times `text` was drawn with no lock over it — every change of the page and every frame — from the moment the
+ * page has read the first answer of `status` on (undefined: none read yet).
+ */
+async function watchFrom(page: Page, status: number, text: string) {
+  await page.evaluate(
+    ([status, text]) => {
+      const w = window as unknown as { bare?: number; fetch: typeof fetch };
+      const look = () => {
+        if (w.bare === undefined || document.querySelector('[data-testid="auth-lock"]')) return;
+        const typed = [...document.querySelectorAll("textarea")].some((x) => x.value.includes(text));
+        if (typed || document.body.textContent!.includes(text)) w.bare++;
+      };
+      const frame = () => (look(), void requestAnimationFrame(frame));
+      frame();
+      new MutationObserver(look).observe(document.body, {
+        subtree: true,
+        childList: true,
+        attributes: true,
+        characterData: true,
+      });
+      const real = w.fetch.bind(window);
+      w.fetch = async (...asked) => {
+        const res = await real(...asked);
+        if (res.status !== status) return res;
+        const body = await res.text();
+        const read = async () => ((w.bare ??= 0), body);
+        return Object.assign(new Response(body, { status, headers: res.headers }), {
+          text: read,
+          json: async () => JSON.parse(await read()) as unknown,
+        });
+      };
+    },
+    [status, text] as const,
+  );
+  return () => page.evaluate(() => (window as unknown as { bare?: number }).bare);
 }
 
 function count(page: Page, conversationId: string) {
@@ -289,6 +339,82 @@ for (const [name, answer] of FAILURES) {
   });
 }
 
+test("refused late, after a newer read of it answered (a reply's end reads it again): what is typed stays, and it is read once more (#499)", async ({
+  page,
+  baseURL,
+}) => {
+  const { id } = await newConversation(page.request, baseURL!, "늦은 거절");
+  await page.clock.install();
+  const read = await reads(page, `/api/conversations/${id}`);
+  const answered = finished(page, `/api/conversations/${id}`);
+  await page.goto(`/c/${id}`);
+  await isRead(page);
+  // Read as the minute passes: that one waits, to be refused.
+  const go = hold(read);
+  read.late = json(403, { error: "forbidden" });
+  await page.clock.fastForward(61_000);
+  await expect.poll(() => read.asked).toBe(2);
+  read.held = Promise.resolve();
+  await box(page).fill("보낸 글");
+  await box(page).press("Enter");
+  await expect(page.getByTestId("assistant")).toHaveAttribute("data-status", "complete");
+  await expect.poll(answered).toBeGreaterThan(1);
+  await drawn(page);
+  await box(page).fill("쓰던 글");
+  const before = read.asked;
+  go();
+  await expect.poll(() => read.asked).toBeGreaterThan(before);
+  await drawn(page);
+  await expect(box(page)).toHaveValue("쓰던 글");
+  await expect(userMessages(page)).toHaveCount(1);
+  // Refused from now on: closed.
+  read.answer = json(403, { error: "forbidden" });
+  await readAgain(page, read, { fails: false });
+  await expect(closedChat(page)).toBeVisible();
+});
+
+test("a schedule's runs read before stay when neither they nor the schedule can be read again, and say so until then; refused, they go (#499)", async ({
+  page,
+  baseURL,
+}) => {
+  const id = await newSchedule(page, baseURL!, "이력");
+  await page.request.post(`/api/schedules/${id}/run`, { headers: csrf(baseURL!) });
+  const run = page.getByTestId("schedule-run");
+  const stale = page.getByTestId("part-read-failed");
+  await expect
+    .poll(async () => {
+      const r = await page.request.get(`/api/schedules/${id}/runs`);
+      const { runs } = (await r.json()) as { runs: { status: string; resultSavedAt: number | null }[] };
+      return runs.map((x) => [x.status, x.resultSavedAt !== null]);
+    })
+    .toEqual([["succeeded", true]]);
+  await page.clock.install();
+  const one = await reads(page, `/api/schedules/${id}`);
+  const runs = await reads(page, `/api/schedules/${id}/runs`);
+  // A run with its result saved has the schedule read once more as the screen opens: over before anything fails.
+  const answered = finished(page, `/api/schedules/${id}`);
+  await page.goto(`/schedules/${id}`);
+  await expect(run).toHaveCount(1);
+  await expect.poll(answered).toBe(2);
+  await drawn(page);
+  one.answer = runs.answer = html(502);
+  await readAgain(page, runs, { fails: true, look: true });
+  await expect(failed(page)).toHaveText("최신 내용을 읽지 못했어요.");
+  await expect(stale).toHaveText("최신 내용을 읽지 못했어요.");
+  await expect(run).toHaveCount(1);
+  one.answer = runs.answer = null;
+  await readAgain(page, runs, { fails: false, look: true });
+  await expect(failed(page)).toHaveCount(0);
+  await expect(stale).toHaveCount(0);
+  await expect(run).toHaveCount(1);
+  runs.answer = json(403, { error: "forbidden" });
+  await readAgain(page, runs, { fails: false, look: true });
+  await expect(run).toHaveCount(0);
+  runs.answer = html(502);
+  await readAgain(page, runs, { fails: true, look: true });
+  await expect(run).toHaveCount(0);
+});
+
 test("a 403 page from in front (its sign-in is over): the page is loaded again, once, as before (#499)", async ({
   page,
   baseURL,
@@ -382,8 +508,11 @@ test("a message waiting, its screen left: kept waiting through a 403 with none o
     await expect(item).toContainText("대화를 확인하지 못했어요.");
     await expect(item).toContainText("대화 확인을 기다리는 중이에요.");
     expect(n.sends).toBe(0);
-    read.answer = refused ? json(403, { error: "forbidden" }) : null;
+    // Held until pressed: the tray looks again by itself too (the list of conversations read), and the row may go.
+    const looked = hold(read);
     await item.getByRole("button", { name: "다시 확인" }).click();
+    read.answer = refused ? json(403, { error: "forbidden" }) : null;
+    looked();
     if (refused) {
       await expect(item).toContainText("권한이 없어요.");
       expect(n.sends).toBe(0);
@@ -415,9 +544,9 @@ for (const [status, error] of [
       await held;
       return json(200, { ...state, user: null })(route);
     });
+    const drawnTimes = await watchFrom(page, status, "앞 사람의");
     await page.clock.fastForward(61_000);
     await expect(lock(page)).toBeVisible();
-    const drawnTimes = await watch(page, "앞 사람의");
     await page.clock.fastForward(5_000);
     await drawn(page);
     await expect(lock(page)).toBeVisible();

@@ -1,7 +1,8 @@
 import { useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link } from "react-router";
 import type { MemoryProposal } from "@agentlee/shared";
+import { usePart } from "../closed.js";
 import {
   ApiError,
   DREAMING_KEY,
@@ -28,7 +29,7 @@ import {
  */
 export function MemoryCard({ id }: { id: string }) {
   const qc = useQueryClient();
-  const q = useQuery({
+  const q = usePart({
     queryKey: memoryProposalKey(id),
     queryFn: () => memoryProposals.get(id),
     retry: false,
@@ -101,6 +102,7 @@ export function MemoryCard({ id }: { id: string }) {
         </b>
         {pending.length > 0 && <span className="badge">확인 필요</span>}
       </div>
+      {q.note}
       {summary && (
         <p
           className={`small ${p.decisions.some((d) => d.status === "expired") ? "notice warn" : "muted"}`}

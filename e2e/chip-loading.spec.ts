@@ -38,8 +38,10 @@ async function changed(route: Route, fields: Record<string, unknown>) {
 /** The page looked at again after a while: what it has read is old by now, and read again. */
 async function lookAgain(page: Page) {
   await page.clock.fastForward(6_000);
-  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange", { bubbles: true })));
+  await look(page);
 }
+const look = (page: Page) =>
+  page.evaluate(() => document.dispatchEvent(new Event("visibilitychange", { bubbles: true })));
 /** Two frames on: what the page was last answered is on the screen. */
 const drawn = (page: Page) =>
   page.evaluate(
@@ -108,7 +110,7 @@ for (const name of ["newChat", "chat", "newSchedule"] as const) {
   });
 }
 
-test("nothing to show once read, or the defaults not read: the chip says so as before; a conversation not read is the error screen (#326)", async ({
+test("nothing to show once read, or the defaults not read: the chip says so as before; a conversation not read: it waits, and says it is not read until it is (#326, #499)", async ({
   page,
   browser,
   baseURL,
@@ -135,9 +137,13 @@ test("nothing to show once read, or the defaults not read: the chip says so as b
   await page.goto(chat.url);
   await expect(page.getByTestId("read-failed")).toContainText("대화를 열 수 없어요", { timeout: 10_000 });
   await says(page, LOADING);
+  await page.unroute(chat.read);
+  await look(page);
+  await expect(page.getByTestId("read-failed")).toHaveCount(0);
+  await says(page, OPUS);
 });
 
-test("what was read stays on the chip while it is read again and when that fails; a conversation then is the error screen (#326)", async ({
+test("what was read stays on the chip while it is read again and when that fails; a conversation then says so beside it, until read again (#326, #499)", async ({
   page,
   browser,
   baseURL,
@@ -166,6 +172,10 @@ test("what was read stays on the chip while it is read again and when that fails
     await drawn(page);
     if (url === chat.url) {
       await expect(page.getByTestId("read-failed")).toHaveText("최신 내용을 읽지 못했어요.");
+      await says(page, OPUS);
+      await page.unroute(read);
+      await look(page);
+      await expect(page.getByTestId("read-failed")).toHaveCount(0);
     }
     await says(page, OPUS);
     await page.unroute(read);

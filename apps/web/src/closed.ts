@@ -1,5 +1,12 @@
-import { useState } from "react";
-import type { QueryClient, QueryKey } from "@tanstack/react-query";
+import { createElement, useState } from "react";
+import {
+  useQuery,
+  useQueryClient,
+  type Query,
+  type QueryClient,
+  type QueryKey,
+  type UseQueryOptions,
+} from "@tanstack/react-query";
 import { ApiError } from "./api.js";
 import { listsOf } from "./chat/big-upload.js";
 
@@ -11,32 +18,49 @@ export const isClosed = (e: unknown): boolean =>
 /** Read again once after a failure, as everywhere — but the app's own word is taken at once (the next may be a 502). */
 export const retryUnlessClosed = (failures: number, e: Error) => failures < 1 && !isClosed(e);
 
+/** Reads in the order they were asked for, and of each query the newest one that succeeded. */
+let asked = 0;
+const newest = new WeakMap<Query, number>();
+
 /**
  * Reads what `key` holds. Closed (`isClosed`): what was read of it before is dropped, with every other read that names
- * `id` (its messages, runs, files) — nothing of it can show again before a read answers with it. Read: whatever of
- * those failed with nothing to show is read again too.
+ * `id` (its messages, runs, files; null: a piece read on its own) — nothing of it can show again before a read answers
+ * with it. A read asked for later that already succeeded: which of the two holds now is not known — on screen it is
+ * read again and that answer decides; with no screen (nothing typed to lose) it is dropped. Read: whatever of those has
+ * nothing to show and failed — or was on its way by now and fails yet — is read once more.
  */
 export async function readOpen<T>(
   qc: QueryClient,
   key: QueryKey,
-  id: string,
+  id: string | null,
   read: () => Promise<T>,
 ): Promise<T> {
+  const at = ++asked;
   const cache = qc.getQueryCache();
-  const own = cache.find({ queryKey: key, exact: true });
-  const others = () => cache.getAll().filter((q) => q !== own && q.queryKey.includes(id));
+  const find = () => cache.find({ queryKey: key, exact: true });
+  const others = () => cache.getAll().filter((q) => id && q !== find() && q.queryKey.includes(id));
   try {
     const v = await read();
-    for (const q of others())
-      if (q.state.status === "error" && q.state.data === undefined && q.isActive())
-        void qc.refetchQueries({ queryKey: q.queryKey, exact: true });
+    const own = find();
+    if (own) newest.set(own, Math.max(at, newest.get(own) ?? 0));
+    const empty = (q: Query) => q.state.status === "error" && q.state.data === undefined;
+    for (const { queryKey, state, promise } of others())
+      if (state.data === undefined)
+        void Promise.resolve(promise)
+          .catch(() => {})
+          .then(() => qc.refetchQueries({ queryKey, exact: true, type: "active", predicate: empty }));
     return v;
   } catch (e) {
     if (isClosed(e)) {
-      own?.setState({ data: undefined, dataUpdatedAt: 0, status: "error", error: e as Error });
-      for (const q of others())
-        if (q.state.data !== undefined || q.state.fetchStatus !== "idle") cache.remove(q);
-      listsOf(qc)?.drop(id);
+      const own = find();
+      if (own?.isActive() && own.state.data !== undefined && at < (newest.get(own) ?? 0))
+        void qc.invalidateQueries({ queryKey: key, exact: true });
+      else {
+        own?.setState({ data: undefined, dataUpdatedAt: 0, status: "error", error: e as Error });
+        for (const q of others())
+          if (q.state.data !== undefined || q.state.fetchStatus !== "idle") cache.remove(q);
+        if (id) listsOf(qc)?.drop(id);
+      }
     }
     throw e;
   }
@@ -49,3 +73,17 @@ export function useClosed(q: { data: unknown; error: unknown }): unknown {
   if (now !== closed) setClosed(now);
   return now;
 }
+
+/**
+ * A piece of a screen (a card, a list) read on its own. `error`: what stands in its place — its refusal, or its first
+ * read's failure; a later failure leaves it, with `note` beside it.
+ */
+export function usePart<T>(o: UseQueryOptions<T> & { queryFn: () => Promise<T> }) {
+  const qc = useQueryClient();
+  const queryFn = () => readOpen(qc, o.queryKey, null, o.queryFn);
+  const q = useQuery({ retry: retryUnlessClosed, ...o, queryFn });
+  const error = useClosed(q) ?? (q.data === undefined ? q.error : null);
+  const note = q.isError && !error && createElement("p", NOTE, "최신 내용을 읽지 못했어요.");
+  return { data: q.data, error, isError: !!error, note };
+}
+const NOTE = { className: "muted small", role: "status", "data-testid": "part-read-failed" };

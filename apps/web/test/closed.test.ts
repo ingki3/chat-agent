@@ -1,9 +1,10 @@
-import { QueryClient } from "@tanstack/react-query";
+import { QueryClient, QueryObserver } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FILE_LIMITS, type UploadedFile } from "@agentlee/shared";
 import {
   ApiError,
   conversations,
+  dictationApi,
   errorText,
   references,
   setAccountMismatchHandler,
@@ -159,6 +160,158 @@ describe("closed: what was read is dropped (#499)", () => {
   });
 });
 
+/**
+ * C on screen, read twice: the second read asked for before the first is answered (as a reply's end does). Each
+ * request waits for its answer — `answer(n, …)` — in any order.
+ */
+async function readTwice() {
+  const o = await opened();
+  const asked: { yes: (v: unknown) => void; no: (e: unknown) => void }[] = [];
+  const key = ["conversation", C];
+  const screen = new QueryObserver<unknown>(o.cache, {
+    queryKey: key,
+    queryFn: () =>
+      readOpen(
+        o.cache,
+        key,
+        C,
+        () => new Promise((yes, no) => asked.push({ yes, no: (e) => no(e as Error) })),
+      ),
+    retry: retryUnlessClosed,
+    retryDelay: 1,
+  });
+  const leave = screen.subscribe(() => {});
+  const again = () => void o.cache.invalidateQueries({ queryKey: key, exact: true });
+  again();
+  expect(asked).toHaveLength(2);
+  const settled = async () => {
+    for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 2));
+  };
+  const answer = async (n: number, with_: unknown) => {
+    if (with_ instanceof Error) asked[n - 1]!.no(with_);
+    else asked[n - 1]!.yes(with_);
+    await settled();
+  };
+  const files = () => o.lists.latest(C)?.map((f) => f.id);
+  const state = () => ({
+    conversation: o.cache.getQueryData(key),
+    closed: isClosed(screen.getCurrentResult().error),
+    files: files(),
+    asked: asked.length,
+  });
+  return { ...o, answer, again, leave, state };
+}
+const OLD = { of: "conversation" };
+const NEW = { of: "read 2" };
+const shut = (asked: number) => ({ conversation: undefined, closed: true, files: undefined, asked });
+const open = (conversation: unknown, asked: number) => ({
+  conversation,
+  closed: false,
+  files: ["F1"],
+  asked,
+});
+
+describe.each(refusals)(
+  "closed: two reads under way, one refused (%s) — by when they were asked for (#499)",
+  (_n, no) => {
+    const broken = new ApiError(502, "unknown");
+    it("1st refused, then 2nd read: closed until the 2nd, then open by itself", async () => {
+      const t = await readTwice();
+      await t.answer(1, no);
+      expect(t.state()).toEqual(shut(2));
+      await t.answer(2, NEW);
+      expect(t.state()).toEqual({ ...open(NEW, 2), files: undefined });
+    });
+    it("2nd read, then 1st refused: nothing dropped — asked once more; read: open", async () => {
+      const t = await readTwice();
+      await t.answer(2, NEW);
+      await t.answer(1, no);
+      expect(t.state()).toEqual(open(NEW, 3));
+      await t.answer(3, { of: "read 3" });
+      expect(t.state()).toEqual(open({ of: "read 3" }, 3));
+    });
+    it("2nd read, then 1st refused, and the one asked once more refused too: closed, dropped", async () => {
+      const t = await readTwice();
+      await t.answer(2, NEW);
+      await t.answer(1, no);
+      await t.answer(3, no);
+      expect(t.state()).toEqual(shut(3));
+    });
+    it("2nd read, then 1st refused, and the one asked once more not answered: as any failure — and not asked on and on", async () => {
+      const t = await readTwice();
+      await t.answer(2, NEW);
+      await t.answer(1, no);
+      await t.answer(3, broken);
+      await t.answer(4, broken);
+      expect(t.state()).toEqual(open(NEW, 4));
+    });
+    it("2nd read, a 3rd under way, then 1st refused: the 3rd asked again; the 3rd refused after all: closed", async () => {
+      const t = await readTwice();
+      await t.answer(2, NEW);
+      t.again();
+      await t.answer(1, no);
+      expect(t.state()).toEqual(open(NEW, 4));
+      await t.answer(3, no);
+      expect(t.state()).toEqual(shut(4));
+    });
+    it("3rd read, then 1st read, then 2nd refused: still older than the newest — nothing dropped, asked once more", async () => {
+      const t = await readTwice();
+      t.again();
+      await t.answer(3, NEW);
+      await t.answer(1, { of: "read 1" });
+      await t.answer(2, no);
+      expect(t.state()).toEqual(open(NEW, 4));
+    });
+    it("1st read, then 2nd refused: closed", async () => {
+      const t = await readTwice();
+      await t.answer(1, { of: "read 1" });
+      expect(t.state()).toEqual(open(OLD, 2));
+      await t.answer(2, no);
+      expect(t.state()).toEqual(shut(2));
+    });
+    it("2nd refused, then 1st read: closed all the same", async () => {
+      const t = await readTwice();
+      await t.answer(2, no);
+      await t.answer(1, { of: "read 1" });
+      expect(t.state()).toEqual(shut(2));
+    });
+    it.each([
+      [1, 2],
+      [2, 1],
+    ])("both refused (%i, then %i): closed, not asked again", async (first, second) => {
+      const t = await readTwice();
+      await t.answer(first, no);
+      await t.answer(second, no);
+      expect(t.state()).toEqual(shut(2));
+    });
+    it("2nd read, 3rd refused, then 1st refused: closed, not asked again", async () => {
+      const t = await readTwice();
+      await t.answer(2, NEW);
+      t.again();
+      await t.answer(3, no);
+      await t.answer(1, no);
+      expect(t.state()).toEqual(shut(3));
+    });
+    it("2nd not answered (502, twice), then 1st refused: closed — a failure is no newer word", async () => {
+      const t = await readTwice();
+      await t.answer(2, broken);
+      await t.answer(3, broken);
+      expect(t.state()).toEqual(open(OLD, 3));
+      await t.answer(1, no);
+      expect(t.state()).toEqual(shut(3));
+    });
+    it("the screen left, then refused: dropped — a newer one read before it or not", async () => {
+      for (const newer of [false, true]) {
+        const t = await readTwice();
+        if (newer) await t.answer(2, NEW);
+        t.leave();
+        await t.answer(newer ? 1 : 2, no);
+        expect([t.kept(), t.state().asked]).toEqual([NOTHING, 2]);
+      }
+    });
+  },
+);
+
 describe("closed: a message waiting for its conversation goes to the tray (#499)", () => {
   /** C on screen, not read yet, a message waiting there for it. */
   const waiting = () => {
@@ -207,6 +360,7 @@ describe("who is signed in is not known any more (#499)", () => {
   const asked = {
     "one request": () => conversations.get(C),
     another: () => references.download(C, "apa", false, "txt"),
+    "speech into the composer": () => dictationApi.available(),
   };
   for (const [name, ask] of Object.entries(asked)) {
     it.each([
