@@ -8,6 +8,7 @@ import { csrf, newConversation, newMember, signIn } from "./helpers.js";
  */
 const LOADING = "불러오는 중…";
 const NONE = "쓸 수 있는 런타임 없음";
+const FAILED = "불러오지 못함";
 const OPUS = "Claude Code · Opus 5.5";
 const DEFAULTS = "**/api/settings/defaults";
 const PREVIEW = "**/api/settings/preview";
@@ -19,7 +20,7 @@ async function says(page: Page, text: string) {
   const name = chip(page).locator(".rt-name");
   await expect(name).toHaveText(text, { timeout: 10_000 });
   await expect(name).toBeVisible();
-  await expect(chip(page)).toHaveAccessibleName(`런타임·모델: ${text}`);
+  await expect(chip(page)).toHaveAccessibleName(`런타임·모델: ${text === FAILED ? "기본값을 " : ""}${text}`);
 }
 function gate() {
   let open!: () => void;
@@ -110,7 +111,7 @@ for (const name of ["newChat", "chat", "newSchedule"] as const) {
   });
 }
 
-test("nothing to show once read, or the defaults not read: the chip says so as before; a conversation not read: it waits, and says it is not read until it is (#326, #499)", async ({
+test("nothing to show once read, or the defaults not read: the chip says which; a conversation not read: it waits, and says it is not read until it is (#326, #499, #515)", async ({
   page,
   browser,
   baseURL,
@@ -120,7 +121,7 @@ test("nothing to show once read, or the defaults not read: the chip says so as b
   await page.route(DEFAULTS, unavailable);
   for (const { url } of [newChat, newSchedule]) {
     await page.goto(url);
-    await says(page, NONE);
+    await says(page, FAILED);
   }
   await page.unroute(DEFAULTS);
   await page.route(DEFAULTS, (route) => changed(route, { start: null }));

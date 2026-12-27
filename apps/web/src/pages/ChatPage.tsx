@@ -51,7 +51,15 @@ import {
 } from "../chat/Attachments.js";
 import { FileLists, useBigUploads, type ChatSlot } from "../chat/big-upload.js";
 import { NewChatTarget } from "../chat/new-chat-target.js";
-import { ChipChoice, differs, noticeText, takeFallbackNotice, withoutNotice } from "../chat/chip.js";
+import {
+  ChipChoice,
+  chipRead,
+  differs,
+  noticeText,
+  readAgain,
+  takeFallbackNotice,
+  withoutNotice,
+} from "../chat/chip.js";
 import { CopyButton } from "../chat/CopyButton.js";
 import { handoverOf, SPEECH_NOTE, type Handover, type HandoverState } from "../chat/handover.js";
 import { useDropTarget } from "../chat/FileDrop.js";
@@ -853,8 +861,12 @@ export function ChatPage() {
         chip={
           <RuntimeChip
             settings={chatSettings}
-            reading={!conv.data}
+            from="read"
+            // Not read, it is said beside the composer (#499).
+            unread={!conv.data}
             options={usable.data}
+            list={chipRead(usable)}
+            onReadAgain={() => readAgain(usable)}
             onChange={changeSettings}
             notice={notice?.id === id ? notice.text : null}
             pending={differs(chatSettings, lastAssistant)}
@@ -1390,9 +1402,11 @@ export function NewChatPage() {
         chip={
           <RuntimeChip
             settings={shown}
-            reading={defaults.isPending}
+            from={chipRead(defaults)}
             none={blocked && "런타임 고르기"}
             options={usable.data}
+            list={chipRead(usable)}
+            onReadAgain={() => readAgain(usable, defaults)}
             onChange={change}
           />
         }

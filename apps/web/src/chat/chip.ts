@@ -16,13 +16,50 @@ export const RUNTIME_NAME: Record<string, string> = { "claude-code": "Claude Cod
 export const modelLabel = (options: RuntimeOption[] | undefined, runtime: string, model: string) =>
   options?.find((o) => o.runtime === runtime)?.models.find((m) => m.id === model)?.label ?? model;
 
-/** `Claude Code · Opus 5.5`; with none to show, `reading`: what it comes from is still being read (#326). */
+/**
+ * Where a read stands (#515): on its way — also when it is made again, whatever was read before —, failed, or read.
+ * One that waits for the connection keeps what came of it last.
+ */
+export type ChipRead = "reading" | "failed" | "read";
+type Asked = { isPending: boolean; isError: boolean; isFetching: boolean };
+export const chipRead = (q: Asked): ChipRead =>
+  q.isPending || q.isFetching ? "reading" : q.isError ? "failed" : "read";
+
+/** "다시 시도" (#515): asks again for each of `reads` that failed — none that is there or on its way. */
+export const readAgain = (...reads: (Asked & { refetch: () => unknown })[]) => {
+  for (const q of reads) if (chipRead(q) === "failed") void q.refetch();
+};
+
+/** No runtime can be picked: there is none, or each is at its usage limit. Not known without a list. */
+export const nothingToPick = (options: RuntimeOption[] | undefined, now: number) =>
+  options?.every((o) => runtimeLimit(o, now).blocked) ?? false;
+
+export type Reads = {
+  /** A runtime is shown: where the defaults stand does not count then. */
+  shown: boolean;
+  options: RuntimeOption[] | undefined;
+  /** The read of `options` (once it failed, the ones read before may still be there), and that of the defaults. */
+  list: ChipRead;
+  from: ChipRead;
+  now: number;
+};
+
+/** What the chip's popover and the schedule form say of the two reads (#515), decided in this one place. */
+export function readsSay(q: Reads): "reading" | "nothing to pick" | "no list" | "no defaults" | null {
+  const from = q.shown ? "read" : q.from;
+  if (q.list === "reading" || from === "reading") return "reading";
+  if (q.list === "failed") return "no list";
+  if (nothingToPick(q.options, q.now)) return "nothing to pick";
+  return from === "failed" ? "no defaults" : null;
+}
+
+/** `Claude Code · Opus 5.5`; with none to show, `from`: where the read it comes from stands (#326, #515). */
 export function chipLabel(
   s: { runtime: string; model: string } | null,
   options?: RuntimeOption[],
-  reading = false,
+  from: ChipRead = "read",
 ): string {
-  if (!s) return reading ? "불러오는 중…" : "쓸 수 있는 런타임 없음";
+  if (!s) return { reading: "불러오는 중…", failed: "불러오지 못함", read: "쓸 수 있는 런타임 없음" }[from];
   const name = RUNTIME_NAME[s.runtime] ?? s.runtime;
   return s.model ? `${name} · ${modelLabel(options, s.runtime, s.model)}` : name;
 }

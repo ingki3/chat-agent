@@ -138,14 +138,14 @@ type Notes = Parameters<typeof formNotes>[0];
 const q: Notes = {
   shown: false,
   options: [FREE],
-  optionsFailed: false,
-  start: "none",
+  list: "read",
+  from: "read",
   failure: null,
   now: NOW,
 };
 const PICK = "기본값을 지금 쓸 수 없어요 — 런타임을 골라 주세요.";
 const ADMIN = "쓸 수 있는 런타임이 없어요 — 관리자에게 문의하세요.";
-const LIST = "런타임 목록을 불러오지 못했어요 — 화면을 새로 고쳐 주세요.";
+const LIST = "런타임 목록을 불러오지 못했어요 — 위의 런타임·모델을 눌러 다시 시도해 주세요.";
 const failedText = (error: unknown) => formNotes({ ...q, failure: { error, at: NOW } }).failed;
 
 describe("the line next to the chip (#326 C2)", () => {
@@ -159,26 +159,28 @@ describe("the line next to the chip (#326 C2)", () => {
     expect(line({})).toBe(PICK);
   });
   it("the defaults could not be read", () => {
-    expect(line({ start: "failed" })).toBe("기본값을 불러오지 못했어요 — 런타임을 골라 주세요.");
+    expect(line({ from: "failed" })).toBe("기본값을 불러오지 못했어요 — 런타임을 골라 주세요.");
   });
   it("nothing to pick: an empty list, or every runtime at its limit — until the limit ends", () => {
-    for (const start of ["none", "failed"] as const) {
-      expect(line({ start, options: [] })).toBe(ADMIN);
-      expect(line({ start, options: [LIMITED] })).toBe(ADMIN);
-      expect(line({ start, options: [LIMITED, FREE] })).not.toBe(ADMIN);
-      expect(line({ start, options: [LIMITED], now: NOW + 1 })).not.toBe(ADMIN);
+    for (const from of ["read", "failed"] as const) {
+      expect(line({ from, options: [] })).toBe(ADMIN);
+      expect(line({ from, options: [LIMITED] })).toBe(ADMIN);
+      expect(line({ from, options: [LIMITED, FREE] })).not.toBe(ADMIN);
+      expect(line({ from, options: [LIMITED], now: NOW + 1 })).not.toBe(ADMIN);
     }
   });
   it("the list could not be read: said with or without a choice, and with a list read before", () => {
     for (const shown of [true, false])
       for (const options of [undefined, [FREE], [LIMITED]])
-        expect(line({ shown, options, optionsFailed: true })).toBe(LIST);
+        expect(line({ shown, options, list: "failed" })).toBe(LIST);
   });
-  it("a choice shown, or still reading: nothing", () => {
-    for (const start of ["none", "failed", "loading", "ready"] as const)
-      expect(line({ start, shown: true })).toBeNull();
-    expect(line({ start: "loading" })).toBeNull();
-    expect(line({ options: undefined })).toBeNull();
+  it("a choice shown, or one of the two being read — again too (#515): nothing", () => {
+    for (const from of ["read", "failed", "reading"] as const) expect(line({ from, shown: true })).toBeNull();
+    for (const options of [undefined, [FREE], [LIMITED], []])
+      for (const other of ["read", "failed", "reading"] as const) {
+        expect(line({ options, from: "reading", list: other })).toBeNull();
+        expect(line({ options, from: other, list: "reading" })).toBeNull();
+      }
   });
 });
 
@@ -192,22 +194,25 @@ describe("a save refused with nothing to start on (409, #326 C2)", () => {
 
   it("says the chip's line, as the list, the limits and the defaults stand now", () => {
     // The list still on its way, whatever the defaults do: not the administrator's line.
-    for (const start of ["none", "failed", "loading"] as const)
-      expect(both({ start, options: undefined })).toBe(PICK);
+    for (const from of ["read", "failed", "reading"] as const)
+      expect(both({ from, list: "reading", options: undefined })).toBe(PICK);
     expect(both({})).toBe(PICK);
     expect(both({ options: [] })).toBe(ADMIN);
     expect(both({ options: [LIMITED] })).toBe(ADMIN);
     expect(both({ options: [LIMITED], now: NOW + 1 })).toBe(PICK);
-    expect(both({ optionsFailed: true })).toBe(LIST);
+    expect(both({ list: "failed" })).toBe(LIST);
   });
   it("is not over by itself: defaults to start on, whenever they were asked for, change nothing", () => {
     for (const shown of [true, false]) {
-      expect(both({ shown, start: "ready" })).toBe(PICK);
-      expect(both({ shown, start: "ready", options: [LIMITED] })).toBe(ADMIN);
-      expect(both({ shown, start: "ready", optionsFailed: true })).toBe(LIST);
+      expect(both({ shown })).toBe(PICK);
+      expect(both({ shown, options: [LIMITED] })).toBe(ADMIN);
+      expect(both({ shown, list: "failed" })).toBe(LIST);
+      // Nor does a read under way (#515).
+      expect(both({ shown, list: "reading", from: "reading" })).toBe(PICK);
+      expect(both({ shown, list: "reading", from: "reading", options: [LIMITED] })).toBe(ADMIN);
     }
     // Before the defaults that could not be read, too.
-    expect(both({ start: "failed" })).toBe(PICK);
+    expect(both({ from: "failed" })).toBe(PICK);
   });
 });
 

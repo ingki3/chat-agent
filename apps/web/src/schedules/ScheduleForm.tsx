@@ -8,7 +8,7 @@ import {
   type ScheduleTiming,
 } from "@agentlee/shared";
 import { errorText, schedules, settings as settingsApi } from "../api.js";
-import { ChipChoice } from "../chat/chip.js";
+import { ChipChoice, chipRead, readAgain } from "../chat/chip.js";
 import { useOutbox } from "../chat/outbox.js";
 import { holdReload } from "../outer-login.js";
 import { RuntimeChip } from "../chat/RuntimeChip.js";
@@ -150,14 +150,8 @@ export function ScheduleForm(props: {
     const t = setTimeout(() => setClock(limitEnd), wait);
     return () => clearTimeout(t);
   }, [limitEnd]);
-  const notes = formNotes({
-    shown: shown !== null,
-    options: usable.data,
-    optionsFailed: usable.isError,
-    start: defaults.data?.start ? "ready" : defaults.isError ? "failed" : defaults.data ? "none" : "loading",
-    failure,
-    now,
-  });
+  const reads = { options: usable.data, list: chipRead(usable), from: chipRead(defaults) };
+  const notes = formNotes({ ...reads, shown: shown !== null, failure, now });
   const [saving, setSaving] = useState(false);
   const timing = timingOf(d);
   const next = useNextRuns(timing, d.timeZone);
@@ -408,8 +402,9 @@ export function ScheduleForm(props: {
         <div className="row wrap" aria-labelledby={f("rt")}>
           <RuntimeChip
             settings={shown}
-            reading={defaults.isPending}
-            options={usable.data}
+            {...reads}
+            // A schedule being edited starts from its own settings: the defaults are not asked for again.
+            onReadAgain={() => (editing ? readAgain(usable) : readAgain(usable, defaults))}
             onChange={change}
             locked={saving}
             note="이 예약에만 적용돼요. 허용된 런타임·모델만 고를 수 있어요."
