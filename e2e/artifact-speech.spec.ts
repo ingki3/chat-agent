@@ -122,7 +122,7 @@ const caretAtEnd = (page: Page) =>
     el.selectionEnd === el.value.length,
   ]);
 
-test("shown only from a detail read again for the version on screen: switched off meanwhile, it goes at once (T1)", async ({
+test("the menu stays; what is in it comes only from a detail read again for the version on screen: switched off meanwhile, it goes at once (T1)", async ({
   page,
   baseURL,
 }) => {
@@ -261,6 +261,8 @@ test("the buttons beside the menu keep their places while the detail is read aga
   ];
   const places = () =>
     Promise.all([...ids, "artifact-convert"].map((id) => page.getByTestId(id).boundingBox()));
+  // From a toolbar that is all there: what comes to it late still moves it (#601).
+  await expect(page.getByTestId("public-link-open")).toBeVisible();
   for (const late of [false, true])
     for (const id of ids) {
       await test.step(`${id}, answered ${late ? "late" : "at once"}`, async () => {
@@ -701,7 +703,7 @@ test("the menu by its keys: a held Enter opens it and picks nothing; Escape clos
   await page.getByTestId("artifact-frame").click({ position: { x: 20, y: 200 } });
   await expect(slides(page)).toHaveCount(0);
   await expect(page).toHaveURL(here);
-  // From the frame to the page is a return to it: the menu is there again once the detail is read again.
+  // From the frame to the page is a return to it: the menu stays, what is in it is there again once the detail is read again.
   const read = page.waitForResponse(`**/api/artifacts/${h.id}`);
   await page.getByTestId("artifact-title").click();
   await read;

@@ -108,7 +108,7 @@ describe('"다른 형식으로" (#478 C1, T1)', () => {
     }
   });
 
-  it("only from a detail confirmed for this version, never on a redacted one, nor for someone it is shared with", () => {
+  it("the button stays while the detail is read again (only what is in it waits); never on a redacted version, nor for someone it is shared with", () => {
     expect(page({ speech: true })).toBe(true);
     // Speech off: slides are still there.
     expect(page({})).toBe(true);
