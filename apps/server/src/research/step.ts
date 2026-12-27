@@ -1,4 +1,4 @@
-import type { ResearchErrorCode } from "@agentlee/shared";
+import type { ResearchErrorCode, UsagePurpose } from "@agentlee/shared";
 import type { McpTokens } from "../isolation/tokens.js";
 import { logEvent, type EventLogger } from "../logging.js";
 import {
@@ -32,6 +32,8 @@ export type StepSpec = {
   connectionVersion: number | null;
   model: string;
   effort: string | null;
+  /** What its usage is recorded as. Default `research`; a conversation's title (#557) is a step too. */
+  purpose?: UsagePurpose | undefined;
   systemPrompt: string;
   /**
    * The turn's text — or a function giving it, called right before the turn is sent (after the session and our MCP
@@ -244,7 +246,7 @@ function record(spec: StepSpec, deps: StepDeps, report: UsageReport): void {
         runtime: spec.adapter.id,
         model: spec.model,
         connectionId: spec.connectionId,
-        purpose: "research",
+        purpose: spec.purpose ?? "research",
       },
       report,
     );
@@ -254,7 +256,7 @@ function record(spec: StepSpec, deps: StepDeps, report: UsageReport): void {
       runId: spec.stepId,
       runtime: spec.adapter.id,
       attempt: 1,
-      purpose: "research",
+      purpose: spec.purpose ?? "research",
       err: e,
     });
   }

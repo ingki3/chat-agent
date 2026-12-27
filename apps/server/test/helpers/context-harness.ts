@@ -101,7 +101,7 @@ export async function startContextApp(
     return run;
   };
   const newConversation = async () => {
-    const r = await req("POST", "/api/conversations", {});
+    const r = await req("POST", "/api/conversations", { title: "시험" });
     expect(r.statusCode).toBe(201);
     return (r.json() as { id: string }).id;
   };

@@ -90,6 +90,7 @@ import { CitationStore } from "../citations/store.js";
 import { ArtifactStore } from "../artifacts/store.js";
 import { FINANCE_CHART_TOOL } from "@agentlee/mcp-tools/finance";
 import { SummaryStore } from "../conversations/summaries.js";
+import { askTitle, wantsTitle } from "../conversations/title.js";
 import { MEETING_NOTE_MAX } from "../meetings/live.js";
 import {
   attachmentLines,
@@ -519,6 +520,14 @@ export class RunManager {
   >();
   /** The same lifetimes per conversation (#54): a deleted conversation's sessions are forgotten once these are over. */
   private readonly workByConversation = new Map<string, Set<Promise<void>>>();
+  /** Titles being written (#557): they may outlive their run, so whatever stops a run's session stops them here. */
+  private readonly titles = new Set<{
+    conversationId: string;
+    userId: string;
+    connectionId: string | null;
+    abort: AbortController;
+    work: Promise<unknown>;
+  }>();
   /** MCP call tokens: one per run, revoked when the run ends (#42). */
   readonly mcpTokens: McpTokens;
   /** Set by shutdown(): no new run may start after that. */
@@ -560,6 +569,7 @@ export class RunManager {
     // Deleting a conversation (its runs cascade) stops what is running there first.
     conversations.onDelete((conversationId) => {
       for (const [id, live] of this.live) if (live.conversationId === conversationId) this.drop(id, live);
+      this.stopTitles((t) => t.conversationId === conversationId);
     });
     // A deactivated user's runs stop (their streams are closed by watchAccess).
     events.on("user-access-changed", (e) => {
@@ -570,7 +580,68 @@ export class RunManager {
         .where(and(eq(runs.userId, e.userId), inArray(runs.status, ["queued", "running"])))
         .all())
         void this.interrupt(r.id);
+      this.stopTitles((t) => t.userId === e.userId);
     });
+  }
+
+  /** Stops the titles being written that match; settles once their sessions are over (#557). */
+  private stopTitles(
+    match: (t: { conversationId: string; userId: string; connectionId: string | null }) => boolean,
+  ) {
+    const mine = [...this.titles].filter(match);
+    for (const t of mine) t.abort.abort();
+    return Promise.all(mine.map((t) => t.work));
+  }
+
+  /**
+   * A title from the conversation's first question (#557, FR-2.2), beside the answer: a session of its own with the
+   * summary's model on the run's connection. Never breaks, delays or fails the run; not made → the title stays.
+   */
+  private writeTitle(run: RunRow, live: Live, adapter: RuntimeAdapter, question: string): void {
+    // Looked at now, not when the run began: a stop asked for or a name given before the answer began wins.
+    const conv = this.conversations.get(run.conversationId);
+    if (live.interruptRequested || conv?.kind !== "normal" || conv.titleSource !== "auto") return;
+    if (!wantsTitle(question)) return;
+    const abort = new AbortController();
+    const entry = {
+      conversationId: run.conversationId,
+      userId: run.userId,
+      connectionId: run.connectionId,
+      abort,
+      work: Promise.resolve() as Promise<unknown>,
+    };
+    let closed: Promise<void> = Promise.resolve();
+    entry.work = Promise.resolve()
+      .then(() =>
+        askTitle(
+          {
+            stepId: `title:${run.id}`,
+            userId: run.userId,
+            conversationId: run.conversationId,
+            adapter,
+            connectionId: run.connectionId,
+            connectionVersion: run.connectionVersion,
+            ...this.summaryModel(run, adapter),
+            question,
+            signal: abort.signal,
+          },
+          {
+            mcpTokens: this.mcpTokens,
+            usage: this.opts.usage,
+            forgetSession: this.opts.forgetSession,
+            log: this.opts.log,
+            track: (p) => (closed = p),
+          },
+        ),
+      )
+      .then((title) => {
+        if (title && !abort.signal.aborted)
+          this.conversations.setAutoTitle(run.conversationId, run.userMessageId!, title);
+      })
+      .catch(() => {}) // no title rather than a broken reply
+      .then(() => closed)
+      .finally(() => this.titles.delete(entry));
+    this.titles.add(entry);
   }
 
   get(id: string): RunRow | undefined {
@@ -954,6 +1025,7 @@ export class RunManager {
     // Every session of this connection, including those of runs that have already ended while still opening.
     const mine = [...(this.sessionsByConnection.get(connectionId) ?? [])];
     for (const e of mine) e.abort.abort();
+    const titles = this.stopTitles((t) => t.connectionId === connectionId);
     for (const r of this.db
       .select()
       .from(runs)
@@ -961,7 +1033,9 @@ export class RunManager {
       .all())
       void this.interrupt(r.id);
     await Promise.all(
-      mine.map((e) => Promise.race([e.work, new Promise<void>((r) => setTimeout(r, ms).unref())])),
+      [...mine.map((e) => e.work), titles].map((work) =>
+        Promise.race([work, new Promise<void>((r) => setTimeout(r, ms).unref())]),
+      ),
     );
   }
 
@@ -971,7 +1045,10 @@ export class RunManager {
    * is still not so then (the caller tries again later — never goes on as if it were).
    */
   async quiet(conversationId: string, ms = 10_000): Promise<boolean> {
-    const work = [...(this.workByConversation.get(conversationId) ?? [])];
+    const work: Promise<unknown>[] = [
+      ...(this.workByConversation.get(conversationId) ?? []),
+      ...[...this.titles].filter((t) => t.conversationId === conversationId).map((t) => t.work),
+    ];
     if (!work.length) return true;
     let timer: NodeJS.Timeout | undefined;
     const done = await Promise.race([
@@ -1058,7 +1135,11 @@ export class RunManager {
       fireInterrupt(live);
       live.emitter.emit("end"); // closes the SSE streams following these runs
     }
-    await Promise.all(lives.map((live) => closeSession(live)));
+    await Promise.all([
+      ...lives.map((live) => closeSession(live)),
+      // Bounded as `closeSession` is.
+      Promise.race([this.stopTitles(() => true), new Promise<void>((r) => setTimeout(r, 2000).unref())]),
+    ]);
   }
 
   /** True when the run ended long enough ago that its events were purged. */
@@ -2316,8 +2397,16 @@ export class RunManager {
         effort: run.effort ?? undefined,
       });
       live.turn = turn;
+      // A conversation's first question, as it is first sent (#557): a title is asked for once the answer has begun.
+      let titling =
+        run.userMessageId !== null &&
+        run.userMessageId === this.conversations.firstUserMessageId(run.conversationId);
       for await (const ev of turn.events) {
         if (live.settled) break; // force-stopped or deleted: whatever arrives now is ignored
+        if (titling && (ev.type === "tool_start" || (ev.type === "text_delta" && ev.text.trim()))) {
+          titling = false;
+          this.writeTitle(run, live, this.registry.get(run.runtime as RuntimeId)!, typed ?? "");
+        }
         // Known secrets (round 23): text streams through a holdback scrubber, so a secret split across chunks
         // never goes out in pieces. What it holds stays held across tool events, usage and notices (round 24: a
         // key split by a tool call is still one key) and goes out only when the run ends.
