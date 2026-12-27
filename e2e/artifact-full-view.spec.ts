@@ -21,7 +21,9 @@ const full = (page: Page) =>
 const focused = (page: Page) => page.evaluate(() => document.activeElement?.getAttribute("data-testid"));
 /** The browser ends full view by itself (its own Escape, a phone's back): the page sees no key. */
 const browserEnds = (page: Page) => page.evaluate(() => document.exitFullscreen());
+/** Full view of a deck that is there: its buttons show once its script runs (a key pressed before is heard by nothing). */
 const enter = async (page: Page) => {
+  await expect(deckAt(page)).toBeVisible();
   await button(page).click();
   await expect.poll(() => full(page)).toBe("artifact-frame");
   await expect.poll(() => focused(page)).toBe("artifact-frame");
