@@ -1328,6 +1328,16 @@ describe("artifact panel, cards and list (#28)", () => {
     // The bridge sends one fixed message and nothing else.
     expect(bridge).toContain(`postMessage({type:"${ARTIFACT_ESCAPE_MESSAGE}"},"*")`);
     expect(bridge).not.toMatch(/document\.|innerHTML|location|cookie|fetch/);
+    // Only for a new Escape, not one still held, nor one the document used (#478).
+    const sent: unknown[] = [];
+    let onKey: (e: object) => void = () => {};
+    const listen = (_type: string, fn: typeof onKey) => (onKey = fn);
+    new Function("addEventListener", "window", bridge)(listen, {
+      parent: { postMessage: (m: unknown) => sent.push(m) },
+    });
+    for (const e of [{ repeat: true }, { defaultPrevented: true }, { key: "a" }, {}])
+      onKey({ key: "Escape", repeat: false, defaultPrevented: false, ...e });
+    expect(sent).toEqual([{ type: ARTIFACT_ESCAPE_MESSAGE }]);
     // Not in the downloaded file; not in other kinds (no scripts there at all).
     expect((await get(app, `/a/${id}/v/1/download`, f.cookies.owner)).body).toBe(html);
     const svg = app.artifacts!.create(scope, {

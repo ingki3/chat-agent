@@ -1077,6 +1077,9 @@ a.chip.fileref:hover {
   border-radius: 10px;
   background: #fff;
 }
+.artifact-frame:fullscreen {
+  border-radius: 0;
+}
 
 /* Markdown and code artifacts (#172): rendered by the app, in a scrolling document of their own. */
 .artifact-doc {

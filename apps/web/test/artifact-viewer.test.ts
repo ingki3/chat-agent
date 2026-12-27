@@ -50,6 +50,7 @@ describe("the artifact page body (#29, review #117)", () => {
 });
 
 describe('"다른 형식으로" (#478 C1, T1)', () => {
+  afterEach(() => vi.unstubAllGlobals());
   const version = (n: number, redacted?: true) => ({
     version: n,
     contentHash: "h",
@@ -61,7 +62,10 @@ describe('"다른 형식으로" (#478 C1, T1)', () => {
     createdAt: 1,
     ...(redacted ? { redacted } : {}),
   });
-  const page = (o: { kind?: string; speech?: true; confirmed?: boolean; at?: number; owner?: boolean }) => {
+  const page = (
+    o: { kind?: string; speech?: true; confirmed?: boolean; at?: number; owner?: boolean },
+    item = "artifact-convert",
+  ) => {
     const { kind = "markdown", confirmed = true, at = 1, owner = true, speech } = o;
     const v = viewer({
       data: {
@@ -90,7 +94,7 @@ describe('"다른 형식으로" (#478 C1, T1)', () => {
         null,
         createElement(QueryClientProvider, { client: new QueryClient() }, createElement(ViewerBody, { v })),
       ),
-    ).includes('data-testid="artifact-convert"');
+    ).includes(`data-testid="${item}"`);
   };
   const asks = (kind: string, speech: boolean, owner: boolean) =>
     convertAsks({ kind, ...(speech ? { speech } : {}) } as never, owner);
@@ -113,6 +117,24 @@ describe('"다른 형식으로" (#478 C1, T1)', () => {
       // Being read again, or that read failed.
       expect(page({ ...speech, confirmed: false })).toBe(false);
       expect(page({ ...speech, at: 2 })).toBe(false);
+    }
+  });
+
+  it('"크게 보기" (C6, T6): on an HTML version anyone may see, where the browser can show it alone', () => {
+    const full = (o: Parameters<typeof page>[0]) => page({ kind: "html", ...o }, "artifact-full");
+    expect(full({})).toBe(false); // no browser
+    vi.stubGlobal("document", { fullscreenEnabled: true });
+    expect(full({})).toBe(true);
+    expect(full({ owner: false })).toBe(true);
+    // Being read again: still there, so a press that began it is heard.
+    expect(full({ confirmed: false })).toBe(true);
+    expect(full({ at: 2 })).toBe(false);
+    for (const kind of ["markdown", "table", "chart", "code", "svg", "document"])
+      expect(full({ kind }), kind).toBe(false);
+    // A phone whose browser cannot.
+    for (const fullscreenEnabled of [false, undefined]) {
+      vi.stubGlobal("document", { fullscreenEnabled });
+      expect(full({})).toBe(false);
     }
   });
 

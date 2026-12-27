@@ -896,9 +896,10 @@ export type Served = { type: string; body: string; csp: readonly string[]; diagr
  * only — an HTML original and the server-drawn chart and table pages; not to downloads or exports — as an inline
  * script allowed by its hash (policy A for HTML; the chart and table pages allow that hash and nothing else). It
  * carries nothing but its type; the app accepts it only from the frame it shows, in exactly this shape, and only
- * closes. An artifact that handles Escape itself (`preventDefault`) keeps it.
+ * closes. An artifact that handles Escape itself (`preventDefault`) keeps it. One still held sends nothing: the browser
+ * keeps the Escape that ends full view (#478) to itself, and only its repeats come here.
  */
-const ESCAPE_SCRIPT = `addEventListener("keydown",function(e){if(e.key==="Escape"&&!e.defaultPrevented&&window.parent!==window)window.parent.postMessage({type:"${ARTIFACT_ESCAPE_MESSAGE}"},"*")})`;
+const ESCAPE_SCRIPT = `addEventListener("keydown",function(e){if(e.key==="Escape"&&!e.repeat&&!e.defaultPrevented&&window.parent!==window)window.parent.postMessage({type:"${ARTIFACT_ESCAPE_MESSAGE}"},"*")})`;
 export const ESCAPE_BRIDGE = `<script>${ESCAPE_SCRIPT}</script>`;
 /** The bridge's `script-src` source. */
 export const ESCAPE_BRIDGE_HASH = hashOf(ESCAPE_SCRIPT);

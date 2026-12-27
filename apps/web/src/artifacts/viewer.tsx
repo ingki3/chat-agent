@@ -343,7 +343,28 @@ export function useArtifactViewer(id: string, control?: VersionControl) {
   };
 }
 
-/** Version picker, revert, downloads (original, HTML) and PNG/PDF export. */
+/**
+ * "크게 보기" (#478): the app shows the HTML artifact's own frame alone — the document cannot by itself, and its sandbox
+ * stays as it is —, with the keys going to it at once. Refused, nothing changes. Escape: `ArtifactPage`.
+ */
+function FullViewButton() {
+  const open = async () => {
+    const frame = document.querySelector<HTMLIFrameElement>("iframe.artifact-frame");
+    try {
+      await frame?.requestFullscreen();
+      frame?.focus();
+    } catch {
+      // The page stays as it was.
+    }
+  };
+  return (
+    <button type="button" onClick={() => void open()} data-testid="artifact-full">
+      크게 보기
+    </button>
+  );
+}
+
+/** Version picker, revert, full view, downloads (original, HTML) and PNG/PDF export. */
 export function ArtifactToolbar({ v }: { v: ArtifactViewer }) {
   const { data, version } = v;
   if (v.revoked || !data || version === undefined) return null;
@@ -381,6 +402,11 @@ export function ArtifactToolbar({ v }: { v: ArtifactViewer }) {
             이 버전으로 되돌리기
           </button>
         )}
+        {/* Here on the left, nothing that comes and goes (the menu below, while checked again) moves it under a press. */}
+        {data.kind === "html" &&
+          !redacted &&
+          typeof document !== "undefined" &&
+          document.fullscreenEnabled && <FullViewButton />}
         {data.kind !== "document" && !redacted && (
           <span className="grow-right row">
             <a
@@ -629,10 +655,16 @@ function OriginalFrame({
   confirmed: boolean;
 }) {
   const generation = useGeneration(signature, confirmed);
+  const frame = useRef<HTMLIFrameElement>(null);
+  // Hidden while it is checked, it cannot have the focus: in full view (#478) it gets it once it shows again.
+  useEffect(() => {
+    if (confirmed && frame.current && document.fullscreenElement === frame.current) frame.current.focus();
+  }, [confirmed]);
   if (!generation) return <div className="empty muted">불러오는 중…</div>;
   return (
     <iframe
       key={`${id}:${version}:${generation}`}
+      ref={frame}
       className="artifact-frame"
       title={title}
       src={artifactRawPath(id, version)}
