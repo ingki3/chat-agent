@@ -27,6 +27,7 @@ import { replayQuery, sdk, type ReplayLog } from "./helpers/claude-replay.js";
 import { cx, neverCreated, newLog, replaySpawn } from "./helpers/codex-replay.js";
 import { CLAUDE_KEY, CODEX_KEY } from "./helpers/context-harness.js";
 import { findSnippet, verifyStats } from "../src/citations/verify.js";
+import { logLine, plantLog } from "./helpers/tool-logs.js";
 
 /**
  * Deleting a conversation (#54, PRD NFR 개인정보 · FR-2.1): afterwards nothing of it is in the database or under
@@ -1591,5 +1592,113 @@ describe("runtime sessions past 48 hours (#470)", () => {
     db.$client.prepare("UPDATE deletion_jobs SET next_at = 0").run(); // the backoff has run out
     const b = await restart(dataDir, db);
     await until(() => there(s) === 0 && b.purge!.pendingFor() === 0);
+  });
+});
+
+describe("the CLI's tool connection logs (#470)", () => {
+  const left = (files: string[]) => files.map((f) => fs.existsSync(f));
+  const until = async (done: () => boolean) => {
+    for (let i = 0; i < 300 && !done(); i++) await new Promise((r) => setTimeout(r, 10));
+    expect(done()).toBe(true);
+  };
+  /** A data folder with its own database, two conversations with a session each, and the server closed again. */
+  const folder = async () => {
+    const dataDir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "agentlee-logs-"));
+    cleanups.push(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+    const db = openDb(path.join(dataDir, DB_FILE));
+    runMigrations(db);
+    cleanups.push(() => db.$client.close());
+    const w = await world({ dataDir, db });
+    const userId = w.f.users.owner.id;
+    const [c, other] = [w.app.conversations!.create(userId).id, w.app.conversations!.create(userId).id];
+    const [mine, theirs] = [w.session(c, "MINE"), w.session(other, "THEIRS")];
+    await w.app.close();
+    return { dataDir, db, dir: path.join(dataDir, "runtimes", "conn-1", userId), c, mine, theirs };
+  };
+  const start = async (dataDir: string, db: Db, purge: BuildOptions["purge"] = {}) => {
+    const runtimes = new RuntimeRegistry();
+    runtimes.register(new ClaudeAdapter({ connection: () => undefined }));
+    const app = await buildApp(loadConfig({ NODE_ENV: "test", DATA_DIR: dataDir }), {
+      db,
+      logger: false,
+      runtimes,
+      purge: { retryMs: 20, maxRetryMs: 40, ...purge },
+    });
+    cleanups.push(() => app.close());
+    await app.ready();
+    await app.purge!.idle();
+    return app;
+  };
+
+  it("at the start those of sessions no row has go, only on the folder's own database; a conversation's go with it", async () => {
+    const { dataDir, db, dir, c, mine, theirs } = await folder();
+    const logs = [mine.id, mine.id, theirs.id, crypto.randomUUID()].map((id) => plantLog(dir, logLine(id)));
+    await (await start(dataDir, createTestDb())).close();
+    expect(left(logs)).toEqual([true, true, true, true]);
+    const app = await start(dataDir, db);
+    expect(left(logs)).toEqual([true, true, true, false]);
+    app.conversations!.delete(c);
+    await app.purge!.idle();
+    expect(left([...logs, mine.file, theirs.file])).toEqual([false, false, true, false, false, true]);
+    expect(app.purge!.pendingFor()).toBe(0);
+  });
+
+  it("logs that cannot be read put off only their folder; readable again, its records and logs are both found", async () => {
+    const { dataDir, db, dir } = await folder();
+    const lost = path.join(dir, "config", "projects", "-work", `${crypto.randomUUID()}.jsonl`);
+    fs.writeFileSync(lost, "x");
+    const log = plantLog(dir, logLine(crypto.randomUUID()));
+    const elsewhere = plantLog(path.join(dataDir, "runtimes", "conn-2", "u"), logLine(crypto.randomUUID()));
+    fs.chmodSync(log, 0o000);
+    const app = await start(dataDir, db);
+    expect(left([lost, log, elsewhere])).toEqual([true, true, false]);
+    expect(readKey(db.$client, RECONCILE_PENDING_KEY)).toBe("1");
+    fs.chmodSync(log, 0o600);
+    await until(() => !fs.existsSync(lost) && !fs.existsSync(log) && app.purge!.pendingFor() === 0);
+    expect(readKey(db.$client, RECONCILE_PENDING_KEY)).toBeUndefined();
+  });
+
+  it("a session past 48 hours: they wait for its process, then go with its records", async () => {
+    const w = await world();
+    const c = w.app.conversations!.create(w.f.users.owner.id).id;
+    const exited = Promise.withResolvers<void>();
+    const open = w.fake.start.bind(w.fake);
+    w.fake.start = async (ctx) => Object.assign(await open(ctx), { exited: () => exited.promise });
+    const s = w.session(c, "x");
+    const young = w.session(c, "y");
+    await w.say(c, "질문"); // answered; its process has not exited
+    const dir = path.join(w.dataDir, "runtimes", "conn-1", w.f.users.owner.id);
+    const logs = [plantLog(dir, logLine(s.id)), plantLog(dir, logLine(young.id))];
+    w.db.$client
+      .prepare("UPDATE runtime_sessions SET created_at = 0 WHERE external_session_id = ?")
+      .run(s.id);
+    expect(w.app.purge!.retire()).toBe(1);
+    await new Promise((r) => setTimeout(r, 100)); // the job had its chance
+    expect(left([s.file, ...logs])).toEqual([true, true, true]);
+    exited.resolve();
+    await until(() => w.app.purge!.pendingFor() === 0);
+    expect(left([s.file, ...logs])).toEqual([false, false, true]);
+  });
+
+  it("a log that cannot be removed: the records are gone, the job stays and takes what is left", async () => {
+    const { dataDir, db, dir, c, mine } = await folder();
+    const logs = [1, 2, 3].map(() => plantLog(dir, logLine(mine.id)));
+    const app = await start(dataDir, db);
+    let removed = 0;
+    let busy = true;
+    const rm = fs.rmSync.bind(fs);
+    const spy = vi.spyOn(fs, "rmSync").mockImplementation((p, o) => {
+      if (logs.includes(String(p)) && busy && removed++ > 0) throw new Error("busy");
+      rm(p, o);
+    });
+    cleanups.push(() => spy.mockRestore());
+    app.conversations!.delete(c);
+    await until(() => removed > 2); // tried again already
+    expect(left([mine.file, mine.meta])).toEqual([false, false]);
+    expect(left(logs).filter(Boolean)).toHaveLength(2);
+    expect(app.purge!.pendingFor(c)).toBe(1);
+    busy = false;
+    await until(() => app.purge!.pendingFor() === 0);
+    expect(left(logs)).toEqual([false, false, false]);
   });
 });

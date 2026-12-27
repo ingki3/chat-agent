@@ -14,7 +14,7 @@ import {
 } from "@agentlee/shared";
 import { ApiError, artifacts, errorText, files, ResponseReadError, servedName } from "../api.js";
 import { ShareButton } from "../shares/ShareDialog.js";
-import { SPEECH_KINDS, SpeechButton } from "./SpeechButton.js";
+import { ConvertMenu, convertAsks } from "./ConvertMenu.js";
 import { PublicLinkButton } from "../public-links/PublicLinkDialog.js";
 import { RichText } from "../chat/RichText.js";
 import { onStreamOpen } from "../build-version.js";
@@ -349,6 +349,8 @@ export function ArtifactToolbar({ v }: { v: ArtifactViewer }) {
   if (v.revoked || !data || version === undefined) return null;
   // A redacted version (#53 review) has nothing to download, export or restore.
   const redacted = isRedactedVersion(v);
+  // Only from the detail read again for this version (#478): switched off meanwhile, it goes.
+  const asks = v.confirmed && !redacted ? convertAsks(data, v.owner) : [];
   return (
     <>
       <div className="artifact-bar row">
@@ -407,10 +409,7 @@ export function ArtifactToolbar({ v }: { v: ArtifactViewer }) {
         {v.owner && !redacted && data.kind !== "document" && (
           <PublicLinkButton artifactId={data.id} version={version} title={v.title} className="small ghost" />
         )}
-        {/* Only from the detail read again for this version (#478): switched off meanwhile, it goes. */}
-        {v.confirmed && data.speech && !redacted && SPEECH_KINDS.has(data.kind) && (
-          <SpeechButton data={data} version={version} />
-        )}
+        {asks.length > 0 && <ConvertMenu data={data} version={version} asks={asks} />}
         {(redacted ? [] : ARTIFACT_EXPORTS[data.kind]).map((format) => (
           <button
             key={format}

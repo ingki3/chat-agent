@@ -3,13 +3,13 @@ import type { Attachment } from "./Attachments.js";
 /**
  * What a conversation's composer starts with, handed over in the history entry that opens it and taken once: what the
  * new chat's composer held when it moved to its conversation (#308), or the request an artifact's page filled in
- * (#478, `speech`: nothing is sent — the user writes on and sends it).
+ * (#478, `ask`: what it is to be made into; nothing is sent — the user writes on and sends it).
  */
 export type Handover = {
   text: string;
   chips: readonly Attachment[];
   restored?: readonly string[];
-  speech?: true;
+  ask?: "speech" | "slides";
 };
 export type HandoverState = { handover: Handover };
 export const handoverOf = (state: unknown): Handover | undefined => {
