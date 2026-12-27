@@ -99,12 +99,12 @@ test("a document being saved or restored takes no typing until it is answered: t
   baseURL,
 }) => {
   await signIn(page, baseURL!, await newMember(browser, baseURL!, "doc-lock"));
-  let go = () => {};
+  const asked: (() => void)[] = [];
   let answer: "taken" | "refused" | "lost" = "taken";
   await page.route("**/api/instructions/soul{,/versions/*/restore}", async (route) => {
     if (route.request().method() === "GET") return route.fallback();
     const how = answer;
-    await new Promise<void>((done) => (go = done));
+    await new Promise<void>((done) => asked.push(done));
     if (how === "taken") return route.fallback();
     if (how === "refused") return route.fulfill({ status: 400, json: { error: "doc_rule_change" } });
     return route.abort("failed");
@@ -123,7 +123,9 @@ test("a document being saved or restored takes no typing until it is answered: t
     await page.keyboard.type("더 쓴 글");
     await expect(text).toHaveValue(before);
     for (const b of ["취소", "저장"]) await expect(button(b)).toBeDisabled();
-    go();
+    // (Answered once it is known to wait here.)
+    await expect.poll(() => asked.length).toBe(1);
+    asked.pop()!();
     await expect(text).toBeEditable();
     if (how === "taken") return;
     await expect(panel.getByRole("alert")).toBeVisible();

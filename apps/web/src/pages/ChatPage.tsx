@@ -83,7 +83,7 @@ import { ThreadFollow, useStickToBottom } from "../chat/scroll.js";
 import { useFirstDisplay } from "../chat/first-display.js";
 import { useRunStream, type LiveReply } from "../chat/stream.js";
 import { takeAfter, type AfterRun } from "../chat/after-run.js";
-import { markFilesSent, messageIdOf, sendEntry, settleFromList } from "../chat/send.js";
+import { markFilesSent, messageIdOf, sendEntry, settleFromList, showChanged } from "../chat/send.js";
 import {
   OFFLINE_TEXT,
   PreSendError,
@@ -532,10 +532,19 @@ export function ChatPage() {
   });
   const conversationId = useCallback(async () => id, [id]);
   // Stable callbacks: messages are memoised and must not re-render on every streamed frame.
+  /** Done once the server took it; the list is read again on its own. */
   const edit = useCallback(
-    (messageId: string, text: string, stored: () => void) =>
-      start(() => conversations.edit(id, messageId, text).then((r) => (stored(), r))),
-    [id, start],
+    (messageId: string, text: string) =>
+      new Promise<void>((taken, refused) => {
+        const call = async () => {
+          const r = await conversations.edit(id, messageId, text);
+          showChanged(qc, id, messageId, r);
+          taken();
+          return r;
+        };
+        start(call).catch(refused);
+      }),
+    [id, qc, start],
   );
   const regenerate = useCallback(
     (messageId: string) =>
@@ -1466,8 +1475,8 @@ const UserMessage = memo(function UserMessage({
 }: {
   m: Message;
   canEdit: boolean;
-  /** `stored`: told once the server took it, before the list is read again. */
-  onEdit: (messageId: string, text: string, stored: () => void) => Promise<void>;
+  /** Done once the server took it: the list then shows its answer in this message's place. */
+  onEdit: (messageId: string, text: string) => Promise<void>;
   /** #308: the send's answer, shown until the list has it. */
   pending?: "sent";
   /** …and its send's tag (`sendTagOfKey`): the bubble it replaced is found again by it (#279 `threadBox`). */
@@ -1491,24 +1500,21 @@ const UserMessage = memo(function UserMessage({
     refocus.current = true;
     setEditing(null);
   };
-  // Locked until the list is read again too: that closes this box. Nothing is lost any more once it is stored.
-  const [step, setStep] = useState<"asked" | "stored" | null>(null);
-  const saving = step !== null;
-  useHoldReload(editing !== null && editing !== text && step !== "stored");
+  const [saving, setSaving] = useState(false);
+  useHoldReload(editing !== null && editing !== text);
   const [error, setError] = useState<string | null>(null);
   const submit = async () => {
     const t = editing?.trim();
     if (!t || saving) return;
-    setStep("asked");
+    setSaving(true);
     setError(null);
     try {
-      await onEdit(m.id, t, () => setStep("stored"));
-      setEditing(null);
+      await onEdit(m.id, t);
+      // This box goes with the message it was of (not closed here: the old text could show until then).
       document.getElementById(COMPOSER_INPUT)?.focus();
     } catch (e) {
       setError(errorText(e));
-    } finally {
-      setStep(null);
+      setSaving(false);
     }
   };
   if (editing !== null)

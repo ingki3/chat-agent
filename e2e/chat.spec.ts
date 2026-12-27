@@ -631,11 +631,16 @@ test("a changed message on its way takes no typing, no 취소 and no Esc until i
   await openChat(page, baseURL!, "수정 잠금");
   await send(page, "처음 질문");
   await expect(reply(page)).toHaveAttribute("data-status", "complete");
-  let go = () => {};
+  const asked: (() => void)[] = [];
+  /** Answers the change on its way — once it is known to wait here. */
+  const go = async () => {
+    await expect.poll(() => asked.length).toBe(1);
+    asked.pop()!();
+  };
   let answer: "refused" | "lost" | "taken" = "refused";
   await page.route("**/api/conversations/*/messages/*/edit", async (route) => {
     const how = answer;
-    await new Promise<void>((done) => (go = done));
+    await new Promise<void>((done) => asked.push(done));
     if (how === "taken") return route.fallback();
     if (how === "refused") return route.fulfill({ status: 409, json: { error: "conversation_busy" } });
     return route.abort("failed");
@@ -651,13 +656,26 @@ test("a changed message on its way takes no typing, no 취소 and no Esc until i
     await page.keyboard.press("Escape");
     await expect(box).toHaveValue("고친 질문");
     await expect(page.locator(".editbox").getByRole("button", { name: "취소" })).toBeDisabled();
-    go();
-    if (how === "taken") continue;
+    if (how === "taken") break;
+    await go();
     await expect(box).toBeEditable();
     await expect(page.locator(".editbox").getByRole("alert")).toBeVisible();
     await expect(box).toHaveValue("고친 질문");
   }
+  // Taken: closed with its new text, before the list is read again.
+  const reads: (() => void)[] = [];
+  const list = /\/api\/conversations\/[^/]+\/messages\?/;
+  await page.route(list, async (route) => {
+    await new Promise<void>((done) => reads.push(done));
+    return route.fallback();
+  });
+  await go();
+  await expect.poll(() => reads.length).toBeGreaterThan(0);
   await expect(box).toHaveCount(0);
+  await expect(page.getByTestId("user-message")).toHaveText(/고친 질문/);
+  await expect(page.locator("#composer-input")).toBeFocused();
+  await page.unroute(list);
+  for (const done of reads) done();
   await expect(page.getByTestId("user-message")).toContainText("고친 질문");
   await expect(reply(page)).toContainText("고친 질문");
 });

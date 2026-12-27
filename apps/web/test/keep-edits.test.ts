@@ -1,7 +1,7 @@
 import { createElement as h, type ReactNode } from "react";
 import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { defaultScheduler, notifyManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { DreamingAdmin as AdminView, InstructionDoc, MyDreaming } from "@agentlee/shared";
 import { DreamingAdmin } from "../src/admin/DreamingAdmin.js";
 import { InstructionsAdmin } from "../src/admin/InstructionsAdmin.js";
@@ -27,8 +27,10 @@ import { FakeElement, stage } from "./helpers/fake-page.js";
 
 /**
  * #570: an edit of a document (my own or the admin's), of the 기억 정리 prompt or of a sent message holds the page while
- * the login in front is over, held against one thing: what was stored last. Locked while it is being saved; a read that
- * fails leaves it, the app server's refusal drops it with what was read. The real screens, the API answered by fakes.
+ * the login in front is over, held against one thing: what was stored last. Locked while it is being saved. A read that
+ * fails leaves it, the app server's refusal drops it with what was read — on 내 지침, 관리자 → 지침 and 관리자 → 기억 정리
+ * (and the conversation, #499); my own 기억 정리 (`DreamingPanel`) keeps the rule it had for its reads: only the hold is
+ * new there. The real screens, the API answered by fakes.
  */
 vi.mock("../src/Shell.js", () => ({ TopBar: () => null }));
 vi.mock("../src/Sidebar.js", () => ({ CONVERSATIONS_KEY: ["convs"], ConvMenu: () => null }));
@@ -78,6 +80,7 @@ afterEach(() => {
   page?.unmount();
   page = undefined;
   vi.restoreAllMocks();
+  notifyManager.setScheduler(defaultScheduler);
 });
 
 /** `view` on a page of its own, at `path`; its reads are tried again a millisecond later. */
@@ -100,7 +103,8 @@ async function show(view: ReactNode, path = "/") {
   const doc = page.win.document as unknown as { createTextNode: unknown; getElementById: unknown };
   doc.createTextNode = (s: string) =>
     Object.assign(new FakeElement("span", page!.win.document as never), { nodeType: 3, nodeValue: s });
-  doc.getElementById = () => null;
+  const focused = vi.fn();
+  doc.getElementById = (id: string) => (id === "composer-input" ? { focus: focused } : null);
   Object.assign(page.win, { location: { pathname: "/other" } });
   const tick = async () => {
     for (let i = 0; i < 6; i++) {
@@ -120,18 +124,20 @@ async function show(view: ReactNode, path = "/") {
     const el = nodes().filter((n) => n.nodeName === "BUTTON" && said(n) === label)[nth];
     return el && props(el);
   };
-  const click = async (label: string) => {
-    expect([label, button(label)?.disabled ?? false]).toEqual([label, false]);
-    button(label)!.onClick();
+  const click = async (label: string, nth = 0) => {
+    expect([label, button(label, nth)?.disabled ?? false]).toEqual([label, false]);
+    button(label, nth)!.onClick();
     await tick();
   };
   /** The box so named (the first one of the screen). */
-  const area = (label = "") => {
-    const el = nodes().find((n) => n.nodeName === "TEXTAREA" && props(n)["aria-label"]!.includes(label));
+  const area = (label = "", nth = 0) => {
+    const el = nodes().filter((n) => n.nodeName === "TEXTAREA" && props(n)["aria-label"]!.includes(label))[
+      nth
+    ];
     return el && props(el);
   };
-  const type = async (value: string, label?: string) => {
-    area(label)!.onChange({ target: { value } });
+  const type = async (value: string, label?: string, nth?: number) => {
+    area(label, nth)!.onChange({ target: { value } });
     await tick();
   };
   const versions = async () => {
@@ -175,10 +181,15 @@ async function show(view: ReactNode, path = "/") {
       .getAll()
       .filter((q) => q.queryKey.includes("versions") && q.state.data !== undefined).length;
   const text = () => said(page!.box as unknown as Node);
+  /** The messages shown as sent (not the ones being changed). */
+  const bubbles = () =>
+    nodes()
+      .filter((n) => n.nodeName === "DIV" && props(n)?.className === "bubble")
+      .map(said);
   await tick();
   return {
     ...{ tick, button, click, area, type, versions, submit, again, read, away, back },
-    ...{ notes, errors, list, has, kept, text },
+    ...{ notes, errors, list, has, kept, text, bubbles, focused },
   };
 }
 const held = <T>() => {
@@ -312,7 +323,15 @@ describe("a document of 내 지침 (#570)", () => {
     await t.click("저장");
     expect(state(t)).toEqual(kept("B"));
     await t.again();
-    expect([t.area()!.value, holds()]).toEqual(["B", false]);
+    expect(state(t)).toEqual(still("B"));
+    // Gone on with from there: the next save is of the version read.
+    await t.type("B 이어서");
+    await t.click("저장");
+    expect(m.save.mock.calls).toEqual([
+      ["B", 1],
+      ["B 이어서", 2],
+    ]);
+    expect(state(t)).toEqual(still("B 이어서"));
   });
 
   it("a newer one of elsewhere read before the save's answer: that one is what is stored", async () => {
@@ -396,6 +415,34 @@ describe("the versions of a document (#570)", () => {
       expect([t.list(), t.notes()]).toEqual([["v1", "v2"], 0]);
     },
   );
+
+  it("saved while the list is first read: read again from then on, that late one is not taken", async () => {
+    const m = mine();
+    const t = await m.open();
+    const first = held<ReturnType<typeof version>[]>();
+    m.versions.mockImplementationOnce(() => first.promise);
+    await t.versions();
+    await t.type("B");
+    await t.click("저장");
+    first.yes([version(1)]);
+    await t.tick();
+    expect([t.list(), t.notes(), t.errors(), m.versions.mock.calls.length]).toEqual([["v1", "v2"], 0, [], 2]);
+  });
+
+  it("saved while the one chosen is read: that read goes on, asked for once", async () => {
+    const m = mine();
+    const t = await m.open();
+    await t.versions();
+    const one = held<Awaited<ReturnType<typeof m.one>>>();
+    m.one.mockImplementationOnce(() => one.promise);
+    await t.click("v1");
+    await t.type("B");
+    await t.click("저장");
+    expect([t.list(), t.has("version-diff")]).toEqual([["v1", "v2"], false]);
+    one.yes({ ...version(1), content: "A", items: [] });
+    await t.tick();
+    expect([t.has("version-diff"), m.one.mock.calls]).toEqual([true, [[1]]]);
+  });
 
   it("the list and the one chosen, not read again: they stay, and it says so; one never read: why", async () => {
     const m = mine();
@@ -500,6 +547,26 @@ describe.each(Object.entries(SCREENS))("%s refused by the app server (#570)", (_
       expect([read.mock.calls.length, t.area(), t.kept()]).toEqual([n + 2, undefined, 0]);
     },
   );
+});
+
+it("a save taken while a document dropped is read again: read once more, that one is from before it (#570)", async () => {
+  const m = mine();
+  const t = await m.open();
+  await t.type("B");
+  const put = held<InstructionDoc>();
+  m.save.mockImplementationOnce(() => put.promise);
+  await t.click("저장");
+  m.list.mockRejectedValueOnce(forbidden);
+  await t.again();
+  expect(t.area()).toBeUndefined();
+  const before = held<InstructionDoc[]>();
+  m.list.mockImplementationOnce(() => before.promise);
+  await t.again();
+  put.yes(m.write("B"));
+  await t.tick();
+  before.yes([doc("A", 1)]);
+  await t.tick();
+  expect(state(t)).toEqual(still("B"));
 });
 
 const FAKE = { runtime: "claude-code" as const, connectionId: null, model: "fake" };
@@ -702,23 +769,29 @@ describe("the 기억 정리 prompt (#570)", () => {
 });
 
 describe("a sent message being changed (#570)", () => {
+  const sent = (id: string, seq: number, text: string) => ({
+    ...{ id, seq, role: "user", createdAt: 1, parts: [{ type: "text", text }] },
+  });
+  /** The answer to a change: the message in the changed one's place, and its run (over already). */
+  const taken = (id: string, seq: number, text: string) =>
+    ({ run: { id: "R", endedAt: 1 }, message: sent(id, seq, text) }) as never;
   async function open() {
-    const m = { id: "M", role: "user", createdAt: 1, parts: [{ type: "text", text: "보낸 말" }] };
     vi.spyOn(conversations, "get").mockResolvedValue({
       id: "C",
       owned: true,
       title: "대화",
       runtime: "claude-code",
     } as never);
-    const list = vi
-      .spyOn(conversations, "messages")
-      .mockResolvedValue({ items: [m], nextBefore: null } as never);
+    const list = vi.spyOn(conversations, "messages").mockResolvedValue({
+      items: [sent("M", 1, "보낸 말"), sent("N", 2, "다음 말")],
+      nextBefore: null,
+    } as never);
     vi.spyOn(conversations, "activeRun").mockResolvedValue(null as never);
     vi.spyOn(files, "list").mockResolvedValue([]);
     const send = vi.spyOn(conversations, "edit");
     const t = await show(h(Routes, null, h(Route, { path: "/c/:id", element: h(ChatPage) })), "/c/C");
     await t.click("✎ 수정");
-    return { t, send, list, box: () => t.area("메시지 수정") };
+    return { t, send, list, box: (nth = 0) => t.area("메시지 수정", nth) };
   }
 
   it("held while it is not what was sent; turned back, cancelled or left, it is not", async () => {
@@ -737,7 +810,7 @@ describe("a sent message being changed (#570)", () => {
     expect(holds()).toBe(false);
   });
 
-  it("locked until its answer — neither 취소 nor Esc — and held until it is taken, the list read again or not", async () => {
+  it("locked until its answer — neither 취소 nor Esc; taken, it closes at once, the list read again or not", async () => {
     const { t, send, list, box } = await open();
     await t.type("고친 말", "메시지 수정");
     const locked = () => [box()!.readOnly, t.button("취소")!.disabled, t.button("다시 보내기")!.disabled];
@@ -755,21 +828,64 @@ describe("a sent message being changed (#570)", () => {
       await t.tick();
       expect([box()!.value, locked(), holds()]).toEqual(["고친 말", [false, false, false], true]);
     }
+    // Taken: closed at once, with the message the answer brought in its place and nothing after it.
     const read = held<never>();
     list.mockImplementation(() => read.promise);
-    send.mockResolvedValueOnce({ run: { id: "R", endedAt: 1 }, message: {} } as never);
+    const answer = held<never>();
+    send.mockReturnValueOnce(answer.promise);
     await t.click("다시 보내기");
-    await esc();
-    // Taken: nothing is lost any more, though the box closes only with the list.
-    expect([box()?.value, locked(), holds()]).toEqual(["고친 말", [true, true, true], false]);
+    // (The screen hears of the list's change a while after it: the old text is not shown until then.)
+    notifyManager.setScheduler((tell) => setTimeout(tell, 20));
+    answer.yes(taken("M2", 3, "고친 말"));
+    const seen = new Set<string>();
+    for (let i = 0; i < 2000 && !t.bubbles().includes("고친 말"); i++) {
+      await new Promise((r) => setTimeout(r, 0));
+      seen.add(t.bubbles().join());
+    }
+    notifyManager.setScheduler(defaultScheduler);
+    expect([...seen].filter((x) => x.includes("보낸 말"))).toEqual([]);
+    await t.tick();
+    const after = () => [box(), t.bubbles(), holds(), t.focused.mock.calls.length];
+    expect(after()).toEqual([undefined, ["고친 말"], false, 1]);
     read.no(lost);
     await t.tick();
-    expect([box(), holds()]).toEqual([undefined, false]);
-    // The list not read since: another change of it is held as any.
+    expect(after()).toEqual([undefined, ["고친 말"], false, 1]);
+    // The list not read since: what is changed next is the message the answer brought.
     await t.click("✎ 수정");
     await t.type("또 고친 말", "메시지 수정");
     expect([box()!.readOnly, holds()]).toEqual([false, true]);
-    await esc();
-    expect([box(), holds()]).toEqual([undefined, false]);
+    send.mockResolvedValueOnce(taken("M3", 4, "또 고친 말"));
+    await t.click("다시 보내기");
+    expect(send.mock.calls.map((c) => c[1])).toEqual(["M", "M", "M", "M2"]);
+    expect([box(), t.bubbles(), holds()]).toEqual([undefined, ["또 고친 말"], false]);
   });
+
+  it.each(["read", "not read"])(
+    "another one being changed as it is taken: it stays, open to typing, and is held — the list %s",
+    async (how) => {
+      const { t, send, list, box } = await open();
+      await t.click("✎ 수정");
+      await t.type("다음 고친 말", "메시지 수정", 1);
+      const read = held<never>();
+      list.mockImplementationOnce(() => read.promise).mockRejectedValue(lost);
+      send.mockResolvedValueOnce(taken("N2", 3, "다음 고친 말"));
+      await t.click("다시 보내기", 1);
+      await t.type("쓰던 글", "메시지 수정");
+      const now = () => [
+        ...[box()!.value, box()!.readOnly, box(1), t.bubbles(), holds()],
+        t.focused.mock.calls.length,
+      ];
+      const kept = ["쓰던 글", false, undefined, ["다음 고친 말"], true, 1];
+      expect(now()).toEqual(kept);
+      if (how === "read")
+        read.yes({
+          items: [sent("M", 1, "보낸 말"), sent("N2", 3, "다음 고친 말")],
+          nextBefore: null,
+        } as never);
+      else read.no(lost);
+      await t.tick();
+      // (The composer takes the focus once, as it is taken: never from the box typed into since.)
+      expect(now()).toEqual(kept);
+    },
+  );
 });

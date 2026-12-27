@@ -9,6 +9,7 @@ import {
   type InstructionDoc,
 } from "@agentlee/shared";
 import { errorText, type DocApi } from "../api.js";
+import { rereadQuery } from "../chat/reread.js";
 import { RichText } from "../chat/RichText.js";
 import { isClosed, usePart } from "../closed.js";
 import { useHoldReload } from "../outer-login.js";
@@ -47,10 +48,11 @@ export function DocEditor({
   // one thing the text is held against (#570).
   const [stored, setStored] = useState({ content: doc.content, version: doc.version });
   // A newer version from elsewhere (a restore, another tab) replaces the text only while it is not being edited; an
-  // edit in progress keeps its base, so saving it is refused (409) instead of overwriting the newer one.
+  // edit in progress keeps its base, so saving it is refused (409) instead of overwriting the newer one. Read to be the
+  // very text typed (a save whose answer was lost was stored after all): gone on with from that version.
   const [loaded, setLoaded] = useState(stored);
   if (loaded.content !== doc.content || loaded.version !== doc.version) {
-    if (text === stored.content) {
+    if (text === stored.content || text === doc.content) {
       setText(doc.content);
       setBase(doc.version);
     }
@@ -67,7 +69,7 @@ export function DocEditor({
     setText(d.content);
     setBase(d.version);
     setMessage({ ok: true, text: what });
-    void qc.invalidateQueries({ queryKey, exact: true });
+    void rereadQuery(qc, queryKey, true);
   };
   const failed = (e: unknown) => {
     setMessage({ ok: false, text: errorText(e) });
@@ -204,9 +206,10 @@ function Versions({
   const [chosen, setChosen] = useState<number>();
   const qc = useQueryClient();
   // Kept no longer than they are shown: gone with the document. One list whichever version is stored, read again when
-  // that changes, so that a read that fails leaves the one before.
+  // that changes, so that a read that fails leaves the one before. A read still on its way then, the first one too, is
+  // from before it: not taken.
   const list = usePart({ queryKey, queryFn: api.versions, enabled: open, gcTime: 0 });
-  const readAgain = useEffectEvent(() => void qc.invalidateQueries({ queryKey, exact: true }));
+  const readAgain = useEffectEvent(() => void rereadQuery(qc, queryKey, true));
   useEffect(() => readAgain(), [stored.version]);
   const detail = usePart({
     queryKey: [...queryKey, "v", chosen],
