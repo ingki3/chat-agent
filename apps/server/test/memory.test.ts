@@ -49,6 +49,7 @@ import { CODEX_MODELS, CodexAdapter } from "../src/runtime/codex.js";
 import { FakeRuntime } from "../src/runtime/fake.js";
 import { knownSecrets } from "../src/secrets/known.js";
 import { startContextApp } from "./helpers/context-harness.js";
+import { logLine, plantLog } from "./helpers/tool-logs.js";
 import type { Family } from "./helpers/permission-matrix.js";
 
 /**
@@ -879,6 +880,18 @@ describe("deletion linkage with a real runtime's on-disk state: forgotten, also 
       userId: owner.id,
       docVersions: JSON.stringify({ [doc.id]: 2 }),
     });
+    // Only marked as not to be resumed, by no deletion: no job, so its tool connection log stays like `miss`'s (#470).
+    const marked = plant(dataDir, db.$client, {
+      conversationId: other.id,
+      userId: owner.id,
+      docVersions: "{}",
+    });
+    db.$client
+      .prepare("UPDATE runtime_sessions SET invalidated = 1 WHERE external_session_id = ?")
+      .run(marked.id);
+    const logs = [hit, miss, marked].map((s) =>
+      plantLog(path.join(dataDir, "runtimes", "conn-1", owner.id), logLine(s.id)),
+    );
     // The server "dies" right after the delete commits: the job is written, never run.
     app.purge!.close();
     conv.delete(a.id);
@@ -900,6 +913,12 @@ describe("deletion linkage with a real runtime's on-disk state: forgotten, also 
     expect(fs.existsSync(hit.file)).toBe(false);
     expect(fs.existsSync(hit.meta)).toBe(false);
     expect(fs.existsSync(miss.file)).toBe(true);
+    expect(logs.map((f) => fs.existsSync(f))).toEqual([false, true, true]);
+    expect(
+      db.$client
+        .prepare("SELECT invalidated AS i FROM runtime_sessions WHERE external_session_id = ?")
+        .get(hit.id),
+    ).toEqual({ i: 1 }); // the row is still there, and kept nothing back
     expect(db.$client.prepare("SELECT count(*) AS n FROM deletion_jobs").get()).toEqual({ n: 0 });
     // The other conversation is still there (only its runtime state went).
     expect(again.conversations!.get(other.id)).toBeDefined();

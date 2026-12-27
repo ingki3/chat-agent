@@ -12,6 +12,7 @@ import {
   type StartContext,
 } from "../src/runtime/adapter.js";
 import { CLAUDE_MODELS, ClaudeAdapter, claudeEnv, type ClaudeAuth } from "../src/runtime/claude.js";
+import { CodexAdapter } from "../src/runtime/codex.js";
 import { LinkedFolderError, startedHere } from "../src/runtime/forget.js";
 import crypto from "node:crypto";
 import { EventEmitter } from "node:events";
@@ -34,6 +35,7 @@ import {
   type ReplayLog,
 } from "./helpers/claude-replay.js";
 import { serveLocal, streamMessage } from "./helpers/fake-messages.js";
+import { CACHE_PARTS, logLine, plantLog } from "./helpers/tool-logs.js";
 import { runtimeContract } from "./helpers/runtime-contract.js";
 import recorded from "./fixtures/claude-contract.json" with { type: "json" };
 
@@ -825,6 +827,76 @@ describe("Claude adapter: forget (#54)", () => {
     fs.symlinkSync(outside, path.join(root, "conn-meta"));
     await expect(a.forget(id, path.join(root, "conn"))).rejects.toBeInstanceOf(LinkedFolderError);
     expect(fs.existsSync(path.join(outside, "config", "projects", "p", `${id}.jsonl`))).toBe(true);
+  });
+
+  it("takes the tool connection logs that name the session, and no other file (#470)", async () => {
+    const { a, root } = adapter({});
+    const dir = path.join(root, "conn");
+    const [id, other, third] = [crypto.randomUUID(), crypto.randomUUID(), crypto.randomUUID()];
+    const gone = [
+      plantLog(dir, logLine(id)),
+      plantLog(dir, logLine(other) + logLine(id)), // two processes of the same millisecond
+      plantLog(dir, logLine(id) + '{"debug":"cut o'),
+      plantLog(dir, logLine(id), path.join("-old-place-work", "mcp-logs-agentlee")), // the data folder was moved
+    ];
+    const outside = tmp();
+    const linked = plantLog(outside, logLine(id));
+    const quoted = plantLog(dir, logLine(third, `failed: "sessionId":"${id}"`));
+    const named = path.join(path.dirname(quoted), "notes.jsonl");
+    fs.writeFileSync(named, logLine(id));
+    const stay = [
+      linked,
+      quoted, // another session's: a logged text only quotes the id
+      named, // not the CLI's naming, nor the next one's folder
+      plantLog(dir, logLine(id), path.join("-w", "mine")),
+      plantLog(dir, '{"debug":"cut o'), // no session to be read
+      plantLog(dir, logLine("../config")),
+      plantLog(path.join(root, "conn-2"), logLine(id)), // another user's folder
+    ];
+    const link = path.join(path.dirname(quoted), "2026-12-26T00-00-00-000Z.jsonl");
+    fs.symlinkSync(linked, link);
+    fs.symlinkSync(path.dirname(linked), path.join(dir, ...CACHE_PARTS, "-w", "mcp-logs-linked"));
+    expect(a.storedSessions(dir).sort()).toEqual([id, other, third].sort());
+    await a.forget(id, dir);
+    expect(gone.filter((p) => fs.existsSync(p))).toEqual([]);
+    expect([...stay, link].filter((p) => !fs.existsSync(p))).toEqual([]);
+    expect(a.storedSessions(dir)).toEqual([third]);
+  });
+
+  it.each(CACHE_PARTS.map((part, i) => [part, i] as const))(
+    "a link at %s on the way to the logs: the note goes, the logs stay and it is not done; none is looked for (#470)",
+    async (_, i) => {
+      const { a, root } = adapter({});
+      const dir = path.join(root, "conn");
+      const [id, orphan] = [crypto.randomUUID(), crypto.randomUUID()];
+      const outside = tmp();
+      const logs = [plantLog(outside, logLine(id)), plantLog(outside, logLine(orphan))];
+      fs.mkdirSync(path.join(dir, "config"), { recursive: true });
+      fs.mkdirSync(path.join(dir, ...CACHE_PARTS.slice(0, i)), { recursive: true });
+      const upTo = CACHE_PARTS.slice(0, i + 1);
+      fs.symlinkSync(path.join(outside, ...upTo), path.join(dir, ...upTo));
+      fs.mkdirSync(`${dir}-meta`);
+      fs.writeFileSync(path.join(`${dir}-meta`, `${id}.json`), "{}");
+      expect(a.storedSessions(dir)).toEqual([id]); // by its note
+      await expect(a.forget(id, dir)).rejects.toBeInstanceOf(LinkedFolderError);
+      expect(fs.readdirSync(`${dir}-meta`)).toEqual([]);
+      expect(logs.map((p) => fs.existsSync(p))).toEqual([true, true]);
+    },
+  );
+
+  it("storedSessions: a log alone counts, without a config folder too — a Codex folder's notes stay Codex's (#470)", () => {
+    const { a, root } = adapter({});
+    const dir = path.join(root, "conn");
+    const [logged, thread] = [crypto.randomUUID(), crypto.randomUUID()];
+    // As Codex keeps a connection: its own home, a note per thread, no `config`.
+    fs.mkdirSync(path.join(dir, "codex-home"), { recursive: true });
+    fs.mkdirSync(path.join(dir, "home"));
+    fs.mkdirSync(`${dir}-meta`);
+    fs.writeFileSync(path.join(`${dir}-meta`, `${thread}.json`), "{}");
+    const codex = new CodexAdapter({ connection: () => undefined });
+    expect([a.storedSessions(dir), codex.storedSessions(dir)]).toEqual([[], [thread]]);
+    plantLog(dir, logLine(logged));
+    expect([a.storedSessions(dir), codex.storedSessions(dir)]).toEqual([[logged], [thread]]);
   });
 
   it("start reports the session id before its note is written, and refuses a linked folder (#54 review)", async () => {
