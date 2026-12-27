@@ -21,6 +21,7 @@ import { RuntimeRegistry, type RuntimeSession, type StartContext } from "../src/
 import { FakeRuntime, type FakeStep } from "../src/runtime/fake.js";
 import { KNOWN_PLACEHOLDER, knownSecrets } from "../src/secrets/known.js";
 import { createFamily } from "./helpers/permission-matrix.js";
+import { ARTIFACT_TOO_LARGE } from "./helpers/too-large.js";
 
 /**
  * #478, a slide deck: `artifact_create` and `artifact_update` take a deck's slides (Markdown) in place of a page, and
@@ -211,6 +212,8 @@ describe("a deck's slides over the real MCP path (#478 C3)", () => {
     ]) {
       expect(r.isError).toBe(true);
       expect(r.output.error).toContain(error);
+      // Only what is too large as it is stored is told of the 512 KB (#569 C7): the others' own check said why.
+      expect(r.output.hint).toBe(error === "artifact_too_large" ? ARTIFACT_TOO_LARGE.hint : undefined);
     }
     expect(w.rows()).toEqual(before);
   });

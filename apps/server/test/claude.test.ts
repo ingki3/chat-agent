@@ -35,6 +35,7 @@ import {
   type ReplayLog,
 } from "./helpers/claude-replay.js";
 import { serveLocal, streamMessage } from "./helpers/fake-messages.js";
+import { CALL_TOO_LARGE } from "./helpers/too-large.js";
 import { CACHE_PARTS, logLine, plantLog } from "./helpers/tool-logs.js";
 import { runtimeContract } from "./helpers/runtime-contract.js";
 import recorded from "./fixtures/claude-contract.json" with { type: "json" };
@@ -663,12 +664,92 @@ describe.skipIf(!isMac || !realBin)("Claude adapter (#15): real CLI in the sandb
  * #527 on the real CLI: how long it waits for a tool of ours. Everything is local — a stand-in model and a stand-in
  * search behind our own MCP server; the sandbox opens only those two ports. No tool of `SLOW_TOOLS` is in the run.
  */
-describe.skipIf(!isMac || !realBin)("Claude adapter (#527): a slow tool on the real CLI (macOS)", () => {
+describe.skipIf(!isMac || !realBin)("Claude adapter (#527, #569): our tools on the real CLI (macOS)", () => {
   const HIT = "SEARCH-HIT-MARKER-527";
   const closers: (() => unknown)[] = [];
   afterEach(async () => {
     while (closers.length) await closers.pop()!();
   });
+
+  /** One turn against the stand-in `model` and our own MCP server. */
+  async function turnWith(
+    model: Awaited<ReturnType<typeof serveLocal>>,
+    mcp: McpService,
+    tokens: McpTokens,
+    tool: string,
+  ) {
+    closers.push(model.close, () => mcp.close());
+    const a = new ClaudeAdapter({
+      connection: () => ({ id: "t", dir: path.join(tmp(), "conn"), auth: { kind: "api_key", apiKey: KEY } }),
+      spawn: (o) =>
+        spawnIsolated({
+          ...o,
+          env: { ...o.env, ANTHROPIC_BASE_URL: `http://127.0.0.1:${model.port}` },
+          network: {
+            loopbackPorts: [...(o.network as { loopbackPorts: number[] }).loopbackPorts, model.port],
+          },
+        }),
+    });
+    const session = await a.start(
+      ctx({
+        tools: [tool],
+        mcp: {
+          url: (await mcp.endpoint()).url,
+          token: tokens.issue({ userId: "u-mom", conversationId: "c-1", runId: "r-527" }),
+        },
+      }),
+    );
+    closers.push(() => session.close());
+    return session.turn({ text: "x", model: "claude-haiku-5-5", effort: "low" });
+  }
+
+  it(
+    "a call over 1 MB is not run, the model is told why, and its next call works (#569 C6)",
+    { timeout: 60_000 },
+    async () => {
+      const seen: string[] = [];
+      let ran = 0;
+      const model = await serveLocal((body, req, res) => {
+        if (req.method !== "POST" || !req.url?.startsWith("/v1/messages") || req.url.includes("count_tokens"))
+          return void res.writeHead(404).end("{}");
+        seen.push(body);
+        const tool = "mcp__agentlee__echo_time";
+        streamMessage(
+          res,
+          !body.includes("toolu_big")
+            ? { tool, id: "toolu_big", input: { pad: "가".repeat(480_000) } }
+            : !body.includes("toolu_small")
+              ? { tool, id: "toolu_small" }
+              : { text: "done" },
+        );
+      });
+      const tokens = new McpTokens();
+      const mcp = new McpService(
+        tokens,
+        { byId: () => ({ name: "엄마", active: true }) as never },
+        {
+          now: () => (ran++, new Date()),
+        },
+      );
+      const turn = await turnWith(model, mcp, tokens, "echo_time");
+      const ends = (await collect(turn.events)).filter((e) => e.type === "tool_end");
+      expect(ends).toHaveLength(2);
+      expect(ends[0]).toMatchObject({ isError: true });
+      expect(ends[1]).toMatchObject({ output: { userName: "엄마" } });
+      expect(ran).toBe(1);
+      // The hint to its last word, as the request after the call has it.
+      type Block = { type: string; tool_use_id?: string; content?: unknown };
+      const { messages } = JSON.parse(seen.at(-1)!) as { messages: { content: Block[] | string }[] };
+      const told = messages
+        .flatMap((m) => (typeof m.content === "string" ? [] : m.content))
+        .filter((b) => b.type === "tool_result" && b.tool_use_id === "toolu_big");
+      expect(told).toHaveLength(1);
+      const { content } = told[0]!;
+      const text =
+        typeof content === "string" ? content : (content as { text: string }[]).map((b) => b.text).join("");
+      expect(text).toContain(JSON.stringify(CALL_TOO_LARGE));
+    },
+  );
 
   /** A turn whose model asks for one `web_search`; the search answers once `searched`, called as it starts, resolves. */
   async function turnWithSearch(searched: () => Promise<unknown>) {
@@ -684,7 +765,6 @@ describe.skipIf(!isMac || !realBin)("Claude adapter (#527): a slow tool on the r
           : { tool: "mcp__agentlee__web_search", input: { query: "q" } },
       );
     });
-    closers.push(model.close);
     const tokens = new McpTokens();
     const mcp = new McpService(
       tokens,
@@ -711,29 +791,7 @@ describe.skipIf(!isMac || !realBin)("Claude adapter (#527): a slow tool on the r
         },
       },
     );
-    closers.push(() => mcp.close());
-    const a = new ClaudeAdapter({
-      connection: () => ({ id: "t", dir: path.join(tmp(), "conn"), auth: { kind: "api_key", apiKey: KEY } }),
-      spawn: (o) =>
-        spawnIsolated({
-          ...o,
-          env: { ...o.env, ANTHROPIC_BASE_URL: `http://127.0.0.1:${model.port}` },
-          network: {
-            loopbackPorts: [...(o.network as { loopbackPorts: number[] }).loopbackPorts, model.port],
-          },
-        }),
-    });
-    const session = await a.start(
-      ctx({
-        tools: ["web_search"],
-        mcp: {
-          url: (await mcp.endpoint()).url,
-          token: tokens.issue({ userId: "u-mom", conversationId: "c-1", runId: "r-527" }),
-        },
-      }),
-    );
-    closers.push(() => session.close());
-    return { seen, turn: session.turn({ text: "x", model: "claude-haiku-5-5", effort: "low" }) };
+    return { seen, turn: await turnWith(model, mcp, tokens, "web_search") };
   }
 
   // Over a minute: only when asked for (`CLAUDE_SLOW=1`) — for this change, and whenever the SDK is updated.

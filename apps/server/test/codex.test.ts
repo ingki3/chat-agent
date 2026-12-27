@@ -52,6 +52,7 @@ import {
 import { offeredTools, promptText, sse, startFakeResponses } from "./helpers/fake-responses.js";
 import { runtimeContract } from "./helpers/runtime-contract.js";
 import { createFamily } from "./helpers/permission-matrix.js";
+import { CALL_TOO_LARGE } from "./helpers/too-large.js";
 import { buildApp } from "../src/app.js";
 import { loadConfig } from "../src/config.js";
 import { createTestDb } from "../src/db/client.js";
@@ -1500,7 +1501,7 @@ describe.skipIf(!realBin)("Codex adapter (#16): the pinned binary in the sandbox
   /** The real binary, sandboxed, against a local fake Responses API and our real MCP server. */
   async function realRun(
     script: Parameters<typeof startFakeResponses>[0],
-    o: { tools?: string[]; slowSkillMs?: number } = {},
+    o: { tools?: string[]; slowSkillMs?: number; now?: () => Date } = {},
   ) {
     const root = tmp();
     const tokens = new McpTokens();
@@ -1514,7 +1515,9 @@ describe.skipIf(!realBin)("Codex adapter (#16): the pinned binary in the sandbox
               return { ok: true, output: { slow: true } };
             },
           }
-        : {},
+        : o.now
+          ? { now: o.now }
+          : {},
     );
     const { url } = await mcp.endpoint();
     const fake = await startFakeResponses(script);
@@ -1602,6 +1605,39 @@ describe.skipIf(!realBin)("Codex adapter (#16): the pinned binary in the sandbox
       };
       walk(r.root);
       expect(hits).toEqual([]);
+    } finally {
+      await r.close();
+    }
+  }, 60_000);
+
+  it("a call over 1 MB is not run, the model is told why, and its next call works (#569 C6)", async () => {
+    let ran = 0;
+    const r = await realRun(
+      (n) =>
+        n === 0
+          ? sse.call("echo_time", { pad: "가".repeat(480_000) }, "mcp__agentlee")
+          : n === 1
+            ? sse.call("echo_time", {}, "mcp__agentlee")
+            : sse.text("done"),
+      { now: () => (ran++, new Date()) },
+    );
+    try {
+      const s = await r.a.start(r.c);
+      const ev = await collect(s.turn({ text: "x", model: "gpt-6.1-sol", effort: "low" }).events);
+      await s.close();
+      const ends = ev.filter((e) => e.type === "tool_end");
+      expect(ends).toHaveLength(2);
+      expect(ends[0]).toMatchObject({ isError: true });
+      expect(ends[1]).toMatchObject({ output: { userName: "엄마" } });
+      expect(ran).toBe(1);
+      // The hint to its last word, as the request after the call has it.
+      const { input } = r.fake.requests[1] as { input: { type: string; output?: unknown }[] };
+      const told = input.filter((i) => i.type === "function_call_output");
+      expect(told).toHaveLength(1);
+      const { output } = told[0]!;
+      const text =
+        typeof output === "string" ? output : (output as { text: string }[]).map((b) => b.text).join("");
+      expect(text).toContain(JSON.stringify(CALL_TOO_LARGE));
     } finally {
       await r.close();
     }

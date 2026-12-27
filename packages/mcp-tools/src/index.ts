@@ -11,6 +11,14 @@ export const MCP_SERVER_NAME = "agentlee";
 export const MCP_PATH = "/mcp";
 /** Request bodies above this are refused before parsing (tool inputs are small; files go through uploads). */
 export const MAX_BODY_BYTES = 1024 * 1024;
+/**
+ * A body above that is still read to its end, and dropped as it comes, up to this (#569): cut off half way, the client
+ * sees a lost connection and never the answer that says why.
+ */
+const MAX_DROPPED_BYTES = 16 * MAX_BODY_BYTES;
+/** Both runtimes give the model this answer's text as the call's error. Fixed: nothing of the call is in it. */
+const TOO_LARGE_HINT =
+  "Nothing was run or saved: the whole call was over 1 MB (about 340,000 Korean characters). Do not send it again as it is: make it smaller (fewer or shorter slides, blocks, rows or text; an artifact holds at most 512 KB, about 170,000 Korean characters), or tell the user it is too long for one call.";
 
 /** Who a call is for — resolved from the run-scoped token on every request (isolation/tokens.ts, #42). */
 export type ToolScope = {
@@ -229,26 +237,29 @@ function deny(
   status: number,
   error: string,
   extra: Record<string, string> = {},
+  hint?: string,
 ) {
   res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store", ...extra });
-  const body = JSON.stringify({ error });
+  const body = JSON.stringify({ error, hint }); // no hint: no such field
   res.end(host.fixedText ? host.fixedText(body) : body);
 }
 
+/** The body; undefined when it is over `MAX_BODY_BYTES` (above `MAX_DROPPED_BYTES` the connection is cut too). */
 function readBody(req: http.IncomingMessage): Promise<Buffer | undefined> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let size = 0;
     req.on("data", (c: Buffer) => {
       size += c.length;
-      if (size > MAX_BODY_BYTES) {
+      if (size > MAX_DROPPED_BYTES) {
         resolve(undefined);
         req.destroy();
         return;
       }
-      chunks.push(c);
+      if (size > MAX_BODY_BYTES) chunks.length = 0;
+      else chunks.push(c);
     });
-    req.on("end", () => resolve(Buffer.concat(chunks)));
+    req.on("end", () => resolve(size > MAX_BODY_BYTES ? undefined : Buffer.concat(chunks)));
     req.on("error", reject);
   });
 }
@@ -277,7 +288,7 @@ export function createMcpHandler(host: McpHost, port: () => number) {
       if (!token || !scope) return deny(host, res, 401, "unauthorized", { "www-authenticate": "Bearer" });
 
       const raw = await readBody(req);
-      if (!raw) return deny(host, res, 413, "too_large");
+      if (!raw) return deny(host, res, 413, "too_large", {}, TOO_LARGE_HINT);
       let body: unknown;
       try {
         body = JSON.parse(raw.toString("utf8"));
