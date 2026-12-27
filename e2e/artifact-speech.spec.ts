@@ -922,8 +922,22 @@ test("its composer gone: only 입력창으로 brings it, with the notice, into a
   await expect(page.getByTestId("composer").getByRole("alert")).toContainText("보내지 않았어요");
   await withNote(page, text);
   expect([made, posts]).toEqual([1, []]);
+  // The move to its conversation hands over what the composer holds, with nothing of the notice (gone from the
+  // history entry right after: seen as it is made).
+  await page.evaluate(() => {
+    const moves: string[] = ((window as unknown as { __moves: string[] }).__moves = []);
+    const push = history.pushState.bind(history);
+    history.pushState = (state: unknown, ...rest) => {
+      moves.push(JSON.stringify(state));
+      push(state, ...rest);
+    };
+  });
   await box(page).press("Enter");
   await page.waitForURL(/\/c\/[^/]+$/);
+  const moves = await page.evaluate(() => (window as unknown as { __moves: string[] }).__moves);
+  expect(moves).toHaveLength(1);
+  expect(moves[0]).toContain('"handover"');
+  expect(moves[0]).not.toContain("speech");
   await expect(users(page)).toHaveCount(1);
   await without(page, "");
   expect(posts).toEqual([{ text: text.trim() }]);
