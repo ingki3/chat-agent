@@ -86,6 +86,15 @@ async function simulateAccess(
   return seen;
 }
 
+/**
+ * Closes the context once the routes' running handlers are done: a state read still in `route.fetch()` as it closes
+ * fails the test (#571). `hung`: a request of the test is never answered, so its handler is not waited for.
+ */
+async function closeAccess(ctx: BrowserContext, hung = false) {
+  await ctx.unrouteAll({ behavior: hung ? "ignoreErrors" : "wait" });
+  await ctx.close();
+}
+
 const sawPassword = (page: Page) =>
   page.evaluate(() => !!(window as unknown as { __sawPassword?: boolean }).__sawPassword);
 
@@ -111,7 +120,7 @@ test("passing Access signs in without a password: one access-login call, straigh
   await expect(
     page.locator('input[autocomplete="current-password"], input[autocomplete="new-password"]'),
   ).toHaveCount(0);
-  await ctx.close();
+  await closeAccess(ctx);
 });
 
 test("tabs booting together start one session between them", async ({ browser, baseURL }) => {
@@ -122,7 +131,7 @@ test("tabs booting together start one session between them", async ({ browser, b
   await expect(a.getByTestId("sidebar")).toBeAttached();
   await expect(b.getByTestId("sidebar")).toBeAttached();
   expect(seen.accessLogins).toBe(1);
-  await ctx.close();
+  await closeAccess(ctx);
 });
 
 test("no account for the Access email: the blocked screen, no password form", async ({
@@ -143,7 +152,7 @@ test("no account for the Access email: the blocked screen, no password form", as
   await expect(page.getByRole("button", { name: "로그인" })).toHaveCount(0);
   expect(seen.accessLogins).toBe(1);
   expect(await sawPassword(page)).toBe(false);
-  await ctx.close();
+  await closeAccess(ctx);
 });
 
 test("another account's session: the mismatch screen; clearing the app login lets the Access email in", async ({
@@ -162,7 +171,7 @@ test("another account's session: the mismatch screen; clearing the app login let
   await expect(page.getByTestId("sidebar")).toBeAttached();
   expect(seen.accessLogins).toBe(2);
   expect(await sawPassword(page)).toBe(false);
-  await ctx.close();
+  await closeAccess(ctx);
 });
 
 test("the admin email switch (#36) still comes first: no access-login while it is ready", async ({
@@ -180,7 +189,7 @@ test("the admin email switch (#36) still comes first: no access-login while it i
   await page.waitForTimeout(300);
   expect(seen.accessLogins).toBe(0);
   expect(await sawPassword(page)).toBe(false);
-  await ctx.close();
+  await closeAccess(ctx);
 });
 
 test("logout on the public host ends the app session, then Cloudflare's logout — no sign-in again on the way", async ({
@@ -201,7 +210,7 @@ test("logout on the public host ends the app session, then Cloudflare's logout �
   // The app session really ended: the server answers signed out for this browser.
   const state = (await (await ctx.request.get("/api/auth/state")).json()) as { user: unknown };
   expect(state.user).toBeNull();
-  await ctx.close();
+  await closeAccess(ctx);
 });
 
 test("a sign-in request that never answers times out to the retry screen; retrying signs in", async ({
@@ -217,7 +226,7 @@ test("a sign-in request that never answers times out to the retry screen; retryi
   await expect(page.getByTestId("sidebar")).toBeAttached();
   expect(seen.accessLogins).toBe(2);
   expect(await sawPassword(page)).toBe(false);
-  await ctx.close();
+  await closeAccess(ctx, true);
 });
 
 test("a state read under the lock that never answers times out, releases the lock, and retry works", async ({
@@ -235,7 +244,7 @@ test("a state read under the lock that never answers times out, releases the loc
   await page.getByRole("button", { name: "다시 시도" }).click();
   await expect(page.getByTestId("sidebar")).toBeAttached();
   expect(seen.accessLogins).toBe(1);
-  await ctx.close();
+  await closeAccess(ctx, true);
 });
 
 test("a tab stuck holding the sign-in lock does not block another for good", async ({ browser, baseURL }) => {
@@ -261,7 +270,7 @@ test("a tab stuck holding the sign-in lock does not block another for good", asy
   await page.getByRole("button", { name: "다시 시도" }).click();
   await expect(page.getByTestId("sidebar")).toBeAttached();
   expect(seen.accessLogins).toBe(1);
-  await ctx.close();
+  await closeAccess(ctx);
 });
 
 /**
@@ -308,5 +317,5 @@ for (const which of ["state", "access-login"] as const)
     await page.getByRole("button", { name: "다시 시도" }).click();
     await expect(page.getByTestId("sidebar")).toBeAttached();
     expect(seen.accessLogins).toBe(1);
-    await ctx.close();
+    await closeAccess(ctx);
   });

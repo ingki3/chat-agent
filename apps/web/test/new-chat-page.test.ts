@@ -943,7 +943,8 @@ describe("U3 review — the new chat decides on the account's newest list, from 
       .mockImplementationOnce(() => finish.promise)
       .mockImplementation(() => new Promise(() => {}));
     await t.pick(bigFile());
-    expect(files.finishBig).toHaveBeenCalledTimes(1);
+    // Its 15 pieces are hashed off the main thread, however long that takes: waited for, not counted in ticks (#571).
+    await vi.waitFor(() => expect(files.finishBig).toHaveBeenCalledTimes(1));
     const file = {
       ...FA,
       id: "FB",
@@ -1350,7 +1351,8 @@ it("review4 masked finish retry after a list from before registration", { timeou
     .mockImplementationOnce(() => first.promise)
     .mockImplementation(() => retry.promise);
   await t.pick(bigFile(n.before));
-  expect(finish).toHaveBeenCalledTimes(1);
+  // As in S4: called once its pieces are hashed (#571).
+  await vi.waitFor(() => expect(finish).toHaveBeenCalledTimes(1));
   const row = {
     ...FA,
     id: "FB",

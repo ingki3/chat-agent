@@ -1,7 +1,15 @@
-import { formatNumber, withUnit } from "./format.js";
-import { CHART_FONT, percent, type ChartLayout, type Paint, type VzArea, type VzShape } from "./layout.js";
+import { formatNumber, formatUnits, withUnit } from "./format.js";
+import {
+  CHART_FONT,
+  WATERFALL_TOTAL,
+  percent,
+  type ChartLayout,
+  type Paint,
+  type VzArea,
+  type VzShape,
+} from "./layout.js";
 import { chartColors, diagramPalette, inkOn, CHART_SERIES_MAX } from "./palette.js";
-import type { InlineChart } from "./spec.js";
+import { runningTotals, type InlineChart } from "./spec.js";
 import { exactSum, unitsText } from "./decimal.js";
 
 /** An exact decimal as a table cell: a number when the double is it exactly, else its text. */
@@ -109,7 +117,11 @@ export function svgMarkup(layout: ChartLayout, paint: (p: Paint) => string, o: S
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${w} ${h}" ${size} role="img" aria-label="${escapeXml(layout.label)}"${o.className ? ` class="${escapeXml(o.className)}"` : ""} font-family="${escapeXml(CHART_FONT)}">${body}</svg>`;
 }
 
-export type Cell = string | number | null;
+/**
+ * A table cell. `bigint`: a value the app worked out, in exact decimal units (`decimal.ts`, #412) — JSON has none, so it
+ * is never the model's text.
+ */
+export type Cell = string | number | bigint | null;
 /** A chart's values as a table (the "표로 보기" view and the CSV): columns and raw cells (numbers stay numbers). */
 export type ChartTable = { columns: string[]; rows: Cell[][]; numeric: boolean[] };
 
@@ -142,7 +154,19 @@ export function chartTable(spec: InlineChart): ChartTable {
       numeric: [false, true, true],
     };
   }
-  const c = spec as Exclude<InlineChart, { type: "pie" | "donut" | "scatter" }>;
+  if (spec.type === "waterfall") {
+    const s = spec.series[0]!;
+    const levels = runningTotals(s.values);
+    return {
+      columns: [spec.xLabel ?? "항목", head(s.name, spec.unit), head("누계", spec.unit)],
+      rows: [
+        ...spec.labels.map((l, i): Cell[] => [l, s.values[i]!, levels[i]!]),
+        [spec.totalLabel ?? WATERFALL_TOTAL, null, levels.at(-1)!],
+      ],
+      numeric: [false, true, true],
+    };
+  }
+  const c = spec as Exclude<InlineChart, { type: "pie" | "donut" | "scatter" | "waterfall" }>;
   const unitOf = (s: (typeof c.series)[number]) =>
     c.type === "combo" && "axis" in s && s.axis === "right" ? c.unit2 : c.unit;
   return {
@@ -153,7 +177,8 @@ export function chartTable(spec: InlineChart): ChartTable {
 }
 
 /** A cell as the table view shows it: numbers in full (Korean separators), a missing value as "—". */
-export const cellText = (v: Cell): string => (v === null ? "—" : typeof v === "number" ? formatNumber(v) : v);
+export const cellText = (v: Cell): string =>
+  v === null ? "—" : typeof v === "number" ? formatNumber(v) : typeof v === "bigint" ? formatUnits(v) : v;
 
 /** `withUnit` again for callers that only import the renderer. */
 export { withUnit };
@@ -161,12 +186,12 @@ export { withUnit };
 /**
  * CSV (RFC 4180) with a BOM so spreadsheet apps read UTF-8 (Korean). A text cell starting with `= + - @` or a tab/CR
  * is prefixed with `'` so a spreadsheet does not run it as a formula (CSV injection); numbers — negative ones too —
- * are written as numbers; an empty cell is empty.
+ * are written as numbers, one the app worked out (`bigint`) digit by digit; an empty cell is empty.
  */
 export function csvText(columns: readonly string[], rows: readonly (readonly Cell[])[]): string {
   const cell = (v: Cell) => {
     if (v === null) return "";
-    let s = String(v);
+    let s = typeof v === "bigint" ? unitsText(v) : String(v);
     if (typeof v === "string" && /^[=+\-@\t\r]/.test(s)) s = `'${s}`;
     return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
   };
