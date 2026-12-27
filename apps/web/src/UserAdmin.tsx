@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent } from "react";
 import type { AccessPreview, AccessPreviewChange, AccessSync, AdminUser, Role } from "@agentlee/shared";
-import { access, admin, ApiError, errorCode, errorText } from "./api.js";
+import { access, admin, ApiError, errorText } from "./api.js";
 import { AccessPreviewView } from "./admin/AccessAdmin.js";
 
 /** Codes of a preview that refuse the change itself (nothing is saved). Any other failure: Cloudflare is unreachable. */
@@ -90,7 +90,7 @@ export function UserAdmin({ selfId }: { selfId: string }) {
     save: () => Promise<void>;
   } | null>(null);
   const [accessResult, setAccessResult] = useState<
-    { sync: AccessSync } | { error: string } | { manual: true } | null
+    { sync: AccessSync } | { error: string | null } | { manual: true } | null
   >(null);
 
   const reload = () =>
@@ -137,12 +137,12 @@ export function UserAdmin({ selfId }: { selfId: string }) {
     void run(async () => {
       await c.save();
       const p = c.preview;
-      if (!p) return setAccessResult({ error: "access_unreachable" });
+      if (!p) return setAccessResult({ error: null });
       if (p.mode === "manual") return setAccessResult({ manual: true });
       try {
         setAccessResult({ sync: await access.apply({ revision: p.revision!, final: p.final }) });
       } catch (e) {
-        setAccessResult({ error: errorCode(e) });
+        setAccessResult({ error: errorText(e) });
       }
     });
   };
@@ -221,10 +221,8 @@ export function UserAdmin({ selfId }: { selfId: string }) {
           )}
           {"error" in accessResult && (
             <p className="error">
-              저장했지만 Access에 반영 안 됨
-              {accessResult.error !== "access_unreachable" &&
-                ` — ${errorText(new ApiError(0, accessResult.error))}`}
-              . 관리자 → Access 탭에서 다시 시도하세요.
+              저장했지만 Access에 반영 안 됨{accessResult.error ? ` — ${accessResult.error}` : "."} 관리자 →
+              Access 탭에서 다시 시도하세요.
             </p>
           )}
           {"manual" in accessResult && (

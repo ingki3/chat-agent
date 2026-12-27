@@ -1018,6 +1018,12 @@ const MESSAGES: Record<string, string> = {
   run_in_progress: "아직 답하는 중이에요. 끝나거나 멈춘 뒤에 보내세요.",
   account_mismatch: "이 브라우저의 로그인 계정이 바뀌었어요. 보내지 않았어요 — 로그인을 다시 확인할게요.",
   not_found: "찾을 수 없어요.",
+  password_change_required: "임시 비밀번호를 먼저 바꿔야 해요. 화면을 새로 고쳐 주세요.",
+  idempotency_conflict: "다른 대화에서 이미 보낸 메시지로 확인돼 보내지 않았어요.",
+  share_own_item: "내가 공유한 것에는 할 수 없어요.",
+  share_not_schedule_result: "예약 결과를 공유받은 것에서만 켤 수 있어요.",
+  fork_unavailable: "이 서버에서는 지금 복사할 수 없어요.",
+  unknown_skill: "목록에 없는 스킬이 들어 있어요. 화면을 새로 고친 뒤 다시 저장해 주세요.",
   invalid_secret: "키 형식이 맞지 않아요. 복사한 값을 다시 확인하세요.",
   subscription_not_allowed: "이 계정에서는 이 구독을 연결할 수 없어요.",
   unsupported_auth: "아직 지원하지 않는 연결 방식이에요.",
@@ -1118,16 +1124,43 @@ const CLIENT_MESSAGES: Record<string, string> = {
 /**
  * What went wrong, as a code, by the step that failed: the server's refusal (its code), an answer this page could
  * not read (another build: `stale_build`; the same one: `response_json` / `response_schema`), or no answer at all
- * (`connection_failed`). For screens that keep a failure as a code; `errorText(new ApiError(0, code))` shows it.
+ * (`connection_failed`). A screen that draws a failure later keeps its `errorText` too: a code alone has no status (#570).
  */
 export function errorCode(e: unknown): string {
   if (e instanceof ApiError) return e.code;
   if (e instanceof ResponseReadError) return e.build === "mismatch" ? "stale_build" : `response_${e.kind}`;
   return "connection_failed";
 }
+/**
+ * A failure with no words of its own, by its status (#570): an answer from in front of the server, or a fixed code of
+ * its framework. "확인": what was asked may have been done — never "do it again".
+ */
+function statusText(status: number): string | undefined {
+  if (status === 401) return "로그인을 다시 확인해야 해요.";
+  if (status === 403) return "요청이 막혔어요. 로그인을 다시 확인해 주세요.";
+  if (status === 413) return "보낸 내용이 너무 커요.";
+  if (status === 429) return "요청이 너무 많아요. 잠시 뒤 다시 해 주세요.";
+  if (status === 408 || status === 504 || status === 524) return LATE_TEXT;
+  if (status === 500) return "서버에서 문제가 생겼어요. 잠시 뒤 다시 확인해 주세요.";
+  if (status > 500) return "서버가 잠시 답하지 않아요. 잠시 뒤 다시 확인해 주세요.";
+  return undefined;
+}
+const LATE_TEXT = "서버의 답이 늦어 결과를 확인하지 못했어요. 잠시 뒤 다시 확인해 주세요.";
+
+/** A code's words in a table: only what is written there — a code may be named like what every object has. */
+const wordsIn = (table: Record<string, string>, code: string) =>
+  Object.hasOwn(table, code) ? table[code] : undefined;
+
 export function errorText(e: unknown): string {
   const code = errorCode(e);
-  return MESSAGES[code] ?? CLIENT_MESSAGES[code] ?? `오류가 났어요 (${code})`;
+  const said =
+    wordsIn(MESSAGES, code) ??
+    wordsIn(CLIENT_MESSAGES, code) ??
+    (e instanceof ApiError && statusText(e.status));
+  if (said) return said;
+  // A code with no words here (a gap in the table above): kept, to be found by it — only what looks like one of ours.
+  const named = code !== "unknown" && code !== "internal_error" && /^[a-z0-9_]{1,40}$/.test(code);
+  return `요청을 처리하지 못했어요. 잠시 뒤 다시 확인해 주세요.${named ? ` (${code})` : ""}`;
 }
 
 /** A zip's refusal said with what its answer carries (#372 C11(a)): the places left and the files it holds. */
