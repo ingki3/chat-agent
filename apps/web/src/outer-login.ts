@@ -1,3 +1,5 @@
+import { useEffect, useEffectEvent } from "react";
+
 /**
  * The login in front of the app (Cloudflare Access) ran out while something typed is not sent or saved (#499): the page
  * is not loaded again by itself — it says so (`OuterLoginNotice`). Only the sign-in read again, asked after that, ends
@@ -8,6 +10,11 @@ const holders = new Set<() => boolean>();
 export function holdReload(holds: () => boolean): () => void {
   holders.add(holds);
   return () => void holders.delete(holds);
+}
+/** …while a box holds an edit (#570): let go once it is saved, taken back or gone. */
+export function useHoldReload(typed: boolean): void {
+  const now = useEffectEvent(() => typed);
+  useEffect(() => holdReload(() => now()), []);
 }
 
 let expired = false;

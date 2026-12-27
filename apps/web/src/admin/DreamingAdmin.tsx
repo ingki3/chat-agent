@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import {
   DREAMING_CODE_LABEL,
   DREAMING_PROBLEM_LABEL,
@@ -18,9 +18,11 @@ import {
   type SaveYouthDreamingRequest,
 } from "@agentlee/shared";
 import { adminDreaming, ADMIN_DREAMING_KEY, errorText } from "../api.js";
+import { isClosed, usePart } from "../closed.js";
 import { countsText, DreamingSettingsForm } from "../instructions/DreamingPanel.js";
 import { afterSave, settleDraft, withDraft } from "../instructions/draft.js";
 import { adminConfigFromPut, adminFromGet, applySaved, rowFromPut, sharing } from "../instructions/rev.js";
+import { useHoldReload } from "../outer-login.js";
 
 /**
  * 관리자 → 기억 정리 (#146, #188, PRD FR-16.6·16.8): what stays the admin's once each user sets their own 기억 정리
@@ -31,7 +33,7 @@ import { adminConfigFromPut, adminFromGet, applySaved, rowFromPut, sharing } fro
  */
 export function DreamingAdmin() {
   // Each part (config, each user's settings, each 반영 방식) keeps its newest revision (rev.ts).
-  const q = useQuery({
+  const q = usePart({
     queryKey: ADMIN_DREAMING_KEY,
     queryFn: adminDreaming.get,
     structuralSharing: sharing(adminFromGet),
@@ -40,6 +42,7 @@ export function DreamingAdmin() {
   return (
     <div className="admin-dreaming" data-testid="admin-dreaming">
       {q.isError && <p className="error">{errorText(q.error)}</p>}
+      {q.note}
       {v && (
         <>
           <Settings view={v} />
@@ -72,6 +75,7 @@ function Settings({ view }: { view: View }) {
       setDraft((cur) => settleDraft(cur, sent));
       setSaved(true);
     },
+    onError: (e) => isClosed(e) && void qc.invalidateQueries({ queryKey: ADMIN_DREAMING_KEY }),
   });
   const edit = (p: Partial<DreamingConfig>) => {
     setSaved(false);
@@ -213,6 +217,7 @@ function Status({ view }: { view: View }) {
   const setYouth = useMutation({
     mutationFn: (a: { id: string; body: SaveYouthDreamingRequest }) => adminDreaming.setUser(a.id, a.body),
     onSuccess: (row) => applySaved<View>(qc, ADMIN_DREAMING_KEY, (old) => rowFromPut(old, row)),
+    onError: (e) => isClosed(e) && void refresh(),
   });
   const runNow = useMutation({ mutationFn: (id: string) => adminDreaming.runNow(id), onSuccess: refresh });
   const choices = youthChoices(view);
@@ -321,6 +326,7 @@ function YouthExtras({
   save: (extra: Pick<SaveYouthDreamingRequest, "applyMode" | "prompt">) => Promise<unknown>;
 }) {
   const [prompt, setPrompt] = useState("");
+  useHoldReload(prompt.trim() !== "");
   // 반영 방식: the choice shows while it is being saved, then the view (the newest revision seen) again.
   const [picked, setPicked] = useState<MemoryApplyMode>();
   return (

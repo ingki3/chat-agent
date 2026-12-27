@@ -1,7 +1,7 @@
-import { useQuery } from "@tanstack/react-query";
 import { Link, useSearchParams } from "react-router";
 import { MEMORY_DOC_FILE, type MemoryDocKind } from "@agentlee/shared";
 import { errorText, instructions, INSTRUCTIONS_KEY } from "../api.js";
+import { usePart } from "../closed.js";
 import { TopBar } from "../Shell.js";
 import { DocEditor } from "../instructions/DocEditor.js";
 import { MemoryModeSetting } from "../instructions/MemoryModeSetting.js";
@@ -26,7 +26,7 @@ const HINT: Record<MemoryDocKind, string> = {
 export function InstructionsPage() {
   const [params, setParams] = useSearchParams();
   const kind: Tab = TABS.includes(params.get("doc") as Tab) ? (params.get("doc") as Tab) : "soul";
-  const docs = useQuery({ queryKey: INSTRUCTIONS_KEY, queryFn: instructions.list });
+  const docs = usePart({ queryKey: INSTRUCTIONS_KEY, queryFn: instructions.list });
   const doc = docs.data?.find((d) => d.kind === kind);
   return (
     <>
@@ -61,6 +61,7 @@ export function InstructionsPage() {
         >
           {kind === "dreams" && <DreamingPanel />}
           {kind !== "dreams" && docs.isError && <p className="error">{errorText(docs.error)}</p>}
+          {kind !== "dreams" && docs.note}
           {kind !== "dreams" && doc && (
             <DocEditor
               key={kind}

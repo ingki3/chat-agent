@@ -210,7 +210,7 @@ describe("stored settings by revision, live state only from GETs (review 10)", (
       configRev: 2,
       unavailable: [],
     });
-    const after = adminConfigFromPut(get, put);
+    const after = adminConfigFromPut(get, put)!;
     expect(after).toMatchObject({ configRev: 2, config: { enabled: false }, unavailable: [FAKE] });
     expect(after.users[0]!.problem).toBe("unavailable");
   });

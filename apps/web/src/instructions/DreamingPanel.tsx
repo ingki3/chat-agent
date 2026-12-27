@@ -16,6 +16,7 @@ import {
   type MyDreaming,
 } from "@agentlee/shared";
 import { dreaming, DREAMING_KEY, errorText } from "../api.js";
+import { useHoldReload } from "../outer-login.js";
 import { afterSave, settleDraft, withDraft } from "./draft.js";
 import { applySaved, liveGet, mineFromGet, mineFromPut, sharing, type Cached } from "./rev.js";
 import { MemoryCard } from "./MemoryCard.js";
@@ -239,6 +240,7 @@ function Prompt({ view }: { view: MyDreaming }) {
   const [text, setText] = useState<string>();
   const [preview, setPreview] = useState<DreamingPreview>();
   const content = text ?? view.prompt.content;
+  useHoldReload(content !== view.prompt.content);
   // `typed`: the editor's draft when the save was sent — cleared on success only if it is still the same.
   const save = useMutation({
     mutationFn: (a: { content: string | null; typed: string | undefined }) => dreaming.savePrompt(a.content),
