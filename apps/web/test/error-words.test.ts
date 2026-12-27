@@ -52,6 +52,23 @@ describe("what a failure without words of its own says (#570)", () => {
       "요청을 처리하지 못했어요. 잠시 뒤 다시 확인해 주세요.",
     );
   });
+  it.each([
+    ["constructor", " (constructor)"],
+    ["__proto__", " (__proto__)"],
+    ["toString", ""],
+  ])("a code named like what every object has is a new code: %s", async (code, tail) => {
+    const body = `{"error":"${code}"}`;
+    expect(await said(() => json(500, body))).toBe(BROKE);
+    expect(await said(() => json(400, body))).toBe(
+      `요청을 처리하지 못했어요. 잠시 뒤 다시 확인해 주세요.${tail}`,
+    );
+  });
+  it("a shared code is never shown, by a status with no words either", async () => {
+    for (const code of ["internal_error", "unknown"])
+      expect(await said(() => json(400, `{"error":"${code}"}`))).toBe(
+        "요청을 처리하지 못했어요. 잠시 뒤 다시 확인해 주세요.",
+      );
+  });
   it("a save kept by the media screen keeps its status's words", () => {
     const st = new MediaScreenStore();
     const id = st.beginSave({} as never, "r")!;
@@ -95,6 +112,8 @@ describe("what a failure without words of its own says (#570)", () => {
     [503, '{"error":"other"}', true],
     [400, '{"error":"invalid_request"}', false],
     [409, '{"error":"account_mismatch"}', false],
+    // The server's own refusal, though it is named like the browser's word for no answer.
+    [400, '{"error":"connection_failed"}', false],
     [503, '{"error":"shutting_down"}', false],
   ])("a schedule being made, %i %s: not known to be made (%s)", async (status, body, unsure) => {
     vi.stubGlobal("fetch", async () => (body === null ? html(status) : json(status, body)));

@@ -66,9 +66,9 @@ export async function saveSchedule(
         ...picked,
       })
       .catch((e: unknown) => {
-        throw errorCode(e) === "connection_failed" || (e instanceof ApiError && firstOutcome(e) === "unknown")
-          ? new CreateUnanswered()
-          : e;
+        const unsure =
+          e instanceof ApiError ? firstOutcome(e) === "unknown" : errorCode(e) === "connection_failed";
+        throw unsure ? new CreateUnanswered() : e;
       });
   const body: UpdateScheduleRequest = { ...picked };
   if (v.name.trim() !== editing.name) body.name = v.name;

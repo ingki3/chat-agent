@@ -1147,12 +1147,19 @@ function statusText(status: number): string | undefined {
 }
 const LATE_TEXT = "서버의 답이 늦어 결과를 확인하지 못했어요. 잠시 뒤 다시 확인해 주세요.";
 
+/** A code's words in a table: only what is written there — a code may be named like what every object has. */
+const wordsIn = (table: Record<string, string>, code: string) =>
+  Object.hasOwn(table, code) ? table[code] : undefined;
+
 export function errorText(e: unknown): string {
   const code = errorCode(e);
-  const said = MESSAGES[code] ?? CLIENT_MESSAGES[code] ?? (e instanceof ApiError && statusText(e.status));
+  const said =
+    wordsIn(MESSAGES, code) ??
+    wordsIn(CLIENT_MESSAGES, code) ??
+    (e instanceof ApiError && statusText(e.status));
   if (said) return said;
   // A code with no words here (a gap in the table above): kept, to be found by it — only what looks like one of ours.
-  const named = code !== "unknown" && /^[a-z0-9_]{1,40}$/.test(code);
+  const named = code !== "unknown" && code !== "internal_error" && /^[a-z0-9_]{1,40}$/.test(code);
   return `요청을 처리하지 못했어요. 잠시 뒤 다시 확인해 주세요.${named ? ` (${code})` : ""}`;
 }
 
