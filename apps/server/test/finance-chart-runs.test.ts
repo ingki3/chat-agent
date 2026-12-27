@@ -1254,8 +1254,11 @@ describe("the one-time compaction is done only when the file is clean (review #1
     expect(done).toBe(false); // still needed: idle() waits
     expect(l.has()).toBe(true);
     const gaps = disk.gaps();
-    for (const [k, least] of [40, 80, 160, 160].entries())
-      expect(gaps[k], `gap ${k} of ${gaps.map(Math.round).join(", ")}`).toBeGreaterThanOrEqual(least - 1);
+    // Every gap seen, also those past the fifth attempt.
+    for (const [k, gap] of gaps.entries()) {
+      const least = [40, 80][k] ?? 160;
+      expect(gap, `gap ${k} of ${gaps.map(Math.round).join(", ")}`).toBeGreaterThanOrEqual(least - 1);
+    }
     const failures = logs.filter((x) => (JSON.parse(x) as { msg: string }).msg === "storage.compact_failed");
     expect(failures).toHaveLength(disk.attempts());
     for (const f of failures) {
