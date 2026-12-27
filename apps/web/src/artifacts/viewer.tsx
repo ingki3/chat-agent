@@ -346,8 +346,9 @@ export function useArtifactViewer(id: string, control?: VersionControl) {
 /**
  * "크게 보기" (#478): the app shows the HTML artifact's own frame alone — the document cannot by itself, and its sandbox
  * stays as it is —, with the keys going to it at once. Refused, nothing changes. Escape: `ArtifactPage`.
- * `framed`: the frame is there. Until it is, the button waits in its place — not `disabled`, which would drop the focus
- * and a press still held when the frame comes. A frame only checked again (hidden) is there: the first press is heard.
+ * `framed`: the frame is there. Until it is, the button waits in its place — not `disabled`, which would drop the focus.
+ * Held while the frame comes, a press is any button's: the mouse and Space count when let go, Enter only by its repeats.
+ * A frame only checked again (hidden) is there: the first press is heard.
  */
 function FullViewButton({ framed }: { framed: boolean }) {
   const open = async () => {

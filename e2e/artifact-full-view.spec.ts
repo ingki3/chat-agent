@@ -211,6 +211,19 @@ const pickHeld = async (page: Page, id: string) => {
   return go;
 };
 
+/** The same with the focus on the button all along (as when a reply makes a new version). */
+const pickFocused = async (page: Page, id: string, version: string) => {
+  await button(page).focus();
+  const go = await holdDetail(page, id);
+  await page.getByTestId("artifact-version").evaluate((el, v) => {
+    (el as HTMLSelectElement).value = v;
+    el.dispatchEvent(new Event("change", { bubbles: true }));
+  }, version);
+  await expect(frameEl(page)).toHaveCount(0);
+  await expect.poll(() => focused(page)).toBe("artifact-full");
+  return go;
+};
+
 test("another version: until its document is there the button waits in its place, then the first press is heard (T6)", async ({
   page,
   baseURL,
@@ -260,15 +273,7 @@ test("the focus on the button stays there while no document is: its keys do noth
     ["1", "Enter"],
     ["2", "Space"],
   ] as const) {
-    await button(page).focus();
-    const go = await holdDetail(page, h.id);
-    // The version changes without the focus moving (as when a reply makes a new one).
-    await page.getByTestId("artifact-version").evaluate((el, v) => {
-      (el as HTMLSelectElement).value = v;
-      el.dispatchEvent(new Event("change", { bubbles: true }));
-    }, version);
-    await expect(frameEl(page)).toHaveCount(0);
-    await expect.poll(() => focused(page)).toBe("artifact-full");
+    const go = await pickFocused(page, h.id, version);
     await page.keyboard.press(key);
     go();
     await shown(page);
@@ -281,6 +286,50 @@ test("the focus on the button stays there while no document is: its keys do noth
     await expect.poll(() => full(page)).toBeNull();
     await page.unrouteAll({ behavior: "ignoreErrors" });
   }
+});
+
+test("a key held while the document comes: Space counts when let go, Enter only by its repeats, and once (T6)", async ({
+  page,
+  baseURL,
+}) => {
+  const h = await openTwo(page, baseURL!);
+  /** Down before the document is there, still down after: nothing yet. */
+  const hold = async (key: string, version: string) => {
+    const go = await pickFocused(page, h.id, version);
+    await page.keyboard.down(key);
+    go();
+    await shown(page);
+    await settle(page);
+    expect(await full(page)).toBeNull();
+    await page.unrouteAll({ behavior: "ignoreErrors" });
+  };
+  await hold("Space", "1");
+  await page.keyboard.down("Space");
+  await settle(page);
+  expect(await full(page)).toBeNull();
+  await page.keyboard.up("Space");
+  await expect.poll(() => full(page)).toBe("artifact-frame");
+  await browserEnds(page);
+  await expect.poll(() => full(page)).toBeNull();
+
+  await hold("Enter", "2");
+  await page.keyboard.up("Enter");
+  await settle(page);
+  expect(await full(page)).toBeNull();
+
+  await hold("Enter", "1");
+  const changes = await page.evaluateHandle(() => {
+    const seen = { times: 0 };
+    document.addEventListener("fullscreenchange", () => seen.times++);
+    return seen;
+  });
+  await page.keyboard.down("Enter");
+  await expect.poll(() => full(page)).toBe("artifact-frame");
+  for (let i = 0; i < 6; i++) await page.keyboard.down("Enter");
+  await page.keyboard.up("Enter");
+  await settle(page);
+  expect(await full(page)).toBe("artifact-frame");
+  expect(await changes.evaluate((c) => c.times)).toBe(1);
 });
 
 test("back from a redacted version, no frame is made before the detail is read again, and the button waits (T6)", async ({
