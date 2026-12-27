@@ -28,8 +28,8 @@ export function subscribeOuter(fn: () => void): () => void {
 
 /** A request asked in `since` finds that login over: whether the page is to be loaded again. */
 export function outerExpired(since: number): boolean {
-  // Asked before the login was renewed: it says nothing of now.
-  if (!expired && since !== era) return false;
+  // Asked before the login was last renewed — over again since then or not: it says nothing of now.
+  if (since < (expired ? era - 1 : era)) return false;
   if (![...holders].some((holds) => holds())) return true;
   if (!expired) set(true);
   return false;

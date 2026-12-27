@@ -247,6 +247,34 @@ test("a file alone, on its way up or there, holds the page; taken out, it does n
   await loadedOnce(page, f);
 });
 
+test("a file refused before it went up is nothing to lose: loaded again once; one that is there beside it holds the page (#499)", async ({
+  page,
+  baseURL,
+}) => {
+  const { f } = await open(page, baseURL!, "실패한 파일");
+  const file = (name: string, text: string) => ({ name, mimeType: "text/plain", buffer: Buffer.from(text) });
+  const chips = page.getByTestId("attachment");
+  const put = async (...files: ReturnType<typeof file>[]) => {
+    await page.locator('input[type="file"]').first().setInputFiles(files);
+    await expect(chips).toHaveCount(files.length);
+    await expect(chips.first()).toContainText("빈 파일이에요.");
+  };
+  await put(file("a.txt", ""));
+  f.over = loginPage;
+  await loadedOnce(page, f);
+  await expect(page.locator("#runtime-chip")).toContainText("Claude Code");
+  await expect(notice(page)).toHaveCount(0);
+  await put(file("a.txt", ""), file("b.txt", "x"));
+  await expect(chips.nth(1)).toHaveAttribute("data-status", "done");
+  f.loads = 0;
+  await runsOut(page, f);
+  await minute(page);
+  expect(f.loads).toBe(0);
+  await chips.nth(1).getByRole("button", { name: /빼기$/ }).click();
+  await expect(chips).toHaveCount(1);
+  await loadedOnce(page, f);
+});
+
 test("speech alone holds the page; cancelled, it does not (#499)", async ({ page, baseURL }) => {
   await page.addInitScript(() => {
     navigator.mediaDevices.getUserMedia = () =>
@@ -518,6 +546,47 @@ test("sent and stored just before it is over: nothing is lost, so the page is lo
   }).toPass({ timeout: 5_000 });
   await expect(userMessages(page)).toHaveCount(1);
   await expect(box(page)).toHaveValue("");
+  expect(f.loads).toBe(1);
+});
+
+test("sent and stored, and the list not read since: nothing is lost either, so the page is loaded again, once (#499)", async ({
+  page,
+  baseURL,
+}) => {
+  const { id, f } = await open(page, baseURL!, "저장되고 목록 실패");
+  let stored = false;
+  let refused = 0;
+  await page.route(`**/api/conversations/${id}/messages**`, async (route) => {
+    if (route.request().method() === "POST") {
+      const response = await route.fetch();
+      stored = true;
+      return route.fulfill({ response });
+    }
+    // (Until the page is loaded again.)
+    if (!stored || f.loads) return route.fallback();
+    refused++;
+    return json(502, { error: "internal" })(route);
+  });
+  await box(page).fill("저장된 글");
+  await box(page).press("Enter");
+  await expect(userMessages(page)).toHaveCount(1);
+  await expect(page.getByTestId("thread")).not.toContainText("보내는 중");
+  // The list is asked for, and refused each time: the answer is all this page has of it.
+  const failed = page.getByText("메시지를 불러오지 못했어요.");
+  await expect(async () => {
+    await minute(page);
+    await expect(failed).toBeVisible({ timeout: 300 });
+  }).toPass({ timeout: 5_000 });
+  expect(refused).toBeGreaterThan(0);
+  await expect(userMessages(page)).toHaveCount(1);
+  expect(f.loads).toBe(0);
+  f.over = loginPage;
+  await expect(async () => {
+    await page.clock.fastForward(61_000);
+    expect(f.loads).toBe(1);
+  }).toPass({ timeout: 5_000 });
+  await expect(failed).toHaveCount(0);
+  await expect(userMessages(page)).toHaveCount(1);
   expect(f.loads).toBe(1);
 });
 

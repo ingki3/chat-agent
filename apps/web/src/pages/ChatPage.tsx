@@ -1977,7 +1977,11 @@ function Composer(props: {
   useEffect(() => {
     occupiedNow.current = occupied;
   }, [occupied]);
-  useEffect(() => holdReload(() => occupiedNow.current || voice.busy()), [voice]);
+  // What loading the page again would lose (#499): of the files, those there or on their way — not one that failed.
+  const losing = useEffectEvent(
+    () => !!text.trim() || attach.items.some((a) => a.status !== "failed") || voice.busy(),
+  );
+  useEffect(() => holdReload(() => losing()), []);
   const [deferred, setDeferred] = useState<Deferred>(IDLE);
   const alive = useRef(true);
   useEffect(() => {

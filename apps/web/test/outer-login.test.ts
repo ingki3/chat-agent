@@ -136,6 +136,24 @@ describe("something held", () => {
     expect([p.isOuterExpired(), p.reload.mock.calls.length]).toEqual([false, 0]);
   });
 
+  it("over again: an answer to a request from before the last sign-in still says nothing; one asked since does", async () => {
+    const p = await fresh();
+    let typed = true;
+    p.holdReload(() => typed);
+    const atFirst = read(p);
+    await over(p);
+    const meanwhile = read(p);
+    p.outerConfirmed(p.outerEra());
+    const since = read(p);
+    await over(p);
+    typed = false;
+    await atFirst(front());
+    await meanwhile(front());
+    expect([p.isOuterExpired(), p.reload.mock.calls.length]).toEqual([true, 0]);
+    await since(front());
+    expect(p.reload).toHaveBeenCalledTimes(1);
+  });
+
   it.each([
     [401, "unauthenticated"],
     [403, "access_email_mismatch"],
