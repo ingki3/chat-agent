@@ -300,6 +300,8 @@ async function callOurTool(
       result?: { content?: { text?: string }[]; isError?: boolean };
       error?: unknown;
     };
+    // Refused before any tool: the answer itself, as both runtimes give it to the model (#569).
+    if (!res.ok) return { output: j, isError: true };
     const text = j.result?.content?.[0]?.text;
     return {
       output: text === undefined ? (j.error ?? { error: `http_${res.status}` }) : parseOr(text),
