@@ -15,8 +15,8 @@ import { createFamily } from "./helpers/permission-matrix.js";
 /**
  * #423: a document tool call whose document shows a registered value written with character references (Markdown: with
  * backslashes too) is refused, and its text is in nothing the app keeps or sends — whichever comes first, the record of
- * the call or the call itself. #533: a call that makes a document is recorded and sent without the text whatever it is
- * refused for. Every value here is made up for the test.
+ * the call or the call itself. #533, #543: a call that makes or changes a document is recorded and sent without the
+ * text whatever it is refused for. Every value here is made up for the test.
  */
 const closers: (() => Promise<unknown>)[] = [];
 afterEach(async () => {
@@ -232,7 +232,7 @@ describe("other calls of the document tools (#423)", () => {
     expect(w.app.artifacts!.version(saved, 1)!.content).toBe(`<p>${KNOWN_PLACEHOLDER} &amp; 글</p>`);
     expect(masked.call.input).toMatchObject({ content: `<p>${KNOWN_PLACEHOLDER} &amp; 글</p>` });
 
-    // A document of another conversation is not found, as before: its kind is not looked at.
+    // A document of another conversation is not found, as before: its kind is not looked at, and every one is judged.
     const mom = w.f.users.shared.id;
     const other = w.app.conversations!.create(mom);
     const theirs = w.app.artifacts!.create(
@@ -242,7 +242,7 @@ describe("other calls of the document tools (#423)", () => {
     const input = { artifactId: theirs.id, content: `<p>${at}</p>` };
     const r = await w.turn([{ call: "artifact_update", input }]);
     expect(r.result).toMatchObject({ isError: true, output: { error: "artifact_not_found" } });
-    expect(r.call.input).toEqual(input);
+    expect(r.call.input).toEqual({ ...input, content: KNOWN_PLACEHOLDER });
   });
 
   it("what a report writes is kept in its row and given to nobody; no revert or copy makes it readable", async () => {
@@ -296,7 +296,8 @@ const forItsForm: Refused[] = [
 const forItsLength: Refused[] = [
   [
     "over the characters, at its start",
-    { kind: "markdown", content: `${at}\n\n${fill("text \\* more\n", max)}` },
+    // Few marks: read by the Markdown reader, half a megabyte of them came near the time limit in CI.
+    { kind: "markdown", content: `${at}\n\n${fill(`${"text ".repeat(200)}\\* more\n\n`, max)}` },
     /-32602.* at content$/,
   ],
   ["over the characters, at its end", { kind: "html", content: html + page }, /-32602.* at content$/],
@@ -314,6 +315,58 @@ const forItsLength: Refused[] = [
   ],
 ];
 
+/** A refused call, its answer (`error`), and its input as it is recorded and sent — live and again — to both people. */
+async function refused(
+  w: Awaited<ReturnType<typeof world>>,
+  tool: string,
+  input: Record<string, unknown>,
+  error: RegExp,
+) {
+  const share = await w.post(`/api/conversations/${w.c.id}/shares`, {
+    target: { audience: "users", userIds: [w.f.users.shared.id] },
+    mode: "live",
+  });
+  expect(share.statusCode).toBe(201);
+  const texts = [at, slashes(secret), secret];
+  // Both watch from before the call: what is sent live.
+  const gate = `533-${crypto.randomUUID()}`;
+  w.script([{ gate }, { call: tool, input }, { text: "못 했어요" }]);
+  const r = await w.post(`/api/conversations/${w.c.id}/messages`, { text: "문서" });
+  expect(r.statusCode).toBe(201);
+  const { run } = r.json<{ run: Run }>();
+  const url = `/api/runs/${run.id}/events`;
+  const people = [w.f.cookies.owner, w.f.cookies.shared];
+  const live = await Promise.all(people.map((who) => w.watch(url, who)));
+  expect(w.app.runs!.get(run.id)!.endedAt).toBeNull();
+  releaseGate(gate);
+  const sent = [
+    ...(await Promise.all(live.map((x) => x.text()))),
+    ...(await Promise.all(people.map((who) => w.stream(url, who)))),
+  ];
+  const { items } = JSON.parse(await w.get(`/api/conversations/${w.c.id}/messages`)) as {
+    items: Message[];
+  };
+  const { parts } = items.at(-1)!;
+  const result = parts.find((p) => p.type === "tool_result")!;
+  expect(result.isError).toBe(true);
+  expect((result.output as { error: string }).error).toMatch(error);
+  const recorded = {
+    ...input,
+    ...("content" in input ? { content: KNOWN_PLACEHOLDER } : {}),
+    ...("slides" in input ? { slides: [KNOWN_PLACEHOLDER] } : {}),
+  };
+  // Their starts: no failure prints a long text.
+  const start = (x: unknown) => JSON.stringify(x).slice(0, 500);
+  expect(start(parts.find((p) => p.type === "tool_call")!.input)).toBe(start(recorded));
+  for (const text of sent) {
+    const line = text.split("\n").find((l) => l.startsWith("data: ") && l.includes('"tool_start"'))!;
+    expect(start((JSON.parse(line.slice(6)) as { input: unknown }).input)).toBe(start(recorded));
+    for (const t of [...texts, ...texts.map((x) => JSON.stringify(x).slice(1, -1))])
+      expect(text.includes(t)).toBe(false);
+  }
+  expect(w.held(...texts)).toEqual([]);
+}
+
 describe.each([
   ["the record first", false],
   ["the call first", true],
@@ -326,71 +379,62 @@ describe.each([
     "is recorded and sent, live and again, without the text, its answer as before: %s — %s",
     async (_what, _why, given, error) => {
       const w = await world(callsFirst);
-      const share = await w.post(`/api/conversations/${w.c.id}/shares`, {
-        target: { audience: "users", userIds: [w.f.users.shared.id] },
-        mode: "live",
-      });
-      expect(share.statusCode).toBe(201);
-      const texts = [at, slashes(secret), secret];
-      const input = { title: "글", ...given };
-      // Both watch from before the call: what is sent live.
-      const gate = `533-${crypto.randomUUID()}`;
-      w.script([{ gate }, { call: "artifact_create", input }, { text: "못 했어요" }]);
-      const r = await w.post(`/api/conversations/${w.c.id}/messages`, { text: "문서" });
-      expect(r.statusCode).toBe(201);
-      const { run } = r.json<{ run: Run }>();
-      const url = `/api/runs/${run.id}/events`;
-      const people = [w.f.cookies.owner, w.f.cookies.shared];
-      const live = await Promise.all(people.map((who) => w.watch(url, who)));
-      expect(w.app.runs!.get(run.id)!.endedAt).toBeNull();
-      releaseGate(gate);
-      const sent = [
-        ...(await Promise.all(live.map((x) => x.text()))),
-        ...(await Promise.all(people.map((who) => w.stream(url, who)))),
-      ];
-      const { items } = JSON.parse(await w.get(`/api/conversations/${w.c.id}/messages`)) as {
-        items: Message[];
-      };
-      const { parts } = items.at(-1)!;
-      const result = parts.find((p) => p.type === "tool_result")!;
-      expect(result.isError).toBe(true);
-      expect((result.output as { error: string }).error).toMatch(error);
-      const recorded = {
-        ...input,
-        ...("content" in input ? { content: KNOWN_PLACEHOLDER } : {}),
-        ...("slides" in input ? { slides: [KNOWN_PLACEHOLDER] } : {}),
-      };
-      // Their starts: no failure prints a long text.
-      const start = (x: unknown) => JSON.stringify(x).slice(0, 500);
-      expect(start(parts.find((p) => p.type === "tool_call")!.input)).toBe(start(recorded));
-      for (const text of sent) {
-        const line = text.split("\n").find((l) => l.startsWith("data: ") && l.includes('"tool_start"'))!;
-        expect(start((JSON.parse(line.slice(6)) as { input: unknown }).input)).toBe(start(recorded));
-        for (const t of [...texts, ...texts.map((x) => JSON.stringify(x).slice(1, -1))])
-          expect(text.includes(t)).toBe(false);
-      }
+      await refused(w, "artifact_create", { title: "글", ...given }, error);
       expect(w.app.artifacts!.list(w.c.id)).toEqual([]);
-      expect(w.held(...texts)).toEqual([]);
+    },
+  );
+});
+
+/** The documents a refused change names. */
+const named = (w: Awaited<ReturnType<typeof world>>) => {
+  const store = w.app.artifacts!;
+  const make = (userId: string, conversationId: string, kind: "html" | "code") =>
+    store.create({ userId, conversationId, runId: "made" }, { kind, title: "글", content: "글" }).artifact.id;
+  const { owner, stranger } = w.f.users;
+  const other = (userId: string) => w.app.conversations!.create(userId).id;
+  const scope = { userId: owner.id, conversationId: w.c.id, runId: "made" };
+  const table = { columns: ["가"], rows: [["나"]] };
+  return {
+    own: make(owner.id, w.c.id, "html"),
+    table: store.create(scope, { kind: "table", title: "표", table }).artifact.id,
+    theirs: make(stranger.id, other(stranger.id), "code"),
+    elsewhere: make(owner.id, other(owner.id), "code"),
+    none: "none-1",
+  };
+};
+type Named = keyof ReturnType<typeof named>;
+
+describe.each([
+  ["the record first", false],
+  ["the call first", true],
+])("a call that changes a document, whatever it is refused for, %s (#543)", (_order, callsFirst) => {
+  it.each<[why: string, of: Named | undefined, given: Record<string, unknown>, error: RegExp]>([
+    ["no such document", "none", { content: page }, /^artifact_not_found$/],
+    ["another person's", "theirs", { content: page }, /^artifact_not_found$/],
+    ["another conversation's", "elsewhere", { content: page }, /^artifact_not_found$/],
+    ["no document named", undefined, { content: page }, /-32602.* at artifactId$/],
+    ["a list for a text", "own", { content: [page] }, /-32602.* at content$/],
+    ["a key for a text", "own", { content: { [page]: 1 } }, /-32602.* at content$/],
+    ["one text for the slides", "own", { slides: `# 표지 ${at}` }, /-32602.* at slides$/],
+    ["objects for the slides", "own", { slides: [{ text: at }] }, /-32602.* at slides\[0\]$/],
+    ["a table with text", "table", { content: page }, /^artifact_bad_input$/],
+    ["a kind given", "own", { kind: "code", content: page }, /-32602/],
+    ["over the characters", "own", { content: html + page }, /-32602.* at content$/],
+    ["too many slides, over the characters", "own", { slides: deck }, /-32602.* at slides$/],
+    ["slides and text", "own", { slides: ["# 표지"], content: page }, /^artifact_redacted$/],
+  ])(
+    "is recorded and sent, live and again, without the text, its answer as before: %s",
+    async (_why, of, given, error) => {
+      const w = await world(callsFirst);
+      const ids = named(w);
+      await refused(w, "artifact_update", { ...(of ? { artifactId: ids[of] } : {}), ...given }, error);
+      for (const id of [ids.own, ids.table, ids.theirs, ids.elsewhere])
+        expect(w.app.artifacts!.get(id)!.latestVersion).toBe(1);
     },
   );
 });
 
 describe("other calls while a value is known (#533)", () => {
-  // 별도 이슈(#543)에서 바꿀 기대값.
-  it.each<Refused>([
-    ["not found", { artifactId: "none-1", content: page }, /^artifact_not_found$/],
-    ["too long a text", { content: fill("<p>text</p>", max + 1) + page }, /-32602.* at content$/],
-    ["too many slides", { slides: deck }, /-32602.* at slides$/],
-  ])("a call that changes a document is recorded as before: %s", async (_why, given, error) => {
-    const w = await world();
-    const scope = { userId: w.f.users.owner.id, conversationId: w.c.id, runId: "made" };
-    const own = w.app.artifacts!.create(scope, { kind: "html", title: "글", content: "<p>글</p>" }).artifact;
-    const input = { artifactId: own.id, ...given };
-    const r = await w.turn([{ call: "artifact_update", input }]);
-    expect((r.result.output as { error: string }).error).toMatch(error);
-    expect(JSON.stringify(r.call.input) === JSON.stringify(input)).toBe(true);
-  });
-
   it("another tool's input and what a tool answers are recorded and read as before (#545)", async () => {
     const w = await world();
     const body = { kind: "html", title: "글", content: `<p>${refs(secret)}</p>`, slides: [refs(secret)] };
