@@ -2,13 +2,21 @@ import crypto from "node:crypto";
 import type { AddressInfo } from "node:net";
 import { Writable } from "node:stream";
 import { afterEach, describe, expect, it } from "vitest";
-import { ARTIFACT_LIMITS, CSRF_HEADER, type Message, type MessagePart, type Run } from "@agentlee/shared";
+import {
+  ARTIFACT_LIMITS,
+  CSRF_HEADER,
+  redactSecrets,
+  type Message,
+  type MessagePart,
+  type Run,
+} from "@agentlee/shared";
 import { buildApp } from "../src/app.js";
 import { loadConfig } from "../src/config.js";
 import { createTestDb } from "../src/db/client.js";
 import { RuntimeRegistry, type RuntimeSession, type StartContext } from "../src/runtime/adapter.js";
 import { renderPriorContext } from "../src/runtime/context.js";
 import { FakeRuntime, releaseGate, type FakeStep } from "../src/runtime/fake.js";
+import { OUR_TOOL_PREFIX } from "../src/runtime/lockdown.js";
 import { isRedactedContent, KNOWN_PLACEHOLDER, knownSecrets } from "../src/secrets/known.js";
 import { createFamily } from "./helpers/permission-matrix.js";
 
@@ -16,7 +24,8 @@ import { createFamily } from "./helpers/permission-matrix.js";
  * #423: a document tool call whose document shows a registered value written with character references (Markdown: with
  * backslashes too) is refused, and its text is in nothing the app keeps or sends — whichever comes first, the record of
  * the call or the call itself. #533, #543: a call that makes or changes a document is recorded and sent without the
- * text whatever it is refused for. Every value here is made up for the test.
+ * text whatever it is refused for. #545: what reading a document answers is recorded and sent without the text, which
+ * the model gets. Every value here is made up for the test.
  */
 const closers: (() => Promise<unknown>)[] = [];
 afterEach(async () => {
@@ -438,10 +447,163 @@ describe("other calls while a value is known (#533)", () => {
   it("another tool's input and what a tool answers are recorded and read as before (#545)", async () => {
     const w = await world();
     const body = { kind: "html", title: "글", content: `<p>${refs(secret)}</p>`, slides: [refs(secret)] };
-    for (const tool of ["artifact_read", "artifact_created", "doc_create", "mcp__other__artifact_create"]) {
-      const r = await w.turn([{ tool, ms: 0, input: body, output: body }]);
-      expect(r.call.input, tool).toEqual(body);
-      expect(r.result.output, tool).toEqual(body);
-    }
+    const tools = [
+      "artifact_read",
+      "artifact_created",
+      "artifact_read_2",
+      "doc_create",
+      "mcp__other__artifact_create",
+      "mcp__other__artifact_read",
+      `x${OUR_TOOL_PREFIX}artifact_read`,
+    ];
+    const { parts } = await w.turn(tools.map((tool) => ({ tool, ms: 0, input: body, output: body })));
+    // Of a document read, all but its text.
+    const answer = (tool: string) => (tool === "artifact_read" ? { kind: "html", title: "글" } : body);
+    const json = (type: string, of: (p: MessagePart) => unknown) =>
+      parts.flatMap((p) => (p.type === type ? [JSON.stringify(of(p))] : []));
+    expect(json("tool_call", (p) => (p as { input?: unknown }).input)).toEqual(
+      tools.map(() => JSON.stringify(body)),
+    );
+    expect(json("tool_result", (p) => (p as { output?: unknown }).output)).toEqual(
+      tools.map((tool) => JSON.stringify(answer(tool))),
+    );
+  });
+});
+
+/** The answers the runtime is given from now on, as they are: what the model has. */
+function told(runtime: FakeRuntime): unknown[] {
+  const outputs: unknown[] = [];
+  const start = runtime.start.bind(runtime);
+  runtime.start = async (ctx) => {
+    const s = await start(ctx);
+    const turn = s.turn.bind(s);
+    s.turn = (input) => {
+      const t = turn(input);
+      const events = (async function* () {
+        for await (const e of t.events) {
+          if (e.type === "tool_end") outputs.push(e.output);
+          yield e;
+        }
+      })();
+      return Object.assign(Object.create(t) as typeof t, { events });
+    };
+    return s;
+  };
+  return outputs;
+}
+
+/** One turn that reads a document (`kind`, `title`) by each of `inputs`: the answers as recorded, and as given to the model. */
+async function readings(callsFirst: boolean, kind: "html" | "code", title: string, inputs: object[]) {
+  const w = await world(callsFirst);
+  const given = told(w.runtime);
+  const scope = { userId: w.f.users.owner.id, conversationId: w.c.id, runId: "made" };
+  const of = { kind, title, content: page, ...(kind === "code" ? { language: "html" } : {}) };
+  const artifactId = w.app.artifacts!.create(scope, of).artifact.id;
+  const { parts } = await w.turn(
+    inputs.map((input) => ({ call: "artifact_read", input: { artifactId, ...input } })),
+  );
+  const results = parts.flatMap((p) => (p.type === "tool_result" ? [p] : []));
+  expect(results).toHaveLength(inputs.length);
+  expect(given).toHaveLength(inputs.length);
+  return { artifactId, results, given: given as Record<string, unknown>[] };
+}
+
+describe.each([
+  ["the record first", false],
+  ["the call first", true],
+])("what reading a document answers, %s (#545)", (_order, callsFirst) => {
+  it.each([
+    ["a page", "html", "글", { hint: expect.any(String) as string }],
+    ["code", "code", "코드", { language: "html" }],
+    ["a title with a value", "html", `제목 ${secret}`, {}],
+  ] as const)(
+    "is recorded as the model has it, field by field, but for the text: %s",
+    async (_what, kind, title, more) => {
+      const { artifactId, results, given } = await readings(callsFirst, kind, title, [{}]);
+      const { content, ...rest } = given[0]!;
+      expect(content).toContain(page);
+      expect(results[0]!.isError).toBeFalsy();
+      expect(JSON.stringify(results[0]!.output)).toBe(JSON.stringify(rest));
+      expect(rest).toMatchObject({ artifactId, kind, version: 1, chars: page.length, ...more });
+      expect(rest.title).toContain(title.replace(secret, KNOWN_PLACEHOLDER));
+    },
+  );
+
+  it("is recorded whole where it is a refusal", async () => {
+    const { results, given } = await readings(callsFirst, "html", "글", [
+      { artifactId: "none-1" },
+      { version: 9 },
+      { version: 0 },
+    ]);
+    expect(results.map((r) => r.isError)).toEqual([true, true, true]);
+    expect(JSON.stringify(results.map((r) => r.output))).toBe(JSON.stringify(given));
+    expect(given[0]).toMatchObject({ error: "artifact_not_found" });
+  });
+});
+
+describe("what reading a document answers, in whatever form it comes (#545)", () => {
+  it.each(["artifact_read", `${OUR_TOOL_PREFIX}artifact_read`])(
+    "is recorded without the text, its failure kept: %s",
+    async (tool) => {
+      const w = await world();
+      const doc = { artifactId: "a", kind: "html", version: 1, content: page, extra: page, title: "가" };
+      const refusal = { error: "artifact_not_found", hint: "가" };
+      const forms: [output: unknown, recorded: unknown, isError?: true][] = [
+        [doc, { artifactId: "a", kind: "html", version: 1, title: "가" }],
+        [JSON.stringify(doc), null],
+        [JSON.stringify(doc).slice(0, -9), null],
+        [[{ type: "text", text: page }], null],
+        [{ content: [{ type: "text", text: page }], structuredContent: doc }, {}],
+        [`failed ${page}`, null, true],
+        [{ ...refusal, content: page }, refusal, true],
+        [undefined, null],
+        ["", null],
+      ];
+      const { live, parts } = await w.turn(
+        forms.map(([output, , isError]) => ({ tool, ms: 0, output, ...(isError ? { isError } : {}) })),
+      );
+      const results = parts.flatMap((p) => (p.type === "tool_result" ? [[p.output, p.isError]] : []));
+      expect(results).toEqual(forms.map(([, recorded, isError]) => [recorded, isError]));
+      expect(live.match(/"tool_end"/g)).toHaveLength(forms.length);
+      expect(live).not.toContain("&#");
+      expect(w.held(at)).toEqual([]);
+    },
+  );
+
+  it("is a call's one answer: another by the same id has no call of its own, recorded and read", async () => {
+    const w = await world();
+    const start = w.runtime.start.bind(w.runtime);
+    w.runtime.start = async (ctx) => {
+      const s = await start(ctx);
+      const turn = s.turn.bind(s);
+      s.turn = (input) => {
+        const t = turn(input);
+        const events = (async function* () {
+          for await (const e of t.events) {
+            yield e;
+            if (e.type === "tool_end") yield { ...e, output: { count: 2 } };
+          }
+        })();
+        return Object.assign(Object.create(t) as typeof t, { events });
+      };
+      return s;
+    };
+    const { run, live, parts } = await w.turn([{ tool: "doc_read", ms: 0, output: { count: 1 } }]);
+    expect(parts.flatMap((p) => (p.type === "tool_result" ? [p.output] : []))).toEqual([{ count: 1 }, null]);
+    const replay = w.app.runs!.eventsAfter(run.id, 0).map((e) => e.data);
+    expect(replay.flatMap((e) => (e.type === "tool_end" ? [e.output] : []))).toEqual([{ count: 1 }, null]);
+    expect(live.match(/"tool_end"/g)).toHaveLength(2);
+    expect(live).not.toContain('"count":2');
+    expect(w.held('{"count":2}')).toEqual([]);
+  });
+
+  it("has its title masked as any tool's answer has", async () => {
+    const w = await world();
+    const title = `키 ${secret} api_key=synthetic0123456789`;
+    const output = { title, version: 1 };
+    const { parts } = await w.turn(["artifact_read", "doc_read"].map((tool) => ({ tool, ms: 0, output })));
+    const [read, other] = parts.flatMap((p) => (p.type === "tool_result" ? [p.output] : []));
+    expect(read).toEqual(other);
+    expect(read).toEqual(redactSecrets({ title: title.replace(secret, KNOWN_PLACEHOLDER), version: 1 }));
   });
 });
