@@ -7,6 +7,7 @@ import {
   EXTRACT_CODES,
   PYTHON_CODES,
   AUDIO_CODES,
+  DICTATION_CODES,
   AUDIO_STT_ENGINES,
   YOUTUBE_CODES,
   MEDIA_TOOL_CODES,
@@ -407,6 +408,8 @@ export const isComposeCode = member(set(COMPOSE_JOB_CODES));
 export const isMeetingCode = member(
   set([...MEETING_CODES, ...MEETING_LIVE_CODES, ...MEETING_LIVE_LOG_CODES]),
 );
+/** Speech into the composer (#477, shared `DICTATION_CODES`), and `dictation_ok`. */
+export const isDictationCode = member(set([...DICTATION_CODES, "dictation_ok"]));
 /** Public artifact links (#204): what happened, from a fixed set — never the token, an IP or a title. */
 export const PUBLIC_LINK_CODES = set([
   "public_link_created",

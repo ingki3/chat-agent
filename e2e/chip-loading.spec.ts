@@ -232,7 +232,7 @@ test("the schedule form's chip opens its popover inside the form, on narrow and 
   }
 });
 
-test("beside a composer the popover keeps the chip's right edge, and 불러오는 중… cuts no more of it off than the longer words did (#326)", async ({
+test("beside a composer the popover is wholly on a phone's screen, at the end of the buttons' row — on a wider one at the chip's right edge — and 불러오는 중… cuts no more of it off than the longer words did (#326)", async ({
   page,
   browser,
   baseURL,
@@ -241,7 +241,7 @@ test("beside a composer the popover keeps the chip's right edge, and 불러오�
   const { newChat, chat } = await screensOf(page, baseURL!);
   for (const { url, read } of [newChat, chat]) {
     await page.route(read, () => {});
-    for (const width of [320, 360, 390]) {
+    for (const width of [320, 360, 390, 600, 700, 1280]) {
       await page.setViewportSize({ width, height: 800 });
       await page.goto(url);
       await says(page, LOADING);
@@ -251,9 +251,15 @@ test("beside a composer the popover keeps the chip's right edge, and 불러오�
       const at = await popover(page).evaluate((pop, before) => {
         const button = document.getElementById("runtime-chip")!;
         const name = button.querySelector(".rt-name")!;
+        // Up to 600 px it hangs on the buttons' row (#477), on a wider screen on the chip.
+        const holder = innerWidth <= 600 ? button.closest(".bar")! : button;
         const measure = () => {
           const p = pop.getBoundingClientRect();
-          return { cut: Math.max(0, -p.left), off: Math.abs(p.right - button.getBoundingClientRect().right) };
+          return {
+            cut: Math.max(0, -p.left),
+            beyond: Math.max(0, p.right - innerWidth),
+            off: Math.abs(p.right - holder.getBoundingClientRect().right),
+          };
         };
         const now = measure();
         const [text, className] = [name.firstChild!.nodeValue, name.className];
@@ -267,6 +273,7 @@ test("beside a composer the popover keeps the chip's right edge, and 불러오�
       const where = `${url} at ${width}px`;
       expect(at.now.cut, `${where}: cut off on the left`).toBeLessThanOrEqual(at.then.cut + 0.5);
       expect(at.now.off, `${where}: right edges apart`).toBeLessThanOrEqual(0.5);
+      if (width <= 600) expect([at.now.cut, at.now.beyond], `${where}: off the screen`).toEqual([0, 0]);
     }
     await page.unroute(read);
   }
