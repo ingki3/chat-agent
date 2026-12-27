@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import {
   ChangeSettingsRequest,
@@ -205,7 +206,8 @@ export function registerConversationRoutes(
       } catch (e) {
         return refused(reply, e);
       }
-      store.setSettings(c.id, next);
+      // Nothing changes: not a change of the chip — its one-time fallback notice stays (#480).
+      if (!isDeepStrictEqual(next, settingsOf(c))) store.setSettings(c.id, next);
       return reply.header("Cache-Control", "no-store").send(toConversation(store.get(c.id)!));
     },
   );

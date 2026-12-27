@@ -23,6 +23,8 @@ function job(id: string, text = ci) {
 
 /** How many shards the untagged vitest tests are split into (the `n-of-N` rows). */
 const SPLIT = 4;
+/** …and the e2e tests of desktop and mobile, without the @slow ones. */
+const E2E_SPLIT = 10;
 /** Loads only with the real Chrome Headless Shell: the untagged shards leave it out, `tagged` runs it. */
 const EXPORT_TEST = "apps/server/test/artifact-export.test.ts";
 const UNTAGGED = "!slow && !browser";
@@ -93,6 +95,30 @@ function vitestShardProblems(text: string): string[] {
       problems.push(`${id}: leaves out: ${excluded.join(" ") || "none"}`);
   }
   return problems;
+}
+
+const PLAIN = "--project=desktop --project=mobile";
+const HEAVY = "--project=desktop-heavy --project=mobile-heavy";
+/** Every row of the e2e shards: its id and what it runs. */
+const E2E_ROWS = [
+  ...Array.from({ length: E2E_SPLIT }, (_, k) => [
+    `${k + 1}-of-${E2E_SPLIT}`,
+    `${PLAIN} --grep-invert @slow --shard=${k + 1}/${E2E_SPLIT}`,
+  ]),
+  ["slow", `${PLAIN} --grep @slow`],
+  ["heavy", `${HEAVY} --grep-invert @big-upload`],
+  ["big-upload", `${HEAVY} --grep @big-upload --retries=0`],
+  ["meeting-tab", "--project=meeting-tab --project=meeting-system"],
+];
+/** The e2e rows of a ci.yml that are run (never a comment); one in a form the workflow does not use: its text. */
+function e2eRows(text: string) {
+  const matrix = /\n {6}matrix:\n {8}include:\n([^]*?)\n {4}steps:\n/.exec(job("e2e-shard", text))?.[1] ?? "";
+  return matrix
+    .split("\n")
+    .filter((line) => !/^ *#/.test(line))
+    .join("\n")
+    .split(/\n(?= {10}- )/)
+    .map((r) => /^ {10}- \{\s+id: "([^"]+)",\s+args: "([^"]*)"[^{}]*\}$/.exec(r)?.slice(1) ?? [r]);
 }
 
 describe("ci.yml (#377)", () => {
@@ -241,6 +267,37 @@ describe("ci.yml (#377)", () => {
     expect(job("e2e-shard")).toContain(
       '{ id: "slow", args: "--project=desktop --project=mobile --grep @slow" }',
     );
+  });
+
+  it("C10/T5: the e2e rows are exactly these — the split of desktop and mobile whole, every other row once", () => {
+    expect(e2eRows(ci)).toEqual(E2E_ROWS);
+  });
+
+  const row = (id: string) => new RegExp(`\\n {10}- \\{ id: "${id}",[^\\n]*`);
+  it.each([
+    ["a part left out as a comment", row("3-of-10"), (r: string) => r.replace("- {", "# - {")],
+    ["the slow row left out as a comment", row("slow"), (r: string) => r.replace("- {", "# - {")],
+    ["a part gone", row("3-of-10"), () => ""],
+    ["a part twice", row("3-of-10"), (r: string) => r.replace("3/10", "4/10")],
+    [
+      "every test once more under another name",
+      row("slow"),
+      (r: string) => `${r}\n          - { id: "again", args: "--project=desktop --project=mobile" }`,
+    ],
+    [
+      "a row written another way",
+      row("slow"),
+      (r: string) => `${r}\n          - id: again\n            args: "--project=desktop"`,
+    ],
+    [
+      "a row that takes another's tests",
+      row("meeting-tab"),
+      (r: string) => r.replace("meeting-tab ", "desktop "),
+    ],
+  ])("the e2e rows' rule finds: %s", (_, at, change) => {
+    const text = ci.replace(at, change);
+    expect(text).not.toBe(ci);
+    expect(e2eRows(text)).not.toEqual(E2E_ROWS);
   });
 
   it("T4 (#390): no same-tree reuse yet — no record left or looked up, no reuse branch, no history fetched", () => {
