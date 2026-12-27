@@ -28,6 +28,11 @@ const enter = async (page: Page) => {
   await expect.poll(() => full(page)).toBe("artifact-frame");
   await expect.poll(() => focused(page)).toBe("artifact-frame");
 };
+/** The document itself is on the screen, checked (hidden until then): what the toolbar shows says nothing of it. */
+const shown = async (page: Page) => {
+  await expect(frameEl(page)).toBeVisible();
+  await expect(frameEl(page).contentFrame().locator("body")).toBeVisible();
+};
 /** Long enough for a message of the frame to arrive and a move to begin. */
 const settle = (page: Page) => page.waitForTimeout(300);
 
@@ -67,8 +72,8 @@ async function open(page: Page, baseURL: string, kind = "html", body?: string) {
     })
     .not.toBe("");
   await page.goto(`/a/${id}`);
-  await expect(page.getByTestId("artifact-convert")).toBeVisible();
-  return { id, here: new RegExp(`/a/${id}$`), chat: new RegExp(`/c/${c.id}$`) };
+  await shown(page);
+  return { id, chatId: c.id, title, here: new RegExp(`/a/${id}$`), chat: new RegExp(`/c/${c.id}$`) };
 }
 
 // Nothing stays full for the next test, whatever this one came to.
@@ -142,7 +147,7 @@ test("Escape with the focus on the app: in full view it only ends that; held aft
   await expect(page).toHaveURL(h.here);
   go();
 
-  await expect(page.getByTestId("artifact-convert")).toBeVisible();
+  await shown(page);
   await page.getByTestId("artifact-convert").click();
   await expect(page.getByRole("menu")).toBeVisible();
   for (let i = 0; i < 4; i++) await page.keyboard.down("Escape");
@@ -180,6 +185,130 @@ test("pressed after the document itself was used: the first press is heard, and 
   await expect.poll(() => full(page)).toBeNull();
 });
 
+/** A deck of two versions, the newest on its page. */
+async function openTwo(page: Page, baseURL: string) {
+  const h = await open(page, baseURL);
+  const r = await page.request.post(`/api/conversations/${h.chatId}/messages`, {
+    data: { text: `/artifact-update ${h.id} content\n${deckHtml(h.title, ["# 가", "# 나"])}` },
+    headers: csrf(baseURL),
+  });
+  expect(r.status()).toBe(201);
+  await expect
+    .poll(async () => {
+      const d = await page.request.get(`/api/artifacts/${h.id}`);
+      return ((await d.json()) as { latestVersion: number }).latestVersion;
+    })
+    .toBe(2);
+  await page.reload();
+  await expect(deckAt(page)).toHaveText("1 / 2");
+  return h;
+}
+/** Another version picked, its check held: no document of it is there yet. */
+const pickHeld = async (page: Page, id: string) => {
+  const go = await holdDetail(page, id);
+  await page.getByTestId("artifact-version").selectOption("1");
+  await expect(frameEl(page)).toHaveCount(0);
+  return go;
+};
+
+test("another version: until its document is there the button waits in its place, then the first press is heard (T6)", async ({
+  page,
+  baseURL,
+}) => {
+  const h = await openTwo(page, baseURL!);
+  const go = await pickHeld(page, h.id);
+  // Pressed as soon as it can be: one press, and the document is full.
+  const pressed = button(page).click();
+  await settle(page);
+  go();
+  await pressed;
+  await expect.poll(() => full(page)).toBe("artifact-frame");
+  await expect(deckAt(page)).toHaveText("1 / 3");
+  await expect.poll(() => focused(page)).toBe("artifact-frame");
+  await page.keyboard.press("ArrowRight");
+  await expect(deckAt(page)).toHaveText("2 / 3");
+});
+
+test("pressed while no document is there: nothing then nor later; held until it is there, it is heard (T6)", async ({
+  page,
+  baseURL,
+}) => {
+  const h = await openTwo(page, baseURL!);
+  const go = await pickHeld(page, h.id);
+  await expect(button(page)).toBeDisabled();
+  const at = (await button(page).boundingBox())!;
+  const [x, y] = [at.x + at.width / 2, at.y + at.height / 2];
+  await page.mouse.click(x, y);
+  await page.mouse.move(x, y);
+  await page.mouse.down();
+  go();
+  await shown(page);
+  await expect(button(page)).toBeEnabled();
+  expect(await button(page).boundingBox()).toEqual(at);
+  await settle(page);
+  expect(await full(page)).toBeNull();
+  await page.mouse.up();
+  await expect.poll(() => full(page)).toBe("artifact-frame");
+});
+
+test("the focus on the button stays there while no document is: its keys do nothing, then work (T6)", async ({
+  page,
+  baseURL,
+}) => {
+  const h = await openTwo(page, baseURL!);
+  for (const [version, key] of [
+    ["1", "Enter"],
+    ["2", "Space"],
+  ] as const) {
+    await button(page).focus();
+    const go = await holdDetail(page, h.id);
+    // The version changes without the focus moving (as when a reply makes a new one).
+    await page.getByTestId("artifact-version").evaluate((el, v) => {
+      (el as HTMLSelectElement).value = v;
+      el.dispatchEvent(new Event("change", { bubbles: true }));
+    }, version);
+    await expect(frameEl(page)).toHaveCount(0);
+    await expect.poll(() => focused(page)).toBe("artifact-full");
+    await page.keyboard.press(key);
+    go();
+    await shown(page);
+    await settle(page);
+    expect(await full(page)).toBeNull();
+    expect(await focused(page)).toBe("artifact-full");
+    await page.keyboard.press(key);
+    await expect.poll(() => full(page)).toBe("artifact-frame");
+    await browserEnds(page);
+    await expect.poll(() => full(page)).toBeNull();
+    await page.unrouteAll({ behavior: "ignoreErrors" });
+  }
+});
+
+test("back from a redacted version, no frame is made before the detail is read again, and the button waits (T6)", async ({
+  page,
+  baseURL,
+}) => {
+  const h = await openTwo(page, baseURL!);
+  await page.route(`**/api/artifacts/${h.id}`, async (route) => {
+    const res = await route.fetch();
+    const d = (await res.json()) as { versions: { version: number; redacted?: true }[] };
+    for (const v of d.versions) if (v.version === 1) v.redacted = true;
+    await route.fulfill({ response: res, json: d });
+  });
+  await comeBack(page);
+  await expect(page.locator("option", { hasText: "가림" })).toHaveCount(1);
+  await shown(page);
+  const go = await holdDetail(page, h.id);
+  await page.getByTestId("artifact-version").selectOption("1");
+  await expect(page.getByTestId("artifact-redacted")).toBeVisible();
+  await expect(button(page)).toHaveCount(0);
+  await page.getByTestId("artifact-version").selectOption("2");
+  await expect(button(page)).toBeDisabled();
+  await expect(frameEl(page)).toHaveCount(0);
+  go();
+  await shown(page);
+  await expect(button(page)).toBeEnabled();
+});
+
 test("only for HTML, only where the browser can; refused, the page stays as it is; the document cannot by itself (T6)", async ({
   page,
   baseURL,
@@ -214,7 +343,7 @@ document.getElementById("go").addEventListener("click", () =>
     Object.defineProperty(Document.prototype, "fullscreenEnabled", { get: () => false }),
   );
   await page.reload();
-  await expect(page.getByTestId("artifact-convert")).toBeVisible();
+  await shown(page);
   await expect(button(page)).toHaveCount(0);
 });
 

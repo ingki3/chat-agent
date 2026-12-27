@@ -28,8 +28,9 @@ function endedFullView(): boolean {
  * an artifact and when a card is clicked (#172; the chat is never split). The chosen version is in the address
  * (`?v=`, none = the newest, followed), so a link opens it and a reload keeps it. "대화로 돌아가기" leads back to
  * where it was opened from (the conversation, or a shared view), else to its conversation for the owner; Escape does
- * the same — also with the focus inside an HTML artifact's sandboxed frame (its one message, `ESCAPE_BRIDGE`) — but in
- * full view (#478) it only ends that, and one still held (`repeat`) after closing something never leads back.
+ * the same — also with the focus inside the artifact's sandboxed frame (its one message: `HTML_ESCAPE_BRIDGE` in an HTML
+ * original, `ESCAPE_BRIDGE` in the pages the server draws) — but in full view (#478, HTML only) it only ends that, and
+ * one still held (`repeat`) after closing something never leads back.
  */
 export function ArtifactPage({ id }: { id: string }) {
   const [params, setParams] = useSearchParams();
@@ -102,7 +103,7 @@ export function ArtifactPage({ id }: { id: string }) {
       goBack();
     };
     // Escape inside the sandboxed frame (key events never leave it): accepted only from the frame on this page and
-    // in exactly that shape; all it can do is go back.
+    // in exactly that shape; all it can do is go back, or in full view (HTML, #478) only end that.
     const onMessage = (e: MessageEvent) => {
       const frame = view.current?.querySelector("iframe");
       if (!frame || e.source !== frame.contentWindow) return;

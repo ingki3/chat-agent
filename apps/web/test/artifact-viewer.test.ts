@@ -126,7 +126,7 @@ describe('"다른 형식으로" (#478 C1, T1)', () => {
     vi.stubGlobal("document", { fullscreenEnabled: true });
     expect(full({})).toBe(true);
     expect(full({ owner: false })).toBe(true);
-    // Being read again: still there, so a press that began it is heard.
+    // Being read again: it keeps its place (whether it can be pressed: the e2e).
     expect(full({ confirmed: false })).toBe(true);
     expect(full({ at: 2 })).toBe(false);
     for (const kind of ["markdown", "table", "chart", "code", "svg", "document"])

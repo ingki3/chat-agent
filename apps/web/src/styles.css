@@ -1069,6 +1069,10 @@ a.chip.fileref:hover {
 .artifact-bar .grow-right {
   margin-left: auto;
 }
+.artifact-bar button[aria-disabled="true"] {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
 .artifact-frame {
   flex: 1;
   width: 100%;
