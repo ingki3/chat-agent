@@ -278,6 +278,9 @@ export function ChatPage() {
   // No run in progress, yet the latest reply reads as unfinished: opened as its run ended (the messages read before
   // the end, the run after it), or a reply sent from another tab — settled like any end (#103 review).
   const lastAssistant = list?.findLast((m) => m.role === "assistant");
+  // The last question or answer: only an answer to the last question is made again. A changed question stands last until
+  // the list is read again (#570) — making the answer before it again would cut it off.
+  const lastSaid = list?.findLast((m) => m.role !== "system");
   const noRun = active.isSuccess && !active.isFetching && (!active.data || active.data.endedAt !== null);
   const unfinishedId =
     noRun && (lastAssistant?.status === "pending" || lastAssistant?.status === "streaming")
@@ -797,7 +800,7 @@ export function ChatPage() {
                       after={after[m.id]}
                       // A 깊이 조사 card (#211) is not an answer to regenerate.
                       canRegenerate={
-                        !busy && m.id === lastAssistant?.id && !m.parts.some((p) => p.type === "research")
+                        !busy && m.id === lastSaid?.id && !m.parts.some((p) => p.type === "research")
                       }
                       onRegenerate={regenerate}
                       onReconnect={reconnect}
@@ -1501,6 +1504,7 @@ const UserMessage = memo(function UserMessage({
     setEditing(null);
   };
   const [saving, setSaving] = useState(false);
+  const box = useRef<HTMLDivElement>(null);
   useHoldReload(editing !== null && editing !== text);
   const [error, setError] = useState<string | null>(null);
   const submit = async () => {
@@ -1511,7 +1515,10 @@ const UserMessage = memo(function UserMessage({
     try {
       await onEdit(m.id, t);
       // This box goes with the message it was of (not closed here: the old text could show until then).
-      document.getElementById(COMPOSER_INPUT)?.focus();
+      // The composer is next — unless the user went on to another screen or another box meanwhile.
+      const at = document.activeElement;
+      if (box.current && (!at || at === document.body || box.current.contains(at)))
+        document.getElementById(COMPOSER_INPUT)?.focus();
     } catch (e) {
       setError(errorText(e));
       setSaving(false);
@@ -1519,7 +1526,7 @@ const UserMessage = memo(function UserMessage({
   };
   if (editing !== null)
     return (
-      <div className="msg user editing" data-testid="user-message" data-key={keys}>
+      <div className="msg user editing" data-testid="user-message" data-key={keys} ref={box}>
         <div className="editbox">
           <textarea
             aria-label="메시지 수정"

@@ -680,6 +680,56 @@ test("a changed message on its way takes no typing, no 취소 and no Esc until i
   await expect(reply(page)).toContainText("고친 질문");
 });
 
+test("a changed message taken after the user went on: the focus stays where it is — another box, another conversation (#570)", async ({
+  page,
+  baseURL,
+}) => {
+  await useAccount(page, SON);
+  const other = await newConversation(page.request, baseURL!, `수정 뒤 옮긴 곳 ${Date.now()}`);
+  await openChat(page, baseURL!, "수정 초점");
+  for (const [i, text] of ["첫 질문", "둘째 질문"].entries()) {
+    await send(page, text);
+    await expect(page.getByTestId("assistant")).toHaveCount(i + 1);
+    await expect(reply(page)).toHaveAttribute("data-status", "complete");
+  }
+  const asked: (() => void)[] = [];
+  await page.route("**/api/conversations/*/messages/*/edit", async (route) => {
+    await new Promise<void>((done) => asked.push(done));
+    return route.fallback();
+  });
+  const go = async () => {
+    await expect.poll(() => asked.length).toBe(1);
+    const answered = page.waitForResponse((r) => r.url().endsWith("/edit"));
+    asked.pop()!();
+    expect((await answered).status()).toBe(200);
+  };
+  const messages = page.getByTestId("user-message");
+  const box = (n: number) => messages.nth(n).getByLabel("메시지 수정");
+  for (const n of [0, 1]) await messages.nth(n).getByRole("button", { name: "✎ 수정" }).click();
+  await box(1).fill("고친 둘째");
+  await box(1).press("Enter");
+  await box(0).focus();
+  await go();
+  await expect(messages.nth(1)).toContainText("고친 둘째");
+  await expect(reply(page)).toContainText("고친 둘째");
+  await expect(reply(page)).toHaveAttribute("data-status", "complete");
+  await expect(box(0)).toBeFocused();
+  // Now the first one, and on to another conversation before its answer.
+  await box(0).fill("고친 첫째");
+  await box(0).press("Enter");
+  await expect.poll(() => asked.length).toBe(1);
+  await page.evaluate((path) => {
+    history.pushState(null, "", path);
+    dispatchEvent(new PopStateEvent("popstate"));
+  }, `/c/${other.id}`);
+  await expect(page.locator(".topbar .title")).toHaveText(other.title);
+  await expect(page.locator("#composer-input")).toBeEditable();
+  await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+  await go();
+  await page.evaluate(() => new Promise((done) => setTimeout(done, 300)));
+  await expect(page.locator("#composer-input")).not.toBeFocused();
+});
+
 test("follows the reply at the bottom, stops when scrolled up, ↓ brings it back", async ({
   page,
   baseURL,

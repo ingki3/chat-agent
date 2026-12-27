@@ -91,7 +91,12 @@ async function show(view: ReactNode, path = "/") {
   vi.spyOn(memoryPrefs, "get").mockResolvedValue({ applyMode: "review", rev: 1 } as never);
   Object.defineProperty(navigator, "onLine", { value: true, configurable: true });
   // (React DOM looks through a select's options as it mounts.)
-  Object.assign(FakeElement.prototype, { focus: () => {}, options: [] });
+  Object.assign(FakeElement.prototype, {
+    ...{ focus: () => {}, options: [] },
+    contains(this: Node, n: Node) {
+      return this === n || this.kids.some((x) => (x as Node & { contains(n: Node): boolean }).contains(n));
+    },
+  });
   let at = view;
   page = stage(() =>
     h(
@@ -168,6 +173,11 @@ async function show(view: ReactNode, path = "/") {
     await tick();
   };
   const notes = () => nodes().filter((n) => n.attrs.get("data-testid") === "part-read-failed").length;
+  /** What has the focus: the box so named, or something of another screen. */
+  const focusOn = (label?: string) => {
+    const el = label && nodes().find((n) => n.nodeName === "TEXTAREA" && props(n)["aria-label"] === label);
+    Object.assign(page!.win.document, { activeElement: el || new FakeElement("input", page!.win.document) });
+  };
   const errors = () =>
     nodes()
       .filter((n) => n.nodeName === "P" && /\berror\b/.test(props(n).className ?? ""))
@@ -189,7 +199,7 @@ async function show(view: ReactNode, path = "/") {
   await tick();
   return {
     ...{ tick, button, click, area, type, versions, submit, again, read, away, back },
-    ...{ notes, errors, list, has, kept, text, bubbles, focused },
+    ...{ notes, errors, list, has, kept, text, bubbles, focused, focusOn },
   };
 }
 const held = <T>() => {
@@ -772,10 +782,23 @@ describe("a sent message being changed (#570)", () => {
   const sent = (id: string, seq: number, text: string) => ({
     ...{ id, seq, role: "user", createdAt: 1, parts: [{ type: "text", text }] },
   });
+  const answered = (id: string, seq: number, text: string, o: object = {}) => ({
+    ...{ ...sent(id, seq, text), role: "assistant", status: "complete", runtime: "claude-code", model: "m" },
+    ...o,
+  });
+  const divider = (id: string, seq: number) => ({
+    ...sent(id, seq, ""),
+    role: "system",
+    parts: [
+      { type: "divider", kind: "runtime_switch", label: "여기부터 Codex", runtime: "codex", model: "m" },
+    ],
+  });
+  const talk = [sent("Q1", 1, "질문1"), answered("A1", 2, "답변1")];
+  const talk2 = [...talk, sent("Q2", 3, "질문2"), answered("A2", 4, "답변2")];
   /** The answer to a change: the message in the changed one's place, and its run (over already). */
   const taken = (id: string, seq: number, text: string) =>
     ({ run: { id: "R", endedAt: 1 }, message: sent(id, seq, text) }) as never;
-  async function open() {
+  async function open(items: object[] = [sent("M", 1, "보낸 말"), sent("N", 2, "다음 말")]) {
     vi.spyOn(conversations, "get").mockResolvedValue({
       id: "C",
       owned: true,
@@ -783,14 +806,14 @@ describe("a sent message being changed (#570)", () => {
       runtime: "claude-code",
     } as never);
     const list = vi.spyOn(conversations, "messages").mockResolvedValue({
-      items: [sent("M", 1, "보낸 말"), sent("N", 2, "다음 말")],
+      items,
       nextBefore: null,
     } as never);
     vi.spyOn(conversations, "activeRun").mockResolvedValue(null as never);
     vi.spyOn(files, "list").mockResolvedValue([]);
     const send = vi.spyOn(conversations, "edit");
     const t = await show(h(Routes, null, h(Route, { path: "/c/:id", element: h(ChatPage) })), "/c/C");
-    await t.click("✎ 수정");
+    if (items.some((m) => (m as { id: string }).id === "M")) await t.click("✎ 수정");
     return { t, send, list, box: (nth = 0) => t.area("메시지 수정", nth) };
   }
 
@@ -888,4 +911,84 @@ describe("a sent message being changed (#570)", () => {
       expect(now()).toEqual(kept);
     },
   );
+
+  const again = "↻ 다시 생성";
+
+  it("the second question changed, its run over, the list not read: the first answer is not to be made again", async () => {
+    const { t, send, list } = await open(talk2);
+    const regenerate = vi.spyOn(conversations, "regenerate");
+    expect([t.button(again) !== undefined, t.button(again, 1)]).toEqual([true, undefined]);
+    const read = held<never>();
+    list.mockImplementation(() => read.promise);
+    const answer = held<never>();
+    send.mockReturnValueOnce(answer.promise);
+    await t.click("✎ 수정", 1);
+    await t.type("고친 질문2", "메시지 수정");
+    await t.click("다시 보내기");
+    // On its way: nothing is made again meanwhile, the last answer neither.
+    expect([t.text().includes("답변2"), t.button(again)]).toEqual([true, undefined]);
+    answer.yes(taken("Q3", 5, "고친 질문2"));
+    await t.tick();
+    const now = () => [t.bubbles(), t.text().includes("답변1"), t.button(again)];
+    expect(now()).toEqual([["질문1", "고친 질문2"], true, undefined]);
+    read.no(lost);
+    await t.tick();
+    // (Not busy any more: the message can be changed once more.)
+    expect([t.button("✎ 수정", 1) !== undefined, ...now()]).toEqual([
+      ...[true, ["질문1", "고친 질문2"], true, undefined],
+    ]);
+    // Read at last: the answer to the changed question is the one to make again.
+    list.mockResolvedValue({
+      items: [...talk, sent("Q3", 5, "고친 질문2"), answered("A3", 6, "답변3")],
+      nextBefore: null,
+    } as never);
+    await t.again();
+    expect([t.text().includes("답변3"), t.button(again, 1)]).toEqual([true, undefined]);
+    regenerate.mockRejectedValue(wrong);
+    await t.click(again);
+    expect(regenerate.mock.calls.map((c) => c[1])).toEqual(["A3"]);
+  });
+
+  it.each([
+    ["the last answer", talk2, "A2"],
+    ["a divider after it", [...talk2, divider("D", 5)], "A2"],
+    [
+      "an answer that failed",
+      [...talk, sent("Q2", 3, "질문2"), answered("A2", 4, "", { status: "error" })],
+      "A2",
+    ],
+    ["two answers in a row (a schedule's result)", [...talk, answered("A2", 3, "결과")], "A2"],
+    ["a question alone at the end (a copy without its answer)", [...talk, sent("Q2", 3, "질문2")], undefined],
+  ])("made again: %s", async (_, items, id) => {
+    const { t } = await open(items);
+    const regenerate = vi.spyOn(conversations, "regenerate").mockRejectedValue(wrong);
+    expect([t.button(again) !== undefined, t.button(again, 1)]).toEqual([id !== undefined, undefined]);
+    if (id) await t.click(again);
+    expect(regenerate.mock.calls.map((c) => c[1])).toEqual(id ? [id] : []);
+  });
+
+  it.each([
+    ["still in the box", 1],
+    ["nowhere", 1],
+    ["in another box", 0],
+    ["on another screen", 0],
+  ])("taken with the focus %s: the composer takes it %i times", async (where, times) => {
+    const { t, send, list, box } = await open();
+    await t.type("고친 말", "메시지 수정");
+    list.mockRejectedValue(lost);
+    const answer = held<never>();
+    send.mockReturnValueOnce(answer.promise);
+    t.focusOn("메시지 수정");
+    await t.click("다시 보내기");
+    if (where === "nowhere") Object.assign(document, { activeElement: document.body });
+    if (where === "in another box") t.focusOn();
+    // (Gone, with the focus left nowhere.)
+    if (where === "on another screen") {
+      await t.away();
+      Object.assign(document, { activeElement: document.body });
+    }
+    answer.yes(taken("M2", 3, "고친 말"));
+    await t.tick();
+    expect([box(), t.focused.mock.calls.length]).toEqual([undefined, times]);
+  });
 });
