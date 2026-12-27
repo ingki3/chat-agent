@@ -289,7 +289,7 @@ export type ArtifactVersionInfo = z.infer<typeof ArtifactVersionInfo>;
 
 export const ArtifactDetail = Artifact.extend({
   versions: z.array(ArtifactVersionInfo),
-  /** The owner's own detail (`GET /api/artifacts/:id`) while speech can be made (#478): "음성으로 만들기" shows then. */
+  /** The owner's own detail (`GET /api/artifacts/:id`) while speech can be made (#478): the page offers "음성" then. */
   speech: z.literal(true).optional(),
 });
 export type ArtifactDetail = z.infer<typeof ArtifactDetail>;

@@ -3,8 +3,8 @@ import { expect, test, type Page, type Route } from "@playwright/test";
 import { SON, csrf, newConversation, sendMessage, useAccount } from "./helpers.js";
 
 /**
- * "음성으로 만들기" on the artifact page (#478): it only fills in the conversation's composer — the user writes on and
- * sends it. Whether speech can be made (`speech` of the owner's detail) is put into the detail's answer here: the
+ * "다른 형식으로 ▾" on the artifact page (#478): "음성" and "발표 자료" only fill in the conversation's composer — the user
+ * writes on and sends it. Whether speech can be made (`speech` of the owner's detail) is put into the detail's answer here: the
  * server's setting is one for all tests (its own side: apps/server/test/artifact-speech.test.ts). Nothing is generated.
  */
 
@@ -12,7 +12,9 @@ import { SON, csrf, newConversation, sendMessage, useAccount } from "./helpers.j
 test.use({ serviceWorkers: "block" });
 
 const box = (page: Page) => page.getByLabel("메시지 입력");
+const menu = (page: Page) => page.getByTestId("artifact-convert");
 const button = (page: Page) => page.getByTestId("artifact-speech");
+const slides = (page: Page) => page.getByTestId("artifact-slides");
 const note = (page: Page) => page.getByTestId("speech-note");
 const queued = (page: Page) => page.getByTestId("queued-send");
 const users = (page: Page) => page.getByTestId("user-message");
@@ -20,6 +22,20 @@ const reply = (page: Page) => page.getByTestId("assistant").last();
 const tag = () => crypto.randomBytes(4).toString("hex");
 const request = (id: string, v: number) =>
   `아티팩트 /a/${id}?v=${v} (버전 ${v})을 음성으로 만들어 줘. 풀어서 5분 안팎으로.\n추가 지시: `;
+const slidesRequest = (id: string, v: number) =>
+  `아티팩트 /a/${id}?v=${v} (버전 ${v})을 화면에서 넘겨 보는 HTML 발표 자료로 만들어 줘. 10장 안팎으로.\n추가 지시: `;
+/** The menu, opened if it is not: `item` is in it. */
+const offered = async (page: Page, item = button) => {
+  await expect(menu(page)).toBeVisible();
+  if ((await menu(page).getAttribute("aria-expanded")) === "false") await menu(page).click();
+  await expect(item(page)).toBeVisible();
+};
+/** The menu is there with slides alone in it: no speech. */
+const onlySlides = async (page: Page) => {
+  await offered(page, slides);
+  await expect(page.getByRole("menuitem")).toHaveText(["발표 자료"]);
+  await expect(button(page)).toHaveCount(0);
+};
 /** Away and back: a resume round of the artifact page (rounds.ts). */
 const comeBack = (page: Page) =>
   page.evaluate(() => {
@@ -31,11 +47,11 @@ const comeBack = (page: Page) =>
  * An artifact with `versions` versions made in a conversation, then its page opened afresh. `speech` is what the
  * detail says; `hold()` keeps its next answers until `release()`; `sends` counts the messages posted since.
  */
-async function open(page: Page, baseURL: string, versions = 1) {
+async function open(page: Page, baseURL: string, versions = 1, kind = "markdown") {
   await useAccount(page, SON);
   const c = await newConversation(page.request, baseURL, `음성 ${tag()}`);
   await page.goto(`/c/${c.id}`);
-  await sendMessage(page, `/artifact markdown 보고서 ${tag()}\n# 첫 버전`);
+  await sendMessage(page, `/artifact ${kind} 보고서 ${tag()}\n# 첫 버전`);
   await expect(page).toHaveURL(/\/a\/[^/?]+$/);
   const id = new URL(page.url()).pathname.split("/").pop()!;
   const post = async (text: string) => {
@@ -75,7 +91,7 @@ async function open(page: Page, baseURL: string, versions = 1) {
       sends.push(String((r.postDataJSON() as { text?: string }).text));
   });
   await page.goto(`/a/${id}`);
-  await expect(button(page)).toBeVisible();
+  await offered(page);
   return {
     c,
     id,
@@ -106,25 +122,27 @@ test("shown only from a detail read again for the version on screen: switched of
   h.s.on = false;
   h.s.holding = true;
   await comeBack(page);
+  await expect(menu(page)).toHaveCount(0);
   await expect(button(page)).toHaveCount(0);
   await expect.poll(() => h.held.length).toBeGreaterThan(0);
   await h.release();
   await expect(page.getByTestId("artifact-title")).toContainText("보고서");
-  await expect(button(page)).toHaveCount(0);
+  await onlySlides(page);
   // Switched on again: back with the next return.
   h.s.on = true;
   await comeBack(page);
-  await expect(button(page)).toBeVisible();
+  await offered(page);
   // v2 → v1 → v2: each version waits for a read of its own.
   h.s.on = false;
   for (const v of ["1", "2"]) {
     h.s.holding = true;
     await page.getByTestId("artifact-version").selectOption(v);
+    await expect(menu(page)).toHaveCount(0);
     await expect(button(page)).toHaveCount(0);
     await expect.poll(() => h.held.length).toBeGreaterThan(0);
     await h.release();
     await expect(page.getByTestId("artifact-text")).toBeVisible();
-    await expect(button(page)).toHaveCount(0);
+    await onlySlides(page);
   }
   await page.unrouteAll({ behavior: "ignoreErrors" });
 });
@@ -166,7 +184,7 @@ test("a held Enter only fills the composer in; a new Enter sends it once with wh
   await expect(box(page)).toHaveValue("");
   await expect(note(page)).toHaveCount(0);
   await page.goBack();
-  await expect(button(page)).toBeVisible();
+  await offered(page);
   await page.goForward();
   await expect(users(page)).toHaveCount(2);
   await expect(box(page)).toHaveValue("");
@@ -205,7 +223,7 @@ test("a held Enter while the owner is not known yet holds nothing; Space, a clic
     () => button(page).press("Space"),
   ]) {
     await page.goto(`/a/${h.id}`);
-    await expect(button(page)).toBeVisible();
+    await offered(page);
     const entries = await page.evaluate(() => history.length);
     await press();
     await expect(box(page)).toHaveValue(request(h.id, 1));
@@ -281,6 +299,7 @@ test("the version on screen when it is pressed: an older one, or the newest show
   const h = await open(page, baseURL!, 2);
   await page.getByTestId("artifact-version").selectOption("1");
   await expect(page.getByTestId("artifact-text")).toHaveAttribute("data-version", "1");
+  await offered(page);
   await button(page).click();
   await expect(box(page)).toHaveValue(request(h.id, 1));
 
@@ -289,6 +308,7 @@ test("the version on screen when it is pressed: an older one, or the newest show
   h.s.frozen = true;
   await h.post(`/artifact-update ${h.id} content\n# 버전 3`);
   await h.idle();
+  await offered(page);
   await button(page).click();
   await expect(box(page)).toHaveValue(request(h.id, 2));
 
@@ -318,7 +338,7 @@ const viaChat = async (page: Page, h: { c: { id: string }; id: string }) => {
   await expect(users(page)).toHaveCount(1);
   await expect(page.getByRole("button", { name: "보내기" })).toBeVisible();
   await page.locator(`a[href^="/a/${h.id}"]`).first().click();
-  await expect(button(page)).toBeVisible();
+  await offered(page);
 };
 
 test("back in a conversation where a reply was started elsewhere meanwhile: a new Enter sends nothing, says to wait, and keeps the text and the notice (C3, C7)", async ({
@@ -494,5 +514,199 @@ test("a conversation simply opened waits for its run state as long as it takes: 
     headers: csrf(baseURL!),
   });
   await h.idle();
+  await page.unrouteAll({ behavior: "ignoreErrors" });
+});
+
+test("the menu by its keys: a held Enter opens it and picks nothing; Escape closes it alone; it stays on a phone's screen (C2)", async ({
+  page,
+  baseURL,
+}) => {
+  const h = await open(page, baseURL!, 1, "html");
+  const here = new RegExp(`/a/${h.id}$`);
+  await page.keyboard.press("Escape");
+  await expect(button(page)).toHaveCount(0);
+  await expect(menu(page)).toBeFocused();
+  await expect(menu(page)).toHaveAttribute("aria-expanded", "false");
+
+  await page.keyboard.down("Enter");
+  await expect(button(page)).toBeFocused();
+  for (let i = 0; i < 5; i++) await page.keyboard.down("Enter");
+  await page.keyboard.up("Enter");
+  await expect(page).toHaveURL(here);
+  await expect(page.getByRole("menuitem")).toHaveText(["음성", "발표 자료"]);
+  for (const [key, item] of [
+    ["ArrowDown", slides],
+    ["ArrowDown", button],
+    ["ArrowUp", slides],
+    ["Home", button],
+    ["End", slides],
+  ] as const) {
+    await page.keyboard.press(key);
+    await expect(item(page)).toBeFocused();
+  }
+  // On to what comes after it; a press elsewhere; a press inside the document's own frame.
+  await page.keyboard.press("Tab");
+  await expect(slides(page)).toHaveCount(0);
+  await offered(page);
+  await page.getByTestId("artifact-title").click();
+  await expect(slides(page)).toHaveCount(0);
+  await offered(page);
+  await page.getByTestId("artifact-frame").click({ position: { x: 20, y: 200 } });
+  await expect(slides(page)).toHaveCount(0);
+  await expect(page).toHaveURL(here);
+  // From the frame to the page is a return to it: the menu is there again once the detail is read again.
+  const read = page.waitForResponse(`**/api/artifacts/${h.id}`);
+  await page.getByTestId("artifact-title").click();
+  await read;
+
+  for (const width of [page.viewportSize()!.width, 412, 390, 375, 360, 320]) {
+    await page.setViewportSize({ width, height: 800 });
+    await offered(page);
+    const at = (await page.getByRole("menu").boundingBox())!;
+    expect(at.x, `${width} px`).toBeGreaterThanOrEqual(0);
+    expect(at.x + at.width, `${width} px`).toBeLessThanOrEqual(width);
+  }
+  // Closed, Escape is the page's again: back to the conversation, nothing filled in.
+  await page.keyboard.press("Escape");
+  await expect(page).toHaveURL(here);
+  await page.keyboard.press("Escape");
+  await expect(page).toHaveURL(new RegExp(`/c/${h.c.id}$`));
+  await expect(box(page)).toHaveValue("");
+  expect(h.sends).toEqual([]);
+  await page.unrouteAll({ behavior: "ignoreErrors" });
+});
+
+test("slides, speech being off: a held Enter only fills the composer in, with no notice; a reload empties it; a new Enter sends once (C1, C2)", async ({
+  page,
+  baseURL,
+}) => {
+  const h = await open(page, baseURL!, 2);
+  h.s.on = false;
+  await page.goto(`/a/${h.id}?v=1`);
+  await onlySlides(page);
+  const pick = async () => {
+    await expect(slides(page)).toBeFocused();
+    const runRead = page.waitForResponse(`**/api/conversations/${h.c.id}/active-run`);
+    await page.keyboard.down("Enter");
+    await expect(box(page)).toBeFocused();
+    await (await runRead).finished();
+    for (let i = 0; i < 5; i++) await page.keyboard.down("Enter");
+    await page.keyboard.up("Enter");
+    await expect(page).toHaveURL(new RegExp(`/c/${h.c.id}$`));
+    await expect(box(page)).toHaveValue(slidesRequest(h.id, 1));
+    expect(await caretAtEnd(page)).toEqual([true, true, true]);
+    await expect(note(page)).toHaveCount(0);
+    await expect(queued(page)).toHaveCount(0);
+    expect(h.sends).toEqual([]);
+  };
+  await pick();
+  await page.reload();
+  await expect(users(page)).toHaveCount(2);
+  await expect(box(page)).toHaveValue("");
+
+  await page.goto(`/a/${h.id}?v=1`);
+  await onlySlides(page);
+  await pick();
+  await page.keyboard.type("5장으로");
+  await page.keyboard.press("Enter");
+  await expect(box(page)).toHaveValue("");
+  await expect(users(page)).toHaveCount(3);
+  await h.idle();
+  expect(h.sends).toEqual([`${slidesRequest(h.id, 1)}5장으로`]);
+  await page.unrouteAll({ behavior: "ignoreErrors" });
+});
+
+test("slides: an Enter sends nothing until the run state is read, when that read failed, and while a reply is written (C2)", async ({
+  page,
+  baseURL,
+}) => {
+  const h = await open(page, baseURL!);
+  await viaChat(page, h);
+  const name = `slides-${tag()}`;
+  await h.post(`/gate ${name}`);
+  const reads: Route[] = [];
+  let mode: "hold" | "fail" | "pass" = "hold";
+  let failed = 0;
+  const unavailable = { status: 503, json: { error: "unavailable" } };
+  await page.route(`**/api/conversations/${h.c.id}/active-run`, (route) => {
+    if (mode === "pass") return route.fallback();
+    if (mode === "hold") return void reads.push(route);
+    failed++;
+    return route.fulfill(unavailable);
+  });
+  await slides(page).click();
+  await expect.poll(() => reads.length).toBeGreaterThan(0);
+  const refused = async () => {
+    await box(page).press("Enter");
+    await expect(page.getByTestId("busy-hint")).toHaveText("답변이 끝난 뒤에 보낼 수 있어요.");
+    await expect(box(page)).toHaveValue(slidesRequest(h.id, 1));
+    await expect(queued(page)).toHaveCount(0);
+    await expect(note(page)).toHaveCount(0);
+    expect(h.sends).toEqual([]);
+  };
+  await refused();
+  // That read fails, and its one retry.
+  mode = "fail";
+  for (const r of reads.splice(0)) await r.fulfill(unavailable);
+  await expect.poll(() => failed).toBe(1);
+  await page.waitForTimeout(500);
+  await refused();
+  // Read again: a reply is being written.
+  mode = "pass";
+  await box(page).press("Enter");
+  await expect(page.getByRole("button", { name: "■ 중지" })).toBeVisible();
+  await refused();
+  const other = await newConversation(page.request, baseURL!, `놓기 ${name}`);
+  await page.request.post(`/api/conversations/${other.id}/messages`, {
+    data: { text: `/release ${name}` },
+    headers: csrf(baseURL!),
+  });
+  await expect(page.getByRole("button", { name: "보내기" })).toBeEnabled();
+  await page.waitForTimeout(300);
+  await expect(box(page)).toHaveValue(slidesRequest(h.id, 1));
+  expect(h.sends).toEqual([]);
+  await page.unrouteAll({ behavior: "ignoreErrors" });
+});
+
+test("slides picked while words said before are still being written: they never come into the request; said after it, they follow it (#477)", async ({
+  page,
+  baseURL,
+}) => {
+  // A tone into a stream only: no real microphone, nothing to the speakers.
+  await page.addInitScript(() => {
+    navigator.mediaDevices.getUserMedia = async () => {
+      const ctx = new AudioContext();
+      const tone = ctx.createOscillator();
+      const out = ctx.createMediaStreamDestination();
+      tone.connect(out);
+      tone.start();
+      return out.stream;
+    };
+  });
+  const h = await open(page, baseURL!);
+  await page.goto(`/c/${h.c.id}`);
+  const written: Route[] = [];
+  await page.route("**/api/dictation", (route) => {
+    if (route.request().method() === "POST") written.push(route);
+    else return route.fallback();
+  });
+  const say = async (n: number) => {
+    await page.getByRole("button", { name: "음성으로 입력", exact: true }).click();
+    await expect(page.getByTestId("voice")).toContainText("듣는 중");
+    await page.waitForTimeout(600);
+    await page.getByRole("button", { name: "끝내기", exact: true }).click();
+    await expect.poll(() => written.length).toBe(n);
+  };
+  await say(1);
+  await page.locator(`a[href^="/a/${h.id}"]`).first().click();
+  await offered(page, slides);
+  await slides(page).click();
+  await expect(box(page)).toHaveValue(slidesRequest(h.id, 1));
+  await written[0]!.fulfill({ json: { text: "앞에서 한 말" } }).catch(() => undefined); // given up on meanwhile
+  await say(2);
+  await expect(box(page)).toHaveValue(slidesRequest(h.id, 1));
+  await written[1]!.fulfill({ json: { text: "다섯 장으로" } });
+  await expect(box(page)).toHaveValue(`${slidesRequest(h.id, 1)}다섯 장으로`);
+  expect(h.sends).toEqual([]);
   await page.unrouteAll({ behavior: "ignoreErrors" });
 });
