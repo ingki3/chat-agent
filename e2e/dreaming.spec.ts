@@ -485,6 +485,15 @@ test("저장은 됐지만 다시 불러오기에 실패해도 저장한 값이 �
   });
 });
 
+/** A click's save, answered with `status` — 200: its PUT is past the route that may refuse the next one (#571). */
+const saved = (page: Page, url: string, click: () => Promise<unknown>, status = 200) =>
+  Promise.all([
+    page.waitForResponse(
+      (r) => r.request().method() === "PUT" && r.url().endsWith(url) && r.status() === status,
+    ),
+    click(),
+  ]);
+
 /** GETs of `url` fail (503); PUTs too once `putsFail.on` is set. */
 async function failing(page: Page, url: string) {
   const putsFail = { on: false };
@@ -512,11 +521,12 @@ test("저장 성공 + 불러오기 실패 뒤 다음 저장이 실패해도 저�
   const review = page.getByRole("radio", { name: /검토 후 반영/ });
   await expect(review).toBeChecked();
   const modePuts = await failing(page, "**/api/memory-prefs");
-  await auto.check();
+  await saved(page, "/api/memory-prefs", () => auto.check());
   await expect(auto).toBeChecked();
   modePuts.on = true;
   // A refused save goes back at once: click (check() would insist the state changed — review #195 CI, mobile).
-  await review.click();
+  // Its 503 is waited for: the failed read before it shows the same alert.
+  await saved(page, "/api/memory-prefs", () => review.click(), 503);
   await expect(page.getByTestId("memory-mode").getByRole("alert")).toBeVisible();
   await expect(auto).toBeChecked();
   expect((await api<{ applyMode: string }>("/api/memory-prefs")).applyMode).toBe("auto");
@@ -527,7 +537,7 @@ test("저장 성공 + 불러오기 실패 뒤 다음 저장이 실패해도 저�
   const failed = page.getByRole("checkbox", { name: "내 기억 정리가 실패했을 때" });
   await expect(failed).toBeChecked();
   const prefPuts = await failing(page, "**/api/notifications/prefs");
-  await failed.uncheck();
+  await saved(page, "/api/notifications/prefs", () => failed.uncheck());
   await expect(failed).not.toBeChecked();
   prefPuts.on = true;
   // Refused: it goes back at once — click, then wait for the error (check() would insist the state changed).
