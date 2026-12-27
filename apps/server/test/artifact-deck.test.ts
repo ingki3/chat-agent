@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import fs from "node:fs";
 import type { AddressInfo } from "node:net";
 import { Writable } from "node:stream";
 import { afterEach, describe, expect, it } from "vitest";
@@ -7,14 +8,16 @@ import {
   ARTIFACT_LIMITS,
   CSRF_HEADER,
   type CreatePublicLinkResponse,
+  DeckStyle,
   type MessagePart,
   type PublicLinkCheck,
   type Run,
   VISUAL_LIMITS,
 } from "@agentlee/shared";
-import { ARTIFACT_CREATE_TOOL, ARTIFACT_UPDATE_TOOL } from "@agentlee/mcp-tools/artifacts";
+import { ARTIFACT_CREATE_TOOL, ARTIFACT_UPDATE_TOOL, DECK_STYLE_TOOL } from "@agentlee/mcp-tools/artifacts";
 import { buildApp } from "../src/app.js";
 import { deckHtml } from "../src/artifacts/deck.js";
+import { deckStyle, fromDesign, readStyles } from "../src/artifacts/deck-style.js";
 import { HTML_ESCAPE_BRIDGE, serveVersion } from "../src/artifacts/serve.js";
 import { loadConfig } from "../src/config.js";
 import { createTestDb } from "../src/db/client.js";
@@ -34,6 +37,7 @@ const closers: (() => Promise<unknown>)[] = [];
 afterEach(async () => {
   while (closers.length) await closers.pop()!();
   knownSecrets.clear();
+  readStyles.clear();
 });
 const LOCAL = { host: "localhost:3000" };
 const WRITE = { ...LOCAL, origin: "http://localhost:3000", [CSRF_HEADER]: "1" };
@@ -132,7 +136,10 @@ async function world(callsFirst = false) {
       await fetch(`${base}/api/runs/${run}/events`, { headers: { ...LOCAL, cookie: f.cookies.owner } })
     ).text();
   /** One turn that makes one call, watched live: the call as recorded, and what the tool answered. */
-  const call = async (name: "artifact_create" | "artifact_update", input: Record<string, unknown>) => {
+  const call = async (
+    name: "artifact_create" | "artifact_update" | "deck_style",
+    input: Record<string, unknown>,
+  ) => {
     steps = [{ delayMs: 60 }, { call: name, input }];
     const r = await owner.post(`/api/conversations/${c.id}/messages`, { text: "발표 자료" });
     expect(r.statusCode, r.body).toBe(201);
@@ -144,13 +151,18 @@ async function world(callsFirst = false) {
     const result = of("tool_result");
     return {
       input: of("tool_call").input as Record<string, unknown>,
-      output: result.output as { artifactId: string; version: number; error?: string; hint?: string },
+      output: result.output as { artifactId: string; version: number; style?: string } & {
+        error?: string;
+        hint?: string;
+        rules?: string;
+      },
       isError: result.isError === true,
       sent: live + (await events(run.id)),
     };
   };
-  const make = async (title: string, slides: string[]) =>
-    (await call("artifact_create", { kind: "html", title, slides })).output.artifactId;
+  const make = async (title: string, slides: string[], style?: DeckStyle) =>
+    (await call("artifact_create", { kind: "html", title, slides, ...(style ? { style } : {}) })).output
+      .artifactId;
   const link = async (id: string) => {
     const r = await owner.post(`/api/artifacts/${id}/public-links`, { version: 1, expiresInDays: 7 });
     return { status: r.statusCode, body: r.json<CreatePublicLinkResponse & { error?: string }>() };
@@ -236,6 +248,16 @@ describe("a deck's slides over the real MCP path (#478 C3)", () => {
     ],
     ["over 512 KB of waterfalls", { slides: Array(12).fill(waterfall()) }, "artifact_too_large"],
     ["over 512 KB of heatmaps", { slides: Array(4).fill(heatmap()) }, "artifact_too_large"],
+    // #591 C2: a style is one of the list's, and only of slides.
+    ["an unknown style", { slides: ["# 둘"], style: "evidence" }, "style"],
+    ["a style with content", { content: "<p>둘</p>", style: "conclusion" }, "artifact_bad_input"],
+    [
+      "a style with slides and content",
+      { slides: ["# 둘"], content: "둘", style: "basic" },
+      "artifact_bad_input",
+    ],
+    ["a style alone", { style: "conclusion" }, "artifact_bad_input"],
+    ["a style of another kind", { slides: ["# 둘"], style: "conclusion" }, "artifact_bad_input", "markdown"],
   ])("are refused, made or changed, and nothing is saved: %s", async (_what, body, error, kind = "html") => {
     const w = await world();
     const { id } = w.store.create(
@@ -327,12 +349,193 @@ describe("a deck's slides over the real MCP path (#478 C3)", () => {
   });
 });
 
+const designOf = (id: DeckStyle) =>
+  fs.readFileSync(new URL(`../deck-styles/${id}/DESIGN.md`, import.meta.url), "utf8");
+/** The style as it is read from a file changed so: a wrong one's error, as the server keeps it until a restart. */
+const design = (id: DeckStyle, from: string, to: string) => {
+  const source = designOf(id);
+  expect(source).toContain(from);
+  try {
+    readStyles.set(id, fromDesign(id, source.replace(from, to)));
+  } catch (e) {
+    readStyles.set(id, e as Error);
+  }
+};
+
+describe("a deck's style over the real MCP path (#591)", () => {
+  const slides = ["# 하나", "## 둘\n\n- 셋"];
+  const styled = (style: DeckStyle, s = slides) => deckHtml("발표", s, style);
+
+  it("C2 C4: none is basic; the style made in is told, and saved with it", async () => {
+    const w = await world();
+    const content = (id: string, v: number) => w.store.version(id, v)!.content;
+    const plain = await w.call("artifact_create", { kind: "html", title: "발표", slides });
+    const basic = await w.call("artifact_create", { kind: "html", title: "발표", slides, style: "basic" });
+    for (const r of [plain, basic]) {
+      expect(r).toMatchObject({ isError: false, output: { version: 1, style: "basic" } });
+      expect(content(r.output.artifactId, 1)).toBe(styled("basic"));
+    }
+    const made = await w.call("artifact_create", {
+      kind: "html",
+      title: "발표",
+      slides,
+      style: "conclusion",
+    });
+    expect(made.output.style).toBe("conclusion");
+    expect(content(made.output.artifactId, 1)).toBe(styled("conclusion"));
+  });
+
+  /** A deck of the report style, and what a change of it answers. */
+  async function changing() {
+    const w = await world();
+    const id = await w.make("발표", slides, "conclusion");
+    const content = (v: number) => w.store.version(id, v)!.content;
+    const change = async (input: object, version: number, style?: string) => {
+      const { output } = await w.call("artifact_update", { artifactId: id, ...input });
+      expect(output).toMatchObject({ artifactId: id, version });
+      expect(output.style).toBe(style);
+    };
+    return { w, id, content, change };
+  }
+
+  it("C2: a change goes on in the latest version's style, and takes another when asked", async () => {
+    const { content, change } = await changing();
+    const more = [...slides, "## 넷"];
+    await change({ slides: more }, 2, "conclusion");
+    expect(content(2)).toBe(styled("conclusion", more));
+    await change({ slides: more }, 2, "conclusion"); // the same again: no version more
+    await change({ slides: more, style: "basic" }, 3, "basic");
+    await change({ slides }, 4, "basic");
+    // Another change came between: the same call again is a version more.
+    await change({ slides: more, style: "conclusion" }, 5, "conclusion");
+    await change({ slides }, 6, "conclusion");
+    expect([1, 2].map(content)).toEqual([styled("conclusion"), styled("conclusion", more)]);
+  });
+
+  it("C2: once restored, the restored version's style goes on; after a page of one's own, basic", async () => {
+    const { w, id, change } = await changing();
+    await change({ slides: ["# 다른"], style: "basic" }, 2, "basic");
+    w.store.revert(id, 1);
+    await change({ slides: ["# 다른"] }, 4, "conclusion");
+    w.store.revert(id, 2);
+    await change({ slides }, 6, "basic");
+    await change({ slides, style: "conclusion" }, 7, "conclusion");
+    await change({ content: "<p>직접</p>" }, 8, undefined);
+    await change({ slides }, 9, "basic");
+  });
+
+  it("C4: a deck of before, a copy's, one unreadable", async () => {
+    const w = await world();
+    const scope = { userId: w.f.users.owner.id, conversationId: w.c.id, runId: "none" };
+    const secret = synthetic();
+    const page = (content: string) =>
+      w.store.create(scope, { kind: "html", title: "발표", content }).artifact.id;
+    const next = (id: string) => w.store.update(scope, id, { slides }).style;
+    const old = styled("basic").replace(' data-style="basic"', "");
+    const id = page(old);
+    expect(next(id)).toBe("basic");
+    expect(w.store.version(id, 1)!.content).toBe(old);
+    expect(w.store.version(id, 2)!.content).toBe(styled("basic"));
+    const hidden = page(styled("conclusion", [`값 ${refs(secret)}`]));
+    knownSecrets.add(secret);
+    expect(next(hidden)).toBe("basic"); // it cannot be read, so its mark is not known
+    knownSecrets.clear();
+
+    const made = await w.make("발표", slides, "conclusion");
+    const s = await w.owner.post(`/api/artifacts/${made}/shares`, {
+      target: { audience: "users", userIds: [w.f.users.shared.id] },
+      mode: "live",
+    });
+    const r = await w.as(w.f.cookies.shared).post(`/api/shares/${s.json<{ id: string }>().id}/fork`);
+    const conversationId = r.json<{ conversation: { id: string } }>().conversation.id;
+    const copy = w.store.list(conversationId)[0]!.id;
+    const theirs = { userId: w.f.users.shared.id, conversationId, runId: "none" };
+    expect(w.store.update(theirs, copy, { slides: ["# 다른"] }).style).toBe("conclusion");
+  });
+
+  it("C1 C4: a file changed is another look from then on; what was made stays as it was", async () => {
+    const w = await world();
+    const id = await w.make("발표", slides);
+    const before = w.store.version(id, 1)!.content;
+    design("basic", 'link: "#2f6fb0"', 'link: "#112233"');
+    expect((await w.call("artifact_update", { artifactId: id, slides })).output.version).toBe(2);
+    expect(w.store.version(id, 2)!.content).toContain("--link:#112233");
+    expect(w.store.version(id, 1)!.content).toBe(before);
+    expect((await w.owner.get(`/a/${id}/v/1/raw`)).body).toBe(before + HTML_ESCAPE_BRIDGE);
+  });
+
+  it("C1 C6: the rules the model reads are the file's three sections, whichever style; no value of a colour", async () => {
+    const w = await world();
+    for (const style of DeckStyle.options) {
+      const r = await w.call("deck_style", { style });
+      expect(r).toMatchObject({ isError: false, output: { style, rules: deckStyle(style).rules } });
+      expect(r.output.rules).toMatch(
+        /^## Voice & Content Strategy\n[^]+\n## Components\n[^]+\n## Do's and Don'ts\n/,
+      );
+      expect(r.output.rules).not.toMatch(/#[0-9a-f]{6}/);
+      design(style, "## Components\n", "## Components\n- 새 규칙\n");
+      expect((await w.call("deck_style", { style })).output.rules).toContain("## Components\n- 새 규칙\n");
+    }
+    expect((await w.call("deck_style", { style: "evidence" })).isError).toBe(true);
+    expect((await w.call("deck_style", {})).isError).toBe(true);
+  });
+
+  it.each(DeckStyle.options)("C1: the file of %s is wrong: refused with why, nothing saved", async (bad) => {
+    const good = bad === "basic" ? "conclusion" : "basic";
+    const w = await world();
+    const mine = await w.make("발표", slides, bad);
+    const other = await w.make("발표", slides, good);
+    const before = w.rows();
+    design(bad, "rounded:\n", "");
+    const calls: [string, object][] = [
+      ["artifact_create", { kind: "html", title: "둘", slides, style: bad }],
+      ["artifact_update", { artifactId: mine, slides: ["# 다른"] }],
+      ["artifact_update", { artifactId: other, slides: ["# 다른"], style: bad }],
+      ["deck_style", { style: bad }],
+    ];
+    if (bad === "basic") calls.push(["artifact_create", { kind: "html", title: "둘", slides }]);
+    for (const [name, input] of calls) {
+      const r = await w.call(name, input);
+      expect(r).toMatchObject({ isError: true, output: { error: "artifact_style_unavailable" } });
+      expect(r.output.hint).toContain("DESIGN.md on the server is wrong (unknown: typography.box).");
+    }
+    expect(w.rows()).toEqual(before);
+  });
+
+  it.each(DeckStyle.options)("C1: … decks made, the other style and other pages go on: %s", async (bad) => {
+    const good = bad === "basic" ? "conclusion" : "basic";
+    const w = await world();
+    const mine = await w.make("발표", slides, bad);
+    const other = await w.make("발표", slides, good);
+    const ways = ["raw", "download", "pdf"].map((way) => `/a/${mine}/v/1/${way}`);
+    const all = () => Promise.all(ways.map(async (u) => (await w.owner.get(u)).body));
+    const seen = await all();
+    design(bad, "rounded:\n", "");
+    expect(await all()).toEqual(seen);
+    expect((await w.link(mine)).status).toBe(201);
+    const calls: [string, object][] = [
+      ["artifact_create", { kind: "html", title: "둘", slides, style: good }],
+      ["artifact_update", { artifactId: other, slides: ["# 다른"] }],
+      ["artifact_update", { artifactId: mine, slides: ["# 다른"], style: good }],
+      ["deck_style", { style: good }],
+      ["artifact_create", { kind: "html", title: "글", content: "<p>글</p>" }],
+    ];
+    for (const [name, input] of calls) expect((await w.call(name, input)).isError).toBe(false);
+  });
+});
+
 const synthetic = () => `Synth&Deck_9<x>-${crypto.randomUUID().slice(0, 8)}`;
 const each = (s: string, as: (c: string) => string) => s.replace(/[^A-Za-z0-9]/g, as);
 const refs = (s: string) => each(s, (c) => `&#${c.charCodeAt(0)};`);
 const slashes = (s: string) => each(s, (c) => `\\${c}`);
 const escapes = (s: string) => each(s, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
 const named = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+
+/** What of the report style shows a slide's text: its topic, after a mark, two columns, a question (#591 C5). */
+const inReport = (v: string) => [
+  `주제 ${v}\n\n## ✓ 결론 ${v}\n\n### 하나\n\n| 안 | 판정 |\n|---|---|\n| 가 | △ ${v} |\n\n### 둘 ${v}\n\n- ✕ ${v} 끝`,
+  `## 묻기\n\n### ${v} 인가?\n\n${v}`,
+];
 
 describe.each([
   ["the record first", false],
@@ -359,16 +562,18 @@ describe.each([
     return { ...w, id, nowhere };
   };
 
-  it.each([
+  it.each<[string, string[], string?]>([
     ["a plain value", [`값 ${plain}`]],
     ["a value the page writes another way", [`값 ${secret}`]],
     ["a value in a chart's data", ["# 표지", chart(escapes(secret))]],
-  ])("the scrub sees it: masked and saved, kept and sent nowhere — %s", async (_what, slides) => {
+    ["every place of the report style", inReport(plain), "conclusion"],
+    ["the same, a value the page writes another way", inReport(secret), "conclusion"],
+  ])("masked and saved, kept and sent nowhere — %s", async (_what, slides, style = "basic") => {
     const w = await watched();
     let sent = "";
     for (const r of [
-      await w.call("artifact_create", { kind: "html", title: `제목 ${secret}`, slides }),
-      await w.call("artifact_update", { artifactId: w.id, slides }),
+      await w.call("artifact_create", { kind: "html", title: `제목 ${secret}`, slides, style }),
+      await w.call("artifact_update", { artifactId: w.id, slides, style }),
     ]) {
       expect(r.isError).toBe(false);
       expect(w.store.version(r.output.artifactId, r.output.version)!.content).toContain(KNOWN_PLACEHOLDER);
@@ -379,18 +584,24 @@ describe.each([
     w.nowhere(sent);
   });
 
-  it.each([
+  it.each<[string, string[], string?]>([
     ["references", [`값 ${refs(secret)}`]],
     ["backslashes", [`값 ${slashes(secret)}`]],
     ["a table of a later slide", ["# 표지", `## 둘\n\n| 값 |\n|---|\n| ${refs(secret)} |`]],
     ["a slide after one of code", [`${FENCE}\n글`, `값 ${refs(secret)}`]],
-  ])("only the page would show it: refused, recorded without the slides — %s", async (_what, slides) => {
+    ["the report style's topic", [`${refs(secret)}\n\n## 결론`], "conclusion"],
+    [
+      "after a mark in one of its columns",
+      [`## 가\n\n### 나\n\n### 다\n\n- ✓ ${refs(secret)}`],
+      "conclusion",
+    ],
+  ])("refused, recorded without the slides — %s", async (_what, slides, style) => {
     const w = await watched();
     const before = w.rows();
     let sent = "";
     for (const [name, input] of [
-      ["artifact_create", { kind: "html", title: "발표", slides }],
-      ["artifact_update", { artifactId: w.id, slides }],
+      ["artifact_create", { kind: "html", title: "발표", slides, ...(style ? { style } : {}) }],
+      ["artifact_update", { artifactId: w.id, slides, ...(style ? { style } : {}) }],
       ["artifact_update", { artifactId: w.id, slides, content: "<p>글</p>" }],
       ["artifact_create", { kind: "markdown", title: "발표", slides }],
     ] as const) {
@@ -425,10 +636,13 @@ describe("registered values and the page of a deck (#478 C7)", () => {
     expect(w.rows()).toEqual(before);
   });
 
-  it("a value registered after the deck was made: given out by no way, open again once it is forgotten", async () => {
+  it.each<[DeckStyle, (v: string) => string[]]>([
+    ["basic", (v) => ["# 하나", `## 둘\n\n- 값 ${v} 끝`]],
+    ["conclusion", inReport],
+  ])("registered after a %s deck was made: given out by no way until forgotten", async (style, slides) => {
     const w = await world();
     const secret = synthetic();
-    const id = await w.make("발표", ["# 하나", `## 둘\n\n- 값 ${secret} 끝`]);
+    const id = await w.make("발표", slides(secret), style);
     expect(w.store.version(id, 1)!.content).toContain(named(secret));
     const s = await w.owner.post(`/api/artifacts/${id}/shares`, {
       target: { audience: "users", userIds: [w.f.users.shared.id] },
@@ -476,44 +690,51 @@ describe("registered values and the page of a deck (#478 C7)", () => {
 });
 
 describe("a deck as the app, a share and a public link serve it (#478 C8)", () => {
-  it("one page with one script, let through by its hash; no address of the server's own in it", async () => {
+  it.each(DeckStyle.options)(
+    "one page, its one script let through by its hash, no address of ours: %s",
+    async (style) => {
+      const w = await world();
+      const slides = ["# 표지", chart("달마다"), "## 식\n\n$x^2$"];
+      const id = await w.make("발표", slides, style);
+      const { content } = w.store.version(id, 1)!;
+      expect(content.split("<script").length - 1).toBe(1);
+
+      const app = await w.owner.get(`/a/${id}/v/1/raw`);
+      const inApp = serveVersion("html", "발표", content, { escapeBridge: true })!;
+      expect(app.body).toBe(content + HTML_ESCAPE_BRIDGE);
+      expect([app.headers["content-security-policy"]].flat()).toEqual([...inApp.csp]);
+      const { path } = (await w.link(id)).body;
+      const out = await w.as().get(`${path}/raw`);
+      const outside = serveVersion("html", "발표", content)!;
+      expect(out.body).toBe(content);
+      expect([out.headers["content-security-policy"]].flat()).toEqual([...outside.csp]);
+      expect(outside.csp[0]).toMatch(/^sandbox allow-scripts;/);
+      expect(outside.csp[0]!.match(/'sha256-/g)).toHaveLength(1);
+
+      expect(await w.check(id)).toEqual({
+        version: 1,
+        secret: false,
+        emails: 0,
+        phones: 0,
+        externalHosts: [],
+        externalHostsMore: 0,
+      });
+      const linked = await w.make(
+        "출처",
+        [...slides, "## 출처\n\n- [기관 자료](https://example.com/report)"],
+        style,
+      );
+      expect((await w.check(linked)).externalHosts).toEqual(["example.com"]);
+      // A link opens a tab of its own: in the app's frame that is refused, and the deck stays.
+      expect(w.store.version(linked, 1)!.content).toContain(
+        '<a target="_blank" rel="noreferrer" href="https://example.com/report">기관 자료</a>',
+      );
+    },
+  );
+
+  it.each(DeckStyle.options)("shared: the same page, in a copy too; not shared: 403: %s", async (style) => {
     const w = await world();
-    const slides = ["# 표지", chart("달마다"), "## 식\n\n$x^2$"];
-    const id = await w.make("발표", slides);
-    const { content } = w.store.version(id, 1)!;
-    expect(content.split("<script").length - 1).toBe(1);
-
-    const app = await w.owner.get(`/a/${id}/v/1/raw`);
-    const inApp = serveVersion("html", "발표", content, { escapeBridge: true })!;
-    expect(app.body).toBe(content + HTML_ESCAPE_BRIDGE);
-    expect([app.headers["content-security-policy"]].flat()).toEqual([...inApp.csp]);
-    const { path } = (await w.link(id)).body;
-    const out = await w.as().get(`${path}/raw`);
-    const outside = serveVersion("html", "발표", content)!;
-    expect(out.body).toBe(content);
-    expect([out.headers["content-security-policy"]].flat()).toEqual([...outside.csp]);
-    expect(outside.csp[0]).toMatch(/^sandbox allow-scripts;/);
-    expect(outside.csp[0]!.match(/'sha256-/g)).toHaveLength(1);
-
-    expect(await w.check(id)).toEqual({
-      version: 1,
-      secret: false,
-      emails: 0,
-      phones: 0,
-      externalHosts: [],
-      externalHostsMore: 0,
-    });
-    const linked = await w.make("출처", [...slides, "## 출처\n\n- [기관 자료](https://example.com/report)"]);
-    expect((await w.check(linked)).externalHosts).toEqual(["example.com"]);
-    // A link opens a tab of its own: in the app's frame that is refused, and the deck stays.
-    expect(w.store.version(linked, 1)!.content).toContain(
-      '<a target="_blank" rel="noreferrer" href="https://example.com/report">기관 자료</a>',
-    );
-  });
-
-  it("shared: the same page, and in a copy; without a share: 403", async () => {
-    const w = await world();
-    const id = await w.make("발표", ["# 표지", "## 둘"]);
+    const id = await w.make("발표", ["# 표지", "## 둘"], style);
     const { content } = w.store.version(id, 1)!;
     const viewer = w.as(w.f.cookies.shared);
     expect((await viewer.get(`/a/${id}/v/1/raw`)).statusCode).toBe(403);
@@ -527,10 +748,10 @@ describe("a deck as the app, a share and a public link serve it (#478 C8)", () =
     expect(w.store.version(copy.id, 1)!.content).toBe(content);
   });
 
-  it("what a slide writes as HTML is text", () => {
-    const html = deckHtml("발표", [
-      '<script>alert(1)</script>\n\n<img src="x" onerror="alert(2)">\n\n[눌러](javascript:alert(3))',
-    ]);
+  it.each(DeckStyle.options)("what a slide writes as HTML is text: %s", (style) => {
+    const slide =
+      '<script>alert(1)</script>\n\n<img src="x" onerror="alert(2)">\n\n[눌러](javascript:alert(3))';
+    const html = deckHtml("발표", [slide], style);
     expect(html.split("<script").length - 1).toBe(1);
     expect(html).toContain("&lt;script&gt;alert(1)&lt;/script&gt;");
     expect(html).toContain("&lt;img src=&quot;x&quot; onerror=");
@@ -552,7 +773,8 @@ describe("what the model is told of decks (#478 C9)", () => {
       "the length",
       "The user's instructions (length, audience, tone) come first; without any, about 10 slides",
     ],
-    ["one slide", "up to 6 short items, OR a small table (up to 8 rows and 5 columns), OR one visual block"],
+    ["one slide (#591)", "before writing any, call deck_style with that style and follow it"],
+    ["the blocks", "The blocks a slide can hold are chart, stats, steps, compare and timeline"],
     ["charts", "only when its numbers came from the user, the web or a file and it fits the block's limits"],
     ["finance charts", "NEVER redraw a chart a finance tool made"],
     ["what is not drawn", "Image files, mermaid, footnotes and HTML tags are not drawn"],
@@ -571,7 +793,29 @@ describe("what the model is told of decks (#478 C9)", () => {
       "too large (#412)",
       "If a call is refused with Too big or artifact_too_large, nothing was saved: make it again with that slide or its large charts smaller or split up, and if that is refused too, tell the user.",
     ],
+    // #591 C6
+    [
+      "the styles",
+      "Styles (style, only with slides): basic (기본형, the default) | conclusion (결론 먼저 보고서형:",
+    ],
+    ["when a style", "Give style only when the user asks for one, by its name or by what it is"],
+    ["a preference remembered", "a preference in their memory is not asking"],
+    ["no question", "Else leave it out and do not ask"],
+    ["a new deck", "a new deck is basic (say in one line of your reply that other styles exist)"],
+    ["a changed deck", "a changed deck keeps its own (data-style of its main; none is basic)"],
+    ["which rule first", "never override the user's instructions nor (1), (3), (4), (5)"],
+    ["the style made", "Say in your reply which style the result names"],
+    ["no style to be had", "do not make it in another style unasked"],
   ])("%s", (_what, text) => expect(d).toContain(text));
+
+  it("what a basic slide holds is its style's file (#591 C6)", () => {
+    const { rules } = deckStyle("basic");
+    for (const text of ["첫 장은 `# 제목`과 한 줄", "짧게 6개까지", "8행 5열까지"])
+      expect(rules).toContain(text);
+    for (const id of DeckStyle.options)
+      expect(d).toContain(`${id} (${/^name: (.*)$/m.exec(designOf(id))![1]}`);
+    expect(DECK_STYLE_TOOL.description).toContain("Call it before writing or changing the slides");
+  });
 
   it("within what the Claude runtime passes on (4,096 characters); the change tool names slides too", () => {
     expect(d.length).toBeLessThanOrEqual(4096);

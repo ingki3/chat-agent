@@ -111,7 +111,8 @@ test("full view ended by the browser itself uses up no later Escape, but a held 
   page,
   baseURL,
 }) => {
-  const h = await open(page, baseURL!);
+  // A deck of the report style (#591 C5): the page around it is the same.
+  const h = await open(page, baseURL!, "html", deckHtml("크게", ["# 하나", "# 둘", "# 셋"], "conclusion"));
   await enter(page);
   await browserEnds(page);
   // Its Escape still held: the frame hears only the repeats.

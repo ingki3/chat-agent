@@ -20,7 +20,7 @@ const SLIDES = [
 ];
 
 /** Makes the deck in a conversation of its own; the artifact's id, and the console's errors from here on. */
-async function deck(page: Page, baseURL: string) {
+async function deck(page: Page, baseURL: string, style?: "conclusion") {
   const errors: string[] = [];
   page.on("console", (m) => m.type() === "error" && errors.push(m.text()));
   page.on("pageerror", (e) => errors.push(e.message));
@@ -28,7 +28,7 @@ async function deck(page: Page, baseURL: string) {
   const title = `발표 ${crypto.randomUUID().slice(0, 8)}`;
   const conv = await newConversation(page.request, baseURL, title);
   const r = await page.request.post(`/api/conversations/${conv.id}/messages`, {
-    data: { text: `/artifact html ${title}\n${deckHtml(title, SLIDES)}` },
+    data: { text: `/artifact html ${title}\n${deckHtml(title, SLIDES, style)}` },
     headers: csrf(baseURL),
   });
   expect(r.status()).toBe(201);
@@ -74,11 +74,8 @@ async function swipe(page: Page, to: 1 | -1, halfway?: () => Promise<void>) {
   }
 }
 
-test("pages with its buttons and keys, stops at both ends, keeps its slide when the window changes", async ({
-  page,
-  baseURL,
-}) => {
-  const { id, errors } = await deck(page, baseURL!);
+async function pagesThrough(page: Page, baseURL: string, style?: "conclusion") {
+  const { id, errors } = await deck(page, baseURL, style);
   await page.goto(`/a/${id}`);
   await expect(page.getByTestId("artifact-frame")).toHaveAttribute("sandbox", "allow-scripts");
   const f = page.frameLocator("[data-testid=artifact-frame]");
@@ -144,7 +141,13 @@ test("pages with its buttons and keys, stops at both ends, keeps its slide when 
   await expect.poll(() => errors.some((e) => e.includes("allow-popups"))).toBe(true);
   expect(page.context().pages()).toHaveLength(1);
   await expect.poll(shown).toEqual(slide(5));
-});
+}
+test("pages with its buttons and keys, stops at both ends, keeps its slide when the window changes", async ({
+  page,
+  baseURL,
+}) => pagesThrough(page, baseURL!));
+test("so does one of the report style (#591 C5)", async ({ page, baseURL }) =>
+  pagesThrough(page, baseURL!, "conclusion"));
 
 test("pages with a swipe, one slide each", async ({ page, baseURL, isMobile }) => {
   test.skip(!isMobile, "a touch screen's");
@@ -189,7 +192,7 @@ test("a swipe goes on when only the frame's height changes under it", async ({ p
 });
 
 test("pages on a public page too, for a visitor without an account", async ({ page, baseURL, browser }) => {
-  const { id } = await deck(page, baseURL!);
+  const { id } = await deck(page, baseURL!, "conclusion");
   const r = await page.request.post(`/api/artifacts/${id}/public-links`, {
     data: { version: 1, expiresInDays: 7 },
     headers: csrf(baseURL!),

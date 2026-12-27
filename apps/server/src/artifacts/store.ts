@@ -5,6 +5,7 @@ import {
   ChartSpec,
   chartShapeOk,
   CodeLanguage,
+  DeckStyle,
   DocumentRef,
   FinanceChartSpec,
   TableData,
@@ -29,7 +30,9 @@ import {
   scrubKnownDeep,
 } from "../secrets/known.js";
 import { finalHits } from "../secrets/serialized.js";
+import { readHtml, type HtmlSink } from "../public-links/html-links.js";
 import { deckHtml } from "./deck.js";
+import { deckStyle } from "./deck-style.js";
 import { showsKnown, slidesShowKnown, versionShowsKnown } from "./shown.js";
 
 /**
@@ -69,6 +72,8 @@ export type ArtifactBody = {
   content?: string | undefined;
   /** `html` only, instead of `content` (#478): a deck, one Markdown text a slide — stored as the page `deckHtml` makes. */
   slides?: readonly string[] | undefined;
+  /** With `slides` only (#591). */
+  style?: DeckStyle | undefined;
   language?: string | undefined;
   chart?: unknown;
   table?: unknown;
@@ -84,11 +89,17 @@ export const ARTIFACT_CODES = [
   "artifact_limit",
   /** The version's content is unreadable: a known secret spans its JSON (#53 review, `REDACTED_CONTENT`). */
   "artifact_redacted",
+  /** The deck style's own file is wrong (#591): what asks for that style fails, nothing else. */
+  "artifact_style_unavailable",
 ] as const;
 export type ArtifactCode = (typeof ARTIFACT_CODES)[number];
 
 export class ArtifactError extends Error {
-  constructor(readonly code: ArtifactCode) {
+  constructor(
+    readonly code: ArtifactCode,
+    /** What is wrong with a style's file, for the one who asked. */
+    readonly why?: string,
+  ) {
     super(code);
   }
 }
@@ -183,15 +194,49 @@ export function scrubStored(kind: ArtifactKind | undefined, content: string): st
 /**
  * The body a version is made from: a deck's slides (#478) as the page they are stored as, any other body as it is. The
  * slides go through the secrets known now before the page is made of them — it writes `&` and `<` as references — and
- * the page is then judged like any HTML (`showsKnown`). Nothing is saved when it is refused.
+ * the page is then judged like any HTML (`showsKnown`). Nothing is saved when it is refused. `before`: the version it
+ * changes, whose style goes on when none is given (#591). Answers the style it was made in, too.
  */
-function pageOf(kind: ArtifactKind, title: string, raw: ArtifactBody): ArtifactBody {
-  const { slides, ...body } = raw;
-  if (slides === undefined) return body;
+function pageOf(
+  kind: ArtifactKind,
+  title: string,
+  raw: ArtifactBody,
+  before?: ArtifactVersionRow,
+): { body: ArtifactBody; style?: DeckStyle } {
+  const { slides, style: asked, ...body } = raw;
+  if (slides === undefined) {
+    if (asked !== undefined) throw new ArtifactError("artifact_bad_input");
+    return { body };
+  }
   if (kind !== "html" || body.content !== undefined) throw new ArtifactError("artifact_bad_input");
-  const content = deckHtml(title, scrubKnownDeep(slides));
+  const style = asked ?? styleOf(before?.content ?? "");
+  rulesOf(style); // its file is wrong: refused, with why
+  const content = deckHtml(title, scrubKnownDeep(slides), style);
   if (showsKnown("html", content)) throw new ArtifactError("artifact_redacted");
-  return { ...body, content };
+  return { body: { ...body, content }, style };
+}
+
+/** A style's rules for the model (`deck_style`, #591); of a style whose file is wrong, the refusal that says so. */
+export function rulesOf(style: DeckStyle): string {
+  try {
+    return deckStyle(style).rules;
+  } catch (e) {
+    throw new ArtifactError("artifact_style_unavailable", (e as Error).message);
+  }
+}
+
+/**
+ * The style a page says it was made in (#591): the `data-style` of its first `main`, when it is a style's name to the
+ * letter; anything else is the default — a page of one's own, a deck of before, one unreadable, one whose `main` lies
+ * past the parser's `limit`. It proves nothing of who wrote it, and decides only how the next version looks.
+ */
+export function styleOf(content: string, limit?: number): DeckStyle {
+  let mark: string | undefined;
+  const element: HtmlSink["element"] = (name, attrs) => {
+    if (name === "main") mark ??= attrs.find((a) => a.name === "data-style")?.value ?? "";
+  };
+  if (/data-style/i.test(content)) readHtml(content, { attribute: () => {}, text: () => {}, element }, limit);
+  return DeckStyle.safeParse(mark).data ?? "basic";
 }
 
 /** A title as given, through the secrets known now (anything else is refused by `cleanTitle`). */
@@ -299,11 +344,12 @@ export class ArtifactStore {
     scope: ArtifactScope,
     raw: { kind: ArtifactKind; title: unknown } & ArtifactBody,
     chartSpec?: typeof FinanceChartSpec,
-  ): { artifact: ArtifactRow; version: ArtifactVersionRow } {
+  ): { artifact: ArtifactRow; version: ArtifactVersionRow; style?: DeckStyle | undefined } {
     if (!this.owns(scope)) throw new ArtifactError("artifact_not_allowed");
     // A runtime's artifact never stores a known secret (review round 23) — by the same decision as every read.
     const title = cleanTitle(scrubTitle(raw.title));
-    const { content, language } = encodeScrubbed(raw.kind, pageOf(raw.kind, title, raw), chartSpec);
+    const { body, style } = pageOf(raw.kind, title, raw);
+    const { content, language } = encodeScrubbed(raw.kind, body, chartSpec);
     return this.db.transaction((tx) => {
       const n = tx
         .select({ n: count() })
@@ -336,7 +382,7 @@ export class ArtifactStore {
         runId: scope.runId,
         at,
       });
-      return { artifact, version };
+      return { artifact, version, style };
     });
   }
 
@@ -349,23 +395,25 @@ export class ArtifactStore {
     scope: ArtifactScope,
     artifactId: string,
     raw: { title?: unknown } & ArtifactBody,
-  ): { artifact: ArtifactRow; version: ArtifactVersionRow } {
+  ): { artifact: ArtifactRow; version: ArtifactVersionRow; style?: DeckStyle | undefined } {
     if (!this.owns(scope)) throw new ArtifactError("artifact_not_allowed");
     const a = this.get(artifactId);
     if (!a || a.conversationId !== scope.conversationId || a.userId !== scope.userId)
       throw new ArtifactError("artifact_not_found");
     const title = raw.title === undefined ? a.title : cleanTitle(scrubTitle(raw.title));
-    const enc = encodeScrubbed(a.kind, pageOf(a.kind, title, raw));
     const latest = this.version(a.id, a.latestVersion);
+    const { body, style } = pageOf(a.kind, title, raw, latest);
+    const enc = encodeScrubbed(a.kind, body);
     const language =
       a.kind === "code" && raw.language === undefined ? (latest?.language ?? null) : enc.language;
-    return this.append(a.id, {
+    const made = this.append(a.id, {
       title,
       content: enc.content,
       language,
       runId: scope.runId,
       revertedFrom: null,
     });
+    return { ...made, style };
   }
 
   /**

@@ -31,6 +31,8 @@ export type HtmlSink = {
    * node goes on past `t` on the page — an address reaching its end is not known to end there.
    */
   text: (t: string, link: string | undefined, cut?: boolean) => void;
+  /** An HTML element's name and attributes, in the tree's order (#591). */
+  element?: (name: string, attrs: readonly Attr[]) => void;
 };
 
 /** How a page was read: whether the meter stopped it, the work counted, and its `a` elements made and reached. */
@@ -450,6 +452,7 @@ function walk(root: Doc, sink: HtmlSink): number {
     if (node.kind === "text") sink.text(node.value, top.link?.href);
     else if (node.kind === "comment") sink.text(node.data, undefined);
     else if (node.kind === "element") {
+      if (node.namespaceURI === NS.HTML) sink.element?.(node.tagName, node.attrs);
       const j = judge(node.attrs);
       for (const v of j.urls) sink.attribute(v);
       if (sink.value && !seen.has(node.attrs)) {

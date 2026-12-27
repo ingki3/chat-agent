@@ -34,8 +34,8 @@ const renderer = new Renderer({
   },
 });
 afterAll(() => renderer.close());
-const render = async (format: "png" | "pdf", slides: string[]) => {
-  const doc = exportDocument("html", "deck", deckHtml("deck", slides))!;
+const render = async (format: "png" | "pdf", slides: string[], style?: "conclusion") => {
+  const doc = exportDocument("html", "deck", deckHtml("deck", slides, style))!;
   const r = await renderer.render({ format, doc, scripts: true });
   if (!r.ok) throw new Error(`render failed: ${r.code}`);
   return r.body;
@@ -94,6 +94,27 @@ describe.skipIf(!BROWSER)("a deck's files (real headless shell)", { timeout: 120
       expect(p.trim()).not.toBe("");
       expect(p).not.toContain("‹"); // the paging buttons are for the screen
     }
+  });
+
+  it("the report style's: a page to a slide, a long one goes on; the slides one under the other (#591 C5)", async () => {
+    const rows = Array.from({ length: 30 }, (_, i) => `| row${i + 1}end | ✓ yes |`).join("\n");
+    const slides = [
+      "topic\n\n## first\n\n### left\n\nA\n\n### right\n\n- ✕ B",
+      `## long\n\n| a | b |\n|---|---|\n${rows}`,
+      "## last",
+    ];
+    const { pages } = await readPdf(await render("pdf", slides, "conclusion"));
+    const text = pages.map((p) => p.replace(/\s+/g, ""));
+    expect(text[0]).toBe("1topicfirstleftAright✕B");
+    expect(text[1]).toMatch(/^2long/);
+    expect(text.at(-1)).toBe("3last");
+    expect(text.length).toBeGreaterThan(3);
+    const long = text.slice(1, -1).join();
+    for (let i = 1; i <= 30; i++) expect(long.split(`row${i}end`).length, `row ${i}`).toBe(2);
+    const { rows: ink } = darkRows(await render("png", [slides[0]!, slides[2]!], "conclusion"));
+    expect(ink).toHaveLength(2 * 900);
+    for (const n of [0, 1])
+      expect(ink.slice(n * 900 + 20, (n + 1) * 900 - 4).some((dark) => dark > 0)).toBe(true);
   });
 
   it("PNG: the slides one under the other in their order, up to the height limit", async () => {
