@@ -1882,7 +1882,7 @@ describe("scrubContent: a secret across JSON syntax (#53 review)", () => {
 
   // A table with a match across syntax in every other cell is decided in time linear in its size: here the work
   // counted, the times compared in known-secrets-time.test.ts (#571; it was 1,000 ms on the clock for 0.5 MB).
-  it("stays linear, counted: 8× the matches across syntax are 8× the work, the text scanned at most four times over", () => {
+  it("stays linear, counted: 8× the matches across syntax are 8× the work, the text scanned less than four times over", () => {
     const work = (rows: number) => {
       const table = across(rows);
       const chars = scanStats.chars;
