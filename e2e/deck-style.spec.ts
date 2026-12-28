@@ -98,6 +98,8 @@ const looks = (page: Page) =>
           ? ""
           : PROPS.map((p) => c.getPropertyValue(p)).join("|");
       });
+      // A drawing's letters by their fonts' names: another list is another font on some device, if not on this one.
+      if (e.tagName === "text") look.push(getComputedStyle(e).fontFamily);
       return {
         is: `${e.tagName}.${e.getAttribute("class") ?? ""}`,
         look: look.join("\n").replace(/-?\d+\.\d+/g, (n) => String(Math.round(+n * 20) / 20)),

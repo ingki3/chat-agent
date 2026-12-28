@@ -197,7 +197,7 @@ const sizes = (t: Tokens): string =>
 /** Every style's. Only proportions stand in the CSS: the values are the file's, on a phone and on paper too. */
 const COMMON_CSS =
   `.md{${PAINT};font-family:var(--bf);font-weight:var(--bw)}` +
-  ".md a{color:var(--link)}.md th{background:var(--table-head)}.md :is(th,td){border-color:var(--line)!important}.vz{border-radius:var(--r)}.vz svg{font-family:inherit}" +
+  ".md a{color:var(--link)}.md th{background:var(--table-head)}.md :is(th,td){border-color:var(--line)!important}.vz{border-radius:var(--r)}" +
   // The boxes in a block (`--ri`, a style's own proportion of the corners).
   ".vz-stat,.vz-col{border-radius:var(--ri)}.callout{border-radius:4px var(--ri) var(--ri) 4px}";
 
@@ -277,8 +277,11 @@ export function fromDesign(id: DeckStyle, source: string): { css: string; rules:
   const values =
     `body{${sizes(tokens)};${paints(tokens, "light")};background:var(--surface);color:var(--on-surface)}` +
     `@media screen and (prefers-color-scheme:dark){body{${paints(tokens, "dark")}}}`;
+  // A drawing's letters, too. `system-ui` is the device's own font, which a drawing asks for by a longer list of its own.
+  const own = tokens.get("typography.body.fontFamily") === fonts("system-ui");
+  const drawn = own ? "" : ".vz svg{font-family:inherit}";
   const small = `@media screen and (max-width:600px){${framed ? FRAME_PHONE : ""}${phone}}`;
-  return { css: values + COMMON_CSS + (framed ? FRAME_CSS : "") + css + small + PRINT, rules };
+  return { css: values + COMMON_CSS + drawn + (framed ? FRAME_CSS : "") + css + small + PRINT, rules };
 }
 
 /** What each style's file was read as, or why it could not be: read once, when first asked for, until a restart. */
