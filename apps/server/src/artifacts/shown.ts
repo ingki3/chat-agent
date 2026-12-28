@@ -15,16 +15,15 @@ import { OUR_TOOL_PREFIX } from "../runtime/lockdown.js";
 import { KNOWN_PLACEHOLDER, knownSecrets } from "../secrets/known.js";
 
 /**
- * Whether a document would show a registered value once its character references (Markdown: its backslashes too) are
- * read (#423) — what the scrub of its text cannot see. `content` is what the scrub left: a value it does see is masked
- * and the document saved, as before. The text is read by its own kind's one reader, the page's (public-links/), and the
- * answer is yes only when a whole registered value stands, character by character, inside one text or one attribute's
- * value it hands out. No other reading is tried and no two pieces are joined: a document that holds no whole value is
- * never refused. The other kinds hold no references a page would read, and are never judged.
+ * Whether a document would show a registered value (#423, #602): the text its own kind's page shows is read. `content`
+ * is what the scrub left: a value it does see is masked and the document saved, as before. The text is read by its own
+ * kind's one reader, the page's (public-links/), and the answer is yes only when a whole registered value stands,
+ * character by character, inside one text or one attribute's value it hands out. No other reading is tried and no two
+ * pieces are joined: a document that holds no whole value is never refused. The other kinds are never judged.
  */
 export function showsKnown(kind: ArtifactKind | undefined, content: string): boolean {
   if (kind !== "html" && kind !== "svg" && kind !== "markdown") return false;
-  if (!knownSecrets.size() || !(kind === "markdown" ? /[&\\]/ : /&/).test(content)) return false;
+  if (!knownSecrets.size()) return false;
   // Each piece once: a page repeats some (a Markdown reference's address, an SVG's default attributes).
   const pieces = new Set<string>();
   const take = (piece: string) => void pieces.add(piece);
@@ -83,7 +82,6 @@ function textsOf(v: unknown): string[] {
 
 /** `showsKnown` of a call's text, remembered like a version's. */
 const textShowsKnown = (kind: ArtifactKind | undefined, content: string): boolean =>
-  /[&\\]/.test(content) &&
   versionShowsKnown(kind, {
     content,
     contentHash: crypto.createHash("sha256").update(content, "utf8").digest("hex"),
@@ -122,7 +120,7 @@ export function callShown(
   if (!makes && tool !== ARTIFACT_UPDATE_TOOL.name) return input; // these two names, no other tool's
   if (!input || typeof input !== "object" || !knownSecrets.size()) return input;
   const call = input as { kind?: unknown; artifactId?: unknown; content?: unknown; slides?: unknown };
-  const texts = textsOf(call.content).filter((t) => /[&\\]/.test(t));
+  const texts = textsOf(call.content);
   // A change that gives a kind was refused: its artifact is not asked for.
   const asks = !makes && texts.length > 0 && !("kind" in call) && typeof call.artifactId === "string";
   const kind = makes ? call.kind : asks ? kindOf(call.artifactId as string) : undefined;

@@ -1610,6 +1610,7 @@ function inlines(
   task?: boolean,
   before = "",
   breaks = false,
+  cell = false,
 ): { took: boolean; rest: string } {
   const n = s.length;
   const defined = labels.in(s);
@@ -2041,7 +2042,9 @@ function inlines(
         continue;
       }
       const [from, to] = unpadded(j, other);
-      const body = asWritten(s, from, to, undefined, nextNl, dropped);
+      const written = asWritten(s, from, to, undefined, nextNl, dropped);
+      // As the page writes it.
+      const body = cell ? written.replace(/\\([\\|])/g, (two, c) => (c === "|" ? c : two)) : written;
       toks.push({ t: "atom", s: show(body).replace(/\n/g, " ") });
       i = other;
       while (s[i] === "`") i++;
@@ -2517,6 +2520,7 @@ export function readMarkdown(
         item.task,
         before,
         cellBreaks && item.cell,
+        item.cell,
       );
       held = rest;
       ended = false;

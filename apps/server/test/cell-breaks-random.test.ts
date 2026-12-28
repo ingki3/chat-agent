@@ -1,9 +1,8 @@
-import { type DefaultTreeAdapterTypes, parseFragment } from "parse5";
 import { afterAll, describe, expect, it } from "vitest";
 import { markdownHtml } from "../src/artifacts/markdown.js";
 import { checkVersion, countMapLinks } from "../src/public-links/check.js";
 import { readMarkdown } from "../src/public-links/markdown-links.js";
-import { inCell, rng } from "./helpers/cell-breaks.js";
+import { inCell, rng, shown, textsOf } from "./helpers/cell-breaks.js";
 
 /**
  * #598, C7: the check before a public link reads a table with `<br>` as the page draws it — the same texts, the same
@@ -17,25 +16,6 @@ const PIECES = [
   ...["https://www.google.com", "/maps", MAPS, "[", "](x)", `](${MAPS})`, "![", "![", "[^n]", "[r]"],
 ];
 
-/** The page's texts, without what the page adds of its own: the footnotes' heading, numbers and links back. */
-function textsOf(html: string): string[] {
-  const out: string[] = [];
-  const own = (node: DefaultTreeAdapterTypes.ChildNode | undefined) =>
-    !!node && "attrs" in node && node.attrs.some((a) => a.name === "data-footnote-backref");
-  const walk = (parent: DefaultTreeAdapterTypes.ParentNode) => {
-    for (const [k, node] of parent.childNodes.entries()) {
-      if ("value" in node)
-        out.push(own(parent.childNodes[k + 1]) ? node.value.replace(/ $/, "") : node.value);
-      else if ("tagName" in node) {
-        const label = node.attrs.some((a) => a.value === "footnote-label");
-        if (!own(node) && !label && node.tagName !== "sup") walk(node);
-      }
-    }
-  };
-  walk(parseFragment(html));
-  return shown(out);
-}
-const shown = (texts: string[]) => texts.map((s) => s.replace(/^\n|\n$/g, "")).filter((s) => s.trim());
 function read(md: string, cellBreaks?: boolean) {
   const texts: string[] = [];
   const links: string[] = [];
