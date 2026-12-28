@@ -107,12 +107,8 @@ test("pages by the keys at once; the Escape that ends full view stays on the pag
   await expect(page).toHaveURL(h.chat);
 });
 
-test("full view ended by the browser itself uses up no later Escape, but a held one leads nowhere (T6)", async ({
-  page,
-  baseURL,
-}) => {
-  // A deck of the report style (#591 C5): the page around it is the same.
-  const h = await open(page, baseURL!, "html", deckHtml("크게", ["# 하나", "# 둘", "# 셋"], "conclusion"));
+async function endedByBrowser(page: Page, baseURL: string, body?: string) {
+  const h = await open(page, baseURL, "html", body);
   await enter(page);
   await browserEnds(page);
   // Its Escape still held: the frame hears only the repeats.
@@ -127,7 +123,13 @@ test("full view ended by the browser itself uses up no later Escape, but a held 
   await expect(page).toHaveURL(h.here);
   await page.keyboard.press("Escape");
   await expect(page).toHaveURL(h.chat);
-});
+}
+test("full view ended by the browser itself uses up no later Escape, but a held one leads nowhere (T6)", async ({
+  page,
+  baseURL,
+}) => endedByBrowser(page, baseURL!));
+test("the same with a deck of the report style (#591 C5)", async ({ page, baseURL }) =>
+  endedByBrowser(page, baseURL!, deckHtml("크게", ["# 하나", "# 둘", "# 셋"], "conclusion")));
 
 test("Escape with the focus on the app: in full view it only ends that; held after closing the menu it leads nowhere (T6)", async ({
   page,

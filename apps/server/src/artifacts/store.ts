@@ -32,7 +32,6 @@ import {
 import { finalHits } from "../secrets/serialized.js";
 import { readHtml, type HtmlSink } from "../public-links/html-links.js";
 import { deckHtml } from "./deck.js";
-import { deckStyle } from "./deck-style.js";
 import { showsKnown, slidesShowKnown, versionShowsKnown } from "./shown.js";
 
 /**
@@ -89,17 +88,13 @@ export const ARTIFACT_CODES = [
   "artifact_limit",
   /** The version's content is unreadable: a known secret spans its JSON (#53 review, `REDACTED_CONTENT`). */
   "artifact_redacted",
-  /** The deck style's own file is wrong (#591): what asks for that style fails, nothing else. */
+  /** The deck style's own file is wrong (#591, `StyleError`): what asks for that style fails, nothing else. */
   "artifact_style_unavailable",
 ] as const;
 export type ArtifactCode = (typeof ARTIFACT_CODES)[number];
 
 export class ArtifactError extends Error {
-  constructor(
-    readonly code: ArtifactCode,
-    /** What is wrong with a style's file, for the one who asked. */
-    readonly why?: string,
-  ) {
+  constructor(readonly code: ArtifactCode) {
     super(code);
   }
 }
@@ -210,19 +205,9 @@ function pageOf(
   }
   if (kind !== "html" || body.content !== undefined) throw new ArtifactError("artifact_bad_input");
   const style = asked ?? styleOf(before?.content ?? "");
-  rulesOf(style); // its file is wrong: refused, with why
   const content = deckHtml(title, scrubKnownDeep(slides), style);
   if (showsKnown("html", content)) throw new ArtifactError("artifact_redacted");
   return { body: { ...body, content }, style };
-}
-
-/** A style's rules for the model (`deck_style`, #591); of a style whose file is wrong, the refusal that says so. */
-export function rulesOf(style: DeckStyle): string {
-  try {
-    return deckStyle(style).rules;
-  } catch (e) {
-    throw new ArtifactError("artifact_style_unavailable", (e as Error).message);
-  }
 }
 
 /**

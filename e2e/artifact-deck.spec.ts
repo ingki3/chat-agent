@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { expect, test, type FrameLocator, type Page } from "@playwright/test";
+import { expect, test, type Browser, type FrameLocator, type Page } from "@playwright/test";
 import { deckHtml } from "../apps/server/src/artifacts/deck.js";
 import { MOM, csrf, newConversation, useAccount } from "./helpers.js";
 
@@ -191,15 +191,15 @@ test("a swipe goes on when only the frame's height changes under it", async ({ p
   await expect.poll(at(f)).toEqual(slide(2));
 });
 
-test("pages on a public page too, for a visitor without an account", async ({ page, baseURL, browser }) => {
-  const { id } = await deck(page, baseURL!, "conclusion");
+async function pagesInPublic(page: Page, baseURL: string, browser: Browser, style?: "conclusion") {
+  const { id } = await deck(page, baseURL, style);
   const r = await page.request.post(`/api/artifacts/${id}/public-links`, {
     data: { version: 1, expiresInDays: 7 },
-    headers: csrf(baseURL!),
+    headers: csrf(baseURL),
   });
   expect(r.status()).toBe(201);
   const { path } = (await r.json()) as { path: string };
-  const stranger = await browser.newContext({ baseURL: baseURL! });
+  const stranger = await browser.newContext({ baseURL });
   const visitor = await stranger.newPage();
   await visitor.goto(path);
   const f = visitor.frameLocator("[data-testid=public-frame]");
@@ -209,4 +209,8 @@ test("pages on a public page too, for a visitor without an account", async ({ pa
   await visitor.keyboard.press("End");
   await expect.poll(at(f)).toEqual(slide(5));
   await stranger.close();
-});
+}
+test("pages on a public page too, for a visitor without an account", async ({ page, baseURL, browser }) =>
+  pagesInPublic(page, baseURL!, browser));
+test("so does one of the report style on a public page (#591 C5)", async ({ page, baseURL, browser }) =>
+  pagesInPublic(page, baseURL!, browser, "conclusion"));

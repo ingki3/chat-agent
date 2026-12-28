@@ -71,11 +71,18 @@ export const SECTIONS: ReadonlyMap<string, boolean> = new Map([
   ["Components", true],
   ["Do's and Don'ts", true],
 ]);
+/** What is wrong with a style's file: the kind, a place known here, a line's number. Never what the file says, nor its path. */
+export class StyleError extends Error {}
 /** The one judge of a name, in the front matter and of a section: known, and not there yet. Its value is read after. */
-function admit<T>(all: ReadonlyMap<string, T>, seen: ReadonlyMap<string, unknown>, name: string): T {
+function admit<T>(
+  all: ReadonlyMap<string, T>,
+  seen: ReadonlyMap<string, unknown>,
+  name: string,
+  line: number,
+): T {
   const want = all.get(name);
-  if (want === undefined) throw new Error(`unknown: ${name}`);
-  if (seen.has(name)) throw new Error(`twice: ${name}`);
+  if (want === undefined) throw new StyleError(`unknown: line ${line}`);
+  if (seen.has(name)) throw new StyleError(`twice: ${name}`);
   return want;
 }
 /** A DESIGN.md's values and its rules for the model; an error says what is wrong with it. */
@@ -83,40 +90,42 @@ export function parseDesign(source: string, unused: readonly string[] = []) {
   const places = placesOf(unused);
   const text = source.replace(/\r\n/g, "\n");
   // No character that does not show (a control, a direction, U+2028) stands anywhere.
-  if (/[^\P{C}\n]|[\u2028\u2029]/u.test(text)) throw new Error("a character that does not show");
+  if (/[^\P{C}\n]|[\u2028\u2029]/u.test(text)) throw new StyleError("a character that does not show");
   const m = /^---\n([\s\S]*?)\n---\n([\s\S]*)$/.exec(text);
-  if (!m) throw new Error("no front matter");
+  if (!m) throw new StyleError("no front matter");
   const tokens = new Map<string, string>();
   const at: string[] = [];
-  for (const line of m[1]!.split("\n")) {
+  const front = m[1]!.split("\n");
+  for (const [i, line] of front.entries()) {
     // A bare `#` would begin a comment in YAML: a colour is quoted.
     const l = /^((?: {2})*)([A-Za-z0-9-]+):(?: (?:"([^"]*)"|([^"#\s].*)))?$/.exec(line);
     const depth = l ? l[1]!.length / 2 : 0;
-    if (!l || depth > at.length) throw new Error(`bad line: ${line}`);
+    if (!l || depth > at.length) throw new StyleError(`bad line: ${i + 2}`);
     at.splice(depth, at.length, l[2]!);
     const key = at.join(".");
-    const read = admit(places, tokens, key);
+    const read = admit(places, tokens, key, i + 2);
     const v = l[3] ?? l[4];
     const css = read ? read(v ?? "") : v === undefined ? "" : undefined;
-    if (css === undefined) throw new Error(`bad value: ${key}`);
+    if (css === undefined) throw new StyleError(`bad value: ${key}`);
     tokens.set(key, css);
   }
-  for (const k of places.keys()) if (!tokens.has(k)) throw new Error(`missing: ${k}`);
+  for (const k of places.keys()) if (!tokens.has(k)) throw new StyleError(`missing: ${k}`);
   const sections = new Map<string, string>();
   let title = "";
-  for (const line of m[2]!.split("\n")) {
+  for (const [i, line] of m[2]!.split("\n").entries()) {
     // Every line Markdown could read as a heading is judged as a section's name.
     if (/^\s*(?:#|=+\s*$|-+\s*$)/.test(line)) {
       title = line.replace(/^## /, "");
-      admit(SECTIONS, sections, title);
+      admit(SECTIONS, sections, title, front.length + 3 + i);
       sections.set(title, "");
     } else if (title) sections.set(title, `${sections.get(title)}${line}\n`);
-    else if (line.trim()) throw new Error("text before the first section");
+    else if (line.trim()) throw new StyleError("text before the first section");
   }
   const rules: string[] = [];
   for (const [k, must] of SECTIONS) {
     const s = sections.get(k)?.trim();
-    if (s === "" || (s === undefined && must)) throw new Error(`${s === "" ? "empty" : "no"} section: ${k}`);
+    if (s === "" || (s === undefined && must))
+      throw new StyleError(`${s === "" ? "empty" : "no"} section: ${k}`);
     if (must) rules.push(`## ${k}\n${s}`);
   }
   return { tokens, rules: rules.join("\n\n") };
@@ -153,7 +162,7 @@ function columns(html: string): string {
 function frame(slides: readonly string[]): string[] {
   const topics: string[] = [];
   return slides.map((s, i) => {
-    const html = marks(s);
+    const html = marks(s).replace(/<table>[\s\S]*?<\/table>/g, '<div class="tw">$&</div>');
     const m = /^\s*(?:<p>((?:(?!<\/p>|<br).)*)<\/p>\s*(?=<h2))?(<h[12][ >][\s\S]*?<\/h[12]>)/.exec(html);
     const k = m?.[1];
     if (k && !topics.includes(k)) topics.push(k);
@@ -165,15 +174,16 @@ function frame(slides: readonly string[]): string[] {
 
 /** The drawn blocks' names of colours, and the file's. */
 const PAINT =
-  "vc-panel=panel vc-bg=card vc-line=line vc-fg=on-surface vc-muted=muted vc-accent=primary vc-accent-weak=primary-soft vc-ok=ok vc-ok-weak=ok-soft vc-warn=warn vc-warn-weak=warn-soft vc-error=no vc-error-weak=no-soft vz-fg=on-surface vz-muted=muted vz-grid=grid vz-axis=axis vz-panel=panel vz-s0=chart"
+  "vc-panel=panel vc-bg=card vc-line=line vc-fg=on-surface vc-muted=muted vc-accent=primary vc-accent-weak=primary-soft vc-ok=ok vc-ok-weak=ok-soft vc-warn=warn vc-warn-weak=warn-soft vc-error=no vc-error-weak=no-soft vz-fg=on-surface vz-muted=muted vz-grid=grid vz-axis=axis vz-panel=panel vz-s0=chart vz-on0=on-chart"
     .split(" ")
     .map((p) => `--${p.replace(/=(.*)/, ":var(--$1)")}`)
     .join(";");
+/** `on-chart` is no place of the file: the ink that reads on its `chart`. */
 const paints = (t: Tokens, mode: "light" | "dark"): string =>
   [...t]
     .filter(([k]) => k.startsWith(`colors.${mode}.`))
     .map(([k, v]) => `--${k.slice(8 + mode.length)}:${v}`)
-    .join(";") + `;--vz-on0:${inkOn(t.get(`colors.${mode}.chart`)!)}`;
+    .join(";") + `;--on-chart:${inkOn(t.get(`colors.${mode}.chart`)!)}`;
 /** The other values' names in the CSS: `hs` the headline's size, `bf` the body's font, `lw` the label's weight, …; the corners and the slide's padding. */
 const SHORT: Record<string, string> = { "rounded.box": "r", "spacing.page": "pad" };
 for (const t of ["headline", "body", "label"])
@@ -182,27 +192,31 @@ for (const t of ["headline", "body", "label"])
 const sizes = (t: Tokens): string =>
   Object.entries(SHORT)
     .flatMap(([k, s]) => (t.has(k) ? `--${s}:${t.get(k)}` : []))
-    .join(";");
+    .join(";") + `;--bn:${parseFloat(t.get("typography.body.fontSize")!)}`;
 
 /** Every style's. Only proportions stand in the CSS: the values are the file's, on a phone and on paper too. */
 const COMMON_CSS =
   `.md{${PAINT};font-family:var(--bf);font-weight:var(--bw)}` +
-  ".md a{color:var(--link)}.md th{background:var(--table-head)}.md :is(th,td){border-color:var(--line)!important}.vz{border-radius:var(--r)}";
+  ".md a{color:var(--link)}.md th{background:var(--table-head)}.md :is(th,td){border-color:var(--line)!important}.vz{border-radius:var(--r)}.vz svg{font-family:inherit}" +
+  // The boxes in a block (`--ri`, a style's own proportion of the corners).
+  ".vz-stat,.vz-col{border-radius:var(--ri)}.callout{border-radius:4px var(--ri) var(--ri) 4px}";
 
 /** A style with the heading and the body in boxes. */
 const FRAME_CSS =
   // Korean breaks at spaces on paper too.
-  ".st .md{word-break:keep-all}.st .in{align-self:flex-start;max-width:none;margin:0;padding:calc(var(--pad)*var(--kp,1));min-height:100%;display:flex;flex-direction:column;box-sizing:border-box}" +
+  ".st .md{--ri:calc(var(--r)*1.25);word-break:keep-all}.st .in{align-self:flex-start;max-width:none;margin:0;padding:calc(var(--pad)*var(--kp,1));min-height:100%;display:flex;flex-direction:column;box-sizing:border-box}" +
   ".st header :is(h1,h2){font-family:var(--hf);font-size:var(--hs);font-weight:var(--hw);line-height:var(--hh);margin:0;text-wrap:pretty}" +
   ".st .k{font-family:var(--lf);font-size:calc(var(--ls)*var(--kl,1));color:var(--muted);margin:0 0 .5em;font-weight:var(--lw);line-height:var(--lh)}.st .n{margin-right:.9em;font-variant-numeric:tabular-nums}" +
   ".st .bd{font-size:calc(var(--bs)*var(--kb,1));line-height:var(--bh);flex:1;min-height:0;margin-top:1.1em}.st .bd :is(h1,h2){font-size:1.2em}" +
   ".st h3{font-size:.88em;color:var(--muted);font-weight:600;margin:0 0 .5em}.st li{margin:0}.st .bd :is(ul,ol):not(.vz-tl){padding-left:1.2em}" +
   ".st .cols{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(0,1fr);gap:1.8em;align-items:start}" +
+  // A table takes the whole width; one too wide scrolls in its box, on a phone too.
+  ".st .tw{margin:0 0 12px}@media screen{.st .tw{overflow-x:auto}}.st .tw table{margin-bottom:0}" +
   ".st table{display:table;width:100%;border-collapse:collapse;font-size:1em}.st :is(th,td){border:0;border-bottom:1px solid var(--line);padding:.55em .5em;vertical-align:middle;overflow-wrap:break-word}.st th{color:var(--muted);font-weight:600;font-size:.88em}.st :is(th,td):not([align]){text-align:left}.st td:first-child{font-weight:600}" +
-  ".st :is(.v-ok,.v-warn,.v-no){font-weight:600}.st td:is(.v-ok,.v-warn,.v-no){white-space:nowrap}.st td.v-ok{color:var(--ok)}.st td.v-warn{color:var(--warn)}.st td.v-no{color:var(--no)}" +
+  ".st td:is(.v-ok,.v-warn,.v-no){font-weight:600;white-space:nowrap}.st td.v-ok{color:var(--ok)}.st td.v-warn{color:var(--warn)}.st td.v-no{color:var(--no)}" +
   // An item's and a heading's mark in a round spot: its first letter, by CSS alone.
-  ".st li:is(.v-ok,.v-warn,.v-no){list-style:none;font-weight:var(--bw);margin:0 0 .7em -1.2em;padding-left:2em;text-indent:-2em}.st li:is(.v-ok,.v-warn,.v-no) *{text-indent:0}" +
-  ".st :is(li,h1,h2):is(.v-ok,.v-warn,.v-no)::first-letter{font-weight:700;padding:.12em .36em;margin-right:.2em;border-radius:1em}" +
+  ".st li:is(.v-ok,.v-warn,.v-no){list-style:none;font-weight:var(--bw);margin:0 0 .7em -1.2em;padding-left:2em;text-indent:-2em}.st li:is(.v-ok,.v-warn,.v-no) *{text-indent:0}.st li:is(.v-ok,.v-warn,.v-no)::first-letter{font-weight:700}" +
+  ".st :is(li,h1,h2):is(.v-ok,.v-warn,.v-no)::first-letter{padding:.12em .36em;margin-right:.2em;border-radius:1em}" +
   ".st :is(li,h1,h2).v-ok::first-letter{color:var(--ok);background:var(--ok-soft)}.st :is(li,h1,h2).v-warn::first-letter{color:var(--warn);background:var(--warn-soft)}.st :is(li,h1,h2).v-no::first-letter{color:var(--no);background:var(--no-soft)}" +
   // The drawn blocks grow with the body, not by `zoom`: `VISUAL_STYLE`'s px over the approved sample's body, 17.7px.
   ".st .vz{margin:0 0 .8em}.st .vz-title{font-size:.9em;padding:.75em .88em 0}.st .vz-foot{font-size:.75em;padding:0 1.05em .9em}.st .vz-data{font-size:.75em;margin:0 .9em .75em}.st .vz-data caption{font-size:.9em}" +
@@ -235,9 +249,12 @@ export const LAYOUTS: Record<DeckStyle, Layout> = {
     framed: false,
     // The sizes of before (1.9em of 1.45em, …) as proportions of the file's; `h5` and `h6` keep the browser's.
     css:
-      "section.md{line-height:var(--bh)}.in{padding:var(--pad) var(--pad) calc(var(--pad)*.42858)}" +
+      "section.md{--ri:calc(var(--r)*5/6);line-height:var(--bh)}.in{padding:var(--pad) var(--pad) calc(var(--pad)*.42858)}" +
       ".md :is(h1,h2){font-family:var(--hf);font-weight:var(--hw)}.md h1{font-size:calc(var(--hs)*1.310345);line-height:calc(var(--hh)*.96154)}.md h2{font-size:var(--hs);line-height:var(--hh)}.md h3{font-size:1.1em}" +
       ".in>:not(h1,h2,h3,h5,h6){font-size:var(--bs)}.in>h3{font-size:calc(var(--bs)*1.1)}.in>h5{font-size:calc(var(--bs)*.83)}.in>h6{font-size:calc(var(--bs)*.67)}" +
+      // The drawn blocks' small letters (`VISUAL_STYLE`'s px) grow with the body too.
+      ".md :is(.vz-foot,.vz-data caption,.vz-stat-note,.vz-list-title,.vz-tl-date){font-size:calc(12px*var(--bn))}.md :is(.vz-stat dt,.vz-stat-delta,.vz-reason){font-size:calc(12.5px*var(--bn))}.md :is(.vz-data,.vz-step-n){font-size:calc(13px*var(--bn))}" +
+      ".md :is(.vz-step-detail,.vz-tl-detail,.vz-col-sub,.vz-list li,.callout-title){font-size:calc(13.5px*var(--bn))}.md .vz-stat-unit{font-size:calc(14px*var(--bn))}.md .vz-stat-value{font-size:calc(24px*var(--bn))}" +
       "@media screen and (min-width:1100px) and (min-height:620px){.vz-stats,.vz-steps,.vz-compare,.vz-timeline,.callout{zoom:1.4}}",
     phone: "",
   },
@@ -265,7 +282,7 @@ export function fromDesign(id: DeckStyle, source: string): { css: string; rules:
 }
 
 /** What each style's file was read as, or why it could not be: read once, when first asked for, until a restart. */
-export const readStyles = new Map<DeckStyle, ReturnType<typeof fromDesign> | Error>();
+export const readStyles = new Map<DeckStyle, ReturnType<typeof fromDesign> | StyleError>();
 /** A style, or its file's error: only what asks for that style fails. */
 export function deckStyle(id: DeckStyle): ReturnType<typeof fromDesign> {
   let got = readStyles.get(id);
@@ -274,11 +291,12 @@ export function deckStyle(id: DeckStyle): ReturnType<typeof fromDesign> {
       const file = new URL(`../../deck-styles/${id}/DESIGN.md`, import.meta.url);
       got = fromDesign(id, readFileSync(file, "utf8"));
     } catch (e) {
-      got = e as Error;
+      const { code } = e as NodeJS.ErrnoException;
+      got = e instanceof StyleError ? e : new StyleError(`cannot be read: ${code ?? "error"}`);
     }
     readStyles.set(id, got);
   }
-  if (got instanceof Error) throw got;
+  if (got instanceof StyleError) throw got;
   return got;
 }
 

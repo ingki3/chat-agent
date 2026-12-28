@@ -1,5 +1,5 @@
 import fs from "node:fs";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { DeckStyle } from "@agentlee/shared";
 import {
   deckStyle,
@@ -10,6 +10,7 @@ import {
   placesOf,
   readStyles,
   SECTIONS,
+  StyleError,
 } from "../src/artifacts/deck-style.js";
 import { deckHtml } from "../src/artifacts/deck.js";
 import { markdownHtml } from "../src/artifacts/markdown.js";
@@ -202,6 +203,26 @@ describe.each(DeckStyle.options)("the DESIGN.md of %s (#591 C1)", (id) => {
     expect(() => parse(put(end + 1, "글"))).toThrow("text before the first section");
   });
 
+  it("an error says the kind, a place it knows and the line, nothing the file says (review of #612)", () => {
+    const why = (source: string) => {
+      try {
+        parse(source);
+      } catch (e) {
+        return e instanceof StyleError && e.message;
+      }
+    };
+    const secret = "Synth_Hidden-9";
+    for (const { i, pad, key, group } of front) {
+      expect(why(put(i, `${pad}${secret}`))).toBe(`bad line: ${i + 1}`);
+      expect(why(put(i, `${pad}Synth-Hidden: 1`))).toBe(`unknown: line ${i + 1}`);
+      expect(why(swap(i, `${pad}${lines[i]!.trim().split(":")[0]}: ${secret}\\`))).toBe(`bad value: ${key}`);
+      if (!group) expect(why(put(i + 1, lines[i]!))).toBe(`twice: ${key}`);
+    }
+    for (const i of lines.flatMap((l, i) => (l.startsWith("## ") ? [i] : [])))
+      expect(why(put(i, `## ${secret}`))).toBe(`unknown: line ${i + 1}`);
+    expect(why(put(end + 1, secret))).toBe("text before the first section");
+  });
+
   it("another rule in a section is another rule for the model; another value, other CSS", () => {
     const { css, rules } = fromDesign(id, good);
     const more = fromDesign(id, good.replace("## Components\n", "## Components\n- 새 규칙\n"));
@@ -268,6 +289,8 @@ describe("the fonts of a DESIGN.md (#591 C1)", () => {
 
 describe("a style's file as it is read (#591 C1)", () => {
   const read = vi.mocked(fs.readFileSync);
+  let real: typeof import("node:fs");
+  beforeAll(async () => (real = await vi.importActual("node:fs")));
   it("once; a wrong one fails that style alone, with why, until a restart", () => {
     const wrong = file("basic").replace('ok: "#2e7d4f"', 'ok: "green"');
     read.mockClear();
@@ -277,6 +300,10 @@ describe("a style's file as it is read (#591 C1)", () => {
     expect(deckHtml("발표", ["# 하나"], "conclusion")).toContain('data-style="conclusion"');
     deckHtml("발표", ["# 하나"], "conclusion");
     expect(read).toHaveBeenCalledTimes(2);
+    readStyles.clear();
+    // Not there at all: no path of the server.
+    read.mockImplementationOnce(() => real.readFileSync("/synthetic/server/path/DESIGN.md"));
+    expect(() => deckStyle("basic")).toThrow(/^cannot be read: ENOENT$/);
     readStyles.clear();
     expect(deckHtml("발표", ["# 하나"])).toContain('data-style="basic"');
   });

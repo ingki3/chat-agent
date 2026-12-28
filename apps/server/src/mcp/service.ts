@@ -83,7 +83,8 @@ import {
 } from "@agentlee/mcp-tools/files";
 import type { FileTools } from "../files/text.js";
 import { CiteRefused, type CitationStore } from "../citations/store.js";
-import { ArtifactError, rulesOf, type ArtifactBody, type ArtifactStore } from "../artifacts/store.js";
+import { ArtifactError, type ArtifactBody, type ArtifactStore } from "../artifacts/store.js";
+import { deckStyle, StyleError } from "../artifacts/deck-style.js";
 import type { ServerToolInfo } from "@agentlee/mcp-tools";
 import type { UserStore } from "../auth/users.js";
 import { EgressService } from "../isolation/egress.js";
@@ -1726,7 +1727,10 @@ export class McpService {
     try {
       if (tool.name === ARTIFACT_READ_TOOL.name) return artifactRead(store, scope, data);
       if (tool.name === DECK_STYLE_TOOL.name)
-        return { ok: true, output: scrubKnownDeep({ style: data.style!, rules: rulesOf(data.style!) }) };
+        return {
+          ok: true,
+          output: scrubKnownDeep({ style: data.style!, rules: deckStyle(data.style!).rules }),
+        };
       if (store.callShowsKnown(scope, scrubKnownDeep(data)))
         return { ok: false, code: "artifact_redacted", hint: ARTIFACT_SECRET_HINT };
       const { artifact, version, style } =
@@ -1752,9 +1756,9 @@ export class McpService {
       if (e instanceof ArtifactError)
         return e.code === "artifact_too_large"
           ? { ok: false, code: e.code, hint: ARTIFACT_TOO_LARGE_HINT }
-          : e.why !== undefined
-            ? { ok: false, code: e.code, hint: styleHint(e.why) }
-            : { ok: false, code: e.code };
+          : { ok: false, code: e.code };
+      if (e instanceof StyleError)
+        return { ok: false, code: "artifact_style_unavailable", hint: styleHint(e.message) };
       throw e;
     }
   }
@@ -2422,7 +2426,7 @@ const ARTIFACT_TOO_LARGE_HINT =
 
 /** What the model is told of a deck style whose file is wrong (#591), and what is wrong with it. */
 const styleHint = (why: string) =>
-  `Nothing was saved (an artifact being changed stays as it was): this style's DESIGN.md on the server is wrong (${scrubKnown(why.slice(0, 120))}). Tell the user why: the administrator has to correct the file and restart the server. Do not make the deck in another style unless the user asks for that.`;
+  `Nothing was saved (an artifact being changed stays as it was): this style's DESIGN.md on the server is wrong (${why}). Tell the user why: the administrator has to correct the file and restart the server. Do not make the deck in another style unless the user asks for that.`;
 
 /** What the model is told of a document not saved because it would show a known value (#423): never which one. */
 const ARTIFACT_SECRET_HINT = `Not saved: the document shows a secret value this server protects, written with character references or backslash escapes. Write ${KNOWN_PLACEHOLDER} in place of that value and call the tool again with the whole document. Do not write the value in any other form, and do not repeat it in your answer. If you cannot tell which value it is, tell the user why the document could not be saved.`;

@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import { expect, test, type Page } from "@playwright/test";
+import { contrastRatio } from "../packages/shared/src/visual/palette.js";
 import { deckHtml } from "../apps/server/src/artifacts/deck.js";
 import { deckStyle, fromDesign, LAYOUTS, placesOf } from "../apps/server/src/artifacts/deck-style.js";
 import { DECK_SLIDES, deckBefore } from "../apps/server/test/helpers/deck-before.js";
@@ -110,11 +111,10 @@ test.describe("the basic style looks as decks did before it had a file (C2)", ()
   const picture = { ...VIEWS[0]!, height: 100 };
   for (const view of [...VIEWS, picture, { ...picture, colorScheme: "dark" as const }, PAPER])
     test(`${name(view)}, ${view.height} high`, async ({ page }) => {
-      const html = deckHtml("발표", DECK_SLIDES);
-      await show(page, deckBefore(html), view);
+      await show(page, deckBefore(DECK_SLIDES), view);
       const before = await looks(page);
       expect(await page.locator("figure[data-chart=waterfall], h6, h5").count()).toBeGreaterThan(4);
-      await show(page, html, view);
+      await show(page, deckHtml("발표", DECK_SLIDES), view);
       const now = await looks(page);
       expect(now.length).toBe(before.length);
       expect(now.length).toBeGreaterThan(800);
@@ -122,18 +122,30 @@ test.describe("the basic style looks as decks did before it had a file (C2)", ()
         const was = before[i]!;
         const moved = e.at.some((v, k) => Math.abs(v - was.at[k]!) > 0.1);
         // `main` alone has a class now.
-        return moved || e.look !== was.look ? [`${e.is}: ${was.at.join()} -> ${e.at.join()}`] : [];
+        const other = e.is !== was.is && e.is !== "MAIN.st st-basic";
+        return moved || other || e.look !== was.look ? [`${e.is}: ${was.at.join()} -> ${e.at.join()}`] : [];
       });
       expect(apart).toEqual([]);
     });
 });
 
+type Id = keyof typeof LAYOUTS;
+const STYLES = Object.keys(LAYOUTS) as Id[];
+const designOf = (id: Id) =>
+  fs.readFileSync(new URL(`../apps/server/deck-styles/${id}/DESIGN.md`, import.meta.url), "utf8");
+/** A deck of a style whose file is changed so. */
+function deckOf(id: Id, slides: readonly string[], from: RegExp, to: (all: string) => string) {
+  const source = designOf(id);
+  expect(source).toMatch(from);
+  const { css } = deckStyle(id);
+  const html = deckHtml("발표", slides, id);
+  expect(html.split(css)).toHaveLength(2);
+  return html.replace(css, () => fromDesign(id, source.replace(from, to)).css);
+}
+
 /** The style's CSS with each value of its file changed, one at a time. */
-function changes(id: keyof typeof LAYOUTS) {
-  const source = fs.readFileSync(
-    new URL(`../apps/server/deck-styles/${id}/DESIGN.md`, import.meta.url),
-    "utf8",
-  );
+function changes(id: Id) {
+  const source = designOf(id);
   const lines = source.split("\n");
   const places = placesOf(LAYOUTS[id].unused);
   const at: string[] = [];
@@ -157,33 +169,130 @@ function changes(id: keyof typeof LAYOUTS) {
   });
 }
 
+/**
+ * What each place of a file shows in (C1): all of these, not one of them — a rule of the page that holds one part back
+ * from the file is seen here. `body`: every element with a text of its own. No place says, and so none changes: the
+ * code's font, the numbers' size inside a drawing (they are the drawing's), the weight of what stands out (a first
+ * cell, a small heading, a block's title), the other series' colours.
+ */
+const FRAMED = "header :is(h1,h2)";
+const SHOWS: [place: string, look: string, basic: string, framed?: string][] = [
+  ["colors.surface", "background-color", "body"],
+  [
+    "colors.on-surface",
+    "color",
+    ".in>:is(h1,h2,h3,p),li:not(.vz *),td",
+    `${FRAMED},.bd>p,li:not(.vz *,.qa *),td:not([class^=v-])`,
+  ],
+  ["colors.on-surface", "fill", 'svg text[style*="vz-fg"]'],
+  [
+    "colors.muted",
+    "color",
+    ".vz-stat dt,.vz-foot,.vz-step-detail,.vz-tl-date,summary",
+    ".k,.cols h3,th,.vz-stat dt,.vz-foot,.vz-step-n,summary",
+  ],
+  ["colors.muted", "fill", 'svg text[style*="vz-muted"]'],
+  [
+    "colors.line",
+    "border-bottom-color",
+    "th,td,.vz,.vz-col",
+    "th,td,.vz:not(.vz-steps),.vz-col,.vz-step-list li",
+  ],
+  ["colors.primary", "border-left-color", ".callout-note", ".callout-note,.callout-important"],
+  ["colors.primary-soft", "background-color", ".callout-note,.vz-step-n", ".callout-note,.callout-important"],
+  ["colors.link", "color", "a"],
+  ["colors.panel", "background-color", ".vz", ".vz:not(.vz-steps)"],
+  ["colors.card", "background-color", ".vz-stat"],
+  ["colors.table-head", "background-color", "th"],
+  ["colors.chart", "fill", '[data-chart=pie] path[style*="vz-s0"],[data-chart=bar] path'],
+  ["colors.grid", "stroke", 'line[style*="vz-grid"]'],
+  ["colors.axis", "stroke", 'line[style*="vz-axis"]'],
+  [
+    "colors.ok",
+    "color",
+    ".tone-good,.callout-tip .callout-title",
+    "td.v-ok,.tone-good,.callout-tip .callout-title",
+  ],
+  ["colors.ok-soft", "background-color", ".callout-tip"],
+  [
+    "colors.warn",
+    "color",
+    ".vz-reason,.callout-warning .callout-title",
+    "td.v-warn,.vz-reason,.callout-warning .callout-title",
+  ],
+  ["colors.warn-soft", "background-color", ".callout-warning"],
+  [
+    "colors.no",
+    "color",
+    ".tone-bad,.callout-caution .callout-title",
+    "td.v-no,.tone-bad,.callout-caution .callout-title",
+  ],
+  ["colors.no-soft", "background-color", ".callout-caution"],
+  ["colors.topic-1", "border-top-color", "", '[data-topic="1"]'],
+  ["colors.topic-2", "border-top-color", "", '[data-topic="2"]'],
+  ["colors.topic-3", "border-top-color", "", '[data-topic="3"]'],
+  ...["font-family", "font-size", "font-weight", "line-height"].flatMap((look): typeof SHOWS => {
+    const of = look.replace(/-./, (c) => c[1]!.toUpperCase());
+    return [
+      [`typography.headline.${of}`, look, ".in>:is(h1,h2)", FRAMED],
+      [`typography.label.${of}`, look, "", ".k,.k *"],
+    ];
+  }),
+  ["typography.body.fontFamily", "font-family", "body", "body"],
+  ["typography.body.fontFamily", "font-family", "svg text"],
+  ["typography.body.fontSize", "font-size", "body", "body"],
+  [
+    "typography.body.fontWeight",
+    "font-weight",
+    ".in>p,li:not(.vz *,h6 *),td",
+    ".bd p:not(.qa h3+p,.vz-col-sub,.vz-reason),.bd li:not(.vz *),td:not(:first-child,[class^=v-],.vz *)",
+  ],
+  ["typography.body.lineHeight", "line-height", ".in>p,li,td", ".bd p,.bd li,td"],
+  [
+    "rounded.box",
+    "border-top-right-radius",
+    ".vz,.vz-stat,.vz-col,.callout",
+    ".vz,.vz-stat,.vz-col,.callout,.vz-step-list li",
+  ],
+  ["spacing.page", "padding-left", ".in"],
+];
+
 test.describe("every value of a style's file shows (C1)", () => {
-  for (const id of Object.keys(LAYOUTS) as (keyof typeof LAYOUTS)[])
+  for (const id of STYLES)
     for (const view of [...VIEWS, PAPER])
       test(`${id}, ${name(view)}`, async ({ page }) => {
         const dark = view.colorScheme === "dark";
         const all = changes(id).filter((c) => c.key.startsWith("colors.dark") === dark);
         expect(all.length).toBe(id === "basic" ? (dark ? 19 : 29) : dark ? 22 : 36);
-        const slides = [...REPORT, "# 제목\n\n##### 다섯째\n\n###### 여섯째"];
+        const framed = LAYOUTS[id].framed;
+        const rows = SHOWS.map(([place, look, basic, report]) => ({
+          place,
+          look,
+          of: (framed && report) || basic,
+        }));
+        const slides = [...REPORT, "# ✕ 제목\n\n##### 다섯째\n\n###### 여섯째", ...DECK_SLIDES];
         await show(page, deckHtml("발표", slides, id), view);
         const seen = await page.evaluate(
-          ({ base, all, framed }) => {
+          ({ base, all, framed, rows }) => {
+            for (const d of document.querySelectorAll("details")) d.open = true;
             const style = [...document.querySelectorAll("style")].at(-1)!;
             const whole = style.textContent!;
-            const els = [...document.querySelectorAll("body, main *")].filter((e) => e.checkVisibility());
-            const PROPS =
-              "color background-color border-top-color border-bottom-color border-top-left-radius font-family font-size font-weight line-height padding-top padding-left padding-bottom fill stroke box-shadow".split(
-                " ",
-              );
-            const snap = () =>
-              els
-                .flatMap((e) =>
-                  ["", "::before", "::first-letter"].map((part) => {
-                    const c = getComputedStyle(e, part);
-                    return PROPS.map((p) => c.getPropertyValue(p)).join("|");
-                  }),
-                )
-                .join("\n");
+            const texts = [...document.querySelectorAll(framed ? ".bd *" : ".in *")].filter(
+              (e) =>
+                !e.closest("svg, code, math" + (framed ? "" : ", h1, h2")) &&
+                [...e.childNodes].some((n) => n.nodeType === 3 && n.nodeValue!.trim()),
+            );
+            const looks = (key: string) =>
+              rows
+                .filter((r) => r.of && r.place === key.replace(/^colors\.\w+/, "colors"))
+                .map(({ of, look }) =>
+                  (of === "body" && key.startsWith("typo") ? texts : [...document.querySelectorAll(of)])
+                    .filter((e) => e.checkVisibility())
+                    .map((e) => ({
+                      is: `${look} of ${e.parentElement!.className}>${e.tagName}.${e.getAttribute("class")}`,
+                      v: getComputedStyle(e).getPropertyValue(look),
+                    })),
+                );
             /** The sizes a changed size is measured by. */
             const sizes = (key: string) => {
               const page = key.startsWith("spacing");
@@ -202,19 +311,24 @@ test.describe("every value of a style's file shows (C1)", () => {
                 .flatMap((c) => (page ? [c.paddingLeft, c.paddingTop, c.paddingBottom] : [c.fontSize]))
                 .map(parseFloat);
             };
-            const before = snap();
             return all.map(({ key, css, by }) => {
+              const before = looks(key);
               const was = by ? sizes(key) : [];
               style.textContent = whole.replace(base, () => css);
-              const shows = snap() !== before;
+              const now = looks(key);
               const grew = by ? sizes(key).map((v, i) => v / was[i]! / by) : [];
               style.textContent = whole;
-              return { key, shows, grew };
+              // Each of them changed, and there is one for every line of the table.
+              const held = before.flatMap((l, i) =>
+                l.filter((e, k) => e.v === now[i]![k]!.v).map((e) => e.is),
+              );
+              const none = !before.length || before.some((l) => !l.length);
+              return { key, held: [...new Set(none ? [...held, "nothing to see it in"] : held)], grew };
             });
           },
-          { base: deckStyle(id).css, all, framed: LAYOUTS[id].framed },
+          { base: deckStyle(id).css, all, framed, rows },
         );
-        expect(seen.filter((s) => !s.shows).map((s) => s.key)).toEqual([]);
+        expect(seen.filter((s) => s.held.length).map((s) => `${s.key}: ${s.held.join(", ")}`)).toEqual([]);
         // A size and the padding grow by as much as the file's.
         expect(seen.flatMap((s) => s.grew)).toHaveLength(dark ? 0 : id === "basic" ? 8 : 6);
         for (const { key, grew } of seen)
@@ -261,7 +375,111 @@ const SAMPLE: [part: string, letters: number, height: number][] = [
   [".qa li", 0.92, 1.38],
 ];
 
+/** Slides whose tables are too wide for a phone: a chart's of eight series, and one of the slide's own, in a column too. */
+const COLUMNS = Array.from({ length: 8 }, (_, i) => `구역이름${i + 1}`);
+const WIDE_CHART = block("chart", {
+  type: "line",
+  labels: ["1월", "2월", "3월"],
+  series: COLUMNS.map((name, i) => ({ name, values: [1234.5 + i, 2345.5 + i, 3456.5 + i] })),
+  unit: "명",
+});
+const row = (cells: string[]) => `| ${cells.join(" | ")} |`;
+const WIDE_TABLE = [
+  row(["구역", ...COLUMNS, "판정"]),
+  row(Array(10).fill("---")),
+  row(["하루이용자수", ...COLUMNS.map((_, i) => `${i + 1},234명`), "✓ 가능"]),
+].join("\n");
+const WIDE = [
+  `넓은 표\n\n## 여덟 구역을 견준다\n\n${WIDE_TABLE}\n\n끝`,
+  `넓은 표\n\n## 차트의 표\n\n${WIDE_CHART}`,
+  `넓은 표\n\n## 두 단\n\n### 표\n\n${WIDE_TABLE}\n\n### 차트\n\n${WIDE_CHART}`,
+];
+
+test.describe("a table wider than a phone scrolls inside itself (C3)", () => {
+  for (const id of STYLES)
+    test(id, async ({ page }) => {
+      await show(page, deckHtml("발표", WIDE, id), VIEWS[2]!);
+      for (const s of await page.getByText("표로 보기").all()) await s.click();
+      const tables = await page.locator("table").evaluateAll((all) =>
+        all.map((t) => {
+          const slide = t.closest("section")!;
+          let box: Element = t;
+          while (box !== slide && getComputedStyle(box).overflowX !== "auto") box = box.parentElement!;
+          const last = t.querySelector("tr:last-child > :last-child")!;
+          const hidden = last.getBoundingClientRect().right > slide.getBoundingClientRect().right;
+          box.scrollLeft = 1e6;
+          const [cell, frame, page] = [last, box, slide].map((e) => e!.getBoundingClientRect());
+          return {
+            itself: box !== slide,
+            hidden,
+            shown:
+              cell!.left >= frame!.left && cell!.right <= frame!.right + 0.5 && frame!.right <= page!.right,
+            // No scroll of its height, and no wider slide.
+            high: box.scrollHeight - box.clientHeight,
+            slide: slide.scrollWidth - slide.clientWidth,
+          };
+        }),
+      );
+      expect(tables).toEqual(Array(4).fill({ itself: true, hidden: true, shown: true, high: 0, slide: 0 }));
+    });
+
+  test("one that fits takes the whole width, on every screen and on paper", async ({ page }) => {
+    const slide = "## 표\n\n| 가 | 나 |\n|---|---|\n| 1 | ✓ 됨 |";
+    for (const view of [VIEWS[0]!, VIEWS[2]!, PAPER]) {
+      await show(page, deckHtml("발표", [slide], "conclusion"), view);
+      const [table, column] = await page
+        .locator("table")
+        .evaluate((t) => [t, t.closest(".bd")!].map((e) => e.getBoundingClientRect().width));
+      expect(Math.abs(table! - column!)).toBeLessThan(1);
+    }
+  });
+});
+
+test.describe("a colour of the chart takes its own ink (C1)", () => {
+  const hex = (c: string) =>
+    `#${c
+      .match(/\d+/g)!
+      .slice(0, 3)
+      .map((n) => (+n).toString(16).padStart(2, "0"))
+      .join("")}`;
+  for (const id of STYLES)
+    for (const view of [VIEWS[0]!, VIEWS[1]!])
+      test(`${id}, ${name(view)}`, async ({ page }) => {
+        const pie = DECK_SLIDES.filter((s) => s.includes('"pie"'));
+        for (const chart of ["#ffff00", "#101010"]) {
+          await show(
+            page,
+            deckOf(id, pie, /chart: ".*"/g, () => `chart: "${chart}"`),
+            view,
+          );
+          const fills = await page
+            .locator('.vz-n :is(path, text):is([fill*="s0"], [style*="s0"], [fill*="on0"], [style*="on0"])')
+            .evaluateAll((l) =>
+              l.filter((e) => e.checkVisibility()).map((e) => [e.tagName, getComputedStyle(e).fill]),
+            );
+          const slice = fills.find(([t]) => t === "path")![1]!;
+          const ink = fills.find(([t]) => t === "text")![1]!;
+          expect(hex(slice)).toBe(chart);
+          expect(contrastRatio(hex(slice), hex(ink)), `${ink} on ${chart}`).toBeGreaterThan(4.5);
+        }
+      });
+});
+
 test.describe("the report style (C3)", () => {
+  test("a verdict's mark changes no weight of the conclusion's sentence", async ({ page }) => {
+    const slides = ["## 결론", "## ✓ 결론", "# △ 결론", "## ✕ 결론", "작은 제목\n\n## ✓ 결론"];
+    for (const weight of [700, 300]) {
+      const html = deckOf("conclusion", slides, /fontWeight: 700/, () => `fontWeight: ${weight}`);
+      await show(page, html, VIEWS[0]!);
+      const got = await page
+        .locator("header :is(h1, h2)")
+        .evaluateAll((l) =>
+          l.flatMap((e) => ["", "::first-letter"].map((part) => getComputedStyle(e, part).fontWeight)),
+        );
+      expect(got).toEqual(Array(10).fill(String(weight)));
+    }
+  });
+
   test("is in the proportions of the approved sample, its drawn blocks too", async ({ page }) => {
     // One line in every heading, as measured.
     const slides = REPORT.map((s) => s.replace(/## (✓ )?.*/, "## 한 줄"));
@@ -439,20 +657,9 @@ test.describe("the report style (C3)", () => {
   });
 
   test("its three texts have the fonts of the file, quoted by the server", async ({ page }) => {
-    const source = fs.readFileSync(
-      new URL("../apps/server/deck-styles/conclusion/DESIGN.md", import.meta.url),
-      "utf8",
-    );
     const names = ["나눔고딕, Nanum Gothic", "Noto Serif KR, serif", "Verdana"];
-    const css = fromDesign(
-      "conclusion",
-      source.replace(/fontFamily: .*/g, () => `fontFamily: ${names.shift()}`),
-    ).css;
-    await show(
-      page,
-      deckHtml("발표", REPORT, "conclusion").replace(deckStyle("conclusion").css, () => css),
-      VIEWS[0]!,
-    );
+    const html = deckOf("conclusion", REPORT, /fontFamily: .*/g, () => `fontFamily: ${names.shift()}`);
+    await show(page, html, VIEWS[0]!);
     const of = (sel: string) =>
       page
         .locator(sel)
@@ -460,6 +667,7 @@ test.describe("the report style (C3)", () => {
         .evaluate((e) => getComputedStyle(e).fontFamily);
     expect(await of("header h2")).toBe('나눔고딕, "Nanum Gothic", system-ui, sans-serif');
     expect(await of(".bd p")).toBe('"Noto Serif KR", serif, system-ui, sans-serif');
+    expect(await of(".bd svg text")).toBe('"Noto Serif KR", serif, system-ui, sans-serif');
     expect(await of(".k")).toBe("Verdana, system-ui, sans-serif");
   });
 });

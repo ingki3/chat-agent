@@ -1,9 +1,11 @@
-import { MARKDOWN_STYLE } from "../../src/artifacts/markdown.js";
+import { MARKDOWN_STYLE, markdownHtml } from "../../src/artifacts/markdown.js";
+import { page } from "../../src/artifacts/serve.js";
 import { VISUAL_STYLE } from "../../src/artifacts/visual.js";
 
 /**
- * A deck as it looked before it had styles (#591 C2), to hold the basic style against: the same page with the deck's CSS
- * of then (dev `51a8d15b`, as it was). The basic DESIGN.md is made to look like it: change its look and this goes too.
+ * A deck as it was made before it had styles (#591 C2), to hold the basic style against: the CSS and the HTML of dev
+ * `51a8d15b`, written out here — nothing is taken from the page it is held against. (Its buttons show without the
+ * script.) The basic DESIGN.md is made to look like it: change its look and this goes too.
  */
 const DECK_STYLE =
   "html,body{height:100%}body{padding:0;display:flex;flex-direction:column}" +
@@ -22,10 +24,21 @@ const DECK_STYLE =
   "@media print{html,body{height:auto;display:block}main{display:block;overflow:visible}nav{display:none}" +
   "section.md{display:block;overflow:visible;font-size:26px;break-after:page;position:relative}section.md:last-child{break-after:auto}" +
   ".in{max-width:none;padding:.5in .7in;box-decoration-break:clone;-webkit-box-decoration-break:clone}.md :is(tr,li,h2){break-inside:avoid}.md h2{break-after:avoid}}";
-export const deckBefore = (html: string) =>
-  html
-    .replace(/<style>\.md\{[\s\S]*?<\/style>/, `<style>${MARKDOWN_STYLE}${VISUAL_STYLE}${DECK_STYLE}</style>`)
-    .replace(/<main [^>]*>/, '<main tabindex="0">');
+const slideBefore = (markdown: string) =>
+  markdownHtml(markdown)
+    .replaceAll('<a href="', '<a target="_blank" rel="noreferrer" href="')
+    .replace(/viewBox="0 0 360 (\d+)"/g, '$& style="--h:$1px"')
+    .replace(/ xmlns="http:\/\/www\.w3\.org\/[^"]*"/g, "");
+export function deckBefore(slides: readonly string[]): string {
+  const sections = slides.map(
+    (s, i) =>
+      `<section class="md" aria-label="${i + 1} / ${slides.length}"><div class="in">${slideBefore(s)}</div></section>`,
+  );
+  return page(
+    "발표",
+    `<style>${MARKDOWN_STYLE}${VISUAL_STYLE}${DECK_STYLE}</style><main tabindex="0">${sections.join("")}</main><nav aria-label="장 넘기기"><button type="button" aria-label="이전 장">‹</button><output>1 / ${slides.length}</output><button type="button" aria-label="다음 장">›</button></nav>`,
+  );
+}
 
 const F = "```";
 const b = (l: string, o: unknown) => `${F}${l}\n${JSON.stringify(o)}\n${F}`;

@@ -497,7 +497,9 @@ describe("a deck's style over the real MCP path (#591)", () => {
     for (const [name, input] of calls) {
       const r = await w.call(name, input);
       expect(r).toMatchObject({ isError: true, output: { error: "artifact_style_unavailable" } });
-      expect(r.output.hint).toContain("DESIGN.md on the server is wrong (unknown: typography.box).");
+      expect(r.output.hint).toContain(
+        `DESIGN.md on the server is wrong (unknown: line ${bad === "basic" ? 57 : 68}).`,
+      );
     }
     expect(w.rows()).toEqual(before);
   });
