@@ -25,7 +25,8 @@ const TEST_CODE: Record<string, string> = {
   test_no_stream: "스트리밍이 오지 않았어요",
   test_no_tool: "공통 도구(echo_time)의 결과를 확인하지 못했어요",
   test_no_skill: "검증용 스킬의 결과를 확인하지 못했어요",
-  runtime_auth: "키나 로그인이 거절됐어요. 만료됐는지, 계정에 문제가 없는지 확인해 주세요",
+  runtime_auth:
+    "지금 쓰는 키나 계정으로 연결할 수 없어요. 만료됐는지, 결제나 계정에 문제가 없는지 확인해 주세요",
   timeout: "시간 안에 끝나지 않았어요",
   usage_limit: "사용 한도에 걸렸어요",
   no_runtime: "이 런타임을 이 서버에서 쓸 수 없어요",
