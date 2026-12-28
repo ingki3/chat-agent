@@ -71,7 +71,7 @@ async function world() {
   const link = async (id: string) => {
     const r = await post(`/api/artifacts/${id}/public-links`, { version: 1, expiresInDays: 7 });
     if (r.statusCode !== 201) return { status: r.statusCode, path: "" };
-    return { status: 201, path: new URL(r.json<CreatePublicLinkResponse>().url).pathname };
+    return { status: 201, path: new URL(r.json<CreatePublicLinkResponse>().url, WRITE.origin).pathname };
   };
   /** The status of every way a version's text goes out to its owner. */
   const statuses = async (kind: ArtifactKind, id: string) => {
@@ -92,6 +92,8 @@ async function world() {
   return { get, make, call, link, statuses, rows, kept };
 }
 
+type World = Awaited<ReturnType<typeof world>>;
+
 const MD = inCell("가<br>나 `<br>`");
 const BROKEN = "<td>가<br>나 <code>&lt;br&gt;</code></td>";
 const TEXT = "<td>가&lt;br&gt;나 <code>&lt;br&gt;</code></td>";
@@ -102,21 +104,24 @@ describe("a stored document with <br> in a table (#598)", () => {
     const id = w.make("markdown", MD);
     const before = w.rows();
     const link = await w.link(id);
-    const body = async (url: string) => {
+    // A public link's address holds its token: a failure names the way by these fixed names, never by its address.
+    const at = `/a/${id}/v/1`;
+    const ways: [string, string, string][] = [
+      ["own page", `${at}/raw`, BROKEN],
+      ["own PDF", `${at}/pdf`, BROKEN],
+      ["public page", `${link.path}/raw`, BROKEN],
+      ["public PDF", `${link.path}/download?format=pdf`, BROKEN],
+      ["own HTML file", `${at}/download?format=html`, TEXT],
+      ["public HTML file", `${link.path}/download?format=html`, TEXT],
+      ["own original file", `${at}/download`, MD],
+      ["public original file", `${link.path}/download`, MD],
+    ];
+    for (const [name, url, held] of ways) {
       const r = await w.get(url);
-      expect(r.statusCode, url).toBe(200);
-      return r.body;
-    };
-    for (const url of [
-      `/a/${id}/v/1/raw`,
-      `/a/${id}/v/1/pdf`,
-      `${link.path}/raw`,
-      `${link.path}/download?format=pdf`,
-    ])
-      expect(await body(url), url).toContain(BROKEN);
-    const files = [`/a/${id}/v/1/download?format=html`, `${link.path}/download?format=html`];
-    for (const url of files) expect(await body(url), url).toContain(TEXT);
-    for (const url of [`/a/${id}/v/1/download`, `${link.path}/download`]) expect(await body(url)).toBe(MD);
+      expect(r.statusCode, name).toBe(200);
+      if (held === MD) expect(r.body, name).toBe(MD);
+      else expect(r.body, name).toContain(held);
+    }
     expect(w.rows()).toEqual(before);
     expect(before).toMatchObject([
       ["문서", MD, Buffer.byteLength(MD), expect.stringMatching(/^[0-9a-f]{64}$/)],
@@ -134,6 +139,12 @@ describe.each(["<br>", "<br/>", "<br />", "<BR>"])("C8: a registered value in a 
   const value = `Hn3&tB8${tag}yUc5Qe1sD`;
   const cell = inCell(value.replace("&", "&amp;"));
   const END = "yUc5Qe1sD";
+  const refused = async (w: World, name: string, input: Record<string, unknown>) => {
+    const r = await w.call(name, input);
+    expect(r.output.error).toBe("artifact_redacted");
+    expect(r.recorded).toContain(KNOWN_PLACEHOLDER);
+    expect(r.recorded).not.toContain(END);
+  };
   it("making and changing are refused and recorded without it", async () => {
     const w = await world();
     const md = w.make("markdown", "글");
@@ -144,12 +155,8 @@ describe.each(["<br>", "<br/>", "<br />", "<BR>"])("C8: a registered value in a 
       ["artifact_create", { kind: "html", title: "자료", slides: ["# 표지", cell] }],
       ["artifact_update", { artifactId: md, content: cell }],
       ["artifact_update", { artifactId: deck.artifactId, slides: [cell] }],
-    ] as const) {
-      const r = await w.call(name, input);
-      expect(r.output.error).toBe("artifact_redacted");
-      expect(r.recorded).toContain(KNOWN_PLACEHOLDER);
-      expect(r.recorded).not.toContain(END);
-    }
+    ] as const)
+      await refused(w, name, input);
     expect(w.kept(END)).toEqual([]);
   });
   it("a stored document, deck and downloaded page are given to nobody while it is registered", async () => {
@@ -161,6 +168,7 @@ describe.each(["<br>", "<br/>", "<br />", "<BR>"])("C8: a registered value in a 
       ["html", w.make("html", deckHtml("자료", ["# 표지", cell]))],
       ["html", w.make("html", file)],
     ];
+    const other = w.make("html", "<p>글</p>");
     const open = await w.link(md);
     for (const [kind, id] of docs) expect(await w.statuses(kind, id)).toEqual([200]);
     expect((await w.get(`${open.path}/raw`)).statusCode).toBe(200);
@@ -170,8 +178,11 @@ describe.each(["<br>", "<br/>", "<br />", "<BR>"])("C8: a registered value in a 
       expect((await w.link(id)).status).toBe(409);
     }
     expect((await w.get(`${open.path}/raw`)).statusCode).toBe(404);
-    const again = await w.call("artifact_create", { kind: "html", title: "문서", content: file });
-    expect(again.output.error).toBe("artifact_redacted");
+    // The downloaded page given back to the document tools: neither made nor put into another document.
+    const before = w.rows();
+    await refused(w, "artifact_create", { kind: "html", title: "문서", content: file });
+    await refused(w, "artifact_update", { artifactId: other, content: file });
+    expect(w.rows()).toEqual(before);
     knownSecrets.remove(value);
     for (const [kind, id] of docs) expect(await w.statuses(kind, id)).toEqual([200]);
   });
