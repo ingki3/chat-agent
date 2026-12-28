@@ -19,7 +19,13 @@ import { CopyButton } from "./CopyButton.js";
 import { fenceClosed } from "./mermaid.js";
 import { MermaidBlock } from "./MermaidBlock.js";
 import { GFM_OPTIONS, type CalloutType, type TextRange } from "@agentlee/shared";
-import { CITATION_MISSING_MARK, figureNumber, isVisualLang, keepSourcePositions } from "@agentlee/shared";
+import {
+  CITATION_MISSING_MARK,
+  figureNumber,
+  isBreakTag,
+  isVisualLang,
+  keepSourcePositions,
+} from "@agentlee/shared";
 import { AnswerFigures, FigurePending, WebFigure } from "./WebFigure.js";
 import { remarkCallouts } from "./visual/callout.js";
 import { Callout, CalloutTitle, VisualFence } from "./visual/VisualBlock.js";
@@ -50,15 +56,21 @@ const BlockText = createContext("");
  * still being written (R5) — an unfinished visual block there is a placeholder, anywhere else it is code with a reason.
  */
 const VisualMode = createContext<{ on: boolean; live: boolean }>({ on: false, live: false });
-type MdNode = { type: string; value?: string; children?: MdNode[] };
+type MdNode = { type: string; value?: string; children?: MdNode[]; data?: object };
 
-/** remark plugin: raw HTML nodes become plain text, so `<img onerror=…>` is shown, not parsed. */
+/**
+ * remark plugin: raw HTML nodes become plain text, so `<img onerror=…>` is shown, not parsed. `<br>` in a table cell is
+ * drawn as an empty `br` (#598) — not a markdown `break`, after which the renderer trims the next text, code too.
+ */
 function remarkHtmlAsText() {
-  const walk = (node: MdNode) => {
-    if (node.type === "html") node.type = "text";
-    node.children?.forEach(walk);
+  const walk = (node: MdNode, cell: boolean) => {
+    if (node.type === "html") {
+      node.type = "text";
+      if (cell && isBreakTag(node.value ?? "")) node.data = { hName: "br", hChildren: [] };
+    }
+    node.children?.forEach((c) => walk(c, cell || node.type === "tableCell"));
   };
-  return (tree: MdNode) => walk(tree);
+  return (tree: MdNode) => walk(tree, false);
 }
 
 const SAFE_URL = /^(https?:|mailto:)/i;
