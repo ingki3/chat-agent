@@ -126,15 +126,17 @@ describe("the earlier chart types (#412 C6)", () => {
   });
 
   it.each(Object.entries(SPECS))(
-    "%s: a long source and note take three lines each, as before",
+    "%s: a long source and note take three lines each, a line may end within a number, as before",
     (type, specs) => {
-      const long = { source: "가".repeat(200), note: "나".repeat(300) };
+      const long = { source: "가".repeat(200), note: `${"나".repeat(22)}12345678${"나".repeat(270)}` };
       const r = parseVisualBlock("chart", JSON.stringify({ type, ...specs[0], ...long }));
       if (!r.ok) throw new Error(r.reason);
       const lines = chartLayout(r.block.spec as InlineChart, 280).shapes.flatMap((s) =>
-        s.k === "text" && /^(출처: )?(가{9,}|나{9,})…?$/.test(s.t) ? [s.t.at(-1)] : [],
+        s.k === "text" && /^(출처: )?(가{9,}|\d*나{9,}\d*)…?$/.test(s.t)
+          ? [s.t.at(-1)!.replace(/\d/, "0")]
+          : [],
       );
-      expect(lines).toEqual(["가", "가", "…", "나", "나", "…"]);
+      expect(lines).toEqual(["가", "가", "…", "0", "나", "…"]);
     },
   );
 });

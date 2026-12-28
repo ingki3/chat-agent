@@ -11,6 +11,7 @@ import {
   parseVisualBlock,
   svgMarkup,
   textWidth,
+  wrapText,
   type ChartLayout,
   type InlineChart,
   type VzShape,
@@ -261,9 +262,9 @@ describe("what a heatmap writes (#412 C2, C5)", () => {
     },
   );
 
-  /** What of a sentence the drawing does not have as written: all of it, or the numbers a line's end parts. */
-  const lost = (l: ChartLayout, t: string) => {
-    const numbers = (s: string) => s.match(/\d[\d.,]*/g) ?? [];
+  /** What of a sentence the drawing does not have as written: all of it, or a `number` that a line's end parts. */
+  const lost = (l: ChartLayout, t: string, number = /\d+/g) => {
+    const numbers = (s: string) => s.match(number) ?? [];
     const bare = (s: string) => s.replace(/\s/g, "");
     const whole = bare(said(l).join("")).includes(bare(t));
     const lines = said(l).flatMap(numbers).join(" ");
@@ -285,7 +286,7 @@ describe("what a heatmap writes (#412 C2, C5)", () => {
     for (let width = 280; width <= 760; width += 7) {
       const all = at(most, width);
       for (const t of [most.title, `출처: ${most.source}`, most.note])
-        expect(lost(all, t), `${width}`).toEqual([]);
+        expect(lost(all, t, /-1,234\.5|\d+/g), `${width}`).toEqual([]);
       expect(overlaps(all), `${width}`).toEqual([]);
     }
     // A number longer than a line has to go on in the next one; nothing of it is left out.
@@ -298,6 +299,68 @@ describe("what a heatmap writes (#412 C2, C5)", () => {
       `${"가".repeat(20)}12345`,
       "명",
     ]);
+  });
+
+  it("numbers in a list are each their own, a full stop is no part of one (review r2 P1)", () => {
+    const at = (more: Spec, width = 280) => chartLayout(of([[1, 2]], more), width);
+    expect(said(at({ title: "2021,2022,2023,2024,2025,2026" })).slice(0, 2)).toEqual([
+      "2021,2022,2023,2024,2025,",
+      "2026",
+    ]);
+    expect(said(at({ note: `${"가".repeat(22)}.다음` })).slice(-2)).toEqual([`${"가".repeat(22)}.`, "다음"]);
+    // As long as the texts may be, at every width; of three digits each they read as thousands, and still are not parted.
+    for (const [list, number] of [
+      [Array.from({ length: 60 }, (_, i) => `${2001 + i}`), /\d+/g],
+      [Array.from({ length: 75 }, (_, i) => `${101 + i * 7}`), /\d+/g],
+      [Array.from({ length: 40 }, (_, i) => `${"-+"[i % 2]}${1 + (i % 9)},${234 + i}.5`), /[+-]\d,\d{3}\.5/g],
+    ] as const) {
+      const long = (max: number) => {
+        const t = list.join(",").slice(0, max + 1);
+        return t.slice(0, t.lastIndexOf(","));
+      };
+      const most = { title: long(100), source: long(200), note: long(300) };
+      for (let width = 280; width <= 760; width += 7) {
+        const l = at(most, width);
+        for (const t of [most.title, `출처: ${most.source}`, most.note])
+          expect(lost(l, t, number), `${width}`).toEqual([]);
+        expect(overlaps(l), `${width}`).toEqual([]);
+      }
+    }
+  });
+
+  it.each([
+    // Whole: a sign, thousands, a fraction.
+    "-1,234.5",
+    "1,234,567",
+    "\u22125|도",
+    "+5|%",
+    // Each its own.
+    "2021|,|2022",
+    "12|,|2022",
+    "2021|,|202",
+    "1,234.5|,|-6.75",
+    "3.14|.|15",
+    // A hyphen after a digit or a Latin letter is no sign.
+    "10|-|20",
+    "2026|-|12|-|28",
+    "Q|-|4",
+    "-3|~|-1",
+    // The end of a sentence, before a word or a number.
+    "1|.",
+    ".|다|음",
+    ".|5|명",
+  ])("a line may end in %s only at the bars", (parts) => {
+    const t = parts.replaceAll("|", "");
+    const before = "가".repeat(20);
+    const ends = new Set<number>();
+    const whole = Math.ceil(textWidth(`${before}${t}다`, 11, true));
+    for (let max = 20 * 11; max < whole; max++) {
+      const end = wrapText(`${before}${t}다`, 11, max, Infinity, true)[0]!.length - before.length;
+      if (end > 0 && end < t.length) ends.add(end);
+    }
+    let at = 0;
+    const bars = parts.split("|").map((p) => (at += p.length));
+    expect([...ends]).toEqual(bars.slice(0, -1));
   });
 
   it("the names of the rows and the columns, whole where both fit; one alone says which it is", () => {

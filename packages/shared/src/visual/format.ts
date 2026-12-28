@@ -228,6 +228,12 @@ export function fitText(s: string, size: number, max: number, wide = false): str
 }
 
 /**
+ * A number as a sentence has it: a sign (no hyphen, as in 10-20), thousands or digits, a fraction. `2021,2022` is two.
+ * More than seven groups of three are taken for a list: seven have room on a heatmap's narrowest line.
+ */
+const NUMBER = /(?:(?<!\w)[+\-\u2212])?(?:\d{1,3}(?:,\d{3}){1,6}(?!\d)|\d+)(?:\.\d+)?/g;
+
+/**
  * `s` in lines of at most `max` px (at spaces where it can, anywhere where it must), at most `lines` of them.
  * With `Infinity` lines nothing is left out, and no line ends within a number that has room on one (a heatmap's, #412).
  */
@@ -249,8 +255,9 @@ export function wrapText(s: string, size: number, max: number, lines: number, wi
     const space = chars.slice(0, n).join("").lastIndexOf(" ");
     let cut = space > n * 0.4 ? [...chars.slice(0, n).join("").slice(0, space)].length : n;
     if (lines === Infinity) {
-      while (cut > 0 && chars[cut] !== " " && /[\d.,+-]/.test(chars[cut - 1]!)) cut--;
-      cut ||= n;
+      const end = chars.slice(0, cut).join("").length;
+      const parted = [...rest.matchAll(NUMBER)].find((m) => m.index < end && end < m.index + m[0].length);
+      if (parted?.index) cut -= end - parted.index;
     }
     out.push(chars.slice(0, cut).join("").trimEnd());
     rest = chars.slice(cut).join("").trimStart();
