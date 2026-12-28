@@ -3,7 +3,9 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, expect, it, vi } from "vitest";
 import { DEFAULT_MEDIA_SETTINGS } from "@agentlee/shared";
 import { MediaAdmin } from "../src/admin/MediaAdmin.js";
-import { access, admin, ApiError } from "../src/api.js";
+import { RuntimesAdmin } from "../src/admin/RuntimesAdmin.js";
+import { access, admin, ApiError, connections } from "../src/api.js";
+import { RuntimeConnections } from "../src/pages/RuntimeConnections.js";
 import { UserAdmin } from "../src/UserAdmin.js";
 import { FakeElement, stage } from "./helpers/fake-page.js";
 
@@ -116,4 +118,69 @@ it("family accounts: saved with no preview, nothing more to say", async () => {
   expect(s.text()).toContain("Access 목록을 읽지 못했어요(서버가 잠시 답하지 않아요.");
   await s.click("저장");
   expect(s.text()).toContain("저장했지만 Access에 반영 안 됨. 관리자 → Access 탭에서 다시 시도하세요.");
+});
+
+/** A connection test (#570 C4): its last result and the one just asked for, on both screens. */
+const connection = {
+  id: "c1",
+  runtime: "codex",
+  authType: "api_key",
+  label: "L",
+  status: "failed",
+  lastTestAt: 1,
+  lastTestCode: "no_connection",
+};
+const result = { status: "failed", code: "runtime_policy", checks: {} };
+const NO_CONNECTION = "이 연결을 지금 쓸 수 없어요. 키나 로그인, 사용 권한이 바뀌었는지 확인해 주세요";
+const POLICY = "런타임이 허용된 범위를 벗어나 테스트를 멈췄어요";
+const CANCELLED = "연결이 바뀌거나 해제되어 테스트를 멈췄어요";
+
+it("my connections: a test's result in words", async () => {
+  vi.spyOn(connections, "list").mockResolvedValue([connection] as never);
+  vi.spyOn(connections, "test").mockResolvedValue(result as never);
+  const s = await show(h(RuntimeConnections, { isAdmin: false }));
+  expect(s.text()).toContain(`테스트: ${NO_CONNECTION}`);
+  await s.click("테스트");
+  expect(s.text()).toContain(`테스트: ${POLICY}`);
+  expect(s.text()).not.toMatch(/no_connection|runtime_policy/);
+});
+
+it("the admin's connections: a test's result in the same words", async () => {
+  vi.spyOn(admin, "runtimes").mockResolvedValue([]);
+  vi.spyOn(admin, "users").mockResolvedValue([]);
+  vi.spyOn(admin, "sharedConnections").mockResolvedValue([connection] as never);
+  vi.spyOn(admin, "testShared").mockResolvedValue(result as never);
+  const s = await show(h(RuntimesAdmin));
+  expect(s.text()).toContain(`마지막 테스트: ${NO_CONNECTION}`);
+  await s.click("테스트");
+  expect(s.text()).toContain(`테스트 실패: ${POLICY}`);
+  expect(s.text()).not.toMatch(/no_connection|runtime_policy/);
+});
+
+/** Stopped while the connection still says "passed" from an earlier test: the status is not this test's result. */
+const usable = { ...connection, status: "passed", lastTestCode: "ok" };
+const stopped = { status: "passed", code: "cancelled", checks: {} };
+
+it("my connections: a test stopped on a connection that had passed is not a pass", async () => {
+  vi.spyOn(connections, "list").mockResolvedValue([usable] as never);
+  vi.spyOn(connections, "test").mockResolvedValue(stopped as never);
+  const s = await show(h(RuntimeConnections, { isAdmin: false }));
+  expect(s.text()).toContain("테스트: 통과");
+  await s.click("테스트");
+  expect(s.text()).toContain(`테스트: ${CANCELLED}`);
+  expect(s.text()).not.toContain("통과");
+});
+
+it.each([
+  ["cancelled", `테스트 실패: ${CANCELLED}`],
+  ["ok", "테스트를 통과했어요."],
+])("the admin's connections: a test just asked for is judged by its own result: %s", async (code, words) => {
+  vi.spyOn(admin, "runtimes").mockResolvedValue([]);
+  vi.spyOn(admin, "users").mockResolvedValue([]);
+  vi.spyOn(admin, "sharedConnections").mockResolvedValue([usable] as never);
+  vi.spyOn(admin, "testShared").mockResolvedValue({ ...stopped, code } as never);
+  const s = await show(h(RuntimesAdmin));
+  await s.click("테스트");
+  expect(s.text()).toContain(words);
+  expect(s.text().includes("테스트를 통과했어요.")).toBe(code === "ok");
 });
