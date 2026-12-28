@@ -279,7 +279,7 @@ export function ChatPage() {
   // the end, the run after it), or a reply sent from another tab — settled like any end (#103 review).
   const lastAssistant = list?.findLast((m) => m.role === "assistant");
   // The last question or answer: only an answer to the last question is made again. A changed question stands last until
-  // the list is read again (#570) — making the answer before it again would cut it off.
+  // the list is read again (#570) — the server refuses to make the answer before it again (#600).
   const lastSaid = list?.findLast((m) => m.role !== "system");
   const noRun = active.isSuccess && !active.isFetching && (!active.data || active.data.endedAt !== null);
   const unfinishedId =
