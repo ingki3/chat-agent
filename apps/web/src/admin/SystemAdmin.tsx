@@ -2,6 +2,7 @@ import { useQuery } from "@tanstack/react-query";
 import type { SystemStatus } from "@agentlee/shared";
 import { admin, errorText } from "../api.js";
 import { RUNTIME_LABEL } from "../DefaultsEditor.js";
+import { lastResult, STATUS } from "../pages/RuntimeConnections.js";
 
 const TUNNEL: Record<SystemStatus["tunnel"]["state"], [string, string]> = {
   unconfigured: ["미설정", "gray"],
@@ -150,7 +151,7 @@ export function SystemAdmin() {
                         : r.shared
                             .map(
                               (c) =>
-                                `${c.label} (${c.status}${c.lastTestCode ? ` · ${c.lastTestCode}` : ""})`,
+                                `${c.label} (${STATUS[c.status][0]}${c.lastTestCode ? ` · ${lastResult(c, "마지막 테스트")}` : ""})`,
                             )
                             .join(", ")}
                     </span>
