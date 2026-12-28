@@ -3,7 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { Connection, ConnectionTestResult, RuntimeId } from "@agentlee/shared";
 import { admin, errorText } from "../api.js";
 import { RUNTIME_LABEL } from "../DefaultsEditor.js";
-import { testText } from "../pages/RuntimeConnections.js";
+import { lastResult, testText } from "../pages/RuntimeConnections.js";
 
 const STATUS: Record<Connection["status"], [string, string]> = {
   passed: ["사용 가능", "ok"],
@@ -60,7 +60,7 @@ function ConnectionTable({
                     {RUNTIME_LABEL[c.runtime]} · {c.authType === "subscription" ? "구독" : "API 키"}
                     {c.accountEmail ? ` · ${c.accountEmail}` : c.hint ? ` · ${c.hint}` : ""}
                     {c.registeredByAdmin ? " · 관리자가 등록" : ""}
-                    {c.lastTestCode ? ` · 마지막 테스트: ${testText(c.lastTestCode)}` : ""}
+                    {c.lastTestCode ? ` · ${lastResult(c, "마지막 테스트")}` : ""}
                   </span>
                 </td>
                 <td>

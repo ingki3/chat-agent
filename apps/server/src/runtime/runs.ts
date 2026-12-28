@@ -360,7 +360,7 @@ const FAILURE_TEXT: Record<string, string> = {
   runtime_auth: "런타임 로그인이 만료됐거나 키가 맞지 않아요 — 관리자에게 문의하세요.",
   no_connection:
     "이 런타임을 쓸 수 있는 연결이 없어요 — 설정 → 내 런타임 연결에서 연결하거나 관리자에게 문의하세요.",
-  runtime_policy: "런타임이 허용되지 않은 도구를 쓰려고 해서 멈췄어요.",
+  runtime_policy: "런타임이 허용된 범위를 벗어나 실행을 멈췄어요.",
   context_too_large: "메시지가 너무 길어서 이 모델에 보낼 수 없어요. 나눠서 보내 주세요.",
 };
 

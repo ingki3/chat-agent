@@ -38,7 +38,7 @@ export const SystemStatus = z.object({
     z.object({
       runtime: RuntimeId,
       registered: z.boolean(),
-      /** Family shared connections of this runtime with their last test state. */
+      /** Family shared connections of this runtime with their last test state (`expired`: see `lastTestCode` there). */
       shared: z.array(
         z.object({
           id: z.string(),

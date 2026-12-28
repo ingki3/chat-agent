@@ -426,7 +426,7 @@ export class ConnectionStore {
   /**
    * The provider refused the credential during a run: `expired` — only when the refused version (`version`, the one
    * the run was bound to) is still the current one, so an old key's failure never expires its replacement. True
-   * only for the first report (passed → expired).
+   * only for the first report (passed → expired). `lastTestCode` then holds the refusal; `lastTestAt` is left as it was.
    */
   markExpired(id: string, version: number): boolean {
     const t = this.now();
