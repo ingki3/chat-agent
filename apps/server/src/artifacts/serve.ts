@@ -928,13 +928,14 @@ const PRE_STYLE =
  * pages are for opening the original directly and for the PDF export. Before #172 markdown and code were sent as
  * text/plain: the browser's plain-text view follows the system's dark mode (light text, transparent background),
  * which on the frame's white background was a blank page.
+ * `file`: the page as an HTML file to keep, where a table cell's `<br>` stays text (#598, `markdownHtml`).
  * `document` has no original yet (#49/#22): undefined.
  */
 export function serveVersion(
   kind: ArtifactKind,
   title: string,
   content: string,
-  opts: { escapeBridge?: boolean; report?: boolean; diagrams?: boolean } = {},
+  opts: { escapeBridge?: boolean; report?: boolean; diagrams?: boolean; file?: boolean } = {},
 ): Served | undefined {
   const none = [artifactCsp([])];
   switch (kind) {
@@ -959,7 +960,7 @@ export function serveVersion(
             : kind === "markdown"
               ? page(
                   title,
-                  `<style>${MARKDOWN_STYLE}${VISUAL_STYLE}${opts.report ? REPORT_STYLE : ""}</style><article class="md${opts.report ? " report" : ""}">${markdownHtml(content, opts.diagrams)}</article>`,
+                  `<style>${MARKDOWN_STYLE}${VISUAL_STYLE}${opts.report ? REPORT_STYLE : ""}</style><article class="md${opts.report ? " report" : ""}">${markdownHtml(content, opts.diagrams, !opts.file)}</article>`,
                 )
               : page(
                   title,

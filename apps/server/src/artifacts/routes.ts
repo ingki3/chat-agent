@@ -267,7 +267,7 @@ export function registerArtifactRoutes(
       // `?format=html` (#28): the page the original is served as (server-drawn, no script), as a file.
       const page =
         v && format === "html"
-          ? serveVersion(a.kind, v.title, v.content, { report: store.isReport(a.id, v.version) })
+          ? serveVersion(a.kind, v.title, v.content, { report: store.isReport(a.id, v.version), file: true })
           : undefined;
       const file = page
         ? { type: page.type, body: page.body, ext: "html" }

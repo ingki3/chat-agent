@@ -1,4 +1,10 @@
-import { isVisualLang, parseVisualBlock, UNCLOSED_REASON, visualFailText } from "@agentlee/shared";
+import {
+  isBreakTag,
+  isVisualLang,
+  parseVisualBlock,
+  UNCLOSED_REASON,
+  visualFailText,
+} from "@agentlee/shared";
 import { visualBlockHtml } from "../artifacts/visual.js";
 import { inlineMathSource, MathCapped, MathMeter, mathTexts } from "./math-texts.js";
 import { decodeMarkdownReferences } from "./references.js";
@@ -294,7 +300,14 @@ type Item = { passes?: Slurp; within?: List; joins?: boolean; cut?: boolean } &
    * item begins with — a check at its start (`[x]`) is GFM's, no reference (#362 review round 13).
    */
   (
-    | { kind: "inline"; text: string; ends?: ReadonlyMap<number, string>; drop?: boolean; task?: boolean }
+    | {
+        kind: "inline";
+        text: string;
+        ends?: ReadonlyMap<number, string>;
+        drop?: boolean;
+        task?: boolean;
+        cell?: boolean;
+      }
     | { kind: "text"; text: string }
     /** `ends`: a math block's line ends as written (`Leaf`). */
     | { kind: "lines"; lines: string[]; slurp: Slurp; math?: boolean; ends?: string[]; drop?: boolean }
@@ -917,7 +930,7 @@ function blocksOf(md: string): Blocks {
   /** A table's row: the cells past its head's are not on the page, a footnote they call is (`Item`'s `cut`). */
   const cells = (row: string, count: number) => {
     for (const [k, text] of cellsOf(row).entries())
-      emit({ kind: "inline", text, ...(k < count ? {} : { cut: true }) });
+      emit({ kind: "inline", text, cell: true, ...(k < count ? {} : { cut: true }) });
   };
   /** What follows in the innermost container is an element on the page: no text goes on over it (`Item`'s `joins`). */
   const apart = () => {
@@ -1561,7 +1574,7 @@ type Tok =
   | { t: "text"; s: string; opener?: boolean; sp?: string }
   | Delim
   | { t: "atom"; href?: string; s: string; math?: boolean }
-  | { t: "break"; call?: boolean; nl?: boolean }
+  | { t: "break"; call?: boolean; nl?: boolean; tag?: string }
   | { t: "openLink"; href: string; image: boolean }
   | { t: "closeLink" };
 
@@ -1596,6 +1609,7 @@ function inlines(
   drop?: boolean,
   task?: boolean,
   before = "",
+  breaks = false,
 ): { took: boolean; rest: string } {
   const n = s.length;
   const defined = labels.in(s);
@@ -2082,7 +2096,9 @@ function inlines(
       }
       const end = inlineHtml(i);
       if (end > 0) {
-        text(htmlWritten(i, end));
+        const tag = s.slice(i, end);
+        if (breaks && isBreakTag(tag)) toks.push({ t: "break", tag });
+        else text(htmlWritten(i, end));
         i = end;
         continue;
       }
@@ -2259,6 +2275,8 @@ function inlines(
       else if (t.t === "atom")
         alt += t.math ? "" : t.s; // math is markup, and a description has none
       else if (t.t === "delim") alt += t.c.repeat(t.n);
+      else if (t.t === "break" && t.tag)
+        alt += t.tag; // `<br>` in a cell (#598): in a description it is text
       else if (t.t === "break" && t.nl) alt += "\n"; // a hard break: its element is not in a description, its line ending is
       continue;
     }
@@ -2442,8 +2460,16 @@ function emphasis(toks: Tok[], list: readonly number[]): [number, number][] {
  * its first call, a call counted where it is in the document (in a footnote's definition too, where that definition
  * is: micromark numbers the calls as it writes the document). So every block is read once without a page for its
  * calls, in the document's order; then the page is read.
+ *
+ * `cellBreaks` (#598): a table cell's `<br>` parts the text, as on the page. Without it the tag is in the text as it is
+ * written, which is what `showsKnown` reads.
  */
-export function readMarkdown(md: string, sink: PageSink, limit?: number): { capped: boolean } {
+export function readMarkdown(
+  md: string,
+  sink: PageSink,
+  limit?: number,
+  cellBreaks = false,
+): { capped: boolean } {
   const { body, notes, all, defs } = blocksOf(md);
   const ids = new Set(notes.keys());
   const labels = new Labels(defs);
@@ -2490,6 +2516,7 @@ export function readMarkdown(md: string, sink: PageSink, limit?: number): { capp
         item.drop,
         item.task,
         before,
+        cellBreaks && item.cell,
       );
       held = rest;
       ended = false;

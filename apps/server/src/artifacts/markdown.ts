@@ -1,5 +1,5 @@
-import { GFM_OPTIONS } from "@agentlee/shared";
-import { micromark } from "micromark";
+import { GFM_OPTIONS, isBreakTag } from "@agentlee/shared";
+import { type Options, micromark } from "micromark";
 import { gfm, gfmHtml } from "micromark-extension-gfm";
 import { math, mathHtml } from "micromark-extension-math";
 import { visualHtmlExtension } from "./visual.js";
@@ -15,16 +15,19 @@ import { visualHtmlExtension } from "./visual.js";
  * - math is KaTeX as MathML only (no stylesheet needed), with `trust: false` (no `\href`, `\url`, `\html…`);
  * - charts, cards and callouts (#265) are drawn from their fenced blocks and quotes (`visual.ts`, styles
  *   `VISUAL_STYLE`); a block that is not drawn stays code with its reason;
- * - `diagrams` (the PDF export, #183): finished mermaid blocks are marked for the renderer (`diagrams.ts`).
+ * - `diagrams` (the PDF export, #183): finished mermaid blocks are marked for the renderer (`diagrams.ts`);
+ * - `breaks` (#598): a table cell's `<br>` is a line break. Off for what is kept as HTML — a deck, a downloaded page —
+ *   where it stays the text it was.
  * The page around it has no script (`serve.ts`).
  */
-export function markdownHtml(markdown: string, diagrams = false): string {
+export function markdownHtml(markdown: string, diagrams = false, breaks = false): string {
   const html = micromark(markdown, {
     allowDangerousHtml: false,
     allowDangerousProtocol: false,
     extensions: [gfm(GFM_OPTIONS), math()],
     htmlExtensions: [
       gfmHtml(),
+      ...(breaks ? [cellBreaks] : []),
       mathHtml({ output: "mathml", throwOnError: false, trust: false, strict: "ignore" }),
       visualHtmlExtension(markdown, diagrams),
     ],
@@ -36,6 +39,22 @@ export function markdownHtml(markdown: string, diagrams = false): string {
       : `<span class="badlink">🖼 ${alt || "그림"}</span>`,
   );
 }
+
+/** `<br>` in a table cell is a line break (#598); every other tag, and one in a picture's description, is text. */
+const cellBreaks: NonNullable<Options["htmlExtensions"]>[number] = {
+  exit: {
+    htmlTextData(token) {
+      const html = this.sliceSerialize(token);
+      // `tableAlign`: set by the GFM extension while it writes a table (its own code handler asks it too).
+      if (this.getData("tableAlign" as never) && isBreakTag(html)) {
+        this.setData("lastWasTag");
+        this.tag(html); // one of the three forms `isBreakTag` knows: no attribute, nothing else of the text
+        if (this.getData("lastWasTag")) return; // not written in a picture's description, which holds no tags
+      }
+      this.raw(this.encode(html));
+    },
+  },
+};
 
 const IMG = /<img src="([^"]*)" alt="([^"]*)"(?: title="[^"]*")? \/>/g;
 

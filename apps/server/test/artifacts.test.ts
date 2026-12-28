@@ -1300,7 +1300,8 @@ describe("artifact panel, cards and list (#28)", () => {
     expect((await get(app, `/a/${table}/v/1/download?format=html`, f.cookies.owner)).body).toContain(
       "&lt;b&gt;",
     );
-    // Markdown: the page its original is, without the app's script.
+    // Markdown: the page its original is, without the app's script. Only `<br>` in a table cell is drawn differently
+    // (a line break there, text in the file — #598, `cell-breaks.test.ts`).
     expect((await get(app, `/a/${md}/v/1/raw`, f.cookies.owner)).body).toBe(
       (await get(app, `/a/${md}/v/1/download?format=html`, f.cookies.owner)).body + ESCAPE_BRIDGE,
     );

@@ -360,11 +360,16 @@ export function mapLinksOf(
   else if (as === "svg") capped = readSvg(text, page);
   else
     capped =
-      readMarkdown(text, {
-        link: (href) => page.attribute(href),
-        text: (t, link) => page.text(t, link),
-        html: (h) => void (capped = readHtml(h, page).capped || capped),
-      }).capped || capped;
+      readMarkdown(
+        text,
+        {
+          link: (href) => page.attribute(href),
+          text: (t, link) => page.text(t, link),
+          html: (h) => void (capped = readHtml(h, page).capped || capped),
+        },
+        undefined,
+        true,
+      ).capped || capped;
   return { n, capped };
 }
 
