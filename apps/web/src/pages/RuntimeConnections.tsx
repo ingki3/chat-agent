@@ -23,18 +23,18 @@ const TEST_CODE: Record<string, string> = {
   ok: "통과",
   test_no_reply: "응답이 없어요",
   test_no_stream: "스트리밍이 오지 않았어요",
-  test_no_tool: "공통 도구(echo_time)를 부르지 못했어요",
-  test_no_skill: "검증용 스킬을 실행하지 못했어요",
-  runtime_auth: "키나 토큰이 맞지 않거나 만료됐어요",
+  test_no_tool: "공통 도구(echo_time)의 결과를 확인하지 못했어요",
+  test_no_skill: "검증용 스킬의 결과를 확인하지 못했어요",
+  runtime_auth: "키나 로그인이 거절됐어요. 만료됐는지, 계정에 문제가 없는지 확인해 주세요",
   timeout: "시간 안에 끝나지 않았어요",
   usage_limit: "사용 한도에 걸렸어요",
   no_runtime: "이 런타임을 이 서버에서 쓸 수 없어요",
-  no_connection: "이 연결의 키나 로그인 정보를 찾지 못했어요",
-  runtime_policy: "런타임이 허용되지 않은 도구를 쓰려고 해서 멈췄어요",
-  runtime_error: "런타임에 문제가 생겨 끝내지 못했어요. 잠시 뒤 다시 테스트해 주세요",
+  no_connection: "이 연결을 지금 쓸 수 없어요. 키나 로그인, 사용 권한이 바뀌었는지 확인해 주세요",
+  runtime_policy: "런타임이 허용된 범위를 벗어나 테스트를 멈췄어요",
+  runtime_error: "테스트 중 문제가 생겨 끝내지 못했어요. 잠시 뒤 다시 테스트해 주세요",
   cancelled: "연결이 바뀌거나 해제되어 테스트를 멈췄어요",
 };
-/** A test's result in words (#570). One with no words here keeps its code, only if it looks like ours (no digits: never a key). */
+/** A test's result in words (#570). One without words is named only in the form of our codes: the form alone does not rule out a secret; the server answers fixed codes only. */
 export function testText(code: string): string {
   if (Object.hasOwn(TEST_CODE, code)) return TEST_CODE[code]!;
   const named = code.length <= 40 && /^[a-z]+(_[a-z]+)*$/.test(code);

@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import type { RuntimeFailure } from "../../server/src/runtime/adapter.js";
 import { testText } from "../src/pages/RuntimeConnections.js";
 
-/** The named failures of a runtime (a new one does not compile here): can a connection test end with it? */
+/** The named failures of a runtime (one added to `RuntimeFailure` does not compile here): can a connection test end with it? */
 const NAMED: Record<RuntimeFailure["code"], boolean> = {
   runtime_auth: true,
   no_connection: true,
@@ -11,7 +11,11 @@ const NAMED: Record<RuntimeFailure["code"], boolean> = {
   runtime_error: true,
   context_too_large: false, // raised by the run manager alone, for a turn's own message
 };
-/** Every code the tester writes itself: what it fails with, how it is stopped, what its checks come to. */
+/**
+ * The codes the tester writes as literals in the three forms it uses today: `fail("…")`, `let stopped: …`,
+ * `const code = …`. One written any other way (say, a constant given to `fail`) is not seen here, nor by the
+ * compiler: the result's `code` is a plain string.
+ */
 function written(): string[] {
   const src = readFileSync(new URL("../../server/src/connections/tester.ts", import.meta.url), "utf8");
   const parts = [
@@ -26,7 +30,7 @@ const CODES = [...new Set([...written(), ...named])].sort();
 const UNKNOWN = "까닭을 알 수 없는 결과예요. 다시 테스트해 주세요.";
 
 describe("what a connection test came to, in words (#570 C4)", () => {
-  it("the codes the server can answer are the ones counted", () => {
+  it("the codes found in the tester and in RuntimeFailure are the ones counted", () => {
     expect(CODES).toEqual([
       "cancelled",
       "no_connection",

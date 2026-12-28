@@ -74,9 +74,8 @@ function ConnectionTable({
                     onClick={() =>
                       void act(c, async () => {
                         const r = await onTest(c);
-                        return r.status === "passed"
-                          ? "테스트를 통과했어요."
-                          : `테스트 실패: ${testText(r.code)}`;
+                        // `status` is the connection's: a stopped test leaves it "passed" from before.
+                        return r.code === "ok" ? "테스트를 통과했어요." : `테스트 실패: ${testText(r.code)}`;
                       })
                     }
                   >

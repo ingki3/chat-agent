@@ -131,8 +131,9 @@ const connection = {
   lastTestCode: "no_connection",
 };
 const result = { status: "failed", code: "runtime_policy", checks: {} };
-const NO_CONNECTION = "이 연결의 키나 로그인 정보를 찾지 못했어요";
-const POLICY = "런타임이 허용되지 않은 도구를 쓰려고 해서 멈췄어요";
+const NO_CONNECTION = "이 연결을 지금 쓸 수 없어요. 키나 로그인, 사용 권한이 바뀌었는지 확인해 주세요";
+const POLICY = "런타임이 허용된 범위를 벗어나 테스트를 멈췄어요";
+const CANCELLED = "연결이 바뀌거나 해제되어 테스트를 멈췄어요";
 
 it("my connections: a test's result in words", async () => {
   vi.spyOn(connections, "list").mockResolvedValue([connection] as never);
@@ -154,4 +155,32 @@ it("the admin's connections: a test's result in the same words", async () => {
   await s.click("테스트");
   expect(s.text()).toContain(`테스트 실패: ${POLICY}`);
   expect(s.text()).not.toMatch(/no_connection|runtime_policy/);
+});
+
+/** Stopped while the connection still says "passed" from an earlier test: the status is not this test's result. */
+const usable = { ...connection, status: "passed", lastTestCode: "ok" };
+const stopped = { status: "passed", code: "cancelled", checks: {} };
+
+it("my connections: a test stopped on a connection that had passed is not a pass", async () => {
+  vi.spyOn(connections, "list").mockResolvedValue([usable] as never);
+  vi.spyOn(connections, "test").mockResolvedValue(stopped as never);
+  const s = await show(h(RuntimeConnections, { isAdmin: false }));
+  expect(s.text()).toContain("테스트: 통과");
+  await s.click("테스트");
+  expect(s.text()).toContain(`테스트: ${CANCELLED}`);
+  expect(s.text()).not.toContain("통과");
+});
+
+it.each([
+  ["cancelled", `테스트 실패: ${CANCELLED}`],
+  ["ok", "테스트를 통과했어요."],
+])("the admin's connections: a test just asked for is judged by its own result: %s", async (code, words) => {
+  vi.spyOn(admin, "runtimes").mockResolvedValue([]);
+  vi.spyOn(admin, "users").mockResolvedValue([]);
+  vi.spyOn(admin, "sharedConnections").mockResolvedValue([usable] as never);
+  vi.spyOn(admin, "testShared").mockResolvedValue({ ...stopped, code } as never);
+  const s = await show(h(RuntimesAdmin));
+  await s.click("테스트");
+  expect(s.text()).toContain(words);
+  expect(s.text().includes("테스트를 통과했어요.")).toBe(code === "ok");
 });
