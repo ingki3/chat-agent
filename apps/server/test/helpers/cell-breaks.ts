@@ -15,9 +15,9 @@ export function rng(seed: number): (n: number) => number {
 
 /**
  * The page's texts, without what the page adds of its own: the footnotes' heading, numbers and links back. `letters`
- * takes a formula's one-letter texts, which are then not among the others.
+ * takes a formula's one-letter texts, each as often as it is there, which are then not among the others.
  */
-export function textsOf(html: string, letters?: Set<string>): string[] {
+export function textsOf(html: string, letters?: string[]): string[] {
   const out: string[] = [];
   const own = (node: DefaultTreeAdapterTypes.ChildNode | undefined) =>
     !!node && "attrs" in node && node.attrs.some((a) => a.name === "data-footnote-backref");
@@ -25,7 +25,7 @@ export function textsOf(html: string, letters?: Set<string>): string[] {
     for (const [k, node] of parent.childNodes.entries()) {
       if ("value" in node) {
         const letter = node.value.trim();
-        if (letters && math && [...letter].length === 1) letters.add(letter);
+        if (letters && math && [...letter].length === 1) letters.push(letter);
         else out.push(own(parent.childNodes[k + 1]) ? node.value.replace(/ $/, "") : node.value);
       } else if ("tagName" in node) {
         const label = node.attrs.some((a) => a.value === "footnote-label");

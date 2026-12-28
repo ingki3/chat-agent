@@ -23,22 +23,43 @@ const knowOnly = (value: string) => {
   knownSecrets.clear();
   knownSecrets.add(value);
 };
-/** Of a document's texts, the values the scrub of its source does not see, judged each by itself: the wrong answers. */
-function misjudged(md: string, page: string[], got: string[]) {
+const bare = (text: string) => text.replace(/^🖼 /, "");
+/** Made-up values close to the page's texts: two neighbours joined, one character taken out, or one put in. */
+function near(page: string[], next: (n: number) => number): string[] {
+  return page.map((text, k) => {
+    const c = [...bare(text)];
+    const how = next(3);
+    if (how === 0) return c.join("") + bare(page[k + 1] ?? "");
+    c.splice(next(c.length), how === 1 ? 1 : 0, ...(how === 1 ? [] : ["7"]));
+    return c.join("");
+  });
+}
+/**
+ * The document's texts and the values near them that the page does not hold — those the scrub of the source does not
+ * see — judged each by itself: the wrong answers, and how many were judged. What the page holds is asked of its HTML.
+ */
+function misjudged(md: string, page: string[], got: string[], next: (n: number) => number) {
   const wrong: string[] = [];
   let values = 0;
   let there = 0;
-  for (const value of new Set([...page, ...got].map((t) => t.replace(/^🖼 /, "")))) {
-    if (value.length < 8 || md.includes(value)) continue;
+  let absent = 0;
+  const judge = (value: string): boolean | undefined => {
+    if (value.length < 8 || md.includes(value)) return undefined;
     knowOnly(value);
-    if (scrubKnown(md) !== md) continue;
-    values++;
+    if (scrubKnown(md) !== md) return undefined;
     const want = holds(page, value);
-    if (want) there++;
-    if (showsKnown("markdown", md) !== want)
+    const shows = showsKnown("markdown", md);
+    if (shows !== want || !knownSecrets.wholes().includes(value))
       wrong.push(`${want ? "missed" : "over"} ${JSON.stringify({ md, value })}`);
+    return shows;
+  };
+  for (const value of new Set([...page, ...got].map(bare))) {
+    const shows = judge(value);
+    if (shows !== undefined) values++;
+    if (shows) there++;
   }
-  return { wrong, values, there };
+  for (const value of new Set(near(page, next))) if (!holds(page, value) && judge(value) === false) absent++;
+  return { wrong, values, there, absent };
 }
 
 const A = "Synth|Made_9|up-77";
@@ -166,15 +187,18 @@ const PIECES = [
   ...["&amp;", "&#124;", "<b>", "[", "](x)", "![", "https://www.google.com/maps", "[^n]", "<", ">", "$"],
 ];
 describe("random documents, A (#602)", () => {
-  const seen = { ran: 0, cells: 0, values: 0 };
+  const seen = { ran: 0, cells: 0, values: 0, absent: 0, letters: 0 };
   // Fewer than these would let the comparison pass without checking anything.
   afterAll(() => {
     if (seen.ran < BATCHES) return; // one batch run by itself
     expect(seen.cells).toBeGreaterThanOrEqual(5_000);
     expect(seen.values).toBeGreaterThanOrEqual(5_000);
+    expect(seen.letters).toBeGreaterThanOrEqual(500);
+    expect(seen.absent).toBeGreaterThanOrEqual(5_000);
   });
   it.each(batches(6020))("batch %i", (seed) => {
     const next = rng(seed);
+    const other = rng(-seed);
     const wrong: unknown[] = [];
     for (let k = 0; k < EACH; k++) {
       let c = "";
@@ -183,20 +207,27 @@ describe("random documents, A (#602)", () => {
       const md = `${table}${k % 3 ? "" : "\n\n[^n]: z"}`;
       const html = markdownHtml(md);
       seen.cells += cellsOf(html);
-      const page = textsOf(html, new Set());
+      const letters: string[] = [];
+      const page = textsOf(html, letters);
       const got = read(md);
-      // A formula's own one-letter texts may be handed out or not; every other text is the page's, in its order.
+      // A formula's own one-letter texts may be handed out or not, none more often than the page has it; every other
+      // text is the page's, in its order.
       let at = 0;
       const extra = got.filter((x) => x !== page[at] || (at++, false));
-      const math = html.includes("<math");
-      if (at < page.length || !extra.every((x) => math && [...x.trim()].length === 1))
-        wrong.push({ md, got, page });
+      const added = extra.filter((x) => {
+        const from = letters.indexOf(x.trim());
+        if (from >= 0) letters.splice(from, 1);
+        return from < 0;
+      });
+      seen.letters += extra.length;
+      if (at < page.length || added.length) wrong.push({ md, got, page, added });
       const { mapLinks = 0 } = checkVersion({ version: 1, title: "t", kind: "markdown", content: md });
       const links = countMapLinks(markdownHtml(md, false, true), "html");
       if (mapLinks !== links) wrong.push({ md, mapLinks, links });
-      const judged = misjudged(md, page, got);
+      const judged = misjudged(md, page, got, other);
       wrong.push(...judged.wrong);
       seen.values += judged.values;
+      seen.absent += judged.absent;
     }
     expect(wrong).toEqual([]);
     seen.ran++;
@@ -212,13 +243,15 @@ const HEADS = [
   ["> - ", ">   "],
 ] as const;
 describe("random documents, B (#602)", () => {
-  const seen = { ran: 0, documents: 0 };
+  const seen = { ran: 0, documents: 0, absent: 0 };
   afterAll(() => {
     if (seen.ran < BATCHES) return;
     expect(seen.documents).toBeGreaterThanOrEqual(4_000);
+    expect(seen.absent).toBeGreaterThanOrEqual(5_000);
   });
   it.each(batches(6120))("batch %i", (seed) => {
     const next = rng(seed);
+    const other = rng(-seed);
     const words = (n: number) => {
       let c = "가";
       for (let j = n; j; j--) c += WORDS[next(WORDS.length)];
@@ -233,8 +266,9 @@ describe("random documents, B (#602)", () => {
       const page = textsOf(markdownHtml(md));
       const got = read(md);
       if (JSON.stringify(got) !== JSON.stringify(page)) wrong.push({ md, got, page });
-      const judged = misjudged(md, page, got);
+      const judged = misjudged(md, page, got, other);
       wrong.push(...judged.wrong);
+      seen.absent += judged.absent;
       if (judged.there) seen.documents++;
     }
     expect(wrong).toEqual([]);
