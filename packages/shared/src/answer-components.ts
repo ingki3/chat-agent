@@ -1,13 +1,15 @@
 import { PLACE_LIMITS } from "./places.js";
 import { VISUAL_LANGS } from "./visual/spec.js";
+import { WEB_IMAGE_LIMITS } from "./web-images.js";
 
 /**
  * 답변 구성 요소 레지스트리 (#367 규약 v1 — docs/decisions/answer-components.md). A component made to the convention
  * has an entry here: where it lives in a message (F2), whose values it draws (F3), its policies (F7), the security
  * bounds it is an agreed exception to (F6), and the tests behind each line of the common test template T1–T6 (F9) —
  * checked by apps/server/test/answer-components.test.ts. The first entry is the map (#362), the second the finance
- * chart (#306, #402), the third the visual blocks (#265, #412); the other two earlier components are in the document's
- * gap table and come in when they are next changed (#367 Q1·Q2). Kept small on purpose: what the code can check, not the whole document.
+ * chart (#306, #402), the third the visual blocks (#265, #412), then the answer's pictures and the diagrams (#608).
+ * Kept small on purpose: what the code can check, not the whole document. A message part, or a field of one that may be
+ * left out, is a component's here or is in `NOT_COMPONENTS` with why (answer-catalog.test.ts).
  */
 export const ANSWER_COMPONENT_CONVENTION = "v1";
 
@@ -21,17 +23,20 @@ export type AnswerComponent = {
   id: string;
   name: string;
   issue: number;
-  /** F2: (가) an optional field of an existing part (M2), or (나) a fenced block in a text part, by its languages. */
+  /** F2: (가) an optional field of an existing part (M2), (나) a fenced block in a text part, by its languages, (다) a part. */
   message:
-    { kind: "optional-field"; part: string; field: string } | { kind: "fence"; langs: readonly string[] };
+    | { kind: "optional-field"; part: string; field: string }
+    | { kind: "fence"; langs: readonly string[] }
+    | { kind: "part"; part: string };
   /** F3: (가) only values the server checked from a tool's result, or (나) values the model wrote. */
   values: "server" | "model";
   /** F7: P1 youth accounts, P2 scheduled runs, P3 most per answer and who enforces it, P4 the switches (any one on; none — always on). */
   policy: {
     youth: "on" | "hidden" | "off";
     scheduled: "on" | "chosen" | "off";
-    maxPerAnswer: number;
-    enforcedBy: "server" | "instructions";
+    /** `null`: no limit is set, by anyone. */
+    maxPerAnswer: number | null;
+    enforcedBy: "server" | "instructions" | null;
     switchNames: readonly string[];
   };
   /** F6: the bounds (B1–B7) and principles (S7) this component is an agreed exception to — each in the document. */
@@ -285,9 +290,193 @@ export const VISUAL_COMPONENT: AnswerComponent = {
   },
 };
 
+/**
+ * `picture` — 답변 그림 (#307, #328, #332): the `file_ref` part's optional `figure` field, the server's own copy of a
+ * web picture. Its caption is text the model wrote; everything else is the server's record.
+ */
+export const PICTURE_COMPONENT: AnswerComponent = {
+  id: "picture",
+  name: "답변 그림",
+  issue: 307,
+  message: { kind: "optional-field", part: "file_ref", field: "figure" },
+  values: "server",
+  policy: {
+    youth: "off",
+    scheduled: "off",
+    maxPerAnswer: WEB_IMAGE_LIMITS.perAnswer,
+    enforcedBy: "server",
+    switchNames: [],
+  },
+  exceptions: [],
+  tests: {
+    // T1 every surface: the chat, desktop and phone (S1, S7), shares and forks (S2, S3). Never in an artifact (S4–S6).
+    T1: [
+      { file: "e2e/web-images.spec.ts", test: "a question with no picture word" },
+      { file: "e2e/web-images.spec.ts", test: "#315 an adult viewer" },
+      { file: "e2e/web-images.spec.ts", test: "a youth viewer of a shared answer" },
+      { file: "e2e/web-images.spec.ts", test: "#332 tall, very narrow" },
+    ],
+    // T2 the fallbacks: a file that is no picture, a youth viewer, a mask, a request that fails, an answer still written.
+    T2: [
+      { file: "apps/server/test/web-images.test.ts", test: "not a picture, or a broken one" },
+      { file: "e2e/web-images.spec.ts", test: "a youth viewer of a shared answer" },
+      { file: "apps/server/test/web-images.test.ts", test: "the same picture again is masked again" },
+      { file: "e2e/web-images.spec.ts", test: "#332 a picture whose request fails" },
+      {
+        file: "apps/web/test/web-figure.test.ts",
+        test: "while the answer is written its pictures are pending",
+      },
+      { file: "apps/server/test/web-images.test.ts", test: "#608: a registered value in a caption" },
+    ],
+    // T3 a build from before drops the field and shows the file.
+    T3: [{ file: "apps/server/test/web-images.test.ts", test: "#608: a build from before the pictures" }],
+    // T4 the picture's name and its link.
+    T4: [
+      { file: "e2e/web-images.spec.ts", test: "#332 a picture whose request fails" },
+      { file: "apps/web/test/web-figure.test.ts", test: "a paragraph that is only the marker" },
+    ],
+    // T5 no request outside, masks, every response site, scheduled runs.
+    T5: [
+      { file: "e2e/web-images.spec.ts", test: "a question with no picture word" },
+      { file: "apps/server/test/web-images.test.ts", test: "a picture address carrying a known secret" },
+      { file: "apps/server/test/web-images.test.ts", test: "each response site of docs/ops.md" },
+      { file: "apps/server/test/web-images.test.ts", test: "a scheduled run's scope" },
+    ],
+    // T6 what is not shown, and why: its bytes, the same one twice, a fourth.
+    T6: [
+      { file: "apps/server/test/web-images.test.ts", test: "sound, still, a size we show" },
+      { file: "apps/server/test/web-images.test.ts", test: "limits: the same handle twice" },
+      { file: "apps/server/test/web-images.test.ts", test: "a distinct fourth valid picture" },
+    ],
+  },
+};
+
+/** `mermaid` — 다이어그램 (#182, #200, #183): a diagram the model writes as code in a fenced block. */
+export const MERMAID_COMPONENT: AnswerComponent = {
+  id: "mermaid",
+  name: "다이어그램",
+  issue: 182,
+  message: { kind: "fence", langs: ["mermaid"] },
+  values: "model",
+  policy: { youth: "on", scheduled: "on", maxPerAnswer: null, enforcedBy: null, switchNames: [] },
+  exceptions: [],
+  tests: {
+    // T1 every surface: the chat, 390px and a share (S1, S2, S7), a fork (S3), the artifact page, original and public link
+    // (S4, S5: code), PDF (S6).
+    T1: [
+      { file: "e2e/mermaid.spec.ts", test: "a diagram in an answer" },
+      { file: "e2e/mermaid.spec.ts", test: "at 390px: a wide diagram" },
+      { file: "e2e/mermaid.spec.ts", test: "a diagram on the artifact page" },
+      { file: "e2e/mermaid.spec.ts", test: "a public link's original keeps" },
+      { file: "apps/server/test/artifact-export.test.ts", test: "#183: the owner, a family member" },
+      { file: "apps/server/test/artifact-export.test.ts", test: "nine kinds, in lists and quotes" },
+      {
+        file: "apps/server/test/visual-blocks-runs.test.ts",
+        test: "#608: a diagram in a live share and a fork",
+      },
+    ],
+    // T2 the code in its place: a syntax error, too long, still open, masked, the drawing program not loaded.
+    T2: [
+      { file: "e2e/mermaid.spec.ts", test: "a broken diagram: the code" },
+      { file: "apps/web/test/mermaid.test.ts", test: "a source over the limit stays code" },
+      { file: "apps/web/test/mermaid.test.ts", test: "an unfinished block (still streaming)" },
+      { file: "apps/server/test/visual-blocks-runs.test.ts", test: "#608: a registered value in a diagram" },
+      { file: "apps/web/test/mermaid.test.ts", test: "#608: the drawing program that cannot load" },
+    ],
+    // T3 a build from before reads the block as text.
+    T3: [
+      {
+        file: "apps/server/test/visual-blocks-runs.test.ts",
+        test: "#608: a diagram in a live share and a fork",
+      },
+    ],
+    // T4 the drawing's name, code and enlarged view by keyboard.
+    T4: [
+      { file: "apps/web/test/mermaid.test.ts", test: "a finished block waits" },
+      { file: "e2e/mermaid.spec.ts", test: "a diagram in an answer" },
+    ],
+    // T5 no request outside, the frame's isolation, hostile sources, masks and the public link's check, youth and schedules.
+    T5: [
+      { file: "e2e/mermaid.spec.ts", test: "a diagram in an answer" },
+      { file: "e2e/mermaid.spec.ts", test: "a contaminated diagram frame" },
+      { file: "e2e/mermaid.spec.ts", test: "hostile diagrams never run" },
+      { file: "apps/server/test/artifact-export.test.ts", test: "known values, in several forms" },
+      { file: "apps/server/test/visual-blocks-runs.test.ts", test: "#608: a registered value in a diagram" },
+      { file: "apps/server/test/schedule-run.test.ts", test: "a scheduled run and a youth account" },
+    ],
+    // T6 what is not drawn, and why: length, size, a config.
+    T6: [
+      { file: "apps/web/test/mermaid.test.ts", test: "a source over the limit stays code" },
+      { file: "apps/web/test/mermaid.test.ts", test: "a too-large SVG is refused" },
+      { file: "apps/web/test/mermaid.test.ts", test: "the frame's refusal of a config" },
+    ],
+  },
+};
+
 /** The registry: components made to the convention. */
 export const ANSWER_COMPONENTS: readonly AnswerComponent[] = [
   MAP_COMPONENT,
   FINANCE_CHART_COMPONENT,
   VISUAL_COMPONENT,
+  PICTURE_COMPONENT,
+  MERMAID_COMPONENT,
 ];
+
+/**
+ * The other message parts and the fields of one that may be left out — `part.field`, however deep, each by its own name —
+ * with why they are no component (#608). answer-catalog.test.ts compares both lists with the message schema: a new part
+ * or field is listed in one of them first.
+ */
+export const NOT_COMPONENTS: Readonly<Record<string, string>> = {
+  text: "글",
+  "text.plain": "쓴 그대로 보이라는 표시",
+  tool_call: "도구 사용 줄",
+  tool_result: "도구 사용 줄에 함께 보인다. 결과로 그리는 카드의 규약은 #267에서 정한다",
+  "tool_result.isError": "실패 표시",
+  citation_ref: "출처 표시",
+  "citation_ref.label": "출처의 이름",
+  artifact_ref: "아티팩트를 여는 카드",
+  "artifact_ref.version": "아티팩트의 버전",
+  "artifact_ref.finance": "금융 차트와 짝인 아티팩트라는 표시",
+  file_ref: "파일을 내려받는 공통 표시(그림 미리보기, 소리 재생 포함)",
+  "file_ref.name": "파일 이름",
+  "file_ref.figure.width": "답변 그림의 크기",
+  "file_ref.figure.height": "답변 그림의 크기",
+  "file_ref.figure.withheld": "답변 그림을 보이지 않는다는 표시",
+  table: "표",
+  "table.columns.unit": "칸의 단위",
+  "table.source": "표의 출처",
+  "table.asOf": "표의 기준 시각",
+  "table.artifactId": "같은 표의 아티팩트",
+  "table.artifactVersion": "그 아티팩트의 버전",
+  divider: "대화의 구분선",
+  "divider.runtime": "구분선에 적는 런타임",
+  "divider.model": "구분선에 적는 모델",
+  finance_note: "출처 상자",
+  "finance_note.sources.market": "출처의 시장",
+  "finance_note.sources.queried": "출처의 조회 시각",
+  "finance_note.more": "출처 상자의 나머지 줄",
+  "finance_note.more.market": "출처의 시장",
+  "finance_note.more.queried": "출처의 조회 시각",
+  citation_note: "출처 상자",
+  "citation_note.citations.fileId": "출처인 파일",
+  "citation_note.citations.citationId": "출처의 id",
+  "citation_note.citations.locator": "출처인 파일 안의 자리",
+  "citation_note.citations.locator.page": "쪽",
+  "citation_note.citations.locator.line": "줄",
+  "citation_note.citations.locator.paragraph": "문단",
+  "citation_note.citations.locator.table": "표의 차례",
+  "citation_note.citations.locator.row": "표의 행",
+  "citation_note.citations.locator.col": "표의 열",
+  "citation_note.citations.locator.sheet": "시트 이름",
+  "citation_note.citations.locator.range": "칸의 범위",
+  "citation_note.citations.locator.slide": "슬라이드",
+  "citation_note.citations.locator.footnote": "각주 번호",
+  "citation_note.citations.locator.endnote": "미주 번호",
+  "citation_note.citations.locator.bbox": "쪽 안의 네모",
+  "citation_note.citations.locator.charRange": "글자의 범위",
+  "citation_note.unbacked": "출처 없는 번호라는 표시",
+  "citation_note.units": "문단을 센 방법의 판",
+  research: "깊이 조사 카드. 규약은 #267에서 정한다",
+  reasoning: "밖으로 나가지 않는 파트",
+};

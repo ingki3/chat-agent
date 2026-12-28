@@ -137,7 +137,13 @@ test("a diagram in an answer: drawn once finished (no flicker), one img, source 
   await useAccount(page, MOM);
   const problems = watchPage(page);
   const requested: string[] = [];
-  page.on("request", (r) => requested.push(new URL(r.url()).pathname));
+  /** Every http(s) request that leaves the app's origin (#608, as web-images.spec.ts `watch`): none at all. */
+  const outside: string[] = [];
+  page.on("request", (r) => {
+    requested.push(new URL(r.url()).pathname);
+    if (/^https?:/.test(r.url()) && new URL(r.url()).origin !== new URL(baseURL!).origin)
+      outside.push(r.url());
+  });
   const tag = crypto.randomUUID().slice(0, 8);
   const conv = await newConversation(page.request, baseURL!, `다이어그램 ${tag}`);
   await page.goto(`/c/${conv.id}`);
@@ -195,15 +201,20 @@ test("a diagram in an answer: drawn once finished (no flicker), one img, source 
   expect(requested).toContain("/mermaid-frame");
   expect(requested.some((p) => /^\/assets\/mermaid-frame-.*\.js$/.test(p))).toBe(true);
 
-  // Source and back.
-  await block.getByTestId("mermaid-toggle").click();
+  // Source and back, by keyboard (#608).
+  const byKey = async (id: string) => {
+    await block.getByTestId(id).focus();
+    await expect(block.getByTestId(id)).toBeFocused();
+    await page.keyboard.press("Enter");
+  };
+  await byKey("mermaid-toggle");
   await expect(block).toHaveAttribute("data-state", "source");
   await expect(block.locator("pre")).toContainText('A["질문 받기"]');
-  await block.getByTestId("mermaid-toggle").click();
+  await byKey("mermaid-toggle");
   await expect(block).toHaveAttribute("data-state", "diagram");
 
-  // Zoom: a dialog with the picture; Escape closes it.
-  await block.getByTestId("mermaid-zoom-open").click();
+  // Zoom, by keyboard: a dialog with the picture; Escape closes it.
+  await byKey("mermaid-zoom-open");
   const zoom = page.getByTestId("mermaid-zoom");
   await expect(zoom).toBeVisible();
   await expect(zoom.locator("img")).toHaveAttribute("src", /^blob:/);
@@ -240,6 +251,7 @@ test("a diagram in an answer: drawn once finished (no flicker), one img, source 
   await expect(block.getByTestId("mermaid-img")).not.toHaveAttribute("src", lightSrc!);
   await expect(block.getByTestId("mermaid-img")).toBeVisible();
   expect(problems).toEqual([]);
+  expect(outside).toEqual([]);
 });
 
 test("hostile diagrams never run anything: click callbacks, onerror labels, javascript: links", async ({

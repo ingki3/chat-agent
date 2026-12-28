@@ -23,6 +23,7 @@ import { createFamily } from "./helpers/permission-matrix.js";
  * Visual blocks under the run manager (#412 C3, C8, C9 — the convention of #367): the block is text of the answer, so a
  * share, a fork and a build from before have it as written; a registered value in it is masked, and no public link
  * shows one. How it is drawn: packages/shared/test/visual*.test.ts, artifact-visual.test.ts, e2e/visual.spec.ts.
+ * The diagrams (#608) are such blocks too: drawn by the app alone — apps/web/test/mermaid.test.ts, e2e/mermaid.spec.ts.
  */
 const closers: (() => Promise<unknown>)[] = [];
 afterEach(async () => {
@@ -48,6 +49,7 @@ const heatmap = {
   unit: "분",
 };
 const fence = (spec: unknown) => `\`\`\`chart\n${JSON.stringify(spec)}\n\`\`\``;
+const diagram = (label = "답변") => `\`\`\`mermaid\nflowchart LR\n  A["질문"] --> B["${label}"]\n\`\`\``;
 
 async function world() {
   const runtime = new FakeRuntime({ runTools: true });
@@ -239,5 +241,57 @@ describe("a registered value in a visual block (#412 C8)", () => {
       expect(await w.link(id)).toMatchObject({ status: 422, body: { error: "public_link_secret" } });
       expect((await w.as().get(`${path}/raw`)).body).not.toContain(later);
     }
+  });
+});
+
+describe("a diagram is text of the answer too (#608)", () => {
+  it("#608: a diagram in a live share and a fork is the code as written, and a build from before the diagrams reads it as text", async () => {
+    const w = await world();
+    const block = diagram();
+    expect(textOf(await w.ask(`/mdecho\n${block}`))).toBe(block);
+    const viewer = w.as(w.f.cookies.shared);
+    const share = await w.owner.post(`/api/conversations/${w.c.id}/shares`, {
+      target: { audience: "users", userIds: [w.f.users.shared.id] },
+      mode: "live",
+    });
+    const view = await viewer.get(`/api/shares/${share.json<{ id: string }>().id}/view`);
+    const fork = await viewer.post(`/api/shares/${share.json<{ id: string }>().id}/fork`);
+    expect(fork.statusCode, fork.body).toBe(201);
+    const copy = fork.json<{ conversation: { id: string } }>().conversation.id;
+    const lists = [
+      await w.owner.get(`/api/conversations/${w.c.id}/messages`),
+      await viewer.get(`/api/conversations/${copy}/messages`),
+    ];
+    // Before #182, as far as this answer goes: a text part. Strict: the diagram adds nothing beside its text.
+    const BeforeText = z.strictObject({ type: z.literal("text"), text: z.string() });
+    const answer = Message.extend({ role: z.literal("assistant"), parts: z.array(BeforeText) });
+    const last = (messages: Message[]) => messages.filter((m) => m.role === "assistant").at(-1);
+    const answers = [
+      ...lists.map((r) => last(r.json<{ items: Message[] }>().items)),
+      last(view.json<SharedView>().messages),
+    ].map((m) => answer.parse(m));
+    expect(answers).toHaveLength(3);
+    for (const { parts } of answers) expect(textOf(parts)).toBe(block);
+  });
+
+  it("#608: a registered value in a diagram is masked in the answer; one registered later stops the public link", async () => {
+    const w = await world();
+    const secret = `SynthFlow${crypto.randomUUID().slice(0, 8)}`;
+    const later = `SynthLater${crypto.randomUUID().slice(0, 8)}`;
+    knownSecrets.add(secret);
+    expect(textOf(await w.ask(`/mdecho\n${diagram(secret)}`))).toBe(diagram(KNOWN_PLACEHOLDER));
+
+    const open = await w.artifact("나중 것", diagram(later));
+    const made = await w.link(open);
+    expect(made.status).toBe(201);
+    // The public page has the code, not a picture.
+    const before = await w.as().get(`${made.body.path}/raw`);
+    expect(before.body).toContain(later);
+    expect(before.body).not.toMatch(/<svg|<img/i);
+    knownSecrets.add(later);
+    const check = await w.owner.get(`/api/artifacts/${open}/public-links/check?version=1`);
+    expect(check.json<PublicLinkCheck>().secret).toBe(true);
+    expect(await w.link(open)).toMatchObject({ status: 422, body: { error: "public_link_secret" } });
+    expect((await w.as().get(`${made.body.path}/raw`)).body).not.toContain(later);
   });
 });

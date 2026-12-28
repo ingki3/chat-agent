@@ -9,7 +9,10 @@ import { z } from "zod";
 import {
   CSRF_HEADER,
   FileRefPart,
+  Message,
+  MessagePart as MessagePartSchema,
   refusesPictures,
+  SharedView,
   WEB_IMAGE_LIMITS,
   type MessagePart,
   type Run,
@@ -38,7 +41,7 @@ import {
 import { FIXTURE_PICTURES } from "../src/runtime/fixture-pictures.js";
 import { missingUnits } from "../src/citations/checker.js";
 import { speechTools } from "../src/media/speech-audio.js";
-import { knownSecrets, scrubKnown, scrubKnownDeep } from "../src/secrets/known.js";
+import { KNOWN_PLACEHOLDER, knownSecrets, scrubKnown, scrubKnownDeep } from "../src/secrets/known.js";
 import { WEB_CODES as LOGGABLE_WEB_CODES } from "../src/observability/policy.js";
 import { WEB_CODES, WebService } from "../src/web/service.js";
 import { SourceStore } from "../src/web/sources.js";
@@ -2735,6 +2738,82 @@ describe("#328: pictures unless the turn refuses them", () => {
     },
     MANY_TURNS_MS,
   );
+});
+
+// ------------------------------------------------------------------------- the convention's template (#367 T2, T3)
+
+describe("a picture's caption and an earlier build (#608)", () => {
+  it("#608: a registered value in a caption is masked in the stored answer; one registered later in every answer sent after", async () => {
+    const t = await start();
+    const c = t.app.conversations!.create(t.f.users.owner.id);
+    const early = `SynthCaption${crypto.randomUUID().slice(0, 8)}`;
+    const later = `SynthLater${crypto.randomUUID().slice(0, 8)}`;
+    closers.push(() => [early, later].forEach((s) => knownSecrets.remove(s)));
+    knownSecrets.add(early, { fresh: true });
+    // The model writes it: a turn registered by name, so the value is not in the user's message (masked on its own).
+    NAMED.set("caption608", [
+      { call: "web_fetch", input: { url: IMAGE_PAGE.url } },
+      { call: "web_image_attach", input: { image: "$0.imageHandle", caption: `${early} 그리고 ${later}` } },
+      { text: "[그림 1]" },
+    ]);
+    closers.push(() => NAMED.delete("caption608"));
+    const r = await t.send(c.id, "/named caption608");
+    const row = t.db.$client.prepare("SELECT caption FROM web_images").get() as { caption: string };
+    for (const caption of [figuresOf(r.parts)[0]!.figure!.caption, row.caption])
+      expect(caption).toBe(`${KNOWN_PLACEHOLDER} 그리고 ${later}`);
+    knownSecrets.add(later, { fresh: true });
+    const again = await t.api(t.f.cookies.owner, "GET", `/api/conversations/${c.id}/messages`);
+    expect(again.statusCode).toBe(200);
+    const [ref] = again.json<{ items: Message[] }>().items.flatMap((m) => figuresOf(m.parts));
+    expect(ref!.figure!.caption).toBe(`${KNOWN_PLACEHOLDER} 그리고 ${KNOWN_PLACEHOLDER}`);
+    // The picture itself is still there: only the words are masked (the screen shows them as they are, web-figure.test.ts).
+    expect(ref!.fileId).not.toBe("");
+  });
+
+  it("#608: a build from before the pictures reads the answer, a share and a fork of it: the file, without the figure", async () => {
+    const t = await start();
+    const c = t.app.conversations!.create(t.f.users.owner.id);
+    await t.send(c.id, "/cite image 사진 보여줘");
+    const share = await t.api(t.f.cookies.owner, "POST", `/api/conversations/${c.id}/shares`, {
+      target: { audience: "users", userIds: [t.f.users.shared.id] },
+      mode: "live",
+    });
+    const { id } = share.json<{ id: string }>();
+    const view = await t.api(t.f.cookies.shared, "GET", `/api/shares/${id}/view`);
+    const fork = await t.api(t.f.cookies.shared, "POST", `/api/shares/${id}/fork`, {});
+    expect(fork.statusCode, fork.body).toBe(201);
+    const copy = fork.json<{ conversation: { id: string } }>().conversation.id;
+    const lists = [
+      await t.api(t.f.cookies.owner, "GET", `/api/conversations/${c.id}/messages`),
+      await t.api(t.f.cookies.shared, "GET", `/api/conversations/${copy}/messages`),
+    ];
+    // This build has the figure in all three.
+    for (const r of [...lists, view]) expect(r.body).toContain('"figure":{');
+
+    // `file_ref` as it was before #307, kept here; the other parts as they are.
+    const BeforeFile = z.object({
+      type: z.literal("file_ref"),
+      fileId: z.string(),
+      name: z.string().optional(),
+    });
+    const others = MessagePartSchema.options.filter((o) => o.shape.type.value !== "file_ref");
+    const BeforeMessage = Message.extend({ parts: z.array(z.union([BeforeFile, ...others])) });
+    const answers = [
+      ...lists.map((r) => BeforeMessage.array().parse(r.json<{ items: unknown }>().items)),
+      SharedView.extend({ messages: z.array(BeforeMessage) }).parse(view.json()).messages,
+    ].map((messages) => messages.filter((m) => m.role === "assistant").at(-1)!);
+    expect(answers).toHaveLength(3);
+    for (const { parts } of answers) {
+      expect(parts.filter((p) => p.type === "file_ref")).toEqual([
+        {
+          type: "file_ref",
+          fileId: expect.stringMatching(/./),
+          name: expect.stringMatching(/^web-image-.*\.png$/),
+        },
+      ]);
+      expect(parts.flatMap((p) => (p.type === "text" ? [p.text] : [])).join("")).toContain("[그림 1]");
+    }
+  });
 });
 
 // ---------------------------------------------------------------------------------------------------- real ffmpeg

@@ -101,11 +101,12 @@
 <!-- #367 확정본 끝 -->
 
 ## 레지스트리 (코드)
-- `packages/shared/src/answer-components.ts`의 `ANSWER_COMPONENTS`: 규약대로 만든 구성 요소의 항목 — 메시지 형태(F2), 값의 출처(F3), 정책(F7), 합의한 예외(F6), T1~T6마다 시험(F9). 지금은 지도, 금융 차트, 시각 블록 셋이다. 남은 둘(답변 그림·mermaid)은 다음에 손댈 때 들어온다(Q1·Q2).
+- `packages/shared/src/answer-components.ts`의 `ANSWER_COMPONENTS`: 규약대로 만든 구성 요소의 항목 — 메시지 형태(F2), 값의 출처(F3), 정책(F7), 합의한 예외(F6), T1~T6마다 시험(F9). 지도, 금융 차트, 시각 블록, 답변 그림, 다이어그램 다섯이다. 최대 개수가 `null`이면 정한 것이 없다는 뜻이다.
+- 같은 파일의 `NOT_COMPONENTS`: 구성 요소가 아닌 메시지 파트와 비워 둘 수 있는 필드(안쪽의 것도)를 이름 하나하나와 까닭으로 적는다. **답변에 새 파트나 필드를 더하면 두 목록 가운데 하나에 먼저 적는다.** `apps/server/test/answer-catalog.test.ts`가 메시지 스키마를 읽어 두 목록과 양쪽으로 견주고, 빠진 이름과 할 일을 말한다(#608). 메시지에 남지 않고 화면에만 그리는 것은 이 시험이 보지 못한다.
 - `apps/server/test/answer-components.test.ts`가 확인한다.
   - 항목마다 T1~T6에 시험이 있고, 그 이름의 시험이 그 파일에 있는지. T2·T4·T6에는 그 구성 요소 자신의 시험이 있는지.
-  - 최대 개수가 서버의 상한(금융 차트와 시각 블록은 지침의 개수)과 같은지, 스위치 이름이 도구의 스킬과 같은지, 지도의 도구 설명에 G2 네 가지가 있는지.
-  - 이 문서: 규약 본문이 확정본 그대로인지(고정값), 지도·금융 차트·시각 블록 항목의 F1~F11이 모두 찼는지, F6의 B1~B7마다 근거가 하나 이상 있는지(해당 없으면 까닭), 그 `file:line`이 있는 파일·줄이고 그 줄에 적은 이름이 있는지.
+  - 최대 개수가 서버의 상한(금융 차트와 시각 블록은 지침의 개수, 다이어그램은 정한 개수 없음)과 같은지, 답변 그림을 서버가 청소년 계정과 예약 실행에 내놓지 않는지, 스위치 이름이 도구의 스킬과 같은지, 지도의 도구 설명에 G2 네 가지가 있는지.
+  - 이 문서: 규약 본문이 확정본 그대로인지(고정값), 다섯 항목의 F1~F11이 모두 찼는지, 펜스 블록의 언어가 모두 F2에 적혀 있는지, F6의 B1~B7마다 근거가 하나 이상 있는지(해당 없으면 까닭), 그 `file:line`이 있는 파일·줄이고 그 줄에 적은 이름이 있는지.
   - 기존 넷의 지침(`common.md`의 '다이어그램'·'시각 요소', `finance.md`의 차트 줄 여섯, `pictures.md`)과 버전이 그대로인지(#367 C8 — 바꾸면 G3대로 버전을 올리고 시험의 고정값을 고친다).
 
 ## 지도 항목 (#362)
@@ -145,7 +146,7 @@
 | 필드 | 값 |
 |---|---|
 | F1 이름·상태 | `visual` · 시각 블록 · #265(차트와 카드), #412(차트 종류 더하기) · 규약대로 |
-| F2 메시지 형태 | (나) 글 파트 안 펜스 블록 다섯(`chart`, `stats`, `steps`, `compare`, `timeline`), 값 내장(JSON 객체 하나, 원본 20,000자까지). 스키마 `packages/shared/src/visual/spec.ts` 한 곳 |
+| F2 메시지 형태 | (나) 글 파트 안 펜스 블록 다섯(`chart`, `stats`, `steps`, `compare`, `timeline`), 값 내장(JSON 객체 하나, 원본 20,000자까지). 스키마 `packages/shared/src/visual/spec.ts` 한 곳. 강조 상자 다섯(`[!NOTE]`, `[!TIP]`, `[!IMPORTANT]`, `[!WARNING]`, `[!CAUTION]`)도 이 구성 요소의 것이지만 펜스가 아니라 인용문 표식이다(`packages/shared/src/visual/callout.ts`) |
 | F3 값의 출처 | (나) 모델이 쓴 값. 형식과 한도는 `parseVisualBlock`이 앱, 서버, 인용 검사에서 똑같이 정하고, 어긋나면 그리지 않는다. 숫자를 자료나 사용자가 준 값만 쓰라는 것은 지침이다. 폭포의 누계와 합계는 앱이 십진수로 정확히 더한다 |
 | F4 그리는 곳 | 앱(React SVG, `apps/web/src/chat/visual/VisualBlock.tsx`)과 서버(스크립트 없는 SVG·HTML, `apps/server/src/artifacts/visual.ts`)가 같은 배치(`layout.ts`)를 쓴다 |
 | F5 표면별 표시 | S1 그림. 어긋나면 그 자리에 코드와 까닭 한 줄, 쓰는 중에는 자리 표시. S2·S3 S1과 같다(글이라 그대로 간다). S4 마크다운 아티팩트는 S1과 같고, 발표 자료는 만들 때의 그림이 HTML에 저장된다. S5·S6 서버의 그림(넓은 것과 좁은 것)과 접힌 표. 서버의 히트맵 칸에는 도움말이 없고 값은 표에 있다. S7 폭에 맞춰 다시 그리고, 값은 누르거나 '표로 보기'로 읽는다. S8 모르는 차트 종류면 코드와 까닭 |
@@ -166,6 +167,38 @@
 | `waterfall` 폭포 | 2~20개. 첫 항목이 처음 값이고 나머지가 증감이다. 앱이 만드는 합계는 세지 않는다 | 1개 | 거절 | `totalLabel`(1~40자, 없으면 "합계") |
 | `heatmap` 히트맵 | 열 1~31개 | 행 1~24개 | 빈 칸. 모든 칸이 비었을 때만 거절 | 없음 |
 | `dumbbell` 덤벨(아직 그리지 않음) | 1~60개 | 2개. 앞의 것이 전, 뒤의 것이 후 | 그 점만 없음. 한 계열이 모두 비면 거절 | 없음 |
+
+## 답변 그림 항목 (#307, #328, #332)
+
+| 필드 | 값 |
+|---|---|
+| F1 이름·상태 | `picture` · 답변 그림 · #307(답변 안 출처 이미지), #328(거절한 턴에만 없음), #332(비율과 크기) · 규약대로 |
+| F2 메시지 형태 | (가) 기존 `file_ref` 파트의 선택 필드 `figure`(번호, 캡션, 출처 페이지와 사이트, 크기, 보류 표시), 참조(서버가 저장한 대화 파일의 id). 글에서는 혼자 한 문단인 `[그림 N]`이 그 번호의 자리이고, 자리가 없으면 답 아래에 나온다. 스키마 `packages/shared/src/chat.ts`의 `FileRefPart`, 꼴 `packages/shared/src/web-images.ts`의 `FileFigure` |
+| F3 값의 출처 | (가) 그림, 크기, 출처 주소는 서버의 기록이다. 모델은 이번 답에서 받은 핸들(`w1` 같은 것)만 고르고 그림의 주소는 보지 못한다. **캡션은 모델이 쓴 글**이다(120자까지) |
+| F4 그리는 곳 | 앱(React, `apps/web/src/chat/WebFigure.tsx`)만. 서버의 사본을 같은 출처에서 불러온다. 서버 그리기 없음(아티팩트에 들어가지 않음) |
+| F5 표면별 표시 | S1 그림, 캡션, 출처 링크, '내려받기'. 쓰는 중에는 자리 표시, 파일을 불러오지 못하면 같은 상자에 캡션. 넣지 못한 그림은 자리가 생기지 않고 답이 글로 말한다. S2 S1과 같다. 청소년 열람자는 캡션과 출처, 안내 한 줄만. S3 사본의 그림. 청소년이 이어 쓰면 파일을 복사하지 않아 캡션과 출처만. 청소년 계정은 자기 대화에서도 같다. S4·S5·S6 해당 없음 — 메시지 파트라 아티팩트에 들어가지 않는다. S7 답 칸의 너비에 맞춘다(비율은 1:4~4:1, 넘는 부분만 잘림). S8 파일로 보이고 글에는 `[그림 N]`이 글자로 남는다 |
+| F6 보안 경계 | 예외 없음. **B1** 알려진 비밀이 든 그림 주소나 페이지 주소는 후보로 받지 않는다(`carriesSecret` (`apps/server/src/web/images.ts:774-779`)). **B2** 화면은 서버의 사본만 부르고(`files.url` (`apps/web/src/chat/WebFigure.tsx:78-81`)) 앱의 CSP도 바깥 그림을 막는다(`APP_CSP` (`apps/server/src/app.ts:209-214`)). 출처 링크는 사용자가 눌러야 열린다. **B3** 서버가 공개 주소만 받아 온다(`checkUrl` (`apps/server/src/web/images.ts:771`), `fetchImage` (`apps/server/src/web/service.ts:735`)). 바이트를 검사하고(`checkSource` (`apps/server/src/web/images.ts:1053`)) 샌드박스에서 새로 만든 사본만 저장한다(`reencode` (`apps/server/src/web/images.ts:1061`)). **B4** 해당 없음(모델이나 바깥의 스크립트를 돌리지 않는다. 그림은 새로 만든 PNG나 JPEG이고 캡션은 글로 그린다). **B5** 외부 전송: 받아 오기 직전에 주소를 다시 본다(`carriesSecret` (`apps/server/src/web/images.ts:1033`)). 저장: 캡션, 사이트, 페이지 주소를 가려 쓴다(`scrubKnown` (`apps/server/src/web/images.ts:403-405`)). 저장된 답에서도 캡션, 사이트, 주소는 가릴 수 있는 칸이다(`PART_FREE` (`apps/server/src/secrets/serialized.ts:368-380`)). 읽기: 파트를 만들 때(`figureOf` (`apps/server/src/web/images.ts:464-469`))와 답을 읽어 줄 때(`scrubParts` (`apps/server/src/conversations/store.ts:223`)) 지금 아는 비밀을 가리고, 모든 응답을 보내기 전에 한 번 더 가린다(`registerResponseScrub` (`apps/server/src/app.ts:623`)). 화면은 받은 캡션을 글 그대로 보이므로 응답에서 가려지면 화면에서도 가려진다(`figcaption` (`apps/web/src/chat/WebFigure.tsx:102-104`)). **B6** 공개 링크에는 나가지 않는다(아티팩트에 들어가지 않는다). 공유에서는 볼 수 없는 사람에게 그림을 뺀다(`projectPart` (`apps/server/src/shares/views.ts:14-21`), `withheldFigure` (`apps/server/src/shares/views.ts:24-28`)). **B7** 출처 링크는 서버가 검사한 페이지 주소이고(`checkUrl` (`apps/server/src/web/images.ts:775`)) 화면은 http(s)만 링크로 만든다(`pageHref` (`apps/web/src/chat/WebFigure.tsx:25-32`)) |
+| F7 정책 | P1 청소년 계정 끔(그림을 넣지도 보지도 못한다). P2 예약 실행 끔. P3 한 답에 3장까지 — 서버(`WEB_IMAGE_LIMITS.perAnswer`, 넷째는 `web_image_limit`). P4 켜고 끄는 스위치 없음. 그림 해독기의 확인이 끝났고 그 차례의 사용자 메시지가 그림을 거절하지 않았을 때만 쓸 수 있다(서버의 판정 `denial`) |
+| F8 모델 지침 | 지침 `apps/server/instructions/pictures.md`(`pictures@1`), 도구 설명 `WEB_IMAGE_ATTACH_TOOL`과 이미지 검색의 설명이 함께 쓰는 상수 `WEB_IMAGE_WHEN`(언제 넣나), `WEB_IMAGE_MISSED`(넣지 못했을 때 할 말) |
+| F9 시험 | 레지스트리 `PICTURE_COMPONENT.tests`. 캡션의 가림은 저장과 응답에서 본다. 화면이 캡션을 글 그대로 보이는 것은 `web-figure.test.ts`가 따로 본다 |
+| F10 문서 | `docs/ops.md` §17.4, `docs/decisions/isolation.md` '답변 안 출처 이미지 (#307)', PRD FR-3.2, `docs/traceability.md` FR-3.2 |
+| F11 외부 형식 대응(참고) | 없음 — #267에서 정함 |
+
+## 다이어그램 항목 (#182, #200, #183)
+
+| 필드 | 값 |
+|---|---|
+| F1 이름·상태 | `mermaid` · 다이어그램 · #182(답변과 문서 화면), #200(색과 모양), #183(PDF) · 규약대로 |
+| F2 메시지 형태 | (나) 글 파트 안 펜스 블록 하나(`mermaid`), 값 내장(코드, 원본 20,000자까지). 스키마에 더한 것은 없다 |
+| F3 값의 출처 | (나) 모델이 쓴 코드. 설정 머리말과 지시문은 그리기 전에 지우고, 원본의 길이, 그림의 크기, 그리는 시간에 한도가 있다. 어긋나면 그리지 않는다 |
+| F4 그리는 곳 | 앱의 격리 프레임(`GET /mermaid-frame`)에서 그려 이미지 하나로 보인다. PDF는 서버가 같은 묶음을 내보내기 브라우저의 격리된 탭에서 돌려 그린다. 원본 페이지와 공개 링크의 화면에는 그리지 않는다 |
+| F5 표면별 표시 | S1 그림(원본 보기, 크게 보기, SVG·PNG 저장). 쓰는 중에는 코드. 문법 오류, 너무 긴 원본, 너무 큰 그림, 시간 초과, 도구를 불러오지 못함은 코드와 까닭 한 줄이고, 문법 오류에는 대화에서 '다이어그램 고치기'가 있다. S2·S3 S1과 같다(글이라 그대로 간다. 공유 화면에는 고치기 단추가 없다). S4 마크다운 아티팩트는 S1과 같고 고치기 단추가 없다. S5 대체 표현: 코드. S6 PDF는 그림(공개 링크에서 받아도 같다). 그리지 못한 블록과 한도를 넘긴 뒤의 블록은 코드. S7 폭에 맞춰 줄이고 '크게 보기'로 읽는다. S8 코드 |
+| F6 보안 경계 | 예외 없음. **B1** 해당 없음(키를 쓰는 곳이 없다. 값은 모두 답변 글에 있다). **B2** 그리는 프레임의 정책이 바깥 자원과 연결을 막고(`MERMAID_FRAME_CSP` (`apps/server/src/mermaid-frame.ts:35-53`)) 그리는 묶음은 앱이 우리 출처에서 받아 넣는다(`FRAME_BUNDLE_URL` (`apps/web/src/chat/mermaid.ts:322-325`)). PDF의 그리는 탭은 문서 하나 말고는 모든 요청을 막는다(`DRAW_CSP` (`apps/server/src/artifacts/diagrams.ts:28-31`), `Fetch.failRequest` (`apps/server/src/artifacts/diagrams.ts:191-194`)). **B3** 해당 없음(바깥 자원을 받지 않는다). **B4** 모델의 코드는 자기 출처가 없는 샌드박스 프레임에서만 읽고(`iframeEnv` (`apps/web/src/chat/mermaid.ts:292-296`)) 설정은 먼저 지운다(`prepareSource` (`apps/web/src/chat/mermaid-config.ts:51`), `securityLevel` (`apps/web/src/chat/mermaid-config.ts:216`)). 앱 문서에는 이미지 하나만 들어온다(`DiagramImage` (`apps/web/src/chat/MermaidBlock.tsx:127-141`)). **B5** 블록은 글 파트의 글이라 답변과 함께 가려진다(`PART_FREE` (`apps/server/src/secrets/serialized.ts:368-372`)). 아티팩트는 저장하고 읽을 때 가리고(`scrubStored` (`apps/server/src/artifacts/store.ts:178`)), PDF는 그림의 글자에 알려진 비밀이 보이면 그 블록을 코드로 둔다(`o.known.in` (`apps/server/src/artifacts/diagrams.ts:224`)). **B6** 마크다운 아티팩트로 공개 링크에 나갈 수 있고, 사전 검사가 코드의 글까지 읽는다(`checkVersion` (`apps/server/src/public-links/check.ts:441`)). 비밀이 있으면 링크를 만들지 않는다(`public_link_secret` (`apps/server/src/public-links/routes.ts:328-331`)). **B7** 해당 없음(그림은 이미지라 안에 적힌 링크를 누를 수 없다) |
+| F7 정책 | P1 청소년 계정 켬. P2 예약 실행 켬. P3 정한 개수 없음(레지스트리에서 `null`). 지침은 그림 하나의 크기(노드 15개 이하)만 말하고, 시각 블록의 3개에도 넣지 않는다. P4 켜고 끄는 곳 없음(늘 켜짐). 있던 그대로 적었다 |
+| F8 모델 지침 | `apps/server/instructions/common.md`(`common@20`)의 '다이어그램' 절 |
+| F9 시험 | 레지스트리 `MERMAID_COMPONENT.tests` |
+| F10 문서 | `docs/ops.md` §47(다이어그램)·§18.4(PDF), `docs/decisions/isolation.md` 'mermaid 다이어그램 (#182)', PRD FR-3.2, `docs/traceability.md` FR-3.2 |
+| F11 외부 형식 대응(참고) | 없음 — #267에서 정함 |
 
 ## 변경 기록
 - 2026-12-18 규약 v1 확정(#367 명세 v1, 명확화 Q1~Q3).
@@ -193,3 +226,7 @@
   - 행의 이름과 열의 이름은 한 줄에 `세로: … · 가로: …`로 적는다. 하나만 있어도 어느 쪽인지 알 수 있게 한다.
   - 서버가 만드는 그림에는 칸마다의 도움말을 넣지 않는다. 24행 31열이면 도움말만으로 HTML이 두 배가 넘게 커지고, 값은 바로 아래 표에 있다.
   - 공통 지침을 `common@20`으로 올렸다(히트맵의 쓰임, 한도, 빈 칸, 예 하나). 앞의 열 종류는 그림, 표, CSV가 그대로다(고정값 시험).
+- 2026-12-28 #608 — 답변 그림과 다이어그램을 레지스트리에 올리고('답변 그림 항목', '다이어그램 항목'), 새 파트나 필드가 목록에 없으면 시험이 실패하게 했다. 기존 넷이 모두 들어왔다. 동작, 저장 형식, 지침은 그대로다.
+  - 차이 표의 답변 그림 F9·F10과 다이어그램 F4·S5·S6·P1·P2·P3·F9는 지금 동작을 그대로 적어 채웠다. PDF의 그림은 #183에서 이미 들어왔고, 원본 페이지와 공개 링크의 화면은 코드가 대체 표현이다. 차이 표는 확정본이라 그대로 둔다.
+  - 레지스트리의 메시지 형태에 새 파트(규약 F2의 (다))를, 최대 개수에 `null`(정한 것 없음)을 더했다.
+  - 카드와 글 표식을 넣는 자리를 정해 목록에 없는 이름을 막는 것은 #608의 다음 PR이다.
