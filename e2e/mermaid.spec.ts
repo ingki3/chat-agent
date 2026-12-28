@@ -193,6 +193,7 @@ test("a diagram in an answer: drawn once finished (no flicker), one img, source 
   await expect(block.locator("img")).toHaveCount(1);
   await expect(img).toHaveAttribute("src", /^blob:/);
   await expect(img).toBeVisible();
+  await expect(img).toHaveAttribute("alt", "다이어그램"); // its name (#608)
   expect(await img.evaluate((i: HTMLImageElement) => i.naturalWidth > 50 && i.complete)).toBe(true);
   expect(await page.locator(".md svg").count()).toBe(0);
   await expect(block).toHaveAttribute("data-theme", "light");
@@ -218,6 +219,7 @@ test("a diagram in an answer: drawn once finished (no flicker), one img, source 
   const zoom = page.getByTestId("mermaid-zoom");
   await expect(zoom).toBeVisible();
   await expect(zoom.locator("img")).toHaveAttribute("src", /^blob:/);
+  await expect(zoom.locator("img")).toHaveAttribute("alt", "다이어그램 (크게)");
   await page.keyboard.press("Escape");
   await expect(zoom).toHaveCount(0);
 

@@ -390,11 +390,8 @@ export const MERMAID_COMPONENT: AnswerComponent = {
         test: "#608: a diagram in a live share and a fork",
       },
     ],
-    // T4 the drawing's name, code and enlarged view by keyboard.
-    T4: [
-      { file: "apps/web/test/mermaid.test.ts", test: "a finished block waits" },
-      { file: "e2e/mermaid.spec.ts", test: "a diagram in an answer" },
-    ],
+    // T4 the drawing's name (also enlarged), code and enlarged view by keyboard.
+    T4: [{ file: "e2e/mermaid.spec.ts", test: "a diagram in an answer" }],
     // T5 no request outside, the frame's isolation, hostile sources, masks and the public link's check, youth and schedules.
     T5: [
       { file: "e2e/mermaid.spec.ts", test: "a diagram in an answer" },
