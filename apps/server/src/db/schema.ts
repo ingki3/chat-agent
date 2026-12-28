@@ -469,7 +469,10 @@ export const connections = sqliteTable(
       .notNull()
       .default("untested"),
     lastTestAt: integer("last_test_at"),
-    /** Fixed code of the last test's outcome (`ok`, `test_no_stream`, `runtime_auth`, …) — never runtime text. */
+    /**
+     * Fixed code of the last test's outcome (`ok`, `test_no_stream`, `runtime_auth`, …) — never runtime text. While
+     * `status` is `expired` it is the sign-in a run was refused with, and `lastTestAt` stays of the test before.
+     */
     lastTestCode: text("last_test_code"),
     disconnectedAt: integer("disconnected_at"),
     createdAt: integer("created_at").notNull(),

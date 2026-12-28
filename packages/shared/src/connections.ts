@@ -27,7 +27,10 @@ export const Connection = z.object({
   accountEmail: z.string().nullable(),
   status: ConnectionStatus,
   lastTestAt: z.number().nullable(),
-  /** Fixed code of the last test (`ok`, `test_no_stream`, `test_no_tool`, `test_no_skill`, `runtime_auth`, …). */
+  /**
+   * Fixed code of the last test (`ok`, `test_no_stream`, `test_no_tool`, `test_no_skill`, `runtime_auth`, …). While
+   * `status` is `expired` it is the sign-in a run was refused with instead, and `lastTestAt` is still of the test before.
+   */
   lastTestCode: z.string().nullable(),
   /** Usage limits in force now (#19): new conversations whose model they cover start elsewhere meanwhile. */
   limits: z.array(z.lazy(() => ConnectionLimit)),
