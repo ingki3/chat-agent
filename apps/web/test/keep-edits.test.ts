@@ -41,16 +41,17 @@ vi.mock("../src/chat/stream.js", async (orig) => ({
   ...(await orig<object>()),
   useRunStream: () => ({ live: null, reconnect: () => {} }),
 }));
-vi.mock("../src/chat/scroll.js", async (orig) => ({
-  ...(await orig<object>()),
-  useStickToBottom: () => ({
+vi.mock("../src/chat/scroll.js", async (orig) => {
+  // The same functions at every render, as the real one's: a callback made anew each time would hide one out of date.
+  const thread = {
     scroller: { current: null },
     content: { current: null },
     away: false,
     toBottom: () => {},
     release: () => {},
-  }),
-}));
+  };
+  return { ...(await orig<object>()), useStickToBottom: () => thread };
+});
 vi.mock("../src/chat/first-display.js", async (orig) => ({
   ...(await orig<object>()),
   useFirstDisplay: () => true,
