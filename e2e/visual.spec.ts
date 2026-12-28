@@ -574,6 +574,7 @@ test("heatmap: no letter on another at the narrowest; a number in every cell or 
     yLabel: long,
     unit: "가나다라마바사아자차카타파하거너더러머버",
     source: "출처가길다".repeat(40),
+    note: `${"가".repeat(66)}123456명`,
   };
   const month = {
     type: "heatmap",
@@ -591,14 +592,35 @@ test("heatmap: no letter on another at the narrowest; a number in every cell or 
   );
   const charts = reply.locator("[data-chart=heatmap]");
   await expect(charts).toHaveCount(3);
-  for (const width of [320, 390, 760]) {
+  /** The numbers written over a chart's cells. */
+  const written = (chart: Locator) =>
+    chart.getByTestId("chart-svg").evaluate((svg) => {
+      const cells = [...svg.querySelectorAll("[data-testid=chart-hit]")].map((c) =>
+        c.getBoundingClientRect(),
+      );
+      return [...svg.querySelectorAll("text")].filter((t) => {
+        const r = t.getBoundingClientRect();
+        const [x, y] = [(r.left + r.right) / 2, (r.top + r.bottom) / 2];
+        return cells.some((c) => x > c.left && x < c.right && y > c.top && y < c.bottom);
+      }).length;
+    });
+  // Of 5, 5 and 744 values: all of a chart's, or none.
+  for (const [width, numbers] of [
+    [320, [5, 0, 0]],
+    [390, [5, 0, 0]],
+    [760, [5, 5, 0]],
+  ] as const) {
     await page.setViewportSize({ width, height: 800 });
+    await expect
+      .poll(() => Promise.all([0, 1, 2].map((i) => written(charts.nth(i)))), { message: `${width}` })
+      .toEqual(numbers);
     for (const i of [0, 1, 2])
       await expect
         .poll(() => crossings(charts.nth(i).getByTestId("chart-svg")), { message: `${width} ${i}` })
         .toEqual([]);
     const texts = charts.nth(1).locator("[data-testid=chart-svg] text");
     await expect(texts.filter({ hasText: `단위: ${crowded.unit}` })).toHaveCount(1);
+    await expect(texts.filter({ hasText: /123456명$/ })).toHaveCount(1);
     // Whole beside its colour, whether the cells have the room for it or not.
     await expect(texts.filter({ hasText: /^98,765,432\.123456$/ }).last()).toBeVisible();
     await expect(

@@ -199,11 +199,18 @@ describe("a registered value in a visual block (#412 C8)", () => {
     const secret = `SynthChart${crypto.randomUUID().slice(0, 8)}`;
     const later = `SynthLater${crypto.randomUUID().slice(0, 8)}`;
     knownSecrets.add(secret);
-    const block = fence(waterfall(secret));
+    // The names of a heatmap's rows and columns are in its table, not in hover texts.
+    const named = (name: string) => ({
+      ...heatmap,
+      labels: [name, "화"],
+      series: [{ ...heatmap.series[0]!, name }, heatmap.series[1]!],
+    });
+    const block = [waterfall(secret), named(secret)].map(fence).join("\n\n");
     const answer = textOf(await w.ask(`/mdecho\n${block}`));
-    expect(answer).toBe(block.replace(secret, KNOWN_PLACEHOLDER));
-    // Still a chart: the masked name is a name.
-    expect(parseVisualBlock("chart", answer.split("\n")[1]!)).toMatchObject({ ok: true });
+    expect(answer).toBe(block.replaceAll(secret, KNOWN_PLACEHOLDER));
+    // Still charts: the masked name is a name.
+    const sources = answer.split("\n").filter((l) => l.startsWith("{"));
+    expect(sources.map((s) => parseVisualBlock("chart", s).ok)).toEqual([true, true]);
 
     const masked = await w.artifact("가린 것", block);
     const scope = { userId: w.f.users.owner.id, conversationId: w.c.id, runId: "none" };
@@ -214,15 +221,23 @@ describe("a registered value in a visual block (#412 C8)", () => {
       expect(raw.body).not.toContain(secret);
       expect(raw.body).toContain(KNOWN_PLACEHOLDER);
       expect(raw.body).toContain('data-chart="waterfall"');
+      const table = raw.body.split('data-chart="heatmap"')[1]!.split("<table>")[1]!;
+      expect(table).toContain(`${KNOWN_PLACEHOLDER} (분)</th>`);
+      expect(table).toContain(`<td>${KNOWN_PLACEHOLDER}</td>`);
     }
 
-    const open = await w.artifact("나중 것", fence(waterfall(later)));
-    const made = await w.link(open);
-    expect((await w.as().get(`${made.body.path}/raw`)).body).toContain(later);
+    const open: { id: string; path: string }[] = [];
+    for (const spec of [waterfall(later), named(later)]) {
+      const id = await w.artifact("나중 것", fence(spec));
+      open.push({ id, path: (await w.link(id)).body.path });
+    }
+    for (const { path } of open) expect((await w.as().get(`${path}/raw`)).body).toContain(later);
     knownSecrets.add(later);
-    const check = await w.owner.get(`/api/artifacts/${open}/public-links/check?version=1`);
-    expect(check.json<PublicLinkCheck>().secret).toBe(true);
-    expect(await w.link(open)).toMatchObject({ status: 422, body: { error: "public_link_secret" } });
-    expect((await w.as().get(`${made.body.path}/raw`)).body).not.toContain(later);
+    for (const { id, path } of open) {
+      const check = await w.owner.get(`/api/artifacts/${id}/public-links/check?version=1`);
+      expect(check.json<PublicLinkCheck>().secret).toBe(true);
+      expect(await w.link(id)).toMatchObject({ status: 422, body: { error: "public_link_secret" } });
+      expect((await w.as().get(`${path}/raw`)).body).not.toContain(later);
+    }
   });
 });

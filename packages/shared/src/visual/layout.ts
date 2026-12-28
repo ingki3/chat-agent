@@ -150,18 +150,19 @@ function heading(spec: InlineChart): { title?: string; subtitle?: string } {
   return !name || name === valueAxis(spec) ? {} : { title: name };
 }
 
-/** Title (up to two lines), the one series' name under it, and legend rows at the top; returns where the plot may start. */
+/** Title (up to `most` lines), the one series' name under it, and legend rows at the top; returns where the plot may start. */
 function header(
   shapes: VzShape[],
   width: number,
   head: { title?: string; subtitle?: string },
   legend: readonly LegendItem[],
   wide = false,
+  most = 2,
 ): number {
   let y = PAD;
   const { title, subtitle } = head;
   if (title) {
-    for (const line of wrapText(title, TITLE, width - 2 * PAD, 2, wide)) {
+    for (const line of wrapText(title, TITLE, width - 2 * PAD, most, wide)) {
       shapes.push({
         k: "text",
         x: PAD,
@@ -218,11 +219,18 @@ function header(
   return y;
 }
 
-/** Source and note lines under the plot; returns the bottom of the drawing. */
-function footer(shapes: VzShape[], width: number, y: number, spec: InlineChart, wide = false): number {
+/** Source and note under the plot, up to `most` lines each; returns the bottom of the drawing. */
+function footer(
+  shapes: VzShape[],
+  width: number,
+  y: number,
+  spec: InlineChart,
+  wide = false,
+  most = 3,
+): number {
   const lines = [
-    ...(spec.source ? wrapText(`출처: ${spec.source}`, TICK, width - 2 * PAD, 3, wide) : []),
-    ...(spec.note ? wrapText(spec.note, TICK, width - 2 * PAD, 3, wide) : []),
+    ...(spec.source ? wrapText(`출처: ${spec.source}`, TICK, width - 2 * PAD, most, wide) : []),
+    ...(spec.note ? wrapText(spec.note, TICK, width - 2 * PAD, most, wide) : []),
   ];
   if (!lines.length) return y + PAD;
   y += 6;
@@ -1381,7 +1389,8 @@ const HEAT_FAINTEST = 0.08;
  * A value a cell, as a depth of one colour (#412). Of one sign: from the smallest (faint) to the largest (deep). Of both:
  * from 0, a second colour under it, as deep as the value is far from 0 by the farthest one. The numbers are written in
  * every cell, or — where one has no room — in none; the scale under the cells, the table and the tooltips have them.
- * Texts have the room they take in a wide font, as in a waterfall; the unit has a line of its own.
+ * Texts have the room they take in a wide font, as in a waterfall; the unit has a line of its own. Only names are cut:
+ * the title, the source and the note take the lines they need.
  */
 function heatmap(spec: HeatmapChart, width: number): ChartLayout {
   const shapes: VzShape[] = [];
@@ -1403,7 +1412,7 @@ function heatmap(spec: HeatmapChart, width: number): ChartLayout {
   });
 
   const title = spec.title?.trim();
-  let y = header(shapes, width, title ? { title } : {}, [], true);
+  let y = header(shapes, width, title ? { title } : {}, [], true, Infinity);
   // What the rows and the columns are, each cut to its share of the line where both have no room; then the unit.
   const names = [spec.yLabel && `세로: ${spec.yLabel}`, spec.xLabel && `가로: ${spec.xLabel}`].filter(
     (t): t is string => !!t,
@@ -1484,7 +1493,7 @@ function heatmap(spec: HeatmapChart, width: number): ChartLayout {
   }
   return {
     width,
-    height: Math.ceil(footer(shapes, width, y + 18, spec, true)),
+    height: Math.ceil(footer(shapes, width, y + 18, spec, true, Infinity)),
     shapes,
     hits,
     label: chartLabel(spec, `행 ${spec.series.length}개, 열 ${n}개`),

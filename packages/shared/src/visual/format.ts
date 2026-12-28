@@ -227,7 +227,10 @@ export function fitText(s: string, size: number, max: number, wide = false): str
   return `${chars.join("")}…`;
 }
 
-/** `s` in lines of at most `max` px (at spaces where it can, anywhere where it must), at most `lines` of them. */
+/**
+ * `s` in lines of at most `max` px (at spaces where it can, anywhere where it must), at most `lines` of them.
+ * With `Infinity` lines nothing is left out, and no line ends within a number that has room on one (a heatmap's, #412).
+ */
 export function wrapText(s: string, size: number, max: number, lines: number, wide = false): string[] {
   const out: string[] = [];
   let rest = s.trim();
@@ -244,7 +247,11 @@ export function wrapText(s: string, size: number, max: number, lines: number, wi
       w += textWidth(chars[n++]!, size, wide);
     n = Math.max(1, n);
     const space = chars.slice(0, n).join("").lastIndexOf(" ");
-    const cut = space > n * 0.4 ? [...chars.slice(0, n).join("").slice(0, space)].length : n;
+    let cut = space > n * 0.4 ? [...chars.slice(0, n).join("").slice(0, space)].length : n;
+    if (lines === Infinity) {
+      while (cut > 0 && chars[cut] !== " " && /[\d.,+-]/.test(chars[cut - 1]!)) cut--;
+      cut ||= n;
+    }
     out.push(chars.slice(0, cut).join("").trimEnd());
     rest = chars.slice(cut).join("").trimStart();
   }

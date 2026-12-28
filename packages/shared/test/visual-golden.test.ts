@@ -124,4 +124,17 @@ describe("the earlier chart types (#412 C6)", () => {
     }
     expect(hash.digest("hex")).toBe(PINS[type]);
   });
+
+  it.each(Object.entries(SPECS))(
+    "%s: a long source and note take three lines each, as before",
+    (type, specs) => {
+      const long = { source: "가".repeat(200), note: "나".repeat(300) };
+      const r = parseVisualBlock("chart", JSON.stringify({ type, ...specs[0], ...long }));
+      if (!r.ok) throw new Error(r.reason);
+      const lines = chartLayout(r.block.spec as InlineChart, 280).shapes.flatMap((s) =>
+        s.k === "text" && /^(출처: )?(가{9,}|나{9,})…?$/.test(s.t) ? [s.t.at(-1)] : [],
+      );
+      expect(lines).toEqual(["가", "가", "…", "나", "나", "…"]);
+    },
+  );
 });

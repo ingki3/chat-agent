@@ -261,6 +261,45 @@ describe("what a heatmap writes (#412 C2, C5)", () => {
     },
   );
 
+  /** What of a sentence the drawing does not have as written: all of it, or the numbers a line's end parts. */
+  const lost = (l: ChartLayout, t: string) => {
+    const numbers = (s: string) => s.match(/\d[\d.,]*/g) ?? [];
+    const bare = (s: string) => s.replace(/\s/g, "");
+    const whole = bare(said(l).join("")).includes(bare(t));
+    const lines = said(l).flatMap(numbers).join(" ");
+    return [...(whole ? [] : [t]), ...(lines.includes(numbers(t).join(" ")) ? [] : ["a number in two"])];
+  };
+
+  it("the source and the note to their end, in as many lines as they take, a number never in two (review r1 P1)", () => {
+    const at = (more: Spec, width = 280) => chartLayout(of([[1, 2]], more), width);
+    const bare = at({}).height;
+    // 73 of the 300 characters a note may have: the third line has room for 12345 only.
+    const l = at({ note: `${"가".repeat(66)}123456명` });
+    expect(said(l).slice(-4)).toEqual(["가".repeat(23), "가".repeat(23), "가".repeat(20), "123456명"]);
+    expect(l.height).toBe(bare + 6 + 4 * 15);
+    expect(overlaps(l)).toEqual([]);
+    // The longest there may be, at every width: words, digits and signs anywhere on a line.
+    const long = (max: number) =>
+      "가나다 라마바사아 -1,234.5만 원과 98%, 2026년12월 123456명으로 ".repeat(9).slice(0, max);
+    const most = { title: long(100), source: long(200), note: long(300) };
+    for (let width = 280; width <= 760; width += 7) {
+      const all = at(most, width);
+      for (const t of [most.title, `출처: ${most.source}`, most.note])
+        expect(lost(all, t), `${width}`).toEqual([]);
+      expect(overlaps(all), `${width}`).toEqual([]);
+    }
+    // A number longer than a line has to go on in the next one; nothing of it is left out.
+    const digits = "1234567890".repeat(30);
+    const lines = said(at({ note: digits })).filter((t) => /^\d{3,}$/.test(t));
+    expect(lines.join("")).toBe(digits);
+    expect(lines).toHaveLength(9);
+    // One that ends where the line does, before a space, stays on it.
+    expect(said(at({ note: `${"가".repeat(20)}12345 명` })).slice(-2)).toEqual([
+      `${"가".repeat(20)}12345`,
+      "명",
+    ]);
+  });
+
   it("the names of the rows and the columns, whole where both fit; one alone says which it is", () => {
     expect(said(chartLayout(chart(WALK), 280))).toContain("세로: 시간대 · 가로: 요일");
     expect(said(chartLayout(of([[1, 2]], { xLabel: "요일" }), 280))).toContain("가로: 요일");
@@ -319,7 +358,7 @@ describe("what a heatmap writes (#412 C2, C5)", () => {
         }
   });
 
-  it("random specs: nothing out of the drawing, no text on another, no value or unit cut", () => {
+  it("random specs: nothing out of the drawing, no text on another, no value, unit or sentence cut", () => {
     let seed = 413;
     const rnd = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
     const int = (a: number, b: number) => a + Math.floor(rnd() * (b - a + 1));
@@ -355,11 +394,13 @@ describe("what a heatmap writes (#412 C2, C5)", () => {
         source: some(200),
         note: some(300),
       });
+      const sentences = [spec.title, spec.source, spec.note].filter((t) => t !== undefined);
       const vs = rows.flat().filter((v) => v !== null);
       for (const width of WIDTHS) {
         const l = chartLayout(spec, width);
         const where = `#${k} ${width}`;
         bad.push(...overlaps(l).map((t) => `${where}: ${t}`));
+        bad.push(...sentences.flatMap((t) => lost(l, t)).map((t) => `${where}: ${t}`));
         if (unit && !said(l).includes(`단위: ${unit}`)) bad.push(`${where}: unit`);
         const nums = written(l);
         if (nums.length && nums.join("|") !== vs.map(formatNumber).join("|")) bad.push(`${where}: values`);
