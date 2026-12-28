@@ -206,6 +206,84 @@ describe("edit and regenerate", () => {
     expect(list.map((x) => x.id)).toEqual([q.id, m.id]);
     expect((await mom.post(`/api/conversations/${c.id}/messages/${q.id}/regenerate`)).statusCode).toBe(404);
   });
+
+  type Later = "user" | "answer" | "card" | "divider";
+  /** A question and its answer, then what `later` names, each with an item of MEMORY.md citing it. */
+  async function followed(later: Later[]) {
+    const s = await start();
+    const { app, db, store, f, mom } = s;
+    const c = store.create(f.users.owner.id);
+    // (Another conversation, longer: its messages are not this one's.)
+    const other = store.create(f.users.owner.id);
+    for (let i = 0; i < 9; i++)
+      store.append(other.id, { role: "user", parts: [{ type: "text", text: "딴 말" }] });
+    store.append(c.id, { role: "user", parts: [{ type: "text", text: "질문" }] });
+    const a = store.append(c.id, { role: "assistant", parts: [{ type: "text", text: "답" }] });
+    const parts: Record<Later, MessagePart[]> = {
+      user: [{ type: "text", text: "다른 창에서 보낸 말" }],
+      answer: [{ type: "text", text: "예약 결과" }],
+      card: [{ type: "research", jobId: "r-600" }],
+      divider: [
+        { type: "divider", kind: "runtime_switch", label: "여기부터 Codex", runtime: "codex", model: "m" },
+      ],
+    };
+    for (const what of later) {
+      const role = { user: "user", answer: "assistant", card: "assistant", divider: "system" } as const;
+      const m = store.append(c.id, { role: role[what], parts: parts[what] });
+      const doc = app.memory!.store.ensure(f.users.owner.id, "memory");
+      const sources = [{ messageId: m.id, revision: m.revision, conversationId: c.id }];
+      app.memory!.store.addItems(doc, [{ text: `${what}에서 나온 기억`, author: "tool", sources }], "tool");
+    }
+    const last = store.messages(c.id, { limit: 10 }).at(-1)!;
+    store.saveSession({
+      ...{ conversationId: c.id, runtime: "codex", externalSessionId: "thread-1" },
+      ...{ lastMessageId: last.id, conversationRevision: 0 },
+    });
+    /** Every row a regenerate could make or change. */
+    const rows = () =>
+      ["conversations", "messages", "runs", "run_events", "runtime_sessions"]
+        .concat(["memory_documents", "memory_versions", "memory_items", "memory_item_sources"])
+        .map((t) => [t, db.$client.prepare(`select * from ${t}`).all()] as const);
+    const memory = () =>
+      app.memory!.store.content(app.memory!.store.doc(f.users.owner.id, "memory")).split("\n");
+    const again = () => mom.post(`/api/conversations/${c.id}/messages/${a.id}/regenerate`);
+    return { ...s, c, a, rows, memory, again };
+  }
+
+  it.each<[string, Later[]]>([
+    ["a message", ["user"]],
+    ["an answer (a schedule's result)", ["answer"]],
+    ["a question and its 깊이 조사 card", ["user", "card"]],
+    ["a divider, then a message", ["divider", "user"]],
+  ])("#600: regenerate of an answer followed by %s is refused, nothing changed", async (_, later) => {
+    const t = await followed(later);
+    const before = t.rows();
+    expect(before.filter(([, r]) => !r.length).map(([name]) => name)).toEqual(["runs", "run_events"]);
+    for (let i = 0; i < 2; i++) {
+      const r = await t.again();
+      expect([r.statusCode, r.json()]).toEqual([409, { error: "later_message" }]);
+      expect(t.rows()).toEqual(before);
+    }
+    expect(t.memory()).toHaveLength(later.length);
+  });
+
+  it("#600: a divider alone after the answer, or a message no longer in the conversation: made again", async () => {
+    const t = await followed(["divider"]);
+    const r = await t.again();
+    expect([r.statusCode, r.json().assistant.replaces]).toEqual([200, t.a.id]);
+    // Its question changed (the cut rows stay as versions): the new answer is the last word.
+    const u = await followed(["user"]);
+    const [q] = u.store.messages(u.c.id, { limit: 10 });
+    u.store.edit(u.c.id, q!.id, "고친 질문");
+    const a2 = u.store.append(u.c.id, { role: "assistant", parts: [{ type: "text", text: "새 답" }] });
+    expect((await u.again()).statusCode).toBe(404);
+    const again = await u.mom.post(`/api/conversations/${u.c.id}/messages/${a2.id}/regenerate`);
+    expect([again.statusCode, again.json().assistant.replaces]).toEqual([200, a2.id]);
+    // Whatever took a later message out of the history: it does not count.
+    const v = await followed(["user"]);
+    v.db.$client.prepare("update messages set active = 0 where conversation_id = ? and seq = 3").run(v.c.id);
+    expect((await v.again()).statusCode).toBe(200);
+  });
 });
 
 describe("runtime session checkpoints", () => {

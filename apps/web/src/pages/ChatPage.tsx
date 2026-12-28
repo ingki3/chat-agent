@@ -279,7 +279,7 @@ export function ChatPage() {
   // the end, the run after it), or a reply sent from another tab — settled like any end (#103 review).
   const lastAssistant = list?.findLast((m) => m.role === "assistant");
   // The last question or answer: only an answer to the last question is made again. A changed question stands last until
-  // the list is read again (#570) — making the answer before it again would cut it off.
+  // the list is read again (#570) — the server refuses to make the answer before it again (#600).
   const lastSaid = list?.findLast((m) => m.role !== "system");
   const noRun = active.isSuccess && !active.isFetching && (!active.data || active.data.endedAt !== null);
   const unfinishedId =
@@ -429,6 +429,9 @@ export function ChatPage() {
     );
   // Bubbles for what the shown list does not have yet (#358: while it waits, every one of this conversation's).
   const pending = pendingOf(outgoing, (e) => e.target === id, shown);
+  // One the server took comes after every answer shown (#600). One not known to have arrived does not count: it may
+  // stay under later answers, and the server refuses to cut it off.
+  const saidSince = pending.some((e) => e.confirmed);
   const listData = messages.data;
   // The list as read: the entries it shows are done (their files count as sent; a run shown first is read again).
   useEffect(() => {
@@ -800,7 +803,10 @@ export function ChatPage() {
                       after={after[m.id]}
                       // A 깊이 조사 card (#211) is not an answer to regenerate.
                       canRegenerate={
-                        !busy && m.id === lastSaid?.id && !m.parts.some((p) => p.type === "research")
+                        !busy &&
+                        !saidSince &&
+                        m.id === lastSaid?.id &&
+                        !m.parts.some((p) => p.type === "research")
                       }
                       onRegenerate={regenerate}
                       onReconnect={reconnect}
