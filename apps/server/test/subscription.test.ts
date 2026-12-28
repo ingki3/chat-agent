@@ -1025,24 +1025,26 @@ describe("subscription login — review #91 round 1", () => {
     expect(t2.app.connections!.store.personal(t2.f.users.owner.id)).toEqual([]);
   });
 
-  it("a malformed refresh answer is a passing failure: runtime_error, the login stays as it was", async () => {
-    const recording: Recording = {
-      hi: [
-        cx.error({ responseStreamDisconnected: { httpStatusCode: 401 } }, true),
-        { $refresh: true },
-        cx.completed("failed", { responseStreamDisconnected: { httpStatusCode: 401 } }),
-      ],
-    };
-    for (const body of [
-      "null",
-      "[]",
-      '"x"',
-      JSON.stringify({ access_token: 5 }),
-      JSON.stringify({ access_token: T.access2, refresh_token: 123 }),
-      JSON.stringify({ access_token: T.access2, refresh_token: "" }),
-      JSON.stringify({ access_token: T.access2, id_token: {} }),
-      "{not json",
-    ]) {
+  // A test for each answer: each starts an app of its own, and all of them in one test came near its 5 s (#613).
+  it.each([
+    "null",
+    "[]",
+    '"x"',
+    JSON.stringify({ access_token: 5 }),
+    JSON.stringify({ access_token: T.access2, refresh_token: 123 }),
+    JSON.stringify({ access_token: T.access2, refresh_token: "" }),
+    JSON.stringify({ access_token: T.access2, id_token: {} }),
+    "{not json",
+  ])(
+    "a malformed refresh answer is a passing failure: runtime_error, the login stays as it was (answer %#)",
+    async (body) => {
+      const recording: Recording = {
+        hi: [
+          cx.error({ responseStreamDisconnected: { httpStatusCode: 401 } }, true),
+          { $refresh: true },
+          cx.completed("failed", { responseStreamDisconnected: { httpStatusCode: 401 } }),
+        ],
+      };
       const t = await start({ recording });
       t.setTokenAnswer({ status: 200, body });
       const { connection } = await t.until((await t.login()).id);
@@ -1056,8 +1058,8 @@ describe("subscription login — review #91 round 1", () => {
       expect(
         parseCredential(t.app.connections!.store.subscriptionCredential(connection!.id)!.secret),
       ).toMatchObject({ accessToken: T.access1, refreshToken: T.refresh1 });
-    }
-  });
+    },
+  );
 
   it("refresh answers: a left-out (or null) refresh token keeps the stored one; a present but invalid one is refused", async () => {
     const post =
