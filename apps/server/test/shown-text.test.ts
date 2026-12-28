@@ -1,0 +1,179 @@
+import { type DefaultTreeAdapterTypes, parseFragment } from "parse5";
+import { afterAll, afterEach, describe, expect, it } from "vitest";
+import { markdownHtml } from "../src/artifacts/markdown.js";
+import { showsKnown } from "../src/artifacts/shown.js";
+import { checkVersion, countMapLinks } from "../src/public-links/check.js";
+import { readMarkdown } from "../src/public-links/markdown-links.js";
+import { knownSecrets, scrubKnown } from "../src/secrets/known.js";
+import { inCell, rng, shown, textsOf } from "./helpers/cell-breaks.js";
+
+/**
+ * #602: a document's text is read as its page shows it, and the check for registered values answers by that text. Every
+ * value here is made up for the test.
+ */
+afterEach(() => knownSecrets.clear());
+
+function read(md: string): string[] {
+  const texts: string[] = [];
+  readMarkdown(md, { link: () => {}, html: () => {}, text: (t) => void texts.push(t) });
+  return shown(texts);
+}
+const holds = (texts: string[], value: string) => texts.some((t) => t.includes(value));
+const knowOnly = (value: string) => {
+  knownSecrets.clear();
+  knownSecrets.add(value);
+};
+/** Of a document's texts, the values the scrub of its source does not see, judged each by itself: the wrong answers. */
+function misjudged(md: string, page: string[], got: string[]) {
+  const wrong: string[] = [];
+  let values = 0;
+  let there = 0;
+  for (const value of new Set([...page, ...got].map((t) => t.replace(/^🖼 /, "")))) {
+    if (value.length < 8 || md.includes(value)) continue;
+    knowOnly(value);
+    if (scrubKnown(md) !== md) continue;
+    values++;
+    const want = holds(page, value);
+    if (want) there++;
+    if (showsKnown("markdown", md) !== want)
+      wrong.push(`${want ? "missed" : "over"} ${JSON.stringify({ md, value })}`);
+  }
+  return { wrong, values, there };
+}
+
+const A = "Synth|Made_9|up-77";
+const a = A.replaceAll("|", "\\|");
+const every = (md: string, first: string, more: string) => first + md.replaceAll("\n", `\n${more}`);
+const inA = inCell(`\`${a}\``);
+
+describe("a text of the page is read as it is there (#602)", () => {
+  it.each([
+    ["A", 1, `| \`${a}\` | b |\n|---|---|\n| x | y |`, A],
+    ["A", 2, inA, A],
+    ["A", 3, every(inA, "> ", "> "), A],
+    ["A", 4, every(inA, "- ", "  "), A],
+    ["A", 5, `글[^n]\n\n[^n]: 가\n\n    ${inA.replaceAll("\n", "\n    ")}`, A],
+    ["A", 6, inCell(`**\`${a}\`** 끝`), A],
+    ["A", 7, inCell(`\`\` ${a} \`\``), A],
+    ["A", 8, inCell(`![\`${a}\`](https://e.example/i.png)`), A],
+  ])("%s, case %i", (_at, _n, md, value) => {
+    const page = textsOf(markdownHtml(md));
+    expect(read(md)).toEqual(page);
+    expect(holds(page, value)).toBe(true);
+    knowOnly(value);
+    expect(scrubKnown(md)).toBe(md);
+    expect(showsKnown("markdown", md)).toBe(true);
+    knowOnly(`${value}7`);
+    expect(showsKnown("markdown", md)).toBe(false);
+  });
+
+  it("another value is not taken for it", () => {
+    const others: [md: string, values: string[]][] = [
+      [
+        inA,
+        [
+          A.replace("|", "\\|"),
+          A.replaceAll("|", "\\\\|"),
+          A.replaceAll("|", ""),
+          A.replaceAll("|", "\\"),
+          A.replace("|", "||"),
+          A.replace("S", "s"),
+        ],
+      ],
+    ];
+    for (const [md, values] of others)
+      for (const value of values) {
+        knowOnly(value);
+        expect(scrubKnown(md), value).toBe(md);
+        expect(holds(textsOf(markdownHtml(md)), value), value).toBe(false);
+        expect(showsKnown("markdown", md), value).toBe(false);
+      }
+  });
+
+  it("one that stands in the source is the scrub's, as before", () => {
+    for (const [md, value] of [[inA, a]] as const) {
+      knowOnly(value);
+      expect(scrubKnown(md)).not.toContain("Synth");
+      expect(showsKnown("markdown", scrubKnown(md))).toBe(false);
+    }
+  });
+
+  it.each([
+    [1, "![`Synth\\|Made_9`&amp;up-77](https://e.example/i.png)", "Synth\\|Made_9&up-77"],
+    [2, "![Synth&amp;`Made\\|up-77`](https://e.example/i.png)", "Synth&Made\\|up-77"],
+    [3, "![`Synth\\|Made`**up-77**](https://e.example/i.png)", "Synth\\|Madeup-77"],
+  ])("a document whose page has no whole value is not refused, case %i", (_n, text, value) => {
+    const md = inCell(text);
+    knowOnly(value);
+    expect(scrubKnown(md)).toBe(md);
+    expect(holds(textsOf(markdownHtml(md)), value)).toBe(false);
+    expect(showsKnown("markdown", md)).toBe(false);
+  });
+});
+
+const BATCHES = 40;
+const EACH = 500;
+const batches = (seed: number) => Array.from({ length: BATCHES }, (_, k) => seed + k);
+
+/** How many cells are looked at: each once. */
+function cellsOf(html: string): number {
+  let cells = 0;
+  type Parent = DefaultTreeAdapterTypes.ParentNode;
+  const marked = (parent: Parent, code: boolean): boolean =>
+    parent.childNodes.some((node) =>
+      "value" in node
+        ? code && node.value.includes("|")
+        : "tagName" in node && marked(node, code || node.tagName === "code"),
+    );
+  const walk = (parent: Parent) => {
+    for (const node of parent.childNodes)
+      if ("tagName" in node) {
+        if (node.tagName !== "td" && node.tagName !== "th") walk(node);
+        else if (marked(node, false)) cells++;
+      }
+  };
+  walk(parseFragment(html));
+  return cells;
+}
+
+const PIECES = [
+  ...["`a\\|bc`", "`Synth\\|9-7`", "``x\\|\\|y``", "`", "`", "\\|", "\\", "\\\\", " ", "a", "bc", "**", "~~"],
+  ...["&amp;", "&#124;", "<b>", "[", "](x)", "![", "https://www.google.com/maps", "[^n]", "<", ">", "$"],
+];
+describe("random documents, A (#602)", () => {
+  const seen = { ran: 0, cells: 0, values: 0 };
+  // Fewer than these would let the comparison pass without checking anything.
+  afterAll(() => {
+    if (seen.ran < BATCHES) return; // one batch run by itself
+    expect(seen.cells).toBeGreaterThanOrEqual(5_000);
+    expect(seen.values).toBeGreaterThanOrEqual(5_000);
+  });
+  it.each(batches(6020))("batch %i", (seed) => {
+    const next = rng(seed);
+    const wrong: unknown[] = [];
+    for (let k = 0; k < EACH; k++) {
+      let c = "";
+      for (let j = 2 + next(8); j; j--) c += PIECES[next(PIECES.length)];
+      const table = k % 5 ? inCell(c) : `| ${c} | b |\n|---|---|\n| x | ${c} |`;
+      const md = `${table}${k % 3 ? "" : "\n\n[^n]: z"}`;
+      const html = markdownHtml(md);
+      seen.cells += cellsOf(html);
+      const page = textsOf(html, new Set());
+      const got = read(md);
+      // A formula's own one-letter texts may be handed out or not; every other text is the page's, in its order.
+      let at = 0;
+      const extra = got.filter((x) => x !== page[at] || (at++, false));
+      const math = html.includes("<math");
+      if (at < page.length || !extra.every((x) => math && [...x.trim()].length === 1))
+        wrong.push({ md, got, page });
+      const { mapLinks = 0 } = checkVersion({ version: 1, title: "t", kind: "markdown", content: md });
+      const links = countMapLinks(markdownHtml(md, false, true), "html");
+      if (mapLinks !== links) wrong.push({ md, mapLinks, links });
+      const judged = misjudged(md, page, got);
+      wrong.push(...judged.wrong);
+      seen.values += judged.values;
+    }
+    expect(wrong).toEqual([]);
+    seen.ran++;
+  });
+});

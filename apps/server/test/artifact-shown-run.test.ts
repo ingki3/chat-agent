@@ -133,24 +133,24 @@ async function world(callsFirst = false) {
   return { app, db, f, c, turn, script, held, get, post, watch, stream, runtime, logs: () => logged };
 }
 
-describe.each([
-  ["the record first", false],
-  ["the call first", true],
-])("a document that shows a known value, %s (#423)", (_order, callsFirst) => {
-  it("is refused, made or changed, and kept nowhere", async () => {
-    const w = await world(callsFirst);
-    const artifacts = w.app.artifacts!;
-    const made = await w.turn([
-      { call: "artifact_create", input: { kind: "html", title: "처음", content: "<p>하나 &amp; 둘</p>" } },
-    ]);
-    const { artifactId } = made.result.output as { artifactId: string };
-    const note = await w.turn([
-      { call: "artifact_create", input: { kind: "markdown", title: "쪽지", content: "하나 \\& 둘" } },
-    ]);
-    const noteId = (note.result.output as { artifactId: string }).artifactId;
-
-    const at = refs(secret);
-    const cases: [string, Record<string, unknown>][] = [
+const at = refs(secret);
+const id8 = crypto.randomUUID().slice(0, 8);
+const one = `Synth|Run_9|x-${id8}`;
+const oneAt = one.replaceAll("|", "\\|");
+const oneDoc = `| 가 |\n|---|\n| \`${oneAt}\` |`;
+type Call = [tool: string, input: Record<string, unknown>];
+/** By the value: the ways it is written, and the calls whose document shows it (a page and a note to change). */
+const SHOWING: [
+  name: string,
+  value: string,
+  written: string[],
+  calls: (page: string, note: string) => Call[],
+][] = [
+  [
+    "as in #423",
+    secret,
+    [at, slashes(secret)],
+    (artifactId, noteId) => [
       ["artifact_create", { kind: "html", title: "글", content: `<p>키 ${at}</p>` }],
       ["artifact_create", { kind: "html", title: "속성", content: `<a title="${at}">키</a>` }],
       ["artifact_create", { kind: "svg", title: "그림", content: svg(at) }],
@@ -158,54 +158,95 @@ describe.each([
       ["artifact_create", { kind: "markdown", title: "역슬래시", content: `키 ${slashes(secret)}` }],
       ["artifact_update", { artifactId, title: "고침", content: `<p>${at}</p>` }],
       ["artifact_update", { artifactId: noteId, content: `키 ${slashes(secret)}` }],
-    ];
-    const texts = [at, slashes(secret), secret];
-    const clean = (where: string, text: string) => {
-      for (const t of [...texts, ...texts.map((x) => JSON.stringify(x).slice(1, -1))])
-        expect(text.includes(t), where).toBe(false);
-    };
-    const runs: Run[] = [];
-    for (const [call, input] of cases) {
-      const r = await w.turn([{ call, input }, { text: "못 했어요" }]);
-      runs.push(r.run);
-      const where = `${call} ${JSON.stringify(input).slice(0, 60)}`;
-      expect(r.result, where).toMatchObject({ isError: true, output: { error: "artifact_redacted" } });
-      expect((r.result.output as { hint: string }).hint, where).toContain("Not saved");
-      // The record keeps the call, all of it but the text.
-      expect(r.call.input, where).toEqual({ ...input, content: KNOWN_PLACEHOLDER });
-      expect(r.parts.some((p) => p.type === "artifact_ref")).toBe(false);
-      clean(`${where} live`, r.live);
-      clean(`${where} replay`, await w.stream(`/api/runs/${r.run.id}/events`));
-    }
-    // No new row, and what was there is as it was.
-    expect(artifacts.list(w.c.id)).toHaveLength(2);
-    for (const id of [artifactId, noteId]) expect(artifacts.get(id)!.latestVersion).toBe(1);
-    expect(artifacts.version(artifactId, 1)!.content).toBe("<p>하나 &amp; 둘</p>");
-    expect(w.held(...texts)).toEqual([]);
+    ],
+  ],
+  ...([["case 1", one, oneAt, oneDoc]] as const).map(
+    ([name, value, written, content]): (typeof SHOWING)[number] => [
+      name,
+      value,
+      [written],
+      (_page, artifactId) => [
+        ["artifact_create", { kind: "markdown", title: "글", content }],
+        ["artifact_create", { kind: "html", title: "발표", slides: ["# 하나", content] }],
+        ["artifact_update", { artifactId, content }],
+      ],
+    ],
+  ),
+];
 
-    // Shared: the page and the run's events as the other person gets them.
-    const share = await w.post(`/api/conversations/${w.c.id}/shares`, {
-      target: { audience: "users", userIds: [w.f.users.shared.id] },
-      mode: "live",
-    });
-    expect(share.statusCode).toBe(201);
-    const { id } = share.json<{ id: string }>();
-    const view = await w.get(`/api/shares/${id}/view`, w.f.cookies.shared);
-    expect(view).toContain("못 했어요");
-    clean("shared view", view);
-    for (const run of runs) {
-      const events = await w.stream(`/api/runs/${run.id}/events`, w.f.cookies.shared);
-      expect(events).toContain("못 했어요");
-      clean("shared events", events);
-    }
+describe.each([
+  ["the record first", false],
+  ["the call first", true],
+])("a document that shows a known value, %s (#423, #602)", (_order, callsFirst) => {
+  it.each(SHOWING)(
+    "is refused, made or changed, and kept nowhere: %s",
+    async (_name, value, written, calls) => {
+      const w = await world(callsFirst);
+      knownSecrets.add(value);
+      closers.push(async () => knownSecrets.remove(value));
+      const artifacts = w.app.artifacts!;
+      const made = await w.turn([
+        { call: "artifact_create", input: { kind: "html", title: "처음", content: "<p>하나 &amp; 둘</p>" } },
+      ]);
+      const { artifactId } = made.result.output as { artifactId: string };
+      const note = await w.turn([
+        { call: "artifact_create", input: { kind: "markdown", title: "쪽지", content: "하나 \\& 둘" } },
+      ]);
+      const noteId = (note.result.output as { artifactId: string }).artifactId;
 
-    // The next turn's start context, made from the app's own record (the runtime cannot resume a session).
-    await w.turn([{ text: "네" }]);
-    const ctx = w.runtime.contexts.at(-1)!;
-    expect(JSON.stringify(ctx.history)).toContain(KNOWN_PLACEHOLDER);
-    clean("next turn", JSON.stringify(ctx) + renderPriorContext(ctx));
-    clean("logs", w.logs());
-  });
+      const cases = calls(artifactId, noteId);
+      const texts = [...written, value];
+      const clean = (where: string, text: string) => {
+        for (const t of [...texts, ...texts.map((x) => JSON.stringify(x).slice(1, -1))])
+          expect(text.includes(t), where).toBe(false);
+      };
+      const runs: Run[] = [];
+      for (const [call, input] of cases) {
+        const r = await w.turn([{ call, input }, { text: "못 했어요" }]);
+        runs.push(r.run);
+        const where = `${call} ${JSON.stringify(input).slice(0, 60)}`;
+        expect(r.result, where).toMatchObject({ isError: true, output: { error: "artifact_redacted" } });
+        expect((r.result.output as { hint: string }).hint, where).toContain("Not saved");
+        // The record keeps the call, all of it but the text.
+        expect(r.call.input, where).toEqual({
+          ...input,
+          ...("content" in input ? { content: KNOWN_PLACEHOLDER } : {}),
+          ...("slides" in input ? { slides: [KNOWN_PLACEHOLDER] } : {}),
+        });
+        expect(r.parts.some((p) => p.type === "artifact_ref")).toBe(false);
+        clean(`${where} live`, r.live);
+        clean(`${where} replay`, await w.stream(`/api/runs/${r.run.id}/events`));
+      }
+      // No new row, and what was there is as it was.
+      expect(artifacts.list(w.c.id)).toHaveLength(2);
+      for (const id of [artifactId, noteId]) expect(artifacts.get(id)!.latestVersion).toBe(1);
+      expect(artifacts.version(artifactId, 1)!.content).toBe("<p>하나 &amp; 둘</p>");
+      expect(w.held(...texts)).toEqual([]);
+
+      // Shared: the page and the run's events as the other person gets them.
+      const share = await w.post(`/api/conversations/${w.c.id}/shares`, {
+        target: { audience: "users", userIds: [w.f.users.shared.id] },
+        mode: "live",
+      });
+      expect(share.statusCode).toBe(201);
+      const { id } = share.json<{ id: string }>();
+      const view = await w.get(`/api/shares/${id}/view`, w.f.cookies.shared);
+      expect(view).toContain("못 했어요");
+      clean("shared view", view);
+      for (const run of runs) {
+        const events = await w.stream(`/api/runs/${run.id}/events`, w.f.cookies.shared);
+        expect(events).toContain("못 했어요");
+        clean("shared events", events);
+      }
+
+      // The next turn's start context, made from the app's own record (the runtime cannot resume a session).
+      await w.turn([{ text: "네" }]);
+      const ctx = w.runtime.contexts.at(-1)!;
+      expect(JSON.stringify(ctx.history)).toContain(KNOWN_PLACEHOLDER);
+      clean("next turn", JSON.stringify(ctx) + renderPriorContext(ctx));
+      clean("logs", w.logs());
+    },
+  );
 });
 
 describe("other calls of the document tools (#423)", () => {
@@ -278,7 +319,6 @@ describe("other calls of the document tools (#423)", () => {
 });
 
 type Refused = [why: string, input: Record<string, unknown>, error: RegExp];
-const at = refs(secret);
 const page = `<p>${at}</p>`;
 const max = ARTIFACT_LIMITS.contentBytes;
 const fill = (text: string, n: number) => text.repeat(Math.ceil(n / text.length));

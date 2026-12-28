@@ -52,6 +52,28 @@ const KINDS: [ArtifactKind, (v: string) => string][] = [
   ["markdown", (v) => `글 ${v} 끝`],
 ];
 
+/** What the test of a stored text takes: its value, how the text has it written, and what of it the page's HTML has. */
+type Stored = {
+  name: string;
+  kind: ArtifactKind;
+  text: (v: string) => string;
+  value: () => string;
+  write: (v: string) => string;
+  page: (v: string) => string;
+};
+const STORED: Stored[] = [
+  ...KINDS.map(([kind, text]) => ({
+    ...{ name: kind, kind, text, value: synthetic, write: refs },
+    page: () => (kind === "markdown" ? "Synth&amp;Kept_9&lt;" : "Synth&#38;Kept&#95;9"),
+  })),
+  {
+    ...{ name: "markdown, 1", kind: "markdown", text: (v) => `| 가 |\n|---|\n| \`${v} 끝\` |` },
+    value: () => `Synth|Kept_9|x-${crypto.randomUUID().slice(0, 8)}`,
+    write: (v) => v.replaceAll("|", "\\|"),
+    page: (v) => v,
+  },
+];
+
 const dbFile = () => {
   const dir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "stored-shown-"));
   closers.push(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -164,13 +186,14 @@ const answers = async (who: World["owner"], urls: string[]) =>
   );
 const REFUSED = JSON.stringify({ error: "artifact_redacted" });
 
-describe.each(KINDS)("a stored %s that shows a value registered later (#423)", (kind, text) => {
+describe.each(STORED)("a stored $name that shows a value registered later (#423, #602)", (row) => {
+  const { kind, text, value, write, page } = row;
   it("goes out by no way from the next request on, and opens again once the value is forgotten", async () => {
     const w = await world();
-    const secret = synthetic();
+    const secret = value();
     const extra = " a@out.example 010-1234-5678 https://out.example/x 37.5665, 126.9780";
     const made = await w.turn([
-      { call: "artifact_create", input: { kind, title: "문서", content: text(refs(secret) + extra) } },
+      { call: "artifact_create", input: { kind, title: "문서", content: text(write(secret) + extra) } },
     ]);
     const id = made.output.artifactId as string;
     await w.turn([{ call: "artifact_update", input: { artifactId: id, content: text("둘째") } }]);
@@ -201,7 +224,8 @@ describe.each(KINDS)("a stored %s that shows a value registered later (#423)", (
     ];
     const before = await all();
     for (const r of before) expect(r.status, r.url).toBe(200);
-    expect(before[0]!.body).toContain("&#");
+    expect(before[0]!.body).toContain(JSON.stringify(write(secret)).slice(1, -1));
+    expect(before[1]!.body).toContain(page(secret));
     expect(await w.marks(id)).toEqual([
       [1, false, false],
       [2, false, false],
@@ -395,6 +419,46 @@ describe("stored rows (#423)", () => {
     await w.app.storedRescrub!.idle();
     expect(await all()).toEqual(before);
   });
+});
+
+describe("a document whose page has no whole value (#602)", () => {
+  it.each([
+    [1, "![`Synth\\|Made_9`&amp;up-77](https://e.example/i.png)", "Synth\\|Made_9&up-77"],
+    [2, "![Synth&amp;`Made\\|up-77`](https://e.example/i.png)", "Synth&Made\\|up-77"],
+    [3, "![`Synth\\|Made`**up-77**](https://e.example/i.png)", "Synth\\|Madeup-77"],
+  ])(
+    "is saved and read, its public link from before the value was known too, case %i",
+    async (_n, text, v) => {
+      const w = await world();
+      const content = `| 가 |\n|---|\n| ${text} |`;
+      const id = w.make("markdown", content);
+      const { status, body } = await w.link(id);
+      expect(status).toBe(201);
+      const publicly = ["", "/raw", "/download"].map((x) => `${body.path}${x}`);
+      const all = async () => [
+        ...(await answers(w.owner, ways("markdown", id))),
+        ...(await answers(w.as(undefined), publicly)),
+      ];
+      const before = await all();
+      for (const r of before) {
+        expect(r.status, r.url).toBe(200);
+        expect(r.body.includes(v), r.url).toBe(false);
+      }
+      knownSecrets.add(v);
+      expect(await all()).toEqual(before);
+      const made = await w.turn([
+        { call: "artifact_create", input: { kind: "markdown", title: "문서", content } },
+        { call: "artifact_update", input: { artifactId: "$0.artifactId", content: `${content}\n\n끝` } },
+      ]);
+      expect(made.output).toMatchObject({ version: 1 });
+      const saved = made.output.artifactId as string;
+      expect(await w.marks(saved)).toEqual([
+        [1, false, false],
+        [2, false, false],
+      ]);
+      expect(w.store.version(saved, 1)!.content).toBe(content);
+    },
+  );
 });
 
 describe("a stored version with a value written as it is (#423)", () => {
