@@ -52,6 +52,40 @@ test("send → streaming → stop → regenerate → edit and send again", async
   await expect(page.getByTestId("assistant")).toHaveCount(1);
 });
 
+test("an answer another window wrote after is not made again; what is being typed stays (#600)", async ({
+  page,
+  baseURL,
+}) => {
+  const c = await openChat(page, baseURL!, "다른 창");
+  await send(page, "첫 질문");
+  await expect(reply(page)).toHaveAttribute("data-status", "complete");
+  const mine = page.getByTestId("user-message");
+  await mine.getByRole("button", { name: "✎ 수정" }).click();
+  await page.getByLabel("메시지 수정").fill("고치던 글");
+  await page.getByLabel("메시지 입력").fill("쓰던 글");
+  const other = await page.request.post(`/api/conversations/${c.id}/messages`, {
+    data: { text: "다른 창에서 보낸 말" },
+    headers: csrf(baseURL!),
+  });
+  expect(other.status()).toBe(201);
+  const running = async () =>
+    ((await (await page.request.get(`/api/conversations/${c.id}/active-run`)).json()) as { run: unknown })
+      .run;
+  await expect.poll(running).toBeNull();
+  const refused = page.waitForResponse((r) => r.url().endsWith("/regenerate"));
+  await page.getByRole("button", { name: "↻ 다시 생성" }).click();
+  expect((await refused).status()).toBe(409);
+  await expect(page.getByRole("alert")).toHaveText(
+    "이 답변 뒤에 새 메시지가 있어 다시 생성하지 않았어요. 화면을 새로 고치면 보여요.",
+  );
+  await expect(page.getByLabel("메시지 수정")).toHaveValue("고치던 글");
+  await expect(page.getByLabel("메시지 입력")).toHaveValue("쓰던 글");
+  await page.reload();
+  await expect(mine).toHaveCount(2);
+  await expect(mine.last()).toHaveText(/다른 창에서 보낸 말/);
+  await expect(reply(page).getByRole("button", { name: "↻ 다시 생성" })).toBeVisible();
+});
+
 test("Enter sends, Shift+Enter starts a new line", async ({ page, baseURL }) => {
   await openChat(page, baseURL!, "엔터");
   const box = page.getByLabel("메시지 입력");

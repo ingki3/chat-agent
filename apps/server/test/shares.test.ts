@@ -1009,17 +1009,15 @@ describe("family sharing — artifact shares (#29, FR-14.4)", () => {
       (await who.get(`/api/files/${id}/content`)).statusCode;
     expect(await get(w.viewer, d1)).toBe(200);
     expect(await get(w.viewer, d2)).toBe(403); // a version after the boundary: its file stays out
-    // Live to `stranger`, after turn 1's answer is regenerated (so the answer that made v1 and its PDF is cut) and
+    // Live to `stranger`, after turn 1's question is changed (so the answer that made v1 and its PDF is cut) and
     // the owner restores v1 as v4: v4 is shown, and so is the PDF it names.
-    const regen = await w.owner.send(
-      "POST",
-      `/api/conversations/${c.id}/messages/${t1.assistant.id}/regenerate`,
-      {},
-    );
-    expect(regen.statusCode).toBe(200);
-    const r1 = regen.json<{ run: Run }>().run;
+    const edited = await w.owner.send("POST", `/api/conversations/${c.id}/messages/${t1.user.id}/edit`, {
+      text: "보고서 다시",
+    });
+    expect(edited.statusCode).toBe(200);
+    const r1 = edited.json<{ run: Run }>().run;
     await w.waitRun(r1.id);
-    const d3 = await generated(regen.json<{ assistant: Message }>().assistant.id, "%PDF 3");
+    const d3 = await generated(edited.json<{ assistant: Message }>().assistant.id, "%PDF 3");
     w.app.artifacts!.update(w.artifactScope(c.id, r1.id), artifact.id, { document: ref(d3) });
     w.app.artifacts!.revert(artifact.id, 1);
     await w.share(c.id, { target: { audience: "users", userIds: [w.f.users.stranger.id] }, mode: "live" });

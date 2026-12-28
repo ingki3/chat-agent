@@ -10,7 +10,7 @@ import {
   type RuntimeEvent,
   type RuntimeSession,
 } from "../src/runtime/adapter.js";
-import { FakeRuntime } from "../src/runtime/fake.js";
+import { FakeRuntime, releaseGate } from "../src/runtime/fake.js";
 import { EVENT_RETENTION_MS, RunManager, idempotencyHash, sendTagOfHash } from "../src/runtime/runs.js";
 import { clock, events, openEvents, start, textOf } from "./helpers/runs-app.js";
 import { runtimeContract } from "./helpers/runtime-contract.js";
@@ -337,6 +337,85 @@ describe("runs: sessions, permissions, restart, retention", () => {
       type: "done",
       messageId: body.assistant.id,
       status: "complete",
+    });
+  });
+
+  describe("#600: a message sent and an earlier answer made again, in either order", () => {
+    /** A conversation with one answer; every later answer waits at `gate` until it is let go. */
+    async function held(gate: string) {
+      const t = await start();
+      const c = t.conversation();
+      releaseGate(gate);
+      const first = (await t.send(c.id, `/gate ${gate}`)).json<StartRunResponse>();
+      await t.waitRun(first.run.id);
+      const again = (id: string, k: Record<string, string> = {}) =>
+        t.mom.post(`/api/conversations/${c.id}/messages/${id}/regenerate`, {}, k);
+      const now = () => [
+        t.app.conversations!.get(c.id)!.revision,
+        t.app.conversations!.messages(c.id, { limit: 50 }),
+      ];
+      const runs = () => t.db.select().from(runsTable).all().length;
+      /** The answer being written has come to its gate: nothing changes until it is let go. */
+      const waiting = async (id: string) => {
+        for (
+          let i = 0;
+          !JSON.stringify(t.app.conversations!.messageById(id)!.parts).includes("기다릴게요");
+          i++
+        ) {
+          if (i > 400) throw new Error("the answer did not come to its gate");
+          await new Promise((r) => setTimeout(r, 10));
+        }
+      };
+      const end = async (id: string) => {
+        releaseGate(gate);
+        expect((await t.waitRun(id)).status).toBe("done");
+      };
+      return { ...t, c, first, again, now, runs, waiting, end };
+    }
+    const says = (r: { statusCode: number; json: () => unknown }) => [
+      r.statusCode,
+      (r.json() as { error?: string }).error,
+    ];
+
+    it("the message first: refused while it is answered and once it is; the refused key is free", async () => {
+      const t = await held("g600-send");
+      const second = (await t.send(t.c.id, "/gate g600-send")).json<StartRunResponse>();
+      const k = { "idempotency-key": "k-600-refused" };
+      await t.waiting(second.assistant.id);
+      const during = t.now();
+      expect(says(await t.again(t.first.assistant.id, k))).toEqual([409, "run_in_progress"]);
+      expect([t.now(), t.runs()]).toEqual([during, 2]);
+      await t.end(second.run.id);
+      const after = t.now();
+      expect(says(await t.again(t.first.assistant.id, k))).toEqual([409, "later_message"]);
+      expect([t.now(), t.runs()]).toEqual([after, 2]);
+      // The same key for the answer that is the last word: a run of its own.
+      const last = await t.again(second.assistant.id, k);
+      expect([last.statusCode, last.json().assistant.replaces]).toEqual([200, second.assistant.id]);
+      await t.end(last.json().run.id);
+      expect(t.runs()).toBe(3);
+    });
+
+    it("the answer first: the message is refused meanwhile, taken later; the answer's key still brings its run", async () => {
+      const t = await held("g600-again");
+      const k = { "idempotency-key": "k-600-taken" };
+      const made = (await t.again(t.first.assistant.id, k)).json<StartRunResponse>();
+      await t.waiting(made.assistant.id);
+      const during = t.now();
+      expect(says(await t.send(t.c.id, "/gate g600-again"))).toEqual([409, "run_in_progress"]);
+      expect(t.now()).toEqual(during);
+      await t.end(made.run.id);
+      const second = await t.send(t.c.id, "/gate g600-again");
+      expect(second.statusCode).toBe(201);
+      const sent = second.json<StartRunResponse>();
+      await t.end(sent.run.id);
+      const after = t.now();
+      const replay = await t.again(t.first.assistant.id, k);
+      expect([replay.statusCode, replay.json().run.id]).toEqual([200, made.run.id]);
+      expect(says(await t.again(made.assistant.id))).toEqual([409, "later_message"]);
+      expect(says(await t.again(t.first.assistant.id))).toEqual([404, "not_found"]);
+      expect(says(await t.again(sent.message!.id))).toEqual([404, "not_found"]);
+      expect([t.now(), t.runs()]).toEqual([after, 3]);
     });
   });
 

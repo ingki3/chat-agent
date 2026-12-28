@@ -1,6 +1,6 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { watchAccess } from "../authz/resources.js";
-import type { ConversationStore } from "../conversations/store.js";
+import { LaterMessageError, type ConversationStore } from "../conversations/store.js";
 import { RunAccessDenied } from "../connections/access.js";
 import { AttachmentError } from "../files/store.js";
 import { openSse } from "../sse.js";
@@ -56,6 +56,7 @@ export function startRun(
     if (e instanceof RunBusyError) return reply.code(409).send({ error: "run_in_progress" });
     if (e instanceof ShuttingDownError) return reply.code(503).send({ error: "shutting_down" });
     if (e instanceof IdempotencyConflictError) return reply.code(409).send({ error: "idempotency_conflict" });
+    if (e instanceof LaterMessageError) return reply.code(409).send({ error: "later_message" });
     if (e instanceof MessageNotFoundError) return reply.code(404).send({ error: "not_found" });
     // `fileIds` that are not this conversation's unsent files (#22): nothing was created.
     if (e instanceof AttachmentError) return reply.code(400).send({ error: "invalid_attachment" });
