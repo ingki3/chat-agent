@@ -135,9 +135,9 @@ async function world(callsFirst = false) {
 
 const at = refs(secret);
 const id8 = crypto.randomUUID().slice(0, 8);
-const one = `Synth|Run_9|x-${id8}`;
-const oneAt = one.replaceAll("|", "\\|");
-const oneDoc = `| 가 |\n|---|\n| \`${oneAt}\` |`;
+const [one, two] = [`Synth|Run_9|x-${id8}`, `Synth Run 9 x-${id8}`];
+const [oneAt, twoAt] = [one.replaceAll("|", "\\|"), two.replace(" ", "\n")];
+const [oneDoc, twoDoc] = [`| 가 |\n|---|\n| \`${oneAt}\` |`, `글 \`${twoAt} 끝\``];
 type Call = [tool: string, input: Record<string, unknown>];
 /** By the value: the ways it is written, and the calls whose document shows it (a page and a note to change). */
 const SHOWING: [
@@ -160,18 +160,21 @@ const SHOWING: [
       ["artifact_update", { artifactId: noteId, content: `키 ${slashes(secret)}` }],
     ],
   ],
-  ...([["case 1", one, oneAt, oneDoc]] as const).map(
-    ([name, value, written, content]): (typeof SHOWING)[number] => [
-      name,
-      value,
-      [written],
-      (_page, artifactId) => [
-        ["artifact_create", { kind: "markdown", title: "글", content }],
-        ["artifact_create", { kind: "html", title: "발표", slides: ["# 하나", content] }],
-        ["artifact_update", { artifactId, content }],
-      ],
+  ...(
+    [
+      ["case 1", one, oneAt, oneDoc],
+      ["case 2", two, twoAt, twoDoc],
+    ] as const
+  ).map(([name, value, written, content]): (typeof SHOWING)[number] => [
+    name,
+    value,
+    [written],
+    (_page, artifactId) => [
+      ["artifact_create", { kind: "markdown", title: "글", content }],
+      ["artifact_create", { kind: "html", title: "발표", slides: ["# 하나", content] }],
+      ["artifact_update", { artifactId, content }],
     ],
-  ),
+  ]),
 ];
 
 describe.each([

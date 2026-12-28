@@ -72,6 +72,12 @@ const STORED: Stored[] = [
     write: (v) => v.replaceAll("|", "\\|"),
     page: (v) => v,
   },
+  {
+    ...{ name: "markdown, 2", kind: "markdown", text: (v) => `글 \`${v} 끝\`` },
+    value: () => `Synth Kept 9 x-${crypto.randomUUID().slice(0, 8)}`,
+    write: (v) => v.replace(" ", "\n"),
+    page: (v) => v,
+  },
 ];
 
 const dbFile = () => {

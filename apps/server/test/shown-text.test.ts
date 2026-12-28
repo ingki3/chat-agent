@@ -43,8 +43,11 @@ function misjudged(md: string, page: string[], got: string[]) {
 
 const A = "Synth|Made_9|up-77";
 const a = A.replaceAll("|", "\\|");
+const B = "Synth Made 9 up-77";
+const b = B.replace(" 9", "\n9");
 const every = (md: string, first: string, more: string) => first + md.replaceAll("\n", `\n${more}`);
 const inA = inCell(`\`${a}\``);
+const inB = `키 \`${b}\` 끝`;
 
 describe("a text of the page is read as it is there (#602)", () => {
   it.each([
@@ -56,6 +59,14 @@ describe("a text of the page is read as it is there (#602)", () => {
     ["A", 6, inCell(`**\`${a}\`** 끝`), A],
     ["A", 7, inCell(`\`\` ${a} \`\``), A],
     ["A", 8, inCell(`![\`${a}\`](https://e.example/i.png)`), A],
+    ["B", 1, inB, B],
+    ["B", 2, inB.replace("\n", "\r\n"), B],
+    ["B", 3, every(inB, "> ", "> "), B],
+    ["B", 4, every(inB, "- ", "  "), B],
+    ["B", 5, `${inB}\n===`, B],
+    ["B", 6, "![Synth-**Made**-9-up77](https://e.example/i.png)", "Synth-Made-9-up77"],
+    ["B", 7, "![Synth-`Made`-9-up77](https://e.example/i.png)", "Synth-Made-9-up77"],
+    ["B", 8, "> ```\n> Synth-line-one\n> Synth-line-two\n> ```", "Synth-line-one\nSynth-line-two"],
   ])("%s, case %i", (_at, _n, md, value) => {
     const page = textsOf(markdownHtml(md));
     expect(read(md)).toEqual(page);
@@ -80,6 +91,17 @@ describe("a text of the page is read as it is there (#602)", () => {
           A.replace("S", "s"),
         ],
       ],
+      [
+        inB,
+        [
+          B.replace(" 9", "  9"),
+          B.replace(" 9", "\t9"),
+          B.replace(" 9", "9"),
+          B.replace(" 9", "\r\n9"),
+          B.replace(" 9", "\u00a09"),
+          B.replace("S", "s"),
+        ],
+      ],
     ];
     for (const [md, values] of others)
       for (const value of values) {
@@ -91,7 +113,10 @@ describe("a text of the page is read as it is there (#602)", () => {
   });
 
   it("one that stands in the source is the scrub's, as before", () => {
-    for (const [md, value] of [[inA, a]] as const) {
+    for (const [md, value] of [
+      [inA, a],
+      [inB, b],
+    ] as const) {
       knowOnly(value);
       expect(scrubKnown(md)).not.toContain("Synth");
       expect(showsKnown("markdown", scrubKnown(md))).toBe(false);
@@ -172,6 +197,45 @@ describe("random documents, A (#602)", () => {
       const judged = misjudged(md, page, got);
       wrong.push(...judged.wrong);
       seen.values += judged.values;
+    }
+    expect(wrong).toEqual([]);
+    seen.ran++;
+  });
+});
+
+const WORDS = ["`", "`", "``", "\n", "\n", " ", " ", "Synth", "9-7", "a", "bc", "**", "_", "가"];
+const HEADS = [
+  ["", ""],
+  ["> ", "> "],
+  ["- ", "  "],
+  ["1. ", "   "],
+  ["> - ", ">   "],
+] as const;
+describe("random documents, B (#602)", () => {
+  const seen = { ran: 0, documents: 0 };
+  afterAll(() => {
+    if (seen.ran < BATCHES) return;
+    expect(seen.documents).toBeGreaterThanOrEqual(4_000);
+  });
+  it.each(batches(6120))("batch %i", (seed) => {
+    const next = rng(seed);
+    const words = (n: number) => {
+      let c = "가";
+      for (let j = n; j; j--) c += WORDS[next(WORDS.length)];
+      return c.replace(/\n[ \n]*/g, "\n가");
+    };
+    const wrong: unknown[] = [];
+    for (let k = 0; k < EACH; k++) {
+      const [first, more] = HEADS[k % HEADS.length]!;
+      let c = words(4 + next(8));
+      if (k % 3 === 0) c += `![${words(3 + next(4)).replace(/\n/g, " ")}](https://e.example/i.png)`;
+      const md = every(c, first, more).trimEnd();
+      const page = textsOf(markdownHtml(md));
+      const got = read(md);
+      if (JSON.stringify(got) !== JSON.stringify(page)) wrong.push({ md, got, page });
+      const judged = misjudged(md, page, got);
+      wrong.push(...judged.wrong);
+      if (judged.there) seen.documents++;
     }
     expect(wrong).toEqual([]);
     seen.ran++;
