@@ -46,6 +46,8 @@ export const AUDIO_LIMITS = {
   segments: 400,
   /** Characters of one segment's text: a longer segment is split into several (never cut). */
   segmentChars: 2_000,
+  /** One speaker's sentences are not joined into a line longer than this; one longer sentence stays whole (#288). */
+  joinSeconds: 60,
   /** The stored markdown transcript. */
   transcriptBytes: 5 * 1024 * 1024,
   /** OpenRouter fallback: one upload stays under the provider's 25 MB multipart limit (64 kbps mono MP3 chunks). */

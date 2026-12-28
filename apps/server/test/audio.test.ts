@@ -353,6 +353,14 @@ const segmentsOf = (out: unknown) =>
       .replace(/\n<\/external_content>$/, ""),
   ) as { speaker: string | null; start: number; end: number; text: string }[];
 
+/** `n` sentences of one voice, one every `every` seconds with a short breath between them (#288). */
+const sentences = (n: number, every: number): Segment[] =>
+  Array.from({ length: n }, (_, i) => ({
+    start: i * every,
+    end: i * every + every - 0.9,
+    text: `문장 ${i}입니다.`,
+  }));
+
 /** A synthetic OpenRouter key (never a real one); registered like the server registers `.env` secrets. */
 const SYNTHETIC_KEY = "sk-or-v1-SYNTHETIC0000test0000key0000173";
 knownSecrets.add(SYNTHETIC_KEY);
@@ -662,6 +670,51 @@ describe("audio_transcribe: a call (#173)", () => {
     const tf = out.transcriptFile as { fileId: string };
     const stored = fs.readFileSync(t.app.files!.pathOf(t.app.files!.get(tf.fileId)!), "utf8");
     expect(stored).toContain("w699");
+  });
+
+  it("one voice for 180 s: lines of at most 60 s in the answer and the stored transcript, no word lost (#288)", async () => {
+    const said = sentences(40, 4.5);
+    const s = scripted({ words: said, turns: [{ speaker: 0, start: 0, end: 180 }], seconds: 180 });
+    const t = await start({ runner: s.runner });
+    const c = t.app.conversations!.create(t.f.users.owner.id);
+    const file = await t.sentFile(t.f.cookies.owner, c.id);
+    const r = await t.svc(s.runner).run(await t.scopeOf(c.id), { fileId: file.id });
+    const out = (r as { output: Record<string, unknown> }).output;
+    const segs = segmentsOf(out);
+    expect(segs.map((x) => x.start)).toEqual([0, 58.5, 117, 175.5]);
+    for (const x of segs) expect(x.end - x.start).toBeLessThanOrEqual(60);
+    expect(segs.map((x) => x.text).join(" ")).toBe(said.map((x) => x.text).join(" "));
+    expect(out).toMatchObject({ speakers: 1, segmentCount: 4 });
+    const tf = out.transcriptFile as { fileId: string };
+    const stored = fs.readFileSync(t.app.files!.pathOf(t.app.files!.get(tf.fileId)!), "utf8");
+    expect(stored.match(/^\*\*\[[\d:]+\] speaker_1:\*\*/gm)).toEqual([
+      "**[00:00:00] speaker_1:**",
+      "**[00:00:58] speaker_1:**",
+      "**[00:01:57] speaker_1:**",
+      "**[00:02:55] speaker_1:**",
+    ]);
+  });
+
+  it("a known value said across the 60 s cut is still taken out: that recording keeps its long lines (#288)", async () => {
+    const said = sentences(40, 4.5);
+    // Sentence 12 ends the first line and sentence 13 starts the second (the test above): the value lies across.
+    said[12]!.text = "암호는 zzSYNTH288 first";
+    said[13]!.text = "second half 입니다";
+    knownSecrets.add("zzSYNTH288 first second half");
+    const s = scripted({ words: said, turns: [{ speaker: 0, start: 0, end: 180 }], seconds: 180 });
+    const t = await start({ runner: s.runner });
+    const c = t.app.conversations!.create(t.f.users.owner.id);
+    const file = await t.sentFile(t.f.cookies.owner, c.id);
+    const r = await t.svc(s.runner).run(await t.scopeOf(c.id), { fileId: file.id });
+    const out = (r as { output: Record<string, unknown> }).output;
+    const tf = out.transcriptFile as { fileId: string };
+    const stored = fs.readFileSync(t.app.files!.pathOf(t.app.files!.get(tf.fileId)!), "utf8");
+    for (const text of [JSON.stringify(out), stored]) {
+      expect(text).not.toContain("zzSYNTH288");
+      expect(text).not.toContain("second half");
+      expect(text).toContain("암호는 [숨김] 입니다");
+      expect(text).toContain("문장 39입니다.");
+    }
   });
 
   it("a working folder that cannot be measured, or holds too many entries, stops the call (review 2)", async () => {
@@ -1309,6 +1362,106 @@ describe("audio_transcribe: merging speaker turns and words (#173)", () => {
     expect(plain).toEqual({
       speakers: 0,
       segments: [{ speaker: null, start: 0, end: 1, text: "가".repeat(10) }],
+    });
+  });
+
+  describe("the 60 s cap on joining (#288)", () => {
+    const cap = { maxChars: AUDIO_LIMITS.segmentChars, joinSeconds: AUDIO_LIMITS.joinSeconds };
+    const one: SpeakerTurn[] = [{ speaker: 0, start: 0, end: 1000 }];
+    const spans = (stt: Segment[], turns: SpeakerTurn[] | undefined = one) =>
+      mergeTranscript(stt, turns, cap).segments.map((s) => [s.start, s.end, s.text]);
+
+    it("one voice for 180 s: a new line before 60 s is passed, nothing lost; without the option one line as before", () => {
+      const said = sentences(40, 4.5);
+      const r = mergeTranscript(said, one, cap);
+      expect(r.segments.map((s) => s.start)).toEqual([0, 58.5, 117, 175.5]);
+      expect(r.segments.every((s) => s.speaker === "speaker_1" && s.end - s.start <= 60)).toBe(true);
+      expect(r.segments.map((s) => s.text).join(" ")).toBe(said.map((s) => s.text).join(" "));
+      expect(mergeTranscript(said, one, { maxChars: cap.maxChars }).segments).toHaveLength(1);
+      // No diarization: the same cap.
+      expect(mergeTranscript(said, undefined, cap).segments.map((s) => s.start)).toEqual([
+        0, 58.5, 117, 175.5,
+      ]);
+    });
+
+    it("59.9 and 60.0 s are joined, 60.1 s is not — from the line's own start, whatever the binary rounding", () => {
+      for (const at of [0, 0.7, 4.01, 4.12, 128.6]) {
+        const pair = (length: number): Segment[] => [
+          { start: at, end: at + 30, text: "가" },
+          { start: at + 30.5, end: Number((at + length).toFixed(2)), text: "나" },
+        ];
+        expect(spans(pair(59.9)), `${at}`).toHaveLength(1);
+        expect(spans(pair(60)), `${at}`).toHaveLength(1);
+        expect(spans(pair(60.1)), `${at}`).toHaveLength(2);
+      }
+    });
+
+    it("one sentence over 60 s stays whole; the next one starts its own line", () => {
+      expect(
+        spans([
+          { start: 0, end: 3, text: "앞" },
+          { start: 3.5, end: 95, text: "아주 긴 한 문장" },
+          { start: 95.5, end: 97, text: "뒤" },
+          { start: 97.5, end: 99, text: "끝" },
+        ]),
+      ).toEqual([
+        [0, 3, "앞"],
+        [3.5, 95, "아주 긴 한 문장"],
+        [95.5, 99, "뒤 끝"],
+      ]);
+    });
+
+    it("a change of speaker starts the 60 s anew", () => {
+      const turns: SpeakerTurn[] = [
+        { speaker: 0, start: 0, end: 40 },
+        { speaker: 1, start: 40, end: 200 },
+      ];
+      const stt: Segment[] = [
+        { start: 0, end: 39, text: "가" },
+        { start: 40, end: 70, text: "나" },
+        { start: 71, end: 99, text: "다" },
+        { start: 99.5, end: 101, text: "라" },
+      ];
+      expect(mergeTranscript(stt, turns, cap).segments).toEqual([
+        { speaker: "speaker_1", start: 0, end: 39, text: "가" },
+        { speaker: "speaker_2", start: 40, end: 99, text: "나 다" },
+        { speaker: "speaker_2", start: 99.5, end: 101, text: "라" },
+      ]);
+    });
+
+    it("sentences without a usable time (NaN, an end before the start, all zero) go as they do without the cap", () => {
+      // The line counts are today's, written before the cap.
+      const cases: [number, Segment[]][] = [
+        [
+          2,
+          [
+            { start: 0, end: 5, text: "가" },
+            { start: 6, end: NaN, text: "나" },
+            { start: 7, end: 8, text: "다" },
+          ],
+        ],
+        [
+          2,
+          [
+            { start: NaN, end: NaN, text: "가" },
+            { start: NaN, end: NaN, text: "나" },
+          ],
+        ],
+        [
+          1,
+          [
+            { start: 10, end: 9.5, text: "가" },
+            { start: 11, end: 2, text: "나" },
+          ],
+        ],
+        [1, Array.from({ length: 50 }, (_, i) => ({ start: 0, end: 0, text: `${i}` }))],
+      ];
+      for (const [lines, stt] of cases) {
+        const plain = mergeTranscript(stt, one, { maxChars: cap.maxChars });
+        expect(plain.segments).toHaveLength(lines);
+        expect(mergeTranscript(stt, one, cap)).toEqual(plain);
+        expect(plain.segments.map((s) => s.text).join(" ")).toBe(stt.map((s) => s.text).join(" "));
+      }
     });
   });
 

@@ -82,14 +82,15 @@ export function labelSpeakers(
 /**
  * The transcript: Whisper's timed text, each piece given its speaker (`labelSpeakers`), speakers named `speaker_1`,
  * `speaker_2`… in order of first appearance, and consecutive pieces of one speaker joined (a pause under two seconds,
- * the joined text under `maxChars`). Nothing is cut: a piece longer than `maxChars` stays whole here (the caller takes
- * known secrets out of the whole text, then `splitLong` splits it). `turns` undefined: no diarization — every speaker
- * is null.
+ * the joined text under `maxChars`, and with `joinSeconds` (#288) the line at most that long from its start; a time
+ * that is not a number caps nothing). Nothing is cut: a piece longer than `maxChars` or `joinSeconds` stays whole here
+ * (the caller takes known secrets out of the whole text, then `splitLong` splits it by `maxChars`). `turns` undefined:
+ * no diarization — every speaker is null.
  */
 export function mergeTranscript(
   stt: readonly Segment[],
   turns: readonly SpeakerTurn[] | undefined,
-  o: { maxSpeakers?: number; maxChars: number },
+  o: { maxSpeakers?: number; maxChars: number; joinSeconds?: number },
 ): { segments: TranscriptSegment[]; speakers: number } {
   const { labels, speakers } = labelSpeakers(stt, turns, { maxSpeakers: o.maxSpeakers });
   const out: TranscriptSegment[] = [];
@@ -104,6 +105,8 @@ export function mergeTranscript(
       last &&
       last.speaker === speaker &&
       s.start - last.end < JOIN_GAP_SECONDS &&
+      // (the microsecond: 64.1 - 4.1 and the like are not exact)
+      !(Math.max(last.end, s.end) - last.start > (o.joinSeconds ?? Infinity) + 1e-6) &&
       Array.from(last.text).length + 1 + Array.from(text).length <= o.maxChars
     ) {
       last.text = `${last.text} ${text}`;

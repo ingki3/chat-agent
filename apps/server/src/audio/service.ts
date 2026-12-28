@@ -399,14 +399,25 @@ export class AudioTranscriber {
     const external = stt === "openrouter";
     // Known secrets out of every whole text first — before anything joins, splits or shortens it.
     const clean = words.map((w) => ({ ...w, text: scrubKnown(w.text, { tail: false }) }));
-    const merged = mergeTranscript(clean, turns, {
+    const how = {
       ...(req.maxSpeakers ? { maxSpeakers: req.maxSpeakers } : {}),
       maxChars: AUDIO_LIMITS.segmentChars,
-    });
-    const segments: TranscriptSegment[] = splitLong(
-      merged.segments.map((s) => ({ ...s, text: scrubKnown(s.text, { tail: false }) })),
-      AUDIO_LIMITS.segmentChars,
-    ).map((s) => ({ ...s, start: round(s.start), end: round(s.end) }));
+    };
+    const scrubbed = (lines: readonly TranscriptSegment[]) =>
+      lines.map((s) => ({ ...s, text: scrubKnown(s.text, { tail: false }) }));
+    const merged = mergeTranscript(clean, turns, how);
+    let lines = scrubbed(merged.segments);
+    // #288: lines of at most `joinSeconds` — unless joining brought a known value together (said across sentences):
+    // a cut could lie inside it and leave both halves readable, so that recording keeps its long, masked lines.
+    if (lines.every((s, i) => s.text === merged.segments[i]!.text))
+      lines = scrubbed(
+        mergeTranscript(clean, turns, { ...how, joinSeconds: AUDIO_LIMITS.joinSeconds }).segments,
+      );
+    const segments: TranscriptSegment[] = splitLong(lines, AUDIO_LIMITS.segmentChars).map((s) => ({
+      ...s,
+      start: round(s.start),
+      end: round(s.end),
+    }));
     const shown = segments.slice(0, AUDIO_LIMITS.segments);
     const out: AudioTranscribeOutput = {
       status: "ok",
