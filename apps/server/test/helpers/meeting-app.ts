@@ -223,6 +223,8 @@ export function scripted(s: Script = {}) {
 export type Opts = {
   script?: Script;
   runner?: AudioRunner;
+  /** #291: no scripted runner but the app's own, over this scripted process. */
+  process?: NonNullable<NonNullable<Parameters<typeof buildApp>[1]>["meetings"]>["process"];
   state?: () => AudioState;
   on?: boolean;
   db?: Db;
@@ -304,7 +306,7 @@ export async function start(o: Opts = {}) {
         ...(o.translation ? { translation: o.translation } : {}),
         ...(o.liveWorker ? { liveWorker: o.liveWorker } : {}),
         ...(o.speech === "production" ? {} : { speech: WHOLE_UNIT }),
-        runner: s.runner,
+        ...(o.process ? { process: o.process } : { runner: s.runner }),
         state: o.state ?? AVAILABLE,
         start: true,
         now: () => clock.t,
