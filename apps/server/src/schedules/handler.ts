@@ -71,7 +71,7 @@ const REASON: Record<string, string> = {
   not_allowed: "이 예약의 런타임·모델을 지금은 쓸 수 없어요 — 예약을 수정해 주세요",
   usage_limit: "사용 한도에 도달했어요",
   context_too_large: "프롬프트가 너무 길어서 이 모델에 보낼 수 없어요",
-  runtime_policy: "런타임이 허용되지 않은 도구를 쓰려고 해서 멈췄어요",
+  runtime_policy: "런타임이 허용된 범위를 벗어나 실행을 멈췄어요",
   timeout: "제한 시간 안에 끝나지 않았어요",
   interrupted: "실행이 중단됐어요(서버 재시작 또는 중지)",
   server_restart: "서버 재시작으로 중단됐어요",
