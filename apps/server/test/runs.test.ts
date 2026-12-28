@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { Message, StartRunResponse, sendTagOfKey, type Run } from "@agentlee/shared";
 import { runs as runsTable } from "../src/db/schema.js";
+import { RESEARCH_FAILURE_TEXT } from "../src/research/engine.js";
 import {
   ExitUnconfirmedError,
   RuntimeFailure,
@@ -12,6 +13,7 @@ import {
 } from "../src/runtime/adapter.js";
 import { FakeRuntime, releaseGate } from "../src/runtime/fake.js";
 import { EVENT_RETENTION_MS, RunManager, idempotencyHash, sendTagOfHash } from "../src/runtime/runs.js";
+import { reasonText } from "../src/schedules/handler.js";
 import { clock, events, openEvents, start, textOf } from "./helpers/runs-app.js";
 import { runtimeContract } from "./helpers/runtime-contract.js";
 
@@ -790,6 +792,12 @@ describe("runs: robustness, round 2 (review #74)", () => {
     expect(handed).toEqual([
       expect.objectContaining({ conversationId: c.id, externalSessionId: "half-open-1" }),
     ]);
+    // What the user reads names no single cause (#615): the same words in the chat, 깊이 조사 and a schedule.
+    const words = "런타임이 허용된 범위를 벗어나 실행을 멈췄어요";
+    const error = app.runs!.eventsAfter(run.id, 0).find((e) => e.data.type === "error");
+    expect(error!.data).toMatchObject({ code: "runtime_policy", message: `${words}.` });
+    expect(RESEARCH_FAILURE_TEXT.runtime_policy).toBe(words);
+    expect(reasonText("runtime_policy", "run_failed")).toBe(words);
   });
 
   it("a session whose row cannot be written is handed over too, while the conversation still exists (#54 r3)", async () => {

@@ -201,7 +201,7 @@ export async function runStep(spec: StepSpec, deps: StepDeps): Promise<StepResul
             ? "runtime_auth"
             : e.code === "no_connection"
               ? "no_connection"
-              : // The runtime's own refusal (a tool it was not offered) is kept: never a passing error (#234).
+              : // The runtime's own refusal (a tool or server it was not offered) is kept: never a passing error (#234).
                 e.code === "runtime_policy"
                 ? "runtime_policy"
                 : "runtime_error"

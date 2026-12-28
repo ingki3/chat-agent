@@ -13,7 +13,7 @@ import { POLL_TIMEOUT_MS, pollStep } from "../login-poll.js";
 const KEY = ["connections"] as const;
 
 const RUNTIME: Record<RuntimeId, string> = { "claude-code": "Claude Code", codex: "Codex" };
-const STATUS: Record<Connection["status"], [string, string]> = {
+export const STATUS: Record<Connection["status"], [string, string]> = {
   passed: ["사용 가능", "ok"],
   untested: ["테스트 필요", "gray"],
   failed: ["테스트 실패", "err"],
@@ -40,6 +40,11 @@ export function testText(code: string): string {
   if (Object.hasOwn(TEST_CODE, code)) return TEST_CODE[code]!;
   const named = code.length <= 40 && /^[a-z]+(_[a-z]+)*$/.test(code);
   return `까닭을 알 수 없는 결과예요. 다시 테스트해 주세요.${named ? ` (${code})` : ""}`;
+}
+/** The stored result in words, "" without one. "연결 끊김" is a sign-in refused during a run, not a test's result (#615). */
+export function lastResult(c: Pick<Connection, "status" | "lastTestCode">, test: string): string {
+  if (!c.lastTestCode) return "";
+  return `${c.status === "expired" ? "" : `${test}: `}${testText(c.lastTestCode)}`;
 }
 const LOGIN_END: Record<string, string> = {
   cancelled: "로그인을 취소했어요.",
@@ -224,7 +229,7 @@ export function RuntimeConnections({ isAdmin }: { isAdmin: boolean }) {
                     {(r || c.lastTestCode) && (
                       <span className="small" data-testid="test-result">
                         <br />
-                        테스트: {testText(r?.code ?? c.lastTestCode ?? "")}
+                        {r ? `테스트: ${testText(r.code)}` : lastResult(c, "테스트")}
                       </span>
                     )}
                   </td>

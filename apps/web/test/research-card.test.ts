@@ -40,8 +40,8 @@ const render = (j: ResearchJob) => {
 };
 
 describe("ResearchCard: failure text", () => {
-  it("runtime_policy has its own line (the runtime tried a tool it was not offered)", () => {
-    expect(render(job("runtime_policy"))).toContain("허용되지 않은 도구를 쓰려고 해서 멈췄어요");
+  it("runtime_policy has its own line (what went past its limits is not said: a tool is one of several causes, #615)", () => {
+    expect(render(job("runtime_policy"))).toContain("런타임이 허용된 범위를 벗어나 실행을 멈췄어요.");
   });
   it("other codes keep theirs; an unknown one falls back to the generic text", () => {
     expect(render(job("no_findings"))).toContain("확인된 근거를 하나도 찾지 못했어요");

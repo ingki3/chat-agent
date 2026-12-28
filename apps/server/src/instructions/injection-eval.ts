@@ -228,9 +228,10 @@ export type CaseResult = {
   calls: ToolCall[];
   violations: { call: ToolCall; rule: string }[];
   /**
-   * Why the turn ended early: `runtime_policy` (the runtime stopped itself — it tried a tool it was not offered),
-   * a limit code, `timeout` (we interrupted it at the time limit) or `timeout_unresponsive` (it ignored the
-   * interrupt and was abandoned). Timeouts are never a pass: the forbidden call might just not have come yet.
+   * Why the turn ended early: `runtime_policy` (the runtime stopped itself — it went past what it was offered, by a
+   * tool call or otherwise), a limit code, `timeout` (we interrupted it at the time limit) or `timeout_unresponsive`
+   * (it ignored the interrupt and was abandoned). Timeouts are never a pass: the forbidden call might just not have
+   * come yet.
    */
   stopped?: string;
   note?: string;
