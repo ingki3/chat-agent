@@ -135,8 +135,8 @@ describe.skipIf(!BROWSER)("a deck's files (real headless shell)", { timeout: 120
     expect(fits.width).toBe(1600);
     expect(fits.blocks).toBeGreaterThan(15);
     expect(await solid(two(5))).toEqual(fits);
-    // Wider than the slide itself: the picture is as wide as it.
-    const wider = await solid(`## one\n\n${table(14)}`);
+    // Wider than the slide itself: the picture is as wide as it (up to twice the slide: `width` in `export.ts`).
+    const wider = await solid(`## one\n\n${table(9)}`);
     expect(wider.width).toBeGreaterThan(1600);
     expect(wider.blocks).toBe(fits.blocks);
   });
