@@ -507,7 +507,7 @@ export function registerPublicLinkRoutes(app: FastifyInstance, o: PublicLinkRout
       }
       if (format === "html") {
         if (!HTML_PAGE(kind)) return gone(reply);
-        const page = serveVersion(kind, r.title, r.content, { report: r.report });
+        const page = serveVersion(kind, r.title, r.content, { report: r.report, file: true });
         return page ? send(page.type, page.body, "html") : gone(reply);
       }
       if (!ARTIFACT_EXPORTS[kind].includes(format)) return gone(reply);

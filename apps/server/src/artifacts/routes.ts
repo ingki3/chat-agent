@@ -264,10 +264,10 @@ export function registerArtifactRoutes(
       if (format !== undefined && (format !== "html" || !ARTIFACT_HTML_DOWNLOAD.has(a.kind)))
         return notFound(reply);
       if (v && isRedactedContent(v.content)) return redacted(reply);
-      // `?format=html` (#28): the page the original is served as (server-drawn, no script), as a file.
+      // `?format=html` (#28): the original's page (server-drawn, no script) as a file; `<br>` in a cell is text (#598).
       const page =
         v && format === "html"
-          ? serveVersion(a.kind, v.title, v.content, { report: store.isReport(a.id, v.version) })
+          ? serveVersion(a.kind, v.title, v.content, { report: store.isReport(a.id, v.version), file: true })
           : undefined;
       const file = page
         ? { type: page.type, body: page.body, ext: "html" }

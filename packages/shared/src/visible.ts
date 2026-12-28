@@ -38,6 +38,12 @@ const LINKISH = new Set(["link", "linkReference", "image", "imageReference"]);
 /** What begins a new line on screen. */
 const LINE = new Set(["paragraph", "heading", "listItem", "tableRow", "blockquote", "thematicBreak"]);
 
+/**
+ * `<br>`, `<br/>`, `<br />` (any case) and nothing else: the one HTML tag that is a line break in a table's cell, which
+ * has no other way to write one (#598). One rule for the screen, the server's page and the reader of that page.
+ */
+export const isBreakTag = (html: string): boolean => /^<br(?: ?\/)?>$/i.test(html);
+
 type FootnoteDef = Nodes & { type: "footnoteDefinition" };
 
 /**
