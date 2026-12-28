@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import type { DeckStyle } from "@agentlee/shared";
-import { inkOn } from "@agentlee/shared/visual-palette";
+import { chartColors, contrastRatio, inkOn } from "@agentlee/shared/visual-palette";
 
 /**
  * A deck's style (#591): one `deck-styles/<id>/DESIGN.md` a style. Its front matter (colours, fonts, sizes, weights,
@@ -174,16 +174,24 @@ function frame(slides: readonly string[]): string[] {
 
 /** The drawn blocks' names of colours, and the file's. */
 const PAINT =
-  "vc-panel=panel vc-bg=card vc-line=line vc-fg=on-surface vc-muted=muted vc-accent=primary vc-accent-weak=primary-soft vc-ok=ok vc-ok-weak=ok-soft vc-warn=warn vc-warn-weak=warn-soft vc-error=no vc-error-weak=no-soft vz-fg=on-surface vz-muted=muted vz-grid=grid vz-axis=axis vz-panel=panel vz-s0=chart vz-on0=on-chart"
+  "vc-panel=panel vc-bg=card vc-line=line vc-fg=on-surface vc-muted=muted vc-accent=primary vc-accent-weak=primary-soft vc-ok=ok vc-ok-weak=ok-soft vc-warn=warn vc-warn-weak=warn-soft vc-error=no vc-error-weak=no-soft vz-fg=on-surface vz-muted=muted vz-grid=grid vz-axis=axis vz-panel=panel vz-s0=chart vz-on0=on0"
     .split(" ")
     .map((p) => `--${p.replace(/=(.*)/, ":var(--$1)")}`)
     .join(";");
-/** `on-chart` is no place of the file: the ink that reads on its `chart`. */
-const paints = (t: Tokens, mode: "light" | "dark"): string =>
-  [...t]
+/** Black or white, whichever stands out more: 4.58 on the worst fill there is, so 4.5 on any. */
+const strongest = (fill: string): string =>
+  contrastRatio("#ffffff", fill) >= contrastRatio("#000000", fill) ? "#ffffff" : "#000000";
+/** `on0`, … are no places of the file: the inks that read on its `chart` and, in a framed style, on the other slices too. */
+const paints = (t: Tokens, mode: "light" | "dark", framed: boolean): string => {
+  const chart = t.get(`colors.${mode}.chart`)!;
+  // The default look's drawings stay as they are.
+  const inks = framed ? [chart, ...chartColors(mode === "dark").slice(1)].map(strongest) : [inkOn(chart)];
+  return [...t]
     .filter(([k]) => k.startsWith(`colors.${mode}.`))
     .map(([k, v]) => `--${k.slice(8 + mode.length)}:${v}`)
-    .join(";") + `;--on-chart:${inkOn(t.get(`colors.${mode}.chart`)!)}`;
+    .concat(inks.map((ink, i) => `--on${i}:${ink}`))
+    .join(";");
+};
 /** The other values' names in the CSS: `hs` the headline's size, `bf` the body's font, `lw` the label's weight, …; the corners and the slide's padding. */
 const SHORT: Record<string, string> = { "rounded.box": "r", "spacing.page": "pad" };
 for (const t of ["headline", "body", "label"])
@@ -198,20 +206,28 @@ const sizes = (t: Tokens): string =>
 const COMMON_CSS =
   `.md{${PAINT};font-family:var(--bf);font-weight:var(--bw)}` +
   ".md a{color:var(--link)}.md th{background:var(--table-head)}.md :is(th,td){border-color:var(--line)!important}.vz{border-radius:var(--r)}" +
-  // The boxes in a block (`--ri`, a style's own proportion of the corners).
-  ".vz-stat,.vz-col{border-radius:var(--ri)}.callout{border-radius:4px var(--ri) var(--ri) 4px}";
+  // The boxes in a block (`--ri`, a style's own proportion of the corners), a callout's two at its stripe, and code's.
+  ".vz-stat,.vz-col{border-radius:var(--ri)}.callout{border-radius:calc(var(--ri)*.4) var(--ri) var(--ri) calc(var(--ri)*.4)}.md pre{border-radius:calc(var(--ri)*.8)}" +
+  // Code has the body's weight and line height, a headline's (`--hc`) the headline's: only its font is its own.
+  ".md code{border-radius:calc(var(--ri)*.4);font-weight:var(--bw);line-height:var(--hc,var(--bh))}.vz-stat-value{line-height:calc(var(--bh)*.8)}";
 
 /** A style with the heading and the body in boxes. */
 const FRAME_CSS =
   // Korean breaks at spaces on paper too.
-  ".st .md{--ri:calc(var(--r)*1.25);word-break:keep-all}.st .in{align-self:flex-start;max-width:none;margin:0;padding:calc(var(--pad)*var(--kp,1));min-height:100%;display:flex;flex-direction:column;box-sizing:border-box}" +
-  ".st header :is(h1,h2){font-family:var(--hf);font-size:var(--hs);font-weight:var(--hw);line-height:var(--hh);margin:0;text-wrap:pretty}" +
+  `.st .md{${chartColors(false)
+    .slice(1)
+    .map((_, i) => `--vz-on${i + 1}:var(--on${i + 1})`)
+    .join(";")};--ri:calc(var(--r)*1.25)}` +
+  ".st .md{word-break:keep-all}.st .in{align-self:flex-start;max-width:none;margin:0;padding:calc(var(--pad)*var(--kp,1));min-height:100%;display:flex;flex-direction:column;box-sizing:border-box}" +
+  ".st header :is(h1,h2){font-family:var(--hf);font-size:var(--hs);font-weight:var(--hw);line-height:var(--hh);--hc:calc(var(--hh)*1.153847);margin:0;text-wrap:pretty}" +
   ".st .k{font-family:var(--lf);font-size:calc(var(--ls)*var(--kl,1));color:var(--muted);margin:0 0 .5em;font-weight:var(--lw);line-height:var(--lh)}.st .n{margin-right:.9em;font-variant-numeric:tabular-nums}" +
   ".st .bd{font-size:calc(var(--bs)*var(--kb,1));line-height:var(--bh);flex:1;min-height:0;margin-top:1.1em}.st .bd :is(h1,h2){font-size:1.2em}" +
   ".st h3{font-size:.88em;color:var(--muted);font-weight:600;margin:0 0 .5em}.st li{margin:0}.st .bd :is(ul,ol):not(.vz-tl){padding-left:1.2em}" +
   ".st .cols{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(0,1fr);gap:1.8em;align-items:start}" +
   // A table takes the whole width; one too wide scrolls in its box, on a phone too.
-  ".st .tw{margin:0 0 12px}@media screen{.st .tw{overflow-x:auto}}.st .tw table{margin-bottom:0}" +
+  ".st .tw{margin:0 0 12px}@media screen and (min-height:161px){.st .tw{overflow-x:auto}}.st .tw table{margin-bottom:0}" +
+  // Nothing scrolls in the picture or on paper: two columns that a table leaves no room for stand one under the other.
+  "@media print,screen and (max-height:160px){.st section.md{overflow:visible}.st .cols{display:flex;flex-wrap:wrap}.st .cols>div{flex:1 1 14em}.st .cols>:first-child{flex:1.15 1 16.1em}}" +
   ".st table{display:table;width:100%;border-collapse:collapse;font-size:1em}.st :is(th,td){border:0;border-bottom:1px solid var(--line);padding:.55em .5em;vertical-align:middle;overflow-wrap:break-word}.st th{color:var(--muted);font-weight:600;font-size:.88em}.st :is(th,td):not([align]){text-align:left}.st td:first-child{font-weight:600}" +
   ".st td:is(.v-ok,.v-warn,.v-no){font-weight:600;white-space:nowrap}.st td.v-ok{color:var(--ok)}.st td.v-warn{color:var(--warn)}.st td.v-no{color:var(--no)}" +
   // An item's and a heading's mark in a round spot: its first letter, by CSS alone.
@@ -250,10 +266,12 @@ export const LAYOUTS: Record<DeckStyle, Layout> = {
     // The sizes of before (1.9em of 1.45em, …) as proportions of the file's; `h5` and `h6` keep the browser's.
     css:
       "section.md{--ri:calc(var(--r)*5/6);line-height:var(--bh)}.in{padding:var(--pad) var(--pad) calc(var(--pad)*.42858)}" +
-      ".md :is(h1,h2){font-family:var(--hf);font-weight:var(--hw)}.md h1{font-size:calc(var(--hs)*1.310345);line-height:calc(var(--hh)*.96154)}.md h2{font-size:var(--hs);line-height:var(--hh)}.md h3{font-size:1.1em}" +
+      ".md :is(h1,h2){font-family:var(--hf);font-weight:var(--hw);--hc:calc(var(--hh)*1.153847)}.md h1{font-size:calc(var(--hs)*1.310345);line-height:calc(var(--hh)*.96154)}.md h2{font-size:var(--hs);line-height:var(--hh)}.md h3{font-size:1.1em}" +
       ".in>:not(h1,h2,h3,h5,h6){font-size:var(--bs)}.in>h3{font-size:calc(var(--bs)*1.1)}.in>h5{font-size:calc(var(--bs)*.83)}.in>h6{font-size:calc(var(--bs)*.67)}" +
       // The drawn blocks' small letters (`VISUAL_STYLE`'s px) grow with the body too.
       ".md :is(.vz-foot,.vz-data caption,.vz-stat-note,.vz-list-title,.vz-tl-date){font-size:calc(12px*var(--bn))}.md :is(.vz-stat dt,.vz-stat-delta,.vz-reason){font-size:calc(12.5px*var(--bn))}.md :is(.vz-data,.vz-step-n){font-size:calc(13px*var(--bn))}" +
+      // … and so do the circle and the room that hold one.
+      ".md .vz-step-list li{grid-template-columns:calc(28px*var(--bn)) 1fr}.md .vz-step-n{width:calc(28px*var(--bn));height:calc(28px*var(--bn))}.md .vz-list li{padding-left:calc(18px*var(--bn))}" +
       ".md :is(.vz-step-detail,.vz-tl-detail,.vz-col-sub,.vz-list li,.callout-title){font-size:calc(13.5px*var(--bn))}.md .vz-stat-unit{font-size:calc(14px*var(--bn))}.md .vz-stat-value{font-size:calc(24px*var(--bn))}" +
       "@media screen and (min-width:1100px) and (min-height:620px){.vz-stats,.vz-steps,.vz-compare,.vz-timeline,.callout{zoom:1.4}}",
     phone: "",
@@ -275,8 +293,8 @@ export function fromDesign(id: DeckStyle, source: string): { css: string; rules:
   const { unused, framed, css, phone } = LAYOUTS[id];
   const { tokens, rules } = parseDesign(source, unused);
   const values =
-    `body{${sizes(tokens)};${paints(tokens, "light")};background:var(--surface);color:var(--on-surface)}` +
-    `@media screen and (prefers-color-scheme:dark){body{${paints(tokens, "dark")}}}`;
+    `body{${sizes(tokens)};${paints(tokens, "light", framed)};background:var(--surface);color:var(--on-surface)}` +
+    `@media screen and (prefers-color-scheme:dark){body{${paints(tokens, "dark", framed)}}}`;
   // A drawing's letters, too. `system-ui` is the device's own font, which a drawing asks for by a longer list of its own.
   const own = tokens.get("typography.body.fontFamily") === fonts("system-ui");
   const drawn = own ? "" : ".vz svg{font-family:inherit}";

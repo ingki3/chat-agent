@@ -117,6 +117,30 @@ describe.skipIf(!BROWSER)("a deck's files (real headless shell)", { timeout: 120
       expect(ink.slice(n * 900 + 20, (n + 1) * 900 - 4).some((dark) => dark > 0)).toBe(true);
   });
 
+  it("PNG: a wide table is whole in the report style, in one of two columns too (#591 C3)", async () => {
+    // The last cell is solid blocks, by far the darkest rows of the picture: as many of them as in a table that fits.
+    const table = (columns: number) => {
+      const row = (cell: (i: number) => string, last: string) =>
+        `| ${[...Array.from({ length: columns }, (_, i) => cell(i)), last].join(" | ")} |`;
+      return [row((i) => `columnname${i}`, "end"), row(() => "---", "---"), row(() => "1", "██████")].join(
+        "\n",
+      );
+    };
+    const two = (columns: number) => `## two\n\n### left\n\n${table(columns)}\n\n### right\n\n- B`;
+    const solid = async (slide: string) => {
+      const { width, rows } = darkRows(await render("png", [slide], "conclusion"));
+      return { width, blocks: rows.filter((dark) => dark > 90).length };
+    };
+    const fits = await solid(two(1));
+    expect(fits.width).toBe(1600);
+    expect(fits.blocks).toBeGreaterThan(15);
+    expect(await solid(two(5))).toEqual(fits);
+    // Wider than the slide itself: the picture is as wide as it.
+    const wider = await solid(`## one\n\n${table(14)}`);
+    expect(wider.width).toBeGreaterThan(1600);
+    expect(wider.blocks).toBe(fits.blocks);
+  });
+
   it("PNG: the slides one under the other in their order, up to the height limit", async () => {
     // Slide n has a word of n wide letters: the darker its part of the picture, the later the slide.
     const word = (n: number) => `${n === 1 ? "#" : "##"} ${"M".repeat(n)}`;

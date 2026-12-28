@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { DeckStyle } from "@agentlee/shared";
+import { chartColors, contrastRatio, inkOn } from "@agentlee/shared/visual-palette";
 import {
   deckStyle,
   fromDesign,
@@ -30,6 +31,48 @@ vi.mock("node:fs", async (original) => {
 beforeEach(() => readStyles.clear());
 const file = (id: DeckStyle) =>
   fs.readFileSync(new URL(`../deck-styles/${id}/DESIGN.md`, import.meta.url), "utf8");
+
+describe("the ink on a pie's slices (#591 C1, C3)", () => {
+  const css = (id: DeckStyle, chart: string) =>
+    fromDesign(
+      id,
+      file(id).replace(/chart: ".*"/g, () => `chart: "${chart}"`),
+    ).css;
+  /** Each screen's colours: the light ones first. */
+  const inks = (id: DeckStyle, chart: string) =>
+    css(id, chart)
+      .split("prefers-color-scheme:dark")
+      .map((mode) => [...mode.matchAll(/--on(\d):(#\w{6})/g)].map((m) => m[2]!));
+
+  it("report: 4.5 or more on every slice, whatever the file's colour is", () => {
+    const hex = (...rgb: number[]) => `#${rgb.map((v) => v.toString(16).padStart(2, "0")).join("")}`;
+    const steps = [0, 51, 102, 153, 204, 255];
+    const colours = [
+      ...Array.from({ length: 256 }, (_, v) => hex(v, v, v)),
+      ...steps.flatMap((r) => steps.flatMap((g) => steps.map((b) => hex(r, g, b)))),
+    ];
+    let least = 21;
+    for (const chart of colours)
+      for (const [dark, mode] of inks("conclusion", chart).entries()) {
+        const slices = [chart, ...chartColors(dark === 1).slice(1)];
+        expect(mode).toHaveLength(slices.length);
+        for (const [i, ink] of mode.entries()) {
+          const [black, white] = ["#000000", "#ffffff"].map((c) => contrastRatio(c, slices[i]!));
+          expect(ink, slices[i]).toBe(white! >= black! ? "#ffffff" : "#000000");
+          least = Math.min(least, contrastRatio(ink, slices[i]!));
+        }
+      }
+    expect(least).toBeGreaterThan(4.5);
+    for (let i = 0; i < 8; i++) expect(css("conclusion", "#000000")).toContain(`--vz-on${i}:var(--on${i})`);
+  });
+
+  it("default: the first slice's ink as before, and no word about the others'", () => {
+    for (const chart of ["#2f6db5", "#4a8fe0", "#7c7c7c", "#ffff00"]) {
+      expect(inks("basic", chart)).toEqual([[inkOn(chart)], [inkOn(chart)]]);
+      expect(css("basic", chart)).not.toMatch(/--vz-on[1-9]/);
+    }
+  });
+});
 
 describe.each(DeckStyle.options)("the DESIGN.md of %s (#591 C1)", (id) => {
   const good = file(id);

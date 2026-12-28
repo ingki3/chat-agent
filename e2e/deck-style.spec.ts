@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import { expect, test, type Page } from "@playwright/test";
-import { contrastRatio } from "../packages/shared/src/visual/palette.js";
+import { chartColors, contrastRatio } from "../packages/shared/src/visual/palette.js";
 import { deckHtml } from "../apps/server/src/artifacts/deck.js";
 import { deckStyle, fromDesign, LAYOUTS, placesOf } from "../apps/server/src/artifacts/deck-style.js";
 import { DECK_SLIDES, deckBefore } from "../apps/server/test/helpers/deck-before.js";
@@ -171,12 +171,47 @@ function changes(id: Id) {
   });
 }
 
+/** What stands out by its weight, in either style: a mark, a small heading, a block's titles and numbers. */
+const BOLD =
+  "strong,b,h1,h2,h3,h4,h5,h6,th,.vz-title,.vz-stat-value,.vz-stat-unit,.vz-step-n,.vz-step-title,.vz-col-title,.vz-tl-title,.callout-title,svg [font-weight]";
+const BOLD_FRAMED = `${BOLD},td:first-child,td[class^=v-],.qa h3+p`;
+/**
+ * What no value of a file changes, and why. `STAYS` is held against the page below with every value changed at once:
+ * whatever else keeps a font, a size, a weight, a line height, a colour or a corner is a fault. Not looked at, here or
+ * in `SHOWS`: formulas (their font is the device's for mathematics), the gaps, paddings and widths of lines inside a
+ * slide (a file has the slide's padding alone), whether a drawing's letters touch, the paging buttons, a dark device's
+ * paper. A corner in proportion to its letters (a mark's round spot, the Q) grows with them, not with `rounded.box`.
+ */
+const CORNERS = ["top-left", "top-right", "bottom-right", "bottom-left"].map((c) => `border-${c}-radius`);
+const STAYS: [why: string, looks: RegExp, of: string, style?: Id][] = [
+  ["code is in a font of its own", /^font-family$/, "code"],
+  ["a drawing's letters are as large as the drawing", /^font-size$/, "svg text"],
+  ["what stands out", /^font-weight$/, BOLD, "basic"],
+  ["what stands out", /^font-weight$/, BOLD_FRAMED, "conclusion"],
+  ["what stands out: a mark, an arrow, the Q", /^font-weight$/, "li,.qa h3 | ::before ::first-letter"],
+  ["a grey that is see-through, on any paper", /^(background|border-.*)-color$/, "code,pre,blockquote,hr"],
+  ["the colours after a chart's first", /^(fill|stroke)$/, 'svg [style*="vz-s"]:not([style*="vz-s0"])'],
+  ["the ink a slice's colour asks for", /^fill$/, 'svg [style*="vz-on"]'],
+  [
+    "the violet all pages have",
+    /^(color|stroke|background-color|border-left-color)$/,
+    ".callout-important,.callout-important *",
+    "basic",
+  ],
+  ["a circle", /radius$/, ".vz-tl-dot,.vz-step-n"],
+];
+
 /**
  * What each place of a file shows in (C1): all of these, not one of them — a rule of the page that holds one part back
- * from the file is seen here. `body`: every element with a text of its own. No place says, and so none changes: the
- * code's font, the numbers' size inside a drawing (they are the drawing's), the weight of what stands out (a first
- * cell, a small heading, a block's title), the other series' colours.
+ * from the file is seen here. `body`: every element with a text of its own but `BUT`'s; `::before` or `::first-letter`
+ * at the end: that part of each. More than one look: each of them.
  */
+const BUT: Record<string, [basic: string, framed: string]> = {
+  "font-family": ["code", "code"],
+  "font-size": ["", ""],
+  "font-weight": [BOLD, BOLD_FRAMED],
+  "line-height": ["", ""],
+};
 const FRAMED = "header :is(h1,h2)";
 const SHOWS: [place: string, look: string, basic: string, framed?: string][] = [
   ["colors.surface", "background-color", "body"],
@@ -193,6 +228,9 @@ const SHOWS: [place: string, look: string, basic: string, framed?: string][] = [
     ".vz-stat dt,.vz-foot,.vz-step-detail,.vz-tl-date,summary",
     ".k,.cols h3,th,.vz-stat dt,.vz-foot,.vz-step-n,summary",
   ],
+  ["colors.muted", "color", ".vz-point li::before"],
+  ["colors.muted", "color", "", ".vz-step-list li+li::before"],
+  ["colors.muted", "border-top-color", "", '.in[data-topic="0"]'],
   ["colors.muted", "fill", 'svg text[style*="vz-muted"]'],
   [
     "colors.line",
@@ -200,6 +238,17 @@ const SHOWS: [place: string, look: string, basic: string, framed?: string][] = [
     "th,td,.vz,.vz-col",
     "th,td,.vz:not(.vz-steps),.vz-col,.vz-step-list li",
   ],
+  ["colors.line", "background-color", ".vz-tl::before"],
+  ["colors.primary", "background-color", ".vz-tl-dot"],
+  [
+    "colors.primary",
+    "color",
+    ".vz-step-n,.callout-note .callout-title",
+    ".callout-note .callout-title,.qa h3+p",
+  ],
+  ["colors.primary", "color", "", ".qa h3::before"],
+  ["colors.primary-soft", "background-color", "", ".qa h3::before"],
+  ["colors.panel", "box-shadow", ".vz-tl-dot"],
   ["colors.primary", "border-left-color", ".callout-note", ".callout-note,.callout-important"],
   ["colors.primary-soft", "background-color", ".callout-note,.vz-step-n", ".callout-note,.callout-important"],
   ["colors.link", "color", "a"],
@@ -216,6 +265,10 @@ const SHOWS: [place: string, look: string, basic: string, framed?: string][] = [
     "td.v-ok,.tone-good,.callout-tip .callout-title",
   ],
   ["colors.ok-soft", "background-color", ".callout-tip"],
+  ["colors.ok-soft", "background-color", "", ":is(li,h1,h2).v-ok::first-letter"],
+  ["colors.ok", "color", "", ":is(li,h1,h2).v-ok::first-letter"],
+  ["colors.ok", "border-left-color", ".callout-tip"],
+  ["colors.ok", "color", ".vz-pro li::before"],
   [
     "colors.warn",
     "color",
@@ -223,6 +276,9 @@ const SHOWS: [place: string, look: string, basic: string, framed?: string][] = [
     "td.v-warn,.vz-reason,.callout-warning .callout-title",
   ],
   ["colors.warn-soft", "background-color", ".callout-warning"],
+  ["colors.warn-soft", "background-color", "", ":is(li,h1,h2).v-warn::first-letter"],
+  ["colors.warn", "color", "", ":is(li,h1,h2).v-warn::first-letter"],
+  ["colors.warn", "border-left-color", ".callout-warning"],
   [
     "colors.no",
     "color",
@@ -230,6 +286,10 @@ const SHOWS: [place: string, look: string, basic: string, framed?: string][] = [
     "td.v-no,.tone-bad,.callout-caution .callout-title",
   ],
   ["colors.no-soft", "background-color", ".callout-caution"],
+  ["colors.no-soft", "background-color", "", ":is(li,h1,h2).v-no::first-letter"],
+  ["colors.no", "color", "", ":is(li,h1,h2).v-no::first-letter"],
+  ["colors.no", "border-left-color", ".callout-caution"],
+  ["colors.no", "color", ".vz-con li::before"],
   ["colors.topic-1", "border-top-color", "", '[data-topic="1"]'],
   ["colors.topic-2", "border-top-color", "", '[data-topic="2"]'],
   ["colors.topic-3", "border-top-color", "", '[data-topic="3"]'],
@@ -243,20 +303,23 @@ const SHOWS: [place: string, look: string, basic: string, framed?: string][] = [
   ["typography.body.fontFamily", "font-family", "body", "body"],
   ["typography.body.fontFamily", "font-family", "svg text"],
   ["typography.body.fontSize", "font-size", "body", "body"],
-  [
-    "typography.body.fontWeight",
-    "font-weight",
-    ".in>p,li:not(.vz *,h6 *),td",
-    ".bd p:not(.qa h3+p,.vz-col-sub,.vz-reason),.bd li:not(.vz *),td:not(:first-child,[class^=v-],.vz *)",
-  ],
-  ["typography.body.lineHeight", "line-height", ".in>p,li,td", ".bd p,.bd li,td"],
+  ["typography.body.fontWeight", "font-weight", "body"],
+  ["typography.body.lineHeight", "line-height", "body"],
+  ["typography.headline.lineHeight", "line-height", ".in>:is(h1,h2) code", `${FRAMED} code`],
   [
     "rounded.box",
-    "border-top-right-radius",
-    ".vz,.vz-stat,.vz-col,.callout",
-    ".vz,.vz-stat,.vz-col,.callout,.vz-step-list li",
+    CORNERS.join(" "),
+    ".vz,.vz-stat,.vz-col,.callout,pre,code",
+    ".vz,.vz-stat,.vz-col,.callout,pre,code,.vz-step-list li",
   ],
   ["spacing.page", "padding-left", ".in"],
+];
+
+/** The parts `REPORT` has no room for, too: every verdict before an item and before a heading, code in a heading. */
+const ALL = [
+  ...REPORT,
+  "# ✕ 제목\n\n##### 다섯째\n\n###### 여섯째",
+  "## △ 제목의 `코드`\n\n- △ 항목 `코드`\n\n###### 여섯째",
 ];
 
 test.describe("every value of a style's file shows (C1)", () => {
@@ -267,12 +330,13 @@ test.describe("every value of a style's file shows (C1)", () => {
         const all = changes(id).filter((c) => c.key.startsWith("colors.dark") === dark);
         expect(all.length).toBe(id === "basic" ? (dark ? 19 : 29) : dark ? 22 : 36);
         const framed = LAYOUTS[id].framed;
-        const rows = SHOWS.map(([place, look, basic, report]) => ({
-          place,
-          look,
-          of: (framed && report) || basic,
-        }));
-        const slides = [...REPORT, "# ✕ 제목\n\n##### 다섯째\n\n###### 여섯째", ...DECK_SLIDES];
+        const rows = SHOWS.flatMap(([place, looks, basic, report]) =>
+          looks.split(" ").map((look) => {
+            const [of, part] = ((framed && report) || basic).split(/(?=::)/);
+            return { place, look, of, part, but: BUT[look]?.[framed ? 1 : 0] };
+          }),
+        );
+        const slides = [...ALL, ...DECK_SLIDES];
         await show(page, deckHtml("발표", slides, id), view);
         const seen = await page.evaluate(
           ({ base, all, framed, rows }) => {
@@ -281,18 +345,21 @@ test.describe("every value of a style's file shows (C1)", () => {
             const whole = style.textContent!;
             const texts = [...document.querySelectorAll(framed ? ".bd *" : ".in *")].filter(
               (e) =>
-                !e.closest("svg, code, math" + (framed ? "" : ", h1, h2")) &&
+                !e.closest("svg, math" + (framed ? "" : ", h1, h2")) &&
                 [...e.childNodes].some((n) => n.nodeType === 3 && n.nodeValue!.trim()),
             );
             const looks = (key: string) =>
               rows
                 .filter((r) => r.of && r.place === key.replace(/^colors\.\w+/, "colors"))
-                .map(({ of, look }) =>
-                  (of === "body" && key.startsWith("typo") ? texts : [...document.querySelectorAll(of)])
+                .map(({ of, look, part, but }) =>
+                  (of === "body" && key.startsWith("typo")
+                    ? texts.filter((e) => !but || !e.closest(but))
+                    : [...document.querySelectorAll(of!)]
+                  )
                     .filter((e) => e.checkVisibility())
                     .map((e) => ({
-                      is: `${look} of ${e.parentElement!.className}>${e.tagName}.${e.getAttribute("class")}`,
-                      v: getComputedStyle(e).getPropertyValue(look),
+                      is: `${look} of ${e.parentElement!.className}>${e.tagName}.${e.getAttribute("class")}${part ?? ""}`,
+                      v: getComputedStyle(e, part).getPropertyValue(look),
                     })),
                 );
             /** The sizes a changed size is measured by. */
@@ -308,10 +375,21 @@ test.describe("every value of a style's file shows (C1)", () => {
                       ? [".bd"]
                       : // The deeper headings of the default look are proportions of the body too.
                         [".in>p", ".in>h3", ".in>h5", ".in>h6"];
-              return of
-                .map((s) => getComputedStyle(document.querySelector(s)!))
-                .flatMap((c) => (page ? [c.paddingLeft, c.paddingTop, c.paddingBottom] : [c.fontSize]))
-                .map(parseFloat);
+              return (
+                of
+                  .map((s) => getComputedStyle(document.querySelector(s)!))
+                  .flatMap((c) => (page ? [c.paddingLeft, c.paddingTop, c.paddingBottom] : [c.fontSize]))
+                  // What holds a letter in the default look's blocks: a step's circle, the room for an item's mark.
+                  .concat(
+                    framed || !/body/.test(key)
+                      ? []
+                      : [
+                          getComputedStyle(document.querySelector(".vz-step-n")!).width,
+                          getComputedStyle(document.querySelector(".vz-list li")!).paddingLeft,
+                        ],
+                  )
+                  .map(parseFloat)
+              );
             };
             return all.map(({ key, css, by }) => {
               const before = looks(key);
@@ -332,9 +410,80 @@ test.describe("every value of a style's file shows (C1)", () => {
         );
         expect(seen.filter((s) => s.held.length).map((s) => `${s.key}: ${s.held.join(", ")}`)).toEqual([]);
         // A size and the padding grow by as much as the file's.
-        expect(seen.flatMap((s) => s.grew)).toHaveLength(dark ? 0 : id === "basic" ? 8 : 6);
+        expect(seen.flatMap((s) => s.grew)).toHaveLength(dark ? 0 : id === "basic" ? 10 : 6);
         for (const { key, grew } of seen)
           for (const g of grew) expect(Math.abs(g - 1), key).toBeLessThan(0.01);
+      });
+});
+
+test.describe("nothing but `STAYS` keeps its look when every value of the file changes (C1)", () => {
+  for (const id of STYLES)
+    for (const view of [...VIEWS, PAPER])
+      test(`${id}, ${name(view)}`, async ({ page }) => {
+        const all = designOf(id)
+          .replace(/"#\w{6}"/g, '"#ff00ee"')
+          .replace(/(fontFamily): .*/g, "$1: Courier New")
+          .replace(/(fontWeight): .*/g, "$1: 200")
+          .replace(/(fontSize|page|lineHeight): ([\d.]+)/g, (_, k, v) => `${k}: ${Math.round(v * 110) / 100}`)
+          .replace(/(box): .*/, "$1: 33px");
+        await show(page, deckHtml("발표", [...ALL, ...DECK_SLIDES], id), view);
+        const stays = STAYS.filter(([, , , only]) => !only || only === id).map(([, looks, of]) => {
+          const [sel, parts] = of.split(" | ");
+          return { looks: looks.source, sel: sel!, parts: parts?.split(" ") ?? [""] };
+        });
+        const kept = await page.evaluate(
+          ({ base, css, stays, corners }) => {
+            for (const d of document.querySelectorAll("details")) d.open = true;
+            const TEXT = ["font-family", "font-size", "font-weight", "line-height", "color"];
+            const SIDES = ["top", "right", "bottom", "left"].map((s) => `border-${s}-color`);
+            const LOOKS = [...TEXT, ...SIDES, "background-color", "box-shadow", "fill", "stroke", ...corners];
+            /** What of an element is there to be seen: a text's looks, a border that is drawn, a colour not see-through. */
+            const look = (e: Element, part: string): [string, string][] => {
+              const c = getComputedStyle(e, part);
+              const marked = part === "::first-letter" && e.matches(":is(li,h1,h2)[class^=v-]");
+              if (part && !marked && (part !== "::before" || c.content === "none")) return [];
+              const drawing = !!e.closest("svg");
+              const own = [...e.childNodes].some((n) => n.nodeType === 3 && n.nodeValue!.trim());
+              return LOOKS.map((p): [string, string] => [p, c.getPropertyValue(p)]).filter(([p, v]) => {
+                if (TEXT.includes(p)) return (own || !!part) && !(drawing && /^(line|color)/.test(p));
+                if (p === "fill" || p === "stroke")
+                  return (
+                    drawing &&
+                    !["svg", "g"].includes(e.tagName) &&
+                    !/none|, 0\)$/.test(v) &&
+                    e.tagName !== "line"
+                  );
+                if (SIDES.includes(p)) return parseFloat(c.getPropertyValue(p.replace("color", "width"))) > 0;
+                if (p.endsWith("radius")) return v !== "0px";
+                return !/none|, 0\)$/.test(v);
+              });
+            };
+            const parts = [...document.querySelectorAll("body, main *")]
+              .filter((e) => e.checkVisibility() && !e.closest("math, title"))
+              .flatMap((e) => ["", "::before", "::first-letter"].map((part) => ({ e, part })));
+            const was = parts.map(({ e, part }) => look(e, part));
+            const style = [...document.querySelectorAll("style")].at(-1)!;
+            style.textContent = style.textContent!.replace(base, () => css);
+            const out = parts.flatMap(({ e, part }, i) => {
+              const now = new Map(look(e, part));
+              return was[i]!.filter(([p, v]) => now.get(p) === v)
+                .filter(
+                  ([p]) =>
+                    !stays.some(
+                      (s) => new RegExp(s.looks).test(p) && s.parts.includes(part) && e.matches(s.sel),
+                    ),
+                )
+                .map(
+                  ([p, v]) =>
+                    `${p} ${v}: ${e.parentElement!.className}>${e.tagName}.${e.getAttribute("class")}${part}`,
+                );
+            });
+            return { out: [...new Set(out)], seen: was.flat().length };
+          },
+          { base: deckStyle(id).css, css: fromDesign(id, all).css, stays, corners: CORNERS },
+        );
+        expect(kept.seen).toBeGreaterThan(1500);
+        expect(kept.out).toEqual([]);
       });
 });
 
@@ -425,6 +574,32 @@ test.describe("a table wider than a phone scrolls inside itself (C3)", () => {
       expect(tables).toEqual(Array(4).fill({ itself: true, hidden: true, shown: true, high: 0, slide: 0 }));
     });
 
+  for (const [what, view] of [
+    ["the picture", { ...VIEWS[0]!, width: 800, height: 100 }],
+    ["paper", PAPER],
+  ] as const)
+    test(`on ${what} nothing scrolls: columns that a table leaves no room for stand one under the other`, async ({
+      page,
+    }) => {
+      const small = "## 두 단\n\n### 표\n\n| 가 | 나 |\n|---|---|\n| 1 | ✓ 됨 |\n\n### 까닭\n\n- 글";
+      await show(page, deckHtml("발표", [WIDE[2]!, small], "conclusion"), view);
+      const [wide, fits] = await page.locator(".cols").evaluateAll((all) =>
+        all.map((c) => {
+          const [a, b] = [...c.children].map((e) => e.getBoundingClientRect());
+          const last = c.querySelector("tr:last-child > :last-child")!.getBoundingClientRect();
+          const slide = c.closest("section")!;
+          return {
+            shown: last.right <= a!.right + 0.5 && a!.right <= slide.getBoundingClientRect().right,
+            under: b!.top >= a!.bottom,
+            // As on a screen: 1.15 to 1.
+            wide: Math.round((a!.width / b!.width) * 100) / 100,
+          };
+        }),
+      );
+      expect(wide).toEqual({ shown: true, under: true, wide: 1 });
+      expect(fits).toEqual({ shown: true, under: false, wide: 1.15 });
+    });
+
   test("one that fits takes the whole width, on every screen and on paper", async ({ page }) => {
     const slide = "## 표\n\n| 가 | 나 |\n|---|---|\n| 1 | ✓ 됨 |";
     for (const view of [VIEWS[0]!, VIEWS[2]!, PAPER]) {
@@ -437,13 +612,13 @@ test.describe("a table wider than a phone scrolls inside itself (C3)", () => {
   });
 });
 
+const hex = (c: string) =>
+  `#${c
+    .match(/\d+/g)!
+    .slice(0, 3)
+    .map((n) => (+n).toString(16).padStart(2, "0"))
+    .join("")}`;
 test.describe("a colour of the chart takes its own ink (C1)", () => {
-  const hex = (c: string) =>
-    `#${c
-      .match(/\d+/g)!
-      .slice(0, 3)
-      .map((n) => (+n).toString(16).padStart(2, "0"))
-      .join("")}`;
   for (const id of STYLES)
     for (const view of [VIEWS[0]!, VIEWS[1]!])
       test(`${id}, ${name(view)}`, async ({ page }) => {
@@ -467,7 +642,38 @@ test.describe("a colour of the chart takes its own ink (C1)", () => {
       });
 });
 
+/** Eight slices, each with its number on it. */
+const PIES = ["pie", "donut"].map(
+  (type) =>
+    `## 원\n\n${block("chart", { type, labels: COLUMNS, series: [{ name: "밤", values: Array(8).fill(10) }] })}`,
+);
+
 test.describe("the report style (C3)", () => {
+  for (const view of [VIEWS[0]!, VIEWS[1]!, PAPER])
+    test(`every slice's number stands out from its slice, ${name(view)}`, async ({ page }) => {
+      // Its own colour, and the greys around the one where black and white are as good as each other.
+      for (const chart of ["", "#7c7c7c", "#757575", "#767676", "#777777", "#d95926"]) {
+        const html = chart
+          ? deckOf("conclusion", PIES, /chart: ".*"/g, () => `chart: "${chart}"`)
+          : deckHtml("발표", PIES, "conclusion");
+        await show(page, html, view);
+        const pies = await page.locator(".vz-n svg").evaluateAll((l) =>
+          l.map((s) => {
+            const fills = (sel: string) => [...s.querySelectorAll(sel)].map((e) => getComputedStyle(e).fill);
+            return [fills('path[style*="vz-s"]'), fills('text[style*="vz-on"]')];
+          }),
+        );
+        for (const [slices, inks] of pies) {
+          // The key's own marks are of the same colours and come after.
+          const first = slices!.slice(0, 8).map(hex);
+          expect(first.slice(1)).toEqual(chartColors(name(view) === "1280 dark").slice(1));
+          expect(inks).toHaveLength(8);
+          for (const [i, ink] of inks!.entries())
+            expect(contrastRatio(first[i]!, hex(ink)), `${ink} on ${first[i]}`).toBeGreaterThan(4.5);
+        }
+      }
+    });
+
   test("a verdict's mark changes no weight of the conclusion's sentence", async ({ page }) => {
     const slides = ["## 결론", "## ✓ 결론", "# △ 결론", "## ✕ 결론", "작은 제목\n\n## ✓ 결론"];
     for (const weight of [700, 300]) {
@@ -606,7 +812,7 @@ test.describe("the report style (C3)", () => {
           return 0.2126 * r! + 0.7152 * g! + 0.0722 * b!;
         };
         const seen = new Map<string, number>();
-        // Not a pie's: its numbers stand on their slices, in the ink `inkOn` picks for each.
+        // Not a pie's: its numbers stand on their slices (the test of every slice above).
         const walk = document.createTreeWalker(document.querySelector("main")!, NodeFilter.SHOW_TEXT);
         for (let t = walk.nextNode(); t; t = walk.nextNode()) {
           const e = t.parentElement!;
