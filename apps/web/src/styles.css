@@ -1064,29 +1064,23 @@ a.chip.fileref:hover {
 }
 .artifact-bar {
   flex-wrap: wrap;
-  gap: 10px;
+  gap: 10px 6px;
 }
 /* Widths that hold what the words change to ("v11 (v10 복원) · 최신", "만드는 중…"): nothing beside them moves (#601). */
 .artifact-bar select {
   width: 12em;
 }
 .artifact-bar [data-testid^="artifact-export-"] {
-  min-width: calc(5.4em + 22px);
+  min-width: calc(5.4em + 8px);
+  padding-inline: 3px;
 }
 .artifact-bar .old-version {
   flex: 0 0 100%;
 }
 /* On a phone a line less: the picker's longer names end cut off there (whole in its list). */
 @media (max-width: 600px) {
-  .artifact-bar {
-    column-gap: 6px;
-  }
   .artifact-bar select {
     width: 7.5em;
-  }
-  .artifact-bar [data-testid^="artifact-export-"] {
-    min-width: calc(5.4em + 8px);
-    padding-inline: 3px;
   }
 }
 .artifact-bar button[aria-disabled="true"] {

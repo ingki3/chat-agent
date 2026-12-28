@@ -200,6 +200,10 @@ test("a PNG or PDF being made moves nothing, as it starts and as it ends (#601 C
   await page.goto(`/a/${id}`);
   await expect(at(page, "link")).toBeVisible();
   const before = await places(page);
+  // Narrow and close enough for one line at 1280 in a wide font too, whatever the font here.
+  const { png, pdf } = before;
+  expect(Math.max(png!.width, pdf!.width)).toBeLessThanOrEqual(84);
+  expect(pdf!.x - png!.x - png!.width).toBeLessThanOrEqual(6.1);
   for (const format of ["png", "pdf"] as const) {
     a.hold("file");
     await at(page, format).click();
@@ -266,14 +270,17 @@ test("a new version, followed or not, and a revert move nothing (#601 C3)", asyn
   await page.unrouteAll({ behavior: "ignoreErrors" });
 });
 
-/** What everyone sees of a kind, and the most lines on a phone: the newest version's, an old one's has one more. */
+/**
+ * What everyone sees of a kind, and the most lines on a phone: the newest version's, an old one's has one more.
+ * Counted in a wide font (CI's, as letters 0.06em apart): in a narrower one some take a line less.
+ */
 const SCREENS: Record<
   Kind,
   { all: Id[]; convert: boolean; phone: { on: number; off: number; shared: number } }
 > = {
   html: { all: ["full", "download", "png", "pdf"], convert: true, phone: { on: 3, off: 3, shared: 2 } },
-  markdown: { all: ["download", "html", "pdf"], convert: true, phone: { on: 2, off: 2, shared: 1 } },
-  chart: { all: ["download", "html", "png", "pdf"], convert: true, phone: { on: 3, off: 2, shared: 2 } },
+  markdown: { all: ["download", "html", "pdf"], convert: true, phone: { on: 3, off: 2, shared: 2 } },
+  chart: { all: ["download", "html", "png", "pdf"], convert: true, phone: { on: 3, off: 3, shared: 2 } },
   code: { all: ["download", "pdf"], convert: false, phone: { on: 2, off: 2, shared: 1 } },
 };
 for (const kind of Object.keys(SCREENS) as Kind[])
