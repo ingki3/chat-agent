@@ -261,7 +261,7 @@ test("the buttons beside the menu keep their places while the detail is read aga
   ];
   const places = () =>
     Promise.all([...ids, "artifact-convert"].map((id) => page.getByTestId(id).boundingBox()));
-  // From a toolbar that is all there: what comes to it late still moves it (#601).
+  // Compared from when the toolbar is all there.
   await expect(page.getByTestId("public-link-open")).toBeVisible();
   for (const late of [false, true])
     for (const id of ids) {

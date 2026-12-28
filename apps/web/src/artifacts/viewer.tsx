@@ -372,7 +372,7 @@ function FullViewButton({ framed }: { framed: boolean }) {
   );
 }
 
-/** Version picker, revert, full view, downloads (original, HTML) and PNG/PDF export. */
+/** Version picker, full view, downloads (original, HTML), PNG/PDF export, other formats, sharing and revert. */
 export function ArtifactToolbar({ v, framed }: { v: ArtifactViewer; framed: boolean }) {
   const { data, version } = v;
   if (v.revoked || !data || version === undefined) return null;
@@ -401,23 +401,14 @@ export function ArtifactToolbar({ v, framed }: { v: ArtifactViewer; framed: bool
             ))}
           </select>
         </label>
-        {version !== data.latestVersion && !redacted && (
-          <button
-            type="button"
-            disabled={v.revert.isPending}
-            onClick={() => v.revert.mutate(version)}
-            data-testid="artifact-revert"
-          >
-            이 버전으로 되돌리기
-          </button>
-        )}
-        {/* Here on the left, nothing that comes and goes (the menu below, as the kind and the owner allow) moves it. */}
+        {/* What may come late (the menu, then the owner's buttons, the revert on a line of its own) stands after what is
+            there from the start, and moves none of it (#601). */}
         {data.kind === "html" &&
           !redacted &&
           typeof document !== "undefined" &&
           document.fullscreenEnabled && <FullViewButton framed={framed} />}
         {data.kind !== "document" && !redacted && (
-          <span className="grow-right row">
+          <span className="row">
             <a
               href={artifactDownloadPath(data.id, version)}
               download
@@ -437,14 +428,6 @@ export function ArtifactToolbar({ v, framed }: { v: ArtifactViewer; framed: bool
             )}
           </span>
         )}
-        {v.owner && (
-          // The title as confirmed again (a fixed one until then, #306 review).
-          <ShareButton item={{ kind: "artifact", id: data.id, title: v.title }} className="small ghost" />
-        )}
-        {v.owner && !redacted && data.kind !== "document" && (
-          <PublicLinkButton artifactId={data.id} version={version} title={v.title} className="small ghost" />
-        )}
-        {asks.length > 0 && <ConvertMenu data={data} version={version} asks={asks} ready={v.confirmed} />}
         {(redacted ? [] : ARTIFACT_EXPORTS[data.kind]).map((format) => (
           <button
             key={format}
@@ -456,6 +439,26 @@ export function ArtifactToolbar({ v, framed }: { v: ArtifactViewer; framed: bool
             {v.exporting === format ? "만드는 중…" : format.toUpperCase()}
           </button>
         ))}
+        {asks.length > 0 && <ConvertMenu data={data} version={version} asks={asks} ready={v.confirmed} />}
+        {v.owner && (
+          // The title as confirmed again (a fixed one until then, #306 review).
+          <ShareButton item={{ kind: "artifact", id: data.id, title: v.title }} className="small ghost" />
+        )}
+        {v.owner && !redacted && data.kind !== "document" && (
+          <PublicLinkButton artifactId={data.id} version={version} title={v.title} className="small ghost" />
+        )}
+        {version !== data.latestVersion && !redacted && (
+          <div className="old-version">
+            <button
+              type="button"
+              disabled={v.revert.isPending}
+              onClick={() => v.revert.mutate(version)}
+              data-testid="artifact-revert"
+            >
+              이 버전으로 되돌리기
+            </button>
+          </div>
+        )}
       </div>
       {v.exportError && (
         <p role="alert" className="small" data-testid="artifact-export-error">
