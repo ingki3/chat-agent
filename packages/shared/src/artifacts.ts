@@ -8,6 +8,10 @@ import { z } from "zod";
 export const ArtifactKind = z.enum(["html", "svg", "markdown", "code", "chart", "table", "document"]);
 export type ArtifactKind = z.infer<typeof ArtifactKind>;
 
+/** A deck's styles (#591), the first the default: each has its `apps/server/deck-styles/<id>/DESIGN.md`. */
+export const DeckStyle = z.enum(["basic", "conclusion"]);
+export type DeckStyle = z.infer<typeof DeckStyle>;
+
 /** Bounds of what one artifact may hold. Content is measured in UTF-8 bytes of what is stored. */
 export const ARTIFACT_LIMITS = {
   title: 200,

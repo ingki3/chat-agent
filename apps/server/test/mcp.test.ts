@@ -766,6 +766,8 @@ describe("runs give runtimes our MCP server (#43)", () => {
       "artifact_create",
       "artifact_update",
       "artifact_read",
+      // A deck style's rules (#591).
+      "deck_style",
       // Schedule proposals (#55): the confirmation card's tool.
       "schedule_create",
       // 대화 중 기억해줘 (#145): the user's own memory, in their own conversations.

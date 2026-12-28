@@ -34,8 +34,8 @@ const renderer = new Renderer({
   },
 });
 afterAll(() => renderer.close());
-const render = async (format: "png" | "pdf", slides: string[]) => {
-  const doc = exportDocument("html", "deck", deckHtml("deck", slides))!;
+const render = async (format: "png" | "pdf", slides: string[], style?: "conclusion") => {
+  const doc = exportDocument("html", "deck", deckHtml("deck", slides, style))!;
   const r = await renderer.render({ format, doc, scripts: true });
   if (!r.ok) throw new Error(`render failed: ${r.code}`);
   return r.body;
@@ -94,6 +94,51 @@ describe.skipIf(!BROWSER)("a deck's files (real headless shell)", { timeout: 120
       expect(p.trim()).not.toBe("");
       expect(p).not.toContain("‹"); // the paging buttons are for the screen
     }
+  });
+
+  it("the report style's: a page to a slide, a long one goes on; the slides one under the other (#591 C5)", async () => {
+    const rows = Array.from({ length: 30 }, (_, i) => `| row${i + 1}end | ✓ yes |`).join("\n");
+    const slides = [
+      "topic\n\n## first\n\n### left\n\nA\n\n### right\n\n- ✕ B",
+      `## long\n\n| a | b |\n|---|---|\n${rows}`,
+      "## last",
+    ];
+    const { pages } = await readPdf(await render("pdf", slides, "conclusion"));
+    const text = pages.map((p) => p.replace(/\s+/g, ""));
+    expect(text[0]).toBe("1topicfirstleftAright✕B");
+    expect(text[1]).toMatch(/^2long/);
+    expect(text.at(-1)).toBe("3last");
+    expect(text.length).toBeGreaterThan(3);
+    const long = text.slice(1, -1).join();
+    for (let i = 1; i <= 30; i++) expect(long.split(`row${i}end`).length, `row ${i}`).toBe(2);
+    const { rows: ink } = darkRows(await render("png", [slides[0]!, slides[2]!], "conclusion"));
+    expect(ink).toHaveLength(2 * 900);
+    for (const n of [0, 1])
+      expect(ink.slice(n * 900 + 20, (n + 1) * 900 - 4).some((dark) => dark > 0)).toBe(true);
+  });
+
+  it("PNG: a wide table is whole in the report style, in one of two columns too (#591 C3)", async () => {
+    // The last cell is solid blocks, by far the darkest rows of the picture: as many of them as in a table that fits.
+    const table = (columns: number) => {
+      const row = (cell: (i: number) => string, last: string) =>
+        `| ${[...Array.from({ length: columns }, (_, i) => cell(i)), last].join(" | ")} |`;
+      return [row((i) => `columnname${i}`, "end"), row(() => "---", "---"), row(() => "1", "██████")].join(
+        "\n",
+      );
+    };
+    const two = (columns: number) => `## two\n\n### left\n\n${table(columns)}\n\n### right\n\n- B`;
+    const solid = async (slide: string) => {
+      const { width, rows } = darkRows(await render("png", [slide], "conclusion"));
+      return { width, blocks: rows.filter((dark) => dark > 90).length };
+    };
+    const fits = await solid(two(1));
+    expect(fits.width).toBe(1600);
+    expect(fits.blocks).toBeGreaterThan(15);
+    expect(await solid(two(5))).toEqual(fits);
+    // Wider than the slide itself: the picture is as wide as it (up to twice the slide: `width` in `export.ts`).
+    const wider = await solid(`## one\n\n${table(9)}`);
+    expect(wider.width).toBeGreaterThan(1600);
+    expect(wider.blocks).toBe(fits.blocks);
   });
 
   it("PNG: the slides one under the other in their order, up to the height limit", async () => {

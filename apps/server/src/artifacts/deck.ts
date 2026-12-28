@@ -1,20 +1,24 @@
+import type { DeckStyle } from "@agentlee/shared";
+import { deckStyle, layOut } from "./deck-style.js";
 import { MARKDOWN_STYLE, markdownHtml } from "./markdown.js";
 import { page } from "./serve.js";
 import { VISUAL_STYLE } from "./visual.js";
 
-/** A deck (#478): one Markdown text a slide, as one HTML page the server lays out — the model writes no page of its own. */
+/**
+ * A deck (#478): one Markdown text a slide, as one HTML page the server lays out — the model writes no page of its own.
+ * Here what every style (#591, `deck-style.ts`) has: the paging, the drawings' height, the pages on paper.
+ */
 const DECK_STYLE =
   "html,body{height:100%}body{padding:0;display:flex;flex-direction:column}" +
   "main{flex:1;min-height:0;display:flex;overflow-x:auto;overflow-y:hidden;scroll-snap-type:x mandatory;scrollbar-width:none;outline:0}" +
-  "section.md{flex:0 0 100%;box-sizing:border-box;max-width:none;margin:0;overflow-y:auto;scroll-snap-align:start;scroll-snap-stop:always;display:flex;font-size:clamp(17px,min(2.2vw,3.9vh),40px);line-height:1.5}" +
-  ".in{width:100%;max-width:44em;margin:0 auto;padding:1.4em 1.4em .6em;box-sizing:border-box}section:first-child .in{margin:auto}" +
-  ".md h1{font-size:1.9em;line-height:1.25}.md h2{font-size:1.45em;line-height:1.3;margin:0 0 .6em}.md h3{font-size:1.1em}.md li{margin:.25em 0}" +
+  "section.md{flex:0 0 100%;box-sizing:border-box;max-width:none;margin:0;overflow-y:auto;scroll-snap-align:start;scroll-snap-stop:always;display:flex;font-size:clamp(17px,min(2.2vw,3.9vh),40px)}" +
+  ".in{width:100%;max-width:44em;margin:0 auto;box-sizing:border-box}section:first-child .in{margin:auto}" +
+  ".md h2{margin:0 0 .6em}.md li{margin:.25em 0}" +
   ".md code{font-size:.85em}.md :is(th,td)[align=right]{text-align:right}" +
   // The narrow drawing at every width: its letters are twice as large in the same height.
   ".vz-w{display:none}.vz-n{display:block}.vz svg{--c:60vh;width:100%;max-height:var(--c)}@media print{.vz svg{max-height:4.6in}}" +
   // Horizontal bars, a waterfall and a heatmap grow with their rows: up to the drawing's own height, where its letters are 11px, and 1800px.
   "@media screen{:is([data-chart=hbar],[data-chart=waterfall],[data-chart=heatmap]) svg{max-height:max(var(--c),min(var(--h),1800px))}}" +
-  "@media screen and (min-width:1100px) and (min-height:620px){.vz-stats,.vz-steps,.vz-compare,.vz-timeline,.callout{zoom:1.4}}" +
   "nav{display:flex;align-items:center;justify-content:center;gap:16px;padding:6px;font-size:14px}nav[hidden]{display:none}" +
   "nav button{font:inherit;font-size:20px;min-width:56px;height:40px;border:1px solid #8886;border-radius:10px;background:none;color:inherit;cursor:pointer}nav button:disabled{opacity:.35}" +
   // The PNG export's window is 100px high: every slide under the other, a chart as high as fits one under its heading.
@@ -22,7 +26,7 @@ const DECK_STYLE =
   "@page{size:13.333in 7.5in;margin:0}" +
   "@media print{html,body{height:auto;display:block}main{display:block;overflow:visible}nav{display:none}" +
   "section.md{display:block;overflow:visible;font-size:26px;break-after:page;position:relative}section.md:last-child{break-after:auto}" +
-  ".in{max-width:none;padding:.5in .7in;box-decoration-break:clone;-webkit-box-decoration-break:clone}.md :is(tr,li,h2){break-inside:avoid}.md h2{break-after:avoid}}";
+  ".in{max-width:none;box-decoration-break:clone;-webkit-box-decoration-break:clone}.md :is(tr,li,h2){break-inside:avoid}.md h2{break-after:avoid}}";
 
 // A new height alone (a phone's address bar, its keyboard) moves nothing: a swipe may be on its way.
 const DECK_SCRIPT = `(function(){var m=document.querySelector("main"),n=document.querySelector("nav"),b=n.querySelectorAll("button"),o=n.querySelector("output"),c=m.children.length,i=0,w=m.clientWidth;
@@ -48,15 +52,14 @@ const slideHtml = (markdown: string) =>
     .replace(/viewBox="0 0 360 (\d+)"/g, '$& style="--h:$1px"')
     .replace(/ xmlns="http:\/\/www\.w3\.org\/[^"]*"/g, "");
 
-export function deckHtml(title: string, slides: readonly string[]): string {
-  const sections = slides
-    .map(
-      (s, i) =>
-        `<section class="md" aria-label="${i + 1} / ${slides.length}"><div class="in">${slideHtml(s)}</div></section>`,
-    )
+/** `data-style` on `main` says which style made it: a change without one goes on in it (`styleOf`, store.ts). */
+export function deckHtml(title: string, slides: readonly string[], style: DeckStyle = "basic"): string {
+  const { css } = deckStyle(style);
+  const sections = layOut(style, slides.map(slideHtml))
+    .map((s, i) => `<section class="md" aria-label="${i + 1} / ${slides.length}">${s}</section>`)
     .join("");
   return page(
     title,
-    `<style>${MARKDOWN_STYLE}${VISUAL_STYLE}${DECK_STYLE}</style><main tabindex="0">${sections}</main><nav hidden aria-label="장 넘기기"><button type="button" aria-label="이전 장">‹</button><output>1 / ${slides.length}</output><button type="button" aria-label="다음 장">›</button></nav><script>${DECK_SCRIPT}</script>`,
+    `<style>${MARKDOWN_STYLE}${VISUAL_STYLE}${DECK_STYLE}${css}</style><main tabindex="0" class="st st-${style}" data-style="${style}">${sections}</main><nav hidden aria-label="장 넘기기"><button type="button" aria-label="이전 장">‹</button><output>1 / ${slides.length}</output><button type="button" aria-label="다음 장">›</button></nav><script>${DECK_SCRIPT}</script>`,
   );
 }
