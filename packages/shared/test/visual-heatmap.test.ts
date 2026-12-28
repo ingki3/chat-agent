@@ -363,6 +363,106 @@ describe("what a heatmap writes (#412 C2, C5)", () => {
     expect([...ends]).toEqual(bars.slice(0, -1));
   });
 
+  /** The lines of `t`, each its next part: nothing is left out but a space where a line ends, none is empty or too long. */
+  const broken = (t: string, max: number) => {
+    const lines = wrapText(t, 11, max, Infinity, true);
+    const ends: number[] = [];
+    let at = 0;
+    for (const line of lines) {
+      if (at && t[at] === " ") at++;
+      expect(line, `${t} in ${max}`).not.toBe("");
+      expect(t.slice(at, at + line.length), `${t} in ${max}`).toBe(line);
+      expect(textWidth(line, 11, true), `${t} in ${max}`).toBeLessThanOrEqual(max);
+      ends.push((at += line.length));
+    }
+    expect(at, `${t} in ${max}`).toBe(t.length);
+    return { lines, ends };
+  };
+  const wide = (t: string) => textWidth(t, 11, true);
+
+  it("a list longer than a line goes on after a comma; none of its numbers is in two (review r3 P1)", () => {
+    const list = "100,200,300,400,500,600,700.25";
+    const top = (title: string) => said(chartLayout(of([[1, 2]], { title }), 280)).slice(0, 2);
+    expect(top(list)).toEqual(["100,200,300,400,500,600,", "700.25"]);
+    expect(top(`가나${list}`)).toEqual(["가나100,200,300,400,500,600,", "700.25"]);
+    const lines = (t: string, max: number) => broken(t, max).lines;
+    // The first number of a list has no comma before it: it goes to the next line whole.
+    expect(lines(`가가가${list}`, wide("가가가10"))).toEqual([
+      "가가가",
+      "100,",
+      "200,",
+      "300,",
+      "400,",
+      "500,",
+      "600,",
+      "700.25",
+    ]);
+    // One that has just the room is whole, on the next line or on its own; with a pixel less it goes on after a comma.
+    const one = "-1,234,567.25";
+    expect(lines(`가가${one}`, wide(one))).toEqual(["가가", one]);
+    expect(lines(`${one}도`, wide(one))).toEqual([one, "도"]);
+    // 40 digits take 286 px, and a hair more where their widths are added one by one.
+    expect(lines(`${"7".repeat(40)}도`, 286)).toEqual(["7".repeat(40), "도"]);
+    expect(lines(one, wide(one) - 1)).toEqual(["-1,234,", "567.25"]);
+    expect(lines(`가가${one}`, wide(one) - 1)).toEqual(["가가-1,234,", "567.25"]);
+    // Thousands longer than a line, and digits with no comma to go on after.
+    expect(lines("123,456,789,012,345,678", wide("123,456,789,0"))).toEqual(["123,456,789,", "012,345,678"]);
+    expect(lines("1234567890".repeat(2), wide("1234567"))).toEqual(["1234567", "8901234", "567890"]);
+    // What is left of such digits is no part of the next number.
+    expect(lines("1234567890,378,547", wide("1234567"))).toEqual(["1234567", "890,", "378,547"]);
+  });
+
+  it("lists of any numbers, at any width: a number that has room on a line is on one (seeded)", () => {
+    // mulberry32, as in redact.test.ts: a failure can be replayed.
+    let seed = 412;
+    const upTo = (n: number) => {
+      seed = (seed + 0x6d2b79f5) | 0;
+      let x = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+      x = (x + Math.imul(x ^ (x >>> 7), 61 | x)) ^ x;
+      return Math.floor((((x ^ (x >>> 14)) >>> 0) / 4294967296) * n);
+    };
+    const digits = (n: number) => `${1 + upTo(9)}${Array.from({ length: n - 1 }, () => upTo(10)).join("")}`;
+    let parted = 0;
+    for (let k = 0; k < 4000; k++) {
+      // What is written, part by part. `whole`: what is one number, or cannot be told from one: `1,234` · `100,200`.
+      const atoms: [number, number][] = [];
+      const whole: [number, number][] = [];
+      let t = ["", "가나다 ", "값은", "합계: "][upTo(4)]!;
+      let open = false;
+      for (let i = 0, n = 1 + upTo(30); i < n; i++) {
+        const sign = ["", "", "", "-", "\u2212", "+"][upTo(6)]!;
+        const groups = upTo(3) ? 0 : 1 + upTo(3);
+        const first = digits(groups ? 1 + upTo(3) : upTo(2) ? 3 : 1 + upTo(upTo(9) ? 7 : 40));
+        const fraction = upTo(4) ? "" : `.${digits(1 + upTo(3))}`;
+        const mark = i ? [",", ",", ",", " ", ", "][upTo(5)]! : "";
+        const joined = open && mark === "," && !sign && first.length === 3;
+        t += mark;
+        const start = t.length;
+        [
+          `${sign}${first}`,
+          ...Array.from({ length: groups }, () => `${upTo(10)}${upTo(10)}${upTo(10)}`),
+        ].forEach((part, g, all) => {
+          if (g) t += ",";
+          const from = t.length;
+          t += g === all.length - 1 ? `${part}${fraction}` : part;
+          atoms.push([from, t.length]);
+        });
+        if (joined) whole.at(-1)![1] = t.length;
+        else whole.push([start, t.length]);
+        open = first.length <= 3 && !fraction;
+      }
+      const max = 40 + upTo(480);
+      const { ends } = broken(t, max);
+      for (const [from, to] of [...atoms, ...whole]) {
+        const inside = ends.some((end) => from < end && end < to);
+        if (wide(t.slice(from, to)) <= max)
+          expect(inside, `${t.slice(from, to)} of ${t} in ${max}`).toBe(false);
+        else if (inside) parted++;
+      }
+    }
+    expect(parted).toBeGreaterThan(100);
+  });
+
   it("the names of the rows and the columns, whole where both fit; one alone says which it is", () => {
     expect(said(chartLayout(chart(WALK), 280))).toContain("세로: 시간대 · 가로: 요일");
     expect(said(chartLayout(of([[1, 2]], { xLabel: "요일" }), 280))).toContain("가로: 요일");
