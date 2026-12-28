@@ -60,6 +60,7 @@ import {
 } from "./isolation/egress.js";
 import { registerRunRoutes } from "./runtime/routes.js";
 import { RunManager, type RunManagerOptions } from "./runtime/runs.js";
+import type { runIsolated } from "./isolation/sandbox.js";
 import { McpTokens } from "./isolation/tokens.js";
 import { McpService, type McpServiceOptions } from "./mcp/service.js";
 import { mcpOptionsFromConfig, registerSkillRoutes } from "./mcp/routes.js";
@@ -100,10 +101,11 @@ import { BigUploads, type BigUploadsOptions } from "./files/big-upload.js";
 import { inProcessUnzipper, sandboxedUnzipper, ZipIntake, type UnzipRunner } from "./files/zip.js";
 import { pythonRuntimeEnv, scratchpadState, type ScratchpadState } from "./python/packages.js";
 import { sandboxedPythonRunner, type PythonRunner } from "./python/runner.js";
-import { PythonScratchpad } from "./python/service.js";
+import { PythonScratchpad, removeTree } from "./python/service.js";
 import { audioState, type AudioState } from "./audio/packages.js";
-import { sandboxedAudioRunner, type AudioRunner } from "./audio/runner.js";
-import { AudioFallbackSwitch, AudioTranscriber } from "./audio/service.js";
+import { fillShaders, sandboxedAudioRunner, type AudioRunner } from "./audio/runner.js";
+import { Shaders } from "./audio/shaders.js";
+import { AudioFallbackSwitch, AudioTranscriber, makeAudioWorkdir } from "./audio/service.js";
 import { Dictation, registerDictationRoutes, type DictationOptions } from "./audio/dictation.js";
 import { openRouterClient, type FallbackClient } from "./audio/openrouter.js";
 import { registerAudioRoutes } from "./audio/routes.js";
@@ -424,6 +426,8 @@ export type BuildOptions = {
   connectionsNow?: () => number;
   meetings?: {
     runner?: AudioRunner;
+    /** Tests: the default runner over a scripted process, with a cache folder of the test's own (#291). */
+    process?: { run: typeof runIsolated; cacheDir: () => string };
     state?: () => AudioState;
     start?: boolean;
     limits?: Partial<MeetingLimits>;
@@ -1398,6 +1402,25 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
     const liveWorker =
       opts.meetings?.liveWorker ??
       (config.env === "test" ? undefined : config.fakeRuntime ? fixtureLiveWorker() : sandboxedLiveWorker());
+    // #291: a folder of compiled shaders for each of the meetings' speaker steps — no one else's; never in tests
+    // (unless asked for) or with scripted models.
+    const steps = opts.meetings?.process;
+    const shaders =
+      config.fakeRuntime || (config.env === "test" && !steps)
+        ? undefined
+        : new Shaders({
+            dataDir: config.dataDir,
+            cacheDir: steps?.cacheDir,
+            log: app.log,
+            fill: async (env, dir, signal) => {
+              const workdir = makeAudioWorkdir(config.dataDir);
+              try {
+                return await fillShaders(env, workdir, dir, signal, steps?.run);
+              } finally {
+                removeTree(workdir);
+              }
+            },
+          });
     const meetings = new MeetingService({
       db: opts.db!,
       dataDir: config.dataDir,
@@ -1406,7 +1429,7 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
         opts.meetings?.runner ??
         (config.fakeRuntime && config.env !== "test"
           ? fixtureMeetingRunner(meetingPieceSeconds!, { hold: config.fakeMeetingHold })
-          : sandboxedAudioRunner()),
+          : sandboxedAudioRunner({ run: steps?.run, shaders })),
       state:
         opts.meetings?.state ??
         (config.env === "test"
@@ -1485,8 +1508,14 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
       ...opts.dictation,
     });
     app.addHook("preClose", async () => dictation.close());
-    if (opts.dataLock || opts.meetings?.start) app.addHook("onReady", async () => meetings.start());
+    if (opts.dataLock || opts.meetings?.start) {
+      // First what an earlier server left: a step of the meetings may take a folder at once.
+      app.addHook("onReady", async () => shaders?.sweep());
+      app.addHook("onReady", async () => meetings.start());
+    }
     app.addHook("preClose", async () => meetings.close());
+    // After the meetings: their steps are told to stop, and the folders go with them.
+    app.addHook("preClose", async () => shaders?.close());
     // Left-overs of the last run (cut-off uploads, files whose row never came) — only on the data folder's own
     // database: an app on another database (tests on the default folder) must not judge this folder's files.
     // Its deletion jobs neither: another database's may name sessions this folder still uses (#470). So with a database

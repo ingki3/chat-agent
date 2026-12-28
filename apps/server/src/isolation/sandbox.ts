@@ -40,6 +40,11 @@ export type SandboxPolicy = {
    */
   gpu?: boolean;
   /**
+   * With `gpu` (#291): this run's own folder for compiled shaders (`audio/shaders.ts`) — read and written by it, and
+   * the one folder it may hand on to the system's shader compiler, which works for it in a process of its own.
+   */
+  shaders?: string;
+  /**
    * Child processes (#191: yt-dlp starts its JS runtime, deno, for YouTube's challenge). Adds `process-fork`; what a
    * child may run is still only `exec` (literal paths), and every child inherits this same profile. `runIsolated`
    * then measures the memory of the whole process group and kills the group (leftovers included) once the command
@@ -109,9 +114,13 @@ export const FORK_DRAIN_MS = 2000;
 /** SBPL string literal. Paths are canonicalised first; quotes and backslashes are escaped. */
 const lit = (p: string) => `"${p.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
 
+/** The run's shader folder, if any: only with `gpu` — for the profile and for the checks before a run alike. */
+const shaderFolder = (p: SandboxPolicy): string[] => (p.gpu && p.shaders ? [p.shaders] : []);
+
 export function buildProfile(policy: SandboxPolicy & { command: string }): string {
   const read = policy.read.map(canonicalPath);
-  const write = policy.write.map(canonicalPath);
+  const shaders = shaderFolder(policy).map(canonicalPath);
+  const write = [...policy.write.map(canonicalPath), ...shaders];
   const exec = [policy.command, ...(policy.exec ?? [])].map(canonicalPath);
   const lines = [
     "(version 1)",
@@ -149,6 +158,10 @@ export function buildProfile(policy: SandboxPolicy & { command: string }): strin
   if (policy.gpu)
     lines.push(
       '(allow iokit-open (iokit-user-client-class "AGXDeviceUserClient") (iokit-user-client-class "IOSurfaceRootUserClient"))',
+    );
+  for (const p of shaders)
+    lines.push(
+      `(allow file-issue-extension (require-all (extension-class "com.apple.app-sandbox.read-write") (subpath ${lit(p)})))`,
     );
   // Later rules win: this takes back the flag changes `file-write*` allowed above.
   if (policy.noFlagChanges) lines.push("(deny file-write-flags)");
@@ -212,7 +225,7 @@ export class HardLinkError extends Error {
  */
 export function runIsolated(o: RunIsolatedOptions): Promise<RunResult> {
   if (process.platform !== "darwin") return Promise.reject(new SandboxUnavailableError());
-  const linked = [...o.read, ...o.write].flatMap((p) => findHardLinks(canonicalPath(p)));
+  const linked = [...o.read, ...o.write, ...shaderFolder(o)].flatMap((p) => findHardLinks(canonicalPath(p)));
   if (linked.length) return Promise.reject(new HardLinkError(linked));
   const profile = buildProfile(o);
   return new Promise((resolve, reject) => {
@@ -449,7 +462,7 @@ export function spawnIsolated(o: SpawnIsolatedOptions): ChildProcessWithoutNullS
   isolationKill?: "memory" | "monitor";
 } {
   if (process.platform !== "darwin") throw new SandboxUnavailableError();
-  const linked = [...o.read, ...o.write].flatMap((p) => findHardLinks(canonicalPath(p)));
+  const linked = [...o.read, ...o.write, ...shaderFolder(o)].flatMap((p) => findHardLinks(canonicalPath(p)));
   if (linked.length) throw new HardLinkError(linked);
   const profile = buildProfile(o);
   const sandboxed = ["/usr/bin/sandbox-exec", "-p", profile, o.command, ...o.args];
