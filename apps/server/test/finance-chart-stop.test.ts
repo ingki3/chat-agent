@@ -147,15 +147,15 @@ describe("a stopped run asks no provider and stores nothing more (#402 C16)", ()
   // last two hold the very last request: nothing more to send, and what came is not stored — the trade check is
   // optional (its history would still be a success), the rate is not.
   it.each([
+    // A comparison (C17): in the second symbol, and the very last request again. First: the most work, as above.
+    [{ symbols: ["005930", "AAPL"], ...RSI }, "range=2y", 9],
+    [{ symbols: ["005930", "AAPL"], ...RSI }, "KRW%3DX", 10],
     [{ symbols: ["005930"], ...RSI }, "page=1", 1],
     [{ symbols: ["005930"], currency: "USD", ...RSI }, "page=6", 6],
     [{ symbols: ["AAPL"], currency: "KRW", ...RSI }, "range=6mo", 1],
     [{ symbols: ["AAPL"], currency: "KRW", ...RSI }, "range=2y", 2],
     [{ symbols: ["005930"], ...RSI }, "/basic", 7],
     [{ symbols: ["AAPL"], currency: "KRW", ...RSI }, "KRW%3DX", 3],
-    // A comparison (C17): in the second symbol, and the very last request again.
-    [{ symbols: ["005930", "AAPL"], ...RSI }, "range=2y", 9],
-    [{ symbols: ["005930", "AAPL"], ...RSI }, "KRW%3DX", 10],
   ])("%j stopped while %s is on its way (request %i): nothing after it", async (input, held, before) => {
     const r = await stopWhile(input, (u) => u.includes(held));
     expect(r.before).toHaveLength(before);
