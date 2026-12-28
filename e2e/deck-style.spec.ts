@@ -179,8 +179,9 @@ const BOLD_FRAMED = `${BOLD},td:first-child,td[class^=v-],.qa h3+p`;
  * What no value of a file changes, and why. `STAYS` is held against the page below with every value changed at once:
  * whatever else keeps a font, a size, a weight, a line height, a colour or a corner is a fault. Not looked at, here or
  * in `SHOWS`: formulas (their font is the device's for mathematics), the gaps, paddings and widths of lines inside a
- * slide (a file has the slide's padding alone), whether a drawing's letters touch, the paging buttons, a dark device's
- * paper. A corner in proportion to its letters (a mark's round spot, the Q) grows with them, not with `rounded.box`.
+ * slide (a file has the slide's padding alone), a drawing's straight lines but the three in `SHOWS`, whether a
+ * drawing's letters touch, the paging buttons, a dark device's paper. A corner in proportion to its letters (a mark's
+ * round spot, the Q) grows with them, not with `rounded.box`.
  */
 const CORNERS = ["top-left", "top-right", "bottom-right", "bottom-left"].map((c) => `border-${c}-radius`);
 const STAYS: [why: string, looks: RegExp, of: string, style?: Id][] = [
@@ -256,6 +257,9 @@ const SHOWS: [place: string, look: string, basic: string, framed?: string][] = [
   ["colors.card", "background-color", ".vz-stat"],
   ["colors.table-head", "background-color", "th"],
   ["colors.chart", "fill", '[data-chart=pie] path[style*="vz-s0"],[data-chart=bar] path'],
+  // The first series' line, and its line in the key.
+  ["colors.chart", "stroke", '[data-chart=line] path[style*="vz-s0"]'],
+  ["colors.chart", "stroke", '[data-chart=line] line[style*="vz-s0"]'],
   ["colors.grid", "stroke", 'line[style*="vz-grid"]'],
   ["colors.axis", "stroke", 'line[style*="vz-axis"]'],
   [
@@ -598,6 +602,39 @@ test.describe("a table wider than a phone scrolls inside itself (C3)", () => {
       );
       expect(wide).toEqual({ shown: true, under: true, as: 0 });
       expect(fits).toEqual({ shown: true, under: false, as: 1.15 });
+    });
+
+  for (const [what, view] of [
+    ["the picture", { ...VIEWS[0]!, width: 800, height: 100 }],
+    ["paper", PAPER],
+  ] as const)
+    test(`on ${what} two columns without a table stay side by side, however large the letters`, async ({
+      page,
+    }) => {
+      // A chart's own table is closed there: the chart is as narrow as its column.
+      const slides = [
+        "## 글\n\n### 왼쪽\n\n- 짧은 글\n\n### 오른쪽\n\n- 글",
+        `## 차트\n\n### 왼쪽\n\n${LINE}\n\n### 오른쪽\n\n- 글`,
+      ];
+      // The body's letters are the second size of the file: 4em is the largest it may have.
+      for (const size of ["1.4em", "4em"]) {
+        let n = 0;
+        const html = deckOf("conclusion", slides, /fontSize: .*/g, (was) =>
+          n++ === 1 ? `fontSize: ${size}` : was,
+        );
+        await show(page, html, view);
+        const columns = await page.locator(".cols").evaluateAll((all) =>
+          all.map((c) => {
+            const [a, b] = [...c.children].map((e) => e.getBoundingClientRect());
+            return { beside: b!.top === a!.top && b!.left > a!.right, as: a!.width / b!.width };
+          }),
+        );
+        expect(columns).toHaveLength(2);
+        for (const { beside, as } of columns) {
+          expect(beside, size).toBe(true);
+          expect(as, size).toBeCloseTo(1.15, 1);
+        }
+      }
     });
 
   test("one that fits takes the whole width, on every screen and on paper", async ({ page }) => {

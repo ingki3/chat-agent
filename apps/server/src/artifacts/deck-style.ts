@@ -227,7 +227,8 @@ const FRAME_CSS =
   // A table takes the whole width; one too wide scrolls in its box, on a phone too.
   ".st .tw{margin:0 0 12px}@media screen and (min-height:161px){.st .tw{overflow-x:auto}}.st .tw table{margin-bottom:0}" +
   // Nothing scrolls in the picture or on paper: two columns that a table leaves no room for stand one under the other.
-  "@media print,screen and (max-height:160px){.st section.md{overflow:visible}.st .cols{display:flex;flex-wrap:wrap}.st .cols>div{flex:1 1 14em}.st .cols>:first-child{flex:1.15 1 16.1em}}" +
+  // Not a chart's own table: it is closed there.
+  "@media print,screen and (max-height:160px){.st section.md{overflow:visible}.st .cols:has(.tw:not(.vz *)){display:flex;flex-wrap:wrap}.st .cols>div{flex:1 1 14em}.st .cols>:first-child{flex:1.15 1 16.1em}}" +
   ".st table{display:table;width:100%;border-collapse:collapse;font-size:1em}.st :is(th,td){border:0;border-bottom:1px solid var(--line);padding:.55em .5em;vertical-align:middle;overflow-wrap:break-word}.st th{color:var(--muted);font-weight:600;font-size:.88em}.st :is(th,td):not([align]){text-align:left}.st td:first-child{font-weight:600}" +
   ".st td:is(.v-ok,.v-warn,.v-no){font-weight:600;white-space:nowrap}.st td.v-ok{color:var(--ok)}.st td.v-warn{color:var(--warn)}.st td.v-no{color:var(--no)}" +
   // An item's and a heading's mark in a round spot: its first letter, by CSS alone.
