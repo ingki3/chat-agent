@@ -35,6 +35,7 @@ export const CHART_TYPES = [
   "scatter",
   "combo",
   "waterfall",
+  "heatmap",
 ] as const;
 export type ChartType = (typeof CHART_TYPES)[number];
 
@@ -50,6 +51,7 @@ export const CHART_TYPE_NAME: Record<ChartType, string> = {
   scatter: "산점도",
   combo: "막대·선 이중 축",
   waterfall: "폭포",
+  heatmap: "히트맵",
 };
 
 /** Limits of one block (characters are UTF-16 units, as `string.length`). */
@@ -63,6 +65,9 @@ export const VISUAL_LIMITS = {
   waterfall: 20,
   /** Series of a waterfall. */
   waterfallSeries: 1,
+  /** Rows (series) and columns (labels) of a heatmap: one colour for all, so not the series' limit (#412). */
+  heatmapRows: 24,
+  heatmapColumns: 31,
   /** Slices of a pie or donut. */
   slices: CHART_SERIES_MAX,
   /** Points of a scatter chart, all series together. */
@@ -186,12 +191,21 @@ const Waterfall = z.strictObject({
   series: z.array(z.strictObject({ name: text(L.name), values: z.array(num) })).length(L.waterfallSeries),
 });
 
+/** `labels` across, a series a row, each value a cell; `null` is an empty one (#412). */
+const Heatmap = z.strictObject({
+  type: z.literal("heatmap"),
+  ...categorical,
+  labels: z.array(text(L.label)).min(1).max(L.heatmapColumns),
+  series: z.array(catSeries).min(1).max(L.heatmapRows),
+});
+
 export type BarLikeChart = z.infer<typeof BarLike>;
 export type PieChart = z.infer<typeof Pie>;
 export type ScatterChart = z.infer<typeof Scatter>;
 export type ComboChart = z.infer<typeof Combo>;
 export type WaterfallChart = z.infer<typeof Waterfall>;
-export type InlineChart = BarLikeChart | PieChart | ScatterChart | ComboChart | WaterfallChart;
+export type HeatmapChart = z.infer<typeof Heatmap>;
+export type InlineChart = BarLikeChart | PieChart | ScatterChart | ComboChart | WaterfallChart | HeatmapChart;
 
 const Trend = z.enum(["up", "down", "flat"]);
 export const StatsBlock = z.strictObject({
@@ -410,8 +424,12 @@ function chartShape(c: InlineChart): string | null {
   for (const [i, s] of c.series.entries()) {
     if (s.values.length !== c.labels.length)
       return `series[${i}].values: 값이 ${s.values.length}개인데 labels는 ${c.labels.length}개예요 — 개수가 같아야 해요`;
-    if (s.values.every((v) => v === null)) return `series[${i}].values: 값이 모두 비어 있어요(null)`;
+    if (c.type !== "heatmap" && s.values.every((v) => v === null))
+      return `series[${i}].values: 값이 모두 비어 있어요(null)`;
   }
+  // A heatmap's empty row is a row of empty cells: only one without any value is not drawn.
+  if (c.type === "heatmap" && c.series.every((s) => s.values.every((v) => v === null)))
+    return "series: 값이 모두 비어 있어요(null)";
   if (c.type === "pie" || c.type === "donut") {
     if (c.series.length !== 1)
       return `원·도넛 차트는 계열(series)이 하나여야 해요 (지금 ${c.series.length}개)`;
@@ -510,7 +528,9 @@ export function parseVisualBlock(lang: VisualLang, raw: string): VisualParse {
             ? Combo
             : type === "waterfall"
               ? Waterfall
-              : BarLike;
+              : type === "heatmap"
+                ? Heatmap
+                : BarLike;
     const r = schema.safeParse(data, { reportInput: true });
     if (!r.success) return { ok: false, reason: issueText(r.error.issues[0]!) };
     const spec = r.data as InlineChart;

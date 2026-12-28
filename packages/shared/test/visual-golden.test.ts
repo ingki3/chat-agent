@@ -11,9 +11,9 @@ import {
 } from "../src/index.js";
 
 /**
- * #412 C6: the nine chart types there were before the waterfall are drawn as they were, to the letter — the layout with
- * its hover texts, the SVG, the table and the CSV at three widths, pinned by SHA-256 as made at dev `5dbac2e0`. A change
- * to one of them on purpose updates its pin here.
+ * #412 C6: the chart types there were before the heatmap are drawn as they were, to the letter — the layout with its
+ * hover texts, the SVG, the table and the CSV at three widths, pinned by SHA-256: the nine as made at dev `5dbac2e0`,
+ * the waterfall at `51a8d15b`. A change to one of them on purpose updates its pin here.
  */
 const months = (n: number) => Array.from({ length: n }, (_, i) => `${i + 1}월`);
 const wave = (n: number, k: number) =>
@@ -79,6 +79,16 @@ const SPECS: Record<string, object[]> = {
       ...words,
     },
   ],
+  waterfall: [
+    {
+      labels: ["10월", "식비", "통신", "기타"],
+      series: [{ name: "생활비", values: [234, 26.5, -3, 0] }],
+      totalLabel: "11월",
+      ...axes,
+      ...words,
+    },
+    { labels: long, series: [{ name: "값", values: [-999_999_999_999_999, 0.000000001, 5] }] },
+  ],
 };
 
 const PINS: Record<string, string> = {
@@ -91,9 +101,10 @@ const PINS: Record<string, string> = {
   donut: "13df72c38fe115e6a822f02441488cfffa841fd27361859b328edcb6d435dc38",
   scatter: "48b816ebb595fd27d20277925d78ce58355c5b51281702c74e657f5683910b29",
   combo: "806582eca7fdbd316b91528110e7f25c5e96f69f5d974e94c2e3eb4f48114138",
+  waterfall: "9a3a7fc3bb201cf3496bd4ce57e714b330fa7227ad45fdb46c7f966a941e4d7a",
 };
 
-describe("the nine earlier chart types (#412 C6)", () => {
+describe("the earlier chart types (#412 C6)", () => {
   it.each(Object.entries(SPECS))("%s is drawn as before: layout, SVG, table and CSV", (type, specs) => {
     const hash = crypto.createHash("sha256");
     for (const spec of specs) {
@@ -106,9 +117,26 @@ describe("the nine earlier chart types (#412 C6)", () => {
         hash.update(svgMarkup(layout, (p) => `var(--vz-${p})`, { fluid: true, titles: true }));
       }
       const t = chartTable(chart);
-      hash.update(JSON.stringify(t) + JSON.stringify(t.rows.map((row) => row.map(cellText))));
+      // A waterfall's levels are `bigint`s.
+      hash.update(JSON.stringify(t, (_, v: unknown) => (typeof v === "bigint" ? `${v}n` : v)));
+      hash.update(JSON.stringify(t.rows.map((row) => row.map(cellText))));
       hash.update(csvText(t.columns, t.rows));
     }
     expect(hash.digest("hex")).toBe(PINS[type]);
   });
+
+  it.each(Object.entries(SPECS))(
+    "%s: a long source and note take three lines each, a line may end within a number, as before",
+    (type, specs) => {
+      const long = { source: "가".repeat(200), note: `${"나".repeat(22)}12345678${"나".repeat(270)}` };
+      const r = parseVisualBlock("chart", JSON.stringify({ type, ...specs[0], ...long }));
+      if (!r.ok) throw new Error(r.reason);
+      const lines = chartLayout(r.block.spec as InlineChart, 280).shapes.flatMap((s) =>
+        s.k === "text" && /^(출처: )?(가{9,}|\d*나{9,}\d*)…?$/.test(s.t)
+          ? [s.t.at(-1)!.replace(/\d/, "0")]
+          : [],
+      );
+      expect(lines).toEqual(["가", "가", "…", "0", "나", "…"]);
+    },
+  );
 });

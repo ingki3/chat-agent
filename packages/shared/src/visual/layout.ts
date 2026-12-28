@@ -18,6 +18,7 @@ import {
   CHART_TYPE_NAME,
   type BarLikeChart,
   type ComboChart,
+  type HeatmapChart,
   type InlineChart,
   type PieChart,
   type ScatterChart,
@@ -149,18 +150,19 @@ function heading(spec: InlineChart): { title?: string; subtitle?: string } {
   return !name || name === valueAxis(spec) ? {} : { title: name };
 }
 
-/** Title (up to two lines), the one series' name under it, and legend rows at the top; returns where the plot may start. */
+/** Title (up to `most` lines), the one series' name under it, and legend rows at the top; returns where the plot may start. */
 function header(
   shapes: VzShape[],
   width: number,
   head: { title?: string; subtitle?: string },
   legend: readonly LegendItem[],
   wide = false,
+  most = 2,
 ): number {
   let y = PAD;
   const { title, subtitle } = head;
   if (title) {
-    for (const line of wrapText(title, TITLE, width - 2 * PAD, 2, wide)) {
+    for (const line of wrapText(title, TITLE, width - 2 * PAD, most, wide)) {
       shapes.push({
         k: "text",
         x: PAD,
@@ -217,11 +219,18 @@ function header(
   return y;
 }
 
-/** Source and note lines under the plot; returns the bottom of the drawing. */
-function footer(shapes: VzShape[], width: number, y: number, spec: InlineChart, wide = false): number {
+/** Source and note under the plot, up to `most` lines each; returns the bottom of the drawing. */
+function footer(
+  shapes: VzShape[],
+  width: number,
+  y: number,
+  spec: InlineChart,
+  wide = false,
+  most = 3,
+): number {
   const lines = [
-    ...(spec.source ? wrapText(`출처: ${spec.source}`, TICK, width - 2 * PAD, 3, wide) : []),
-    ...(spec.note ? wrapText(spec.note, TICK, width - 2 * PAD, 3, wide) : []),
+    ...(spec.source ? wrapText(`출처: ${spec.source}`, TICK, width - 2 * PAD, most, wide) : []),
+    ...(spec.note ? wrapText(spec.note, TICK, width - 2 * PAD, most, wide) : []),
   ];
   if (!lines.length) return y + PAD;
   y += 6;
@@ -274,12 +283,16 @@ function spreadTicks(
   return { t, labels, show };
 }
 
-function categoryLabels(labels: readonly string[], band: number): { show: boolean; text: string }[] {
-  const widest = Math.max(...labels.map((l) => textWidth(l, TICK)));
+function categoryLabels(
+  labels: readonly string[],
+  band: number,
+  wide = false,
+): { show: boolean; text: string }[] {
+  const widest = Math.max(...labels.map((l) => textWidth(l, TICK, wide)));
   const want = Math.min(widest, 84) + 8;
   let k = 1;
   while (k < labels.length && band * k < want) k++;
-  return labels.map((l, i) => ({ show: i % k === 0, text: fitText(l, TICK, band * k - 6) }));
+  return labels.map((l, i) => ({ show: i % k === 0, text: fitText(l, TICK, band * k - 6, wide) }));
 }
 
 /** `(억 원)` after an axis label, or `단위: 억 원` alone. */
@@ -1162,6 +1175,12 @@ function pie(spec: PieChart, width: number): ChartLayout {
 }
 
 /** Where a chart of rows draws: the value axis, and each row's place. */
+/** Adds the small texts of a drawing. */
+const smallText =
+  (shapes: VzShape[]) =>
+  (x: number, y: number, t: string, anchor: "start" | "middle" | "end", fill: Paint = "muted") =>
+    shapes.push({ k: "text", x: n1(x), y: n1(y), t, size: TICK, fill, anchor });
+
 type RowFrame = {
   x: (v: number) => number;
   plotL: number;
@@ -1198,13 +1217,7 @@ function rowsChart(
 ): ChartLayout {
   const shapes: VzShape[] = [];
   const { names, ends } = rows;
-  const small = (
-    x: number,
-    y: number,
-    t: string,
-    anchor: "start" | "middle" | "end",
-    fill: Paint = "muted",
-  ) => shapes.push({ k: "text", x: n1(x), y: n1(y), t, size: TICK, fill, anchor });
+  const small = smallText(shapes);
   const top = header(shapes, width, heading(spec), rows.legend, true);
   const inner = width - 2 * PAD;
   const room = (t: string) => textWidth(t, TICK, true);
@@ -1367,6 +1380,127 @@ function waterfall(spec: WaterfallChart, width: number): ChartLayout {
   );
 }
 
+/** The height of a heatmap's row; its deepest colour, on which the text colour still reads at 4.5:1 (a unit test). */
+const HEAT_ROW = 26;
+const HEAT_DEEPEST = 0.6;
+const HEAT_FAINTEST = 0.08;
+
+/**
+ * A value a cell, as a depth of one colour (#412). Of one sign: from the smallest (faint) to the largest (deep). Of both:
+ * from 0, a second colour under it, as deep as the value is far from 0 by the farthest one. The numbers are written in
+ * every cell, or — where one has no room — in none; the scale under the cells, the table and the tooltips have them.
+ * Texts have the room they take in a wide font, as in a waterfall; the unit has a line of its own. Only names are cut:
+ * the title, the source and the note take the lines they need.
+ */
+function heatmap(spec: HeatmapChart, width: number): ChartLayout {
+  const shapes: VzShape[] = [];
+  const hits: VzHit[] = [];
+  const small = smallText(shapes);
+  const room = (t: string) => textWidth(t, TICK, true);
+  const inner = width - 2 * PAD;
+  const n = spec.labels.length;
+
+  const values = spec.series.flatMap((s) => s.values.filter((v): v is number => v !== null));
+  const lo = Math.min(...values);
+  const hi = Math.max(...values);
+  const both = lo < 0 && hi > 0;
+  const depth = (v: number) =>
+    both ? Math.abs(v) / Math.max(-lo, hi) : lo === hi ? 0.5 : (v - lo) / (hi - lo);
+  const colour = (v: number): { fill: Paint; fo: number } => ({
+    fill: both && v < 0 ? "s1" : "s0",
+    fo: Math.round((HEAT_FAINTEST + (HEAT_DEEPEST - HEAT_FAINTEST) * depth(v)) * 100) / 100,
+  });
+
+  const title = spec.title?.trim();
+  let y = header(shapes, width, title ? { title } : {}, [], true, Infinity);
+  // What the rows and the columns are, each cut to its share of the line where both have no room; then the unit.
+  const names = [spec.yLabel && `세로: ${spec.yLabel}`, spec.xLabel && `가로: ${spec.xLabel}`].filter(
+    (t): t is string => !!t,
+  );
+  const gap = " · ";
+  const share = (inner - room(gap) * (names.length - 1)) / names.length;
+  const named =
+    room(names.join(gap)) <= inner
+      ? names.join(gap)
+      : names.map((t) => fitText(t, TICK, share, true)).join(gap);
+  for (const line of [named, axisCaption(undefined, spec.unit)])
+    if (line) {
+      small(PAD, y + 11, line, "start");
+      y += 16;
+    }
+
+  const nameRoom = Math.min(width * 0.3, Math.max(...spec.series.map((s) => room(s.name))));
+  const plotL = PAD + nameRoom + 8;
+  const plotTop = y + 20;
+  const cw = (width - PAD - plotL) / n;
+  let taken = 0;
+  categoryLabels(spec.labels, cw, true).forEach((l, i) => {
+    const half = room(l.text) / 2;
+    const x = clamp(plotL + cw * (i + 0.5), PAD + half, width - PAD - half);
+    if (!l.show || x - half < taken) return;
+    taken = x + half + LABEL_GAP;
+    small(x, plotTop - 6, l.text, "middle");
+  });
+
+  // The cells of one depth are one shape (a deck keeps its drawings), the empty ones another: outlines.
+  const depths = new Map<string, { d: string; fill: Paint; fo: number }>();
+  let empty = "";
+  spec.series.forEach((s, r) => {
+    const top = plotTop + HEAT_ROW * r;
+    s.values.forEach((v, i) => {
+      const x = plotL + cw * i;
+      if (v === null) empty += `M${n1(x + 1)} ${n1(top + 1.5)}h${n1(cw - 2)}v${HEAT_ROW - 3}h-${n1(cw - 2)}Z`;
+      else {
+        const c = colour(v);
+        const same = depths.get(`${c.fill} ${c.fo}`) ?? { d: "", ...c };
+        same.d += `M${n1(x + 0.5)} ${n1(top + 1)}h${n1(cw - 1)}v${HEAT_ROW - 2}h-${n1(cw - 1)}Z`;
+        depths.set(`${c.fill} ${c.fo}`, same);
+      }
+      hits.push({
+        area: { k: "rect", x: n1(x), y: n1(top), w: n1(cw), h: HEAT_ROW },
+        tip: {
+          title: `${s.name} · ${spec.labels[i]!}`,
+          rows: [{ name: "값", value: formatValue(v, spec.unit) }],
+        },
+        at: { x: n1(x + cw / 2), y: n1(top) },
+      });
+    });
+  });
+  if (empty) shapes.push({ k: "path", d: empty, stroke: "axis", sw: 1 });
+  for (const c of depths.values()) shapes.push({ k: "path", ...c });
+  const written = Math.max(...values.map((v) => room(formatNumber(v)))) + 4 <= cw;
+  spec.series.forEach((s, r) => {
+    const base = plotTop + HEAT_ROW * (r + 0.5) + 4;
+    small(plotL - 8, base, fitText(s.name, TICK, nameRoom, true), "end", "fg");
+    if (written)
+      s.values.forEach((v, i) => {
+        if (v !== null) small(plotL + cw * (i + 0.5), base, formatNumber(v), "middle", "fg");
+      });
+  });
+
+  // The scale: the smallest and the largest value, 0 between two signs, each beside its colour.
+  let x = PAD;
+  y = plotTop + HEAT_ROW * spec.series.length + 10;
+  for (const v of new Set(both ? [lo, 0, hi] : [lo, hi])) {
+    const t = formatNumber(v);
+    if (x > PAD && x + 22 + room(t) > width - PAD) {
+      x = PAD;
+      y += 18;
+    }
+    shapes.push({ k: "path", d: `M${n1(x)} ${n1(y)}h16v12h-16Z`, ...colour(v) });
+    small(x + 22, y + 10, t, "start");
+    x += 22 + room(t) + 14;
+  }
+  return {
+    width,
+    height: Math.ceil(footer(shapes, width, y + 18, spec, true, Infinity)),
+    shapes,
+    hits,
+    label: chartLabel(spec, `행 ${spec.series.length}개, 열 ${n}개`),
+    axes: [],
+  };
+}
+
 /**
  * The drawing's accessible name: its title and, for one series, the series' name — even where the drawing leaves it
  * out as already shown on the value axis (review 11: the name, not the axis, is what is read), unless it is the title
@@ -1395,6 +1529,8 @@ export function chartLayout(spec: InlineChart, width: number): ChartLayout {
       return horizontal(spec, w);
     case "waterfall":
       return waterfall(spec, w);
+    case "heatmap":
+      return heatmap(spec, w);
     default:
       return cartesian(spec, w);
   }
