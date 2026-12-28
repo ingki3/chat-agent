@@ -794,14 +794,17 @@ export const conversations = {
         { "Idempotency-Key": key, ...accountHeader(account) },
       ),
     ),
-  /** "수정 후 다시 보내기": replaces a user message (and everything after it) and starts a new reply. */
-  edit: async (id: string, messageId: string, text: string, choice: RunChoice = {}) =>
+  /**
+   * "수정 후 다시 보내기": replaces a user message (and everything after it) and starts a new reply. `lastSeq`: the last
+   * message shown here (#606).
+   */
+  edit: async (id: string, messageId: string, text: string, lastSeq: number) =>
     read(
       StartRunResponse,
       await ask(
         "POST",
         `/api/conversations/${enc(id)}/messages/${enc(messageId)}/edit`,
-        { ...choice, text },
+        { text, lastSeq },
         { "Idempotency-Key": newKey() },
       ),
     ),
@@ -1021,6 +1024,8 @@ const MESSAGES: Record<string, string> = {
   csrf: "요청이 거부됐어요. 페이지를 새로 고친 뒤 다시 시도하세요.",
   run_in_progress: "아직 답하는 중이에요. 끝나거나 멈춘 뒤에 보내세요.",
   later_message: "이 답변 뒤에 새 메시지가 있어 다시 생성하지 않았어요. 화면을 새로 고치면 보여요.",
+  unseen_message:
+    "이 메시지 뒤에 새 메시지가 있어 고치지 않았어요. 화면을 새로 고치면 보여요. 고치던 글과 입력창의 글은 없어지니 먼저 복사해 두세요.",
   account_mismatch: "이 브라우저의 로그인 계정이 바뀌었어요. 보내지 않았어요 — 로그인을 다시 확인할게요.",
   not_found: "찾을 수 없어요.",
   password_change_required: "임시 비밀번호를 먼저 바꿔야 해요. 화면을 새로 고쳐 주세요.",

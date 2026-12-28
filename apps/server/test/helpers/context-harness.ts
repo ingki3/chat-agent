@@ -108,7 +108,9 @@ export async function startContextApp(
   const send = (cid: string, text: string, extra: object = {}) =>
     req("POST", `/api/conversations/${cid}/messages`, { text, ...extra }).then(started);
   const edit = (cid: string, messageId: string, text: string) =>
-    req("POST", `/api/conversations/${cid}/messages/${messageId}/edit`, { text }).then(started);
+    req("POST", `/api/conversations/${cid}/messages/${messageId}/edit`, { lastSeq: 9999, text }).then(
+      started,
+    );
   const regenerate = (cid: string, messageId: string) =>
     req("POST", `/api/conversations/${cid}/messages/${messageId}/regenerate`, {}).then(started);
   /** The chip (#19): from the next message on. */

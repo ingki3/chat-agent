@@ -692,7 +692,7 @@ for (const lose of [false, true])
     };
     const original = list.items.find((m) => m.role === "user")!;
     const edit = await page.request.post(`/api/conversations/${c.id}/messages/${original.id}/edit`, {
-      data: { text: "고친 글 포도" },
+      data: { lastSeq: 9999, text: "고친 글 포도" },
       headers: csrf(baseURL!),
     });
     expect(edit.status()).toBeLessThan(300);

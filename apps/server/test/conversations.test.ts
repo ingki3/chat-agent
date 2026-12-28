@@ -122,7 +122,8 @@ describe("conversations", () => {
       [{ type: "text", text: "B의 질문" }],
     ]);
     expect(
-      (await mom.post(`/api/conversations/${b.id}/messages/${ma.id}/edit`, { text: "x" })).statusCode,
+      (await mom.post(`/api/conversations/${b.id}/messages/${ma.id}/edit`, { lastSeq: 9999, text: "x" }))
+        .statusCode,
     ).toBe(404);
     expect((await mom.get(`/api/conversations/${b.id}/messages/${ma.id}/versions`)).statusCode).toBe(404);
   });
@@ -158,7 +159,10 @@ describe("edit and regenerate", () => {
     });
     expect(store.sessions(c.id)).toHaveLength(1);
 
-    const r = await mom.post(`/api/conversations/${c.id}/messages/${q1.id}/edit`, { text: "고친 질문 1" });
+    const r = await mom.post(`/api/conversations/${c.id}/messages/${q1.id}/edit`, {
+      lastSeq: 9999,
+      text: "고친 질문 1",
+    });
     expect(r.statusCode).toBe(200);
     expect(r.json().revision).toBe(1);
     const edited = Message.parse(r.json().message);
@@ -175,7 +179,8 @@ describe("edit and regenerate", () => {
     expect(versions.map((m) => m.id)).toEqual([q1.id, edited.id]);
     // The old version is not editable any more; an assistant message is not editable at all.
     expect(
-      (await mom.post(`/api/conversations/${c.id}/messages/${q1.id}/edit`, { text: "x" })).statusCode,
+      (await mom.post(`/api/conversations/${c.id}/messages/${q1.id}/edit`, { lastSeq: 9999, text: "x" }))
+        .statusCode,
     ).toBe(404);
     expect(Conversation.parse((await mom.get(`/api/conversations/${c.id}`)).json()).revision).toBe(1);
   });
@@ -208,7 +213,7 @@ describe("edit and regenerate", () => {
   });
 
   type Later = "user" | "answer" | "card" | "divider";
-  /** A question and its answer, then what `later` names, each with an item of MEMORY.md citing it. */
+  /** A question (with a file) and its answer, then what `later` names, each with an item of MEMORY.md citing it. */
   async function followed(later: Later[]) {
     const s = await start();
     const { app, db, store, f, mom } = s;
@@ -217,7 +222,13 @@ describe("edit and regenerate", () => {
     const other = store.create(f.users.owner.id);
     for (let i = 0; i < 9; i++)
       store.append(other.id, { role: "user", parts: [{ type: "text", text: "딴 말" }] });
-    store.append(c.id, { role: "user", parts: [{ type: "text", text: "질문" }] });
+    const q = store.append(c.id, { role: "user", parts: [{ type: "text", text: "질문" }] });
+    db.$client
+      .prepare(
+        `insert into files (id, user_id, conversation_id, message_id, name, kind, media_type, bytes, sha256, created_at)
+         values ('f-600', ?, ?, ?, '표.pdf', 'pdf', 'application/pdf', 1, 'x', 1)`,
+      )
+      .run(f.users.owner.id, c.id, q.id);
     const a = store.append(c.id, { role: "assistant", parts: [{ type: "text", text: "답" }] });
     const parts: Record<Later, MessagePart[]> = {
       user: [{ type: "text", text: "다른 창에서 보낸 말" }],
@@ -239,33 +250,42 @@ describe("edit and regenerate", () => {
       ...{ conversationId: c.id, runtime: "codex", externalSessionId: "thread-1" },
       ...{ lastMessageId: last.id, conversationRevision: 0 },
     });
-    /** Every row a regenerate could make or change. */
+    /** Every row a regenerate or an edit could make or change. */
     const rows = () =>
-      ["conversations", "messages", "runs", "run_events", "runtime_sessions"]
+      ["conversations", "messages", "runs", "run_events", "runtime_sessions", "files"]
         .concat(["memory_documents", "memory_versions", "memory_items", "memory_item_sources"])
         .map((t) => [t, db.$client.prepare(`select * from ${t}`).all()] as const);
     const memory = () =>
       app.memory!.store.content(app.memory!.store.doc(f.users.owner.id, "memory")).split("\n");
     const again = () => mom.post(`/api/conversations/${c.id}/messages/${a.id}/regenerate`);
-    return { ...s, c, a, rows, memory, again };
+    /** The question changed on a screen that shows the conversation up to `lastSeq`. */
+    const change = (lastSeq: number) =>
+      mom.post(`/api/conversations/${c.id}/messages/${q.id}/edit`, { text: "고친 질문", lastSeq });
+    /** The message the file is of. */
+    const fileOf = () => app.files!.get("f-600")!.messageId;
+    return { ...s, c, q, a, last, rows, memory, again, change, fileOf };
   }
 
-  it.each<[string, Later[]]>([
+  const SAID: [string, Later[]][] = [
     ["a message", ["user"]],
     ["an answer (a schedule's result)", ["answer"]],
     ["a question and its 깊이 조사 card", ["user", "card"]],
     ["a divider, then a message", ["divider", "user"]],
-  ])("#600: regenerate of an answer followed by %s is refused, nothing changed", async (_, later) => {
-    const t = await followed(later);
-    const before = t.rows();
-    expect(before.filter(([, r]) => !r.length).map(([name]) => name)).toEqual(["runs", "run_events"]);
-    for (let i = 0; i < 2; i++) {
-      const r = await t.again();
-      expect([r.statusCode, r.json()]).toEqual([409, { error: "later_message" }]);
-      expect(t.rows()).toEqual(before);
-    }
-    expect(t.memory()).toHaveLength(later.length);
-  });
+  ];
+  it.each(SAID)(
+    "#600: regenerate of an answer followed by %s is refused, nothing changed",
+    async (_, later) => {
+      const t = await followed(later);
+      const before = t.rows();
+      expect(before.filter(([, r]) => !r.length).map(([name]) => name)).toEqual(["runs", "run_events"]);
+      for (let i = 0; i < 2; i++) {
+        const r = await t.again();
+        expect([r.statusCode, r.json()]).toEqual([409, { error: "later_message" }]);
+        expect(t.rows()).toEqual(before);
+      }
+      expect(t.memory()).toHaveLength(later.length);
+    },
+  );
 
   it("#600: a divider alone after the answer, or a message no longer in the conversation: made again", async () => {
     const t = await followed(["divider"]);
@@ -283,6 +303,32 @@ describe("edit and regenerate", () => {
     const v = await followed(["user"]);
     v.db.$client.prepare("update messages set active = 0 where conversation_id = ? and seq = 3").run(v.c.id);
     expect((await v.again()).statusCode).toBe(200);
+  });
+
+  it.each(SAID)(
+    "#606: %s the screen does not show: an edit is refused, nothing changed",
+    async (_, later) => {
+      const t = await followed(later);
+      const before = t.rows();
+      for (let i = 0; i < 2; i++) {
+        const r = await t.change(t.a.seq);
+        expect([r.statusCode, r.json()]).toEqual([409, { error: "unseen_message" }]);
+        expect(t.rows()).toEqual(before);
+      }
+      expect([t.memory().length, t.fileOf()]).toEqual([later.length, t.q.id]);
+      // Shown to the end: changed. What was said after leaves the memory with it, the file goes to the new version.
+      const r = await t.change(t.last.seq);
+      expect([r.statusCode, r.json().message.replaces]).toEqual([200, t.q.id]);
+      expect([t.memory().filter(Boolean), t.fileOf()]).toEqual([[], r.json().message.id]);
+    },
+  );
+
+  it("#606: only a divider, or a message no longer in the conversation, is not shown: changed", async () => {
+    const t = await followed(["divider"]);
+    expect((await t.change(t.a.seq)).statusCode).toBe(200);
+    const u = await followed(["user"]);
+    u.db.$client.prepare("update messages set active = 0 where conversation_id = ? and seq = 3").run(u.c.id);
+    expect((await u.change(u.a.seq)).statusCode).toBe(200);
   });
 });
 

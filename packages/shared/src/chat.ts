@@ -308,12 +308,19 @@ export const ListMessagesQuery = z.object({
   limit: z.coerce.number().int().min(1).max(200).default(50),
 });
 /** Text plus the optional per-turn choices (runtime, model, effort, connection — checked by the server, #17). */
-export const EditMessageRequest = RunChoice.extend({ text: z.string().trim().min(1).max(100_000) });
+const MessageRequest = RunChoice.extend({ text: z.string().trim().min(1).max(100_000) });
+/**
+ * `lastSeq`: the last message the screen shows (#606). Something said after it is not known there: the change, which
+ * would cut it off, is refused. Absent: a page opened before #606, refused as an old screen (`stale_build`).
+ */
+export const EditMessageRequest = MessageRequest.extend({
+  lastSeq: z.number().int().nonnegative().optional(),
+});
 /**
  * A new message. `fileIds`: files uploaded to this conversation and not yet sent (#22) — they become `file_ref`
  * parts of the message.
  */
-export const SendMessageRequest = EditMessageRequest.extend({
+export const SendMessageRequest = MessageRequest.extend({
   fileIds: z.array(z.string().min(1).max(64)).max(FILE_LIMITS.perConversation).optional(),
 });
 /** "다시 생성" may change the runtime, model, effort or connection too (e.g. continue on the shared one). */

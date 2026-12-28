@@ -17,7 +17,7 @@ import { deny } from "../auth/plugin.js";
 import type { UserStore } from "../auth/users.js";
 import { RunAccessDenied } from "../connections/access.js";
 import type { DefaultsService } from "../users/defaults.js";
-import { idempotencyKey, MessageNotFoundError, startRun } from "../runtime/routes.js";
+import { idempotencyKey, MessageNotFoundError, StaleScreenError, startRun } from "../runtime/routes.js";
 import type { RunManager } from "../runtime/runs.js";
 import { AttachmentError, type FileStore } from "../files/store.js";
 import { settingsOf, toConversation, type ConversationStore } from "./store.js";
@@ -40,9 +40,10 @@ function parse<T extends z.ZodType>(schema: T, value: unknown, reply: FastifyRep
 type IdParams = { id: string };
 
 /** The per-turn choices of a request body (#17), without the text and the files. */
-const choiceOf = (body: z.infer<typeof SendMessageRequest>) => {
+const choiceOf = (body: z.infer<typeof SendMessageRequest> & z.infer<typeof EditMessageRequest>) => {
   const choice: Partial<typeof body> = { ...body };
   delete choice.text;
+  delete choice.lastSeq;
   delete choice.fileIds;
   return choice;
 };
@@ -348,7 +349,9 @@ export function registerConversationRoutes(
           choice: choiceOf(body),
           inputText: body.text,
           prepare: (divider) => {
-            const user = store.edit(req.params.id, req.params.messageId, body.text, divider);
+            // A page opened before #606 does not say what it shows: something said since could be cut off unseen.
+            if (body.lastSeq === undefined) throw new StaleScreenError();
+            const user = store.edit(req.params.id, req.params.messageId, body.text, divider, body.lastSeq);
             if (!user) throw new MessageNotFoundError();
             // Its files go with the new version (#22 review 2): the parts were copied by `edit`.
             files?.moveToMessage(req.params.id, req.params.messageId, user.id);

@@ -86,6 +86,43 @@ test("an answer another window wrote after is not made again; what is being type
   await expect(reply(page).getByRole("button", { name: "↻ 다시 생성" })).toBeVisible();
 });
 
+test("a message is not changed while another window has written after it; loaded again, it is (#606)", async ({
+  page,
+  baseURL,
+}) => {
+  const c = await openChat(page, baseURL!, "다른 창에서 이어 씀");
+  await send(page, "첫 질문");
+  await expect(reply(page)).toHaveAttribute("data-status", "complete");
+  const mine = page.getByTestId("user-message");
+  const change = async (text: string) => {
+    await mine.first().getByRole("button", { name: "✎ 수정" }).click();
+    await page.getByLabel("메시지 수정").fill(text);
+    const answered = page.waitForResponse((r) => r.url().endsWith("/edit"));
+    await page.getByRole("button", { name: "다시 보내기" }).click();
+    return (await answered).status();
+  };
+  const other = await page.request.post(`/api/conversations/${c.id}/messages`, {
+    data: { text: "다른 창에서 보낸 말" },
+    headers: csrf(baseURL!),
+  });
+  expect(other.status()).toBe(201);
+  const running = async () =>
+    ((await (await page.request.get(`/api/conversations/${c.id}/active-run`)).json()) as { run: unknown })
+      .run;
+  await expect.poll(running).toBeNull();
+  await page.getByLabel("메시지 입력").fill("쓰던 글");
+  expect(await change("고치던 글")).toBe(409);
+  await expect(page.getByRole("alert")).toHaveText(
+    "이 메시지 뒤에 새 메시지가 있어 고치지 않았어요. 화면을 새로 고치면 보여요. 고치던 글과 입력창의 글은 없어지니 먼저 복사해 두세요.",
+  );
+  await expect(page.getByLabel("메시지 수정")).toHaveValue("고치던 글");
+  await expect(page.getByLabel("메시지 입력")).toHaveValue("쓰던 글");
+  await page.reload();
+  await expect(mine).toHaveText([/첫 질문/, /다른 창에서 보낸 말/]);
+  expect(await change("고친 질문")).toBe(200);
+  await expect(mine).toHaveText([/고친 질문/]);
+});
+
 test("Enter sends, Shift+Enter starts a new line", async ({ page, baseURL }) => {
   await openChat(page, baseURL!, "엔터");
   const box = page.getByLabel("메시지 입력");

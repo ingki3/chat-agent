@@ -109,7 +109,7 @@ describe("runs: send and stream", () => {
     const first = items[0]!;
     const edited = await mom.post(
       `/api/conversations/${c.id}/messages/${first.id}/edit`,
-      { text: "고친 꼬리표" },
+      { lastSeq: 9999, text: "고친 꼬리표" },
       { "idempotency-key": "k-308-edit-key" },
     );
     expect(edited.statusCode).toBe(200);
@@ -302,6 +302,7 @@ describe("runs: sessions, permissions, restart, retention", () => {
     expect(app.conversations!.sessions(c.id)).toHaveLength(1);
 
     const edit = await mom.post(`/api/conversations/${c.id}/messages/${r1.message.id}/edit`, {
+      lastSeq: 9999,
       text: "고친 첫째",
     });
     expect(edit.statusCode).toBe(200);
@@ -418,6 +419,97 @@ describe("runs: sessions, permissions, restart, retention", () => {
       expect(says(await t.again(t.first.assistant.id))).toEqual([404, "not_found"]);
       expect(says(await t.again(sent.message!.id))).toEqual([404, "not_found"]);
       expect([t.now(), t.runs()]).toEqual([after, 3]);
+    });
+  });
+
+  describe("#606: an edit says which message the screen shows last", () => {
+    async function asked() {
+      const t = await start();
+      const c = t.conversation();
+      const ask = async (text: string) => {
+        const r = (await t.send(c.id, text)).json<StartRunResponse>();
+        await t.waitRun(r.run.id);
+        return r;
+      };
+      /** The number a screen that has read the list now sends. */
+      const seen = async () =>
+        ((await t.mom.get(`/api/conversations/${c.id}/messages?limit=100`)).json().items as Message[]).at(-1)!
+          .seq;
+      const edit = async (id: string, lastSeq?: unknown, k: Record<string, string> = {}) => {
+        const url = `/api/conversations/${c.id}/messages/${id}/edit`;
+        const r = await t.mom.post(url, { text: "고친 글", lastSeq }, k);
+        const body = r.json<StartRunResponse & { error?: string }>();
+        if (r.statusCode === 200) await t.waitRun(body.run.id);
+        return { is: [r.statusCode, body.error ?? body.run.id], body };
+      };
+      const rows = () =>
+        ["conversations", "messages", "runs", "run_events", "runtime_sessions"].map((n) =>
+          t.db.$client.prepare(`select * from ${n}`).all(),
+        );
+      return { ...t, c, ask, seen, edit, rows };
+    }
+
+    it("refused, its key is free; taken, the key brings its run whatever the number; none: an old screen", async () => {
+      const t = await asked();
+      const q1 = (await t.ask("하나")).message!.id;
+      const old = await t.seen();
+      await t.ask("다른 창에서 보낸 말");
+      const before = t.rows();
+      const k = { "idempotency-key": "k-606-refused" };
+      for (let i = 0; i < 2; i++) expect((await t.edit(q1, old, k)).is).toEqual([409, "unseen_message"]);
+      expect(t.rows()).toEqual(before);
+      const made = await t.edit(q1, await t.seen(), k);
+      expect(made.body.message).toMatchObject({ replaces: q1 });
+      await t.ask("그 뒤");
+      const after = t.rows();
+      // A page opened before #606 sends no number: refused twice, nothing changed.
+      const k2 = { "idempotency-key": "k-606-old-screen" };
+      const q2 = made.body.message!.id;
+      for (let i = 0; i < 2; i++) expect((await t.edit(q2, undefined, k2)).is).toEqual([409, "stale_build"]);
+      // The request taken before, once more: its run, though something was said since — with no number too.
+      for (const n of [old, undefined]) expect((await t.edit(q1, n, k)).is).toEqual([200, made.body.run.id]);
+      expect(t.rows()).toEqual(after);
+      expect((await t.edit(q2, await t.seen(), k2)).body.message).toMatchObject({ replaces: q2 });
+    });
+
+    it("while an answer is written: `run_in_progress` first; then the list read at its start is enough", async () => {
+      const t = await asked();
+      const q1 = (await t.ask("하나")).message!.id;
+      const old = await t.seen();
+      const going = (await t.send(t.c.id, "/gate g606")).json<StartRunResponse>();
+      const now = await t.seen();
+      expect(now).toBe(going.assistant.seq);
+      for (const n of [now, old, undefined])
+        expect((await t.edit(q1, n)).is).toEqual([409, "run_in_progress"]);
+      releaseGate("g606");
+      await t.waitRun(going.run.id);
+      expect((await t.edit(q1, old)).is).toEqual([409, "unseen_message"]);
+      expect((await t.edit(q1, now)).body.message).toMatchObject({ replaces: q1 });
+    });
+
+    it("changed or made again in another window: the old message is not there, one before it is refused", async () => {
+      const t = await asked();
+      const q1 = (await t.ask("하나")).message!.id;
+      const q2 = (await t.ask("둘")).message!.id;
+      const old = await t.seen();
+      const { message, assistant } = (await t.edit(q2, old)).body;
+      expect((await t.edit(q2, old)).is).toEqual([404, "not_found"]);
+      expect((await t.edit(q2)).is).toEqual([409, "stale_build"]);
+      expect((await t.edit(q1, old)).is).toEqual([409, "unseen_message"]);
+      // (The changed question shown, its new answer not.)
+      expect((await t.edit(message!.id, message!.seq)).is).toEqual([409, "unseen_message"]);
+      const known = await t.seen();
+      const url = `/api/conversations/${t.c.id}/messages/${assistant.id}/regenerate`;
+      await t.waitRun((await t.mom.post(url)).json<StartRunResponse>().run.id);
+      expect((await t.edit(q1, known)).is).toEqual([409, "unseen_message"]);
+      expect((await t.edit(q1, await t.seen())).body.message).toMatchObject({ replaces: q1 });
+    });
+
+    it("not a whole number from 0 on: 400", async () => {
+      const t = await asked();
+      const q1 = (await t.ask("하나")).message!.id;
+      for (const bad of ["2", -1, 1.5, null])
+        expect((await t.edit(q1, bad)).is).toEqual([400, "invalid_request"]);
     });
   });
 

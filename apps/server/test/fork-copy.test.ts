@@ -114,7 +114,10 @@ async function world(mode: "live" | "snapshot" = "live") {
     return { file, user: sent.message, assistant: sent.assistant };
   };
   const edit = async (messageId: string, text: string) => {
-    const r = await owner("POST", `/api/conversations/${c.id}/messages/${messageId}/edit`, { text });
+    const r = await owner("POST", `/api/conversations/${c.id}/messages/${messageId}/edit`, {
+      lastSeq: 9999,
+      text,
+    });
     expect(r.statusCode, r.body).toBe(200);
     await ended(r.json<{ run: Run }>().run);
   };

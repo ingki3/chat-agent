@@ -537,20 +537,24 @@ export function ChatPage() {
     queryFn: ({ signal }) => (big ? big.lists.read(id, signal, filesApi.list) : filesApi.list(id, signal)),
   });
   const conversationId = useCallback(async () => id, [id]);
+  // What this screen shows of the conversation, to its end (#606): of the list as drawn, never one read but not drawn yet
+  // (the button pressed is that drawing's).
+  const lastSeq = shown?.at(-1)?.seq;
   // Stable callbacks: messages are memoised and must not re-render on every streamed frame.
   /** Done once the server took it; the list is read again on its own. */
   const edit = useCallback(
     (messageId: string, text: string) =>
       new Promise<void>((taken, refused) => {
         const call = async () => {
-          const r = await conversations.edit(id, messageId, text);
+          if (lastSeq === undefined) throw new ApiError(409, "unseen_message");
+          const r = await conversations.edit(id, messageId, text, lastSeq);
           showChanged(qc, id, messageId, r);
           taken();
           return r;
         };
         start(call).catch(refused);
       }),
-    [id, qc, start],
+    [id, qc, start, lastSeq],
   );
   const regenerate = useCallback(
     (messageId: string) =>
@@ -1515,7 +1519,8 @@ const UserMessage = memo(function UserMessage({
   const [error, setError] = useState<string | null>(null);
   const submit = async () => {
     const t = editing?.trim();
-    if (!t || saving) return;
+    // (Enter too: not while the button is locked.)
+    if (!t || saving || !canEdit) return;
     setSaving(true);
     setError(null);
     try {
