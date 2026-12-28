@@ -429,6 +429,9 @@ export function ChatPage() {
     );
   // Bubbles for what the shown list does not have yet (#358: while it waits, every one of this conversation's).
   const pending = pendingOf(outgoing, (e) => e.target === id, shown);
+  // One the server took comes after every answer shown (#600). One not known to have arrived does not count: it may
+  // stay under later answers, and the server refuses to cut it off.
+  const saidSince = pending.some((e) => e.confirmed);
   const listData = messages.data;
   // The list as read: the entries it shows are done (their files count as sent; a run shown first is read again).
   useEffect(() => {
@@ -800,7 +803,10 @@ export function ChatPage() {
                       after={after[m.id]}
                       // A 깊이 조사 card (#211) is not an answer to regenerate.
                       canRegenerate={
-                        !busy && m.id === lastSaid?.id && !m.parts.some((p) => p.type === "research")
+                        !busy &&
+                        !saidSince &&
+                        m.id === lastSaid?.id &&
+                        !m.parts.some((p) => p.type === "research")
                       }
                       onRegenerate={regenerate}
                       onReconnect={reconnect}

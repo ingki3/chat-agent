@@ -443,6 +443,45 @@ describe("schedule runs in the result conversation (#56)", () => {
     ]);
   });
 
+  it("#600: the owner writes there between the two attempts: the retry is a new message, nothing is cut", async () => {
+    let n = 0;
+    const box: { between?: (conversationId: string) => Promise<void> } = {};
+    const t = await world({
+      script: () => (++n === 1 ? fail : reply(`답 ${n}`)),
+      wrap: (h) => ({
+        saveResult: (c, r) => h.saveResult(c, r),
+        notify: (c, r, s) => h.notify(c, r, s),
+        execute: async (c) => {
+          if (c.attempt === 2)
+            await box.between!(t.app.schedules!.store.byId(c.scheduleId)!.conversation_id!);
+          return h.execute(c);
+        },
+      }),
+    });
+    box.between = async (id) => {
+      const sent = await t.req("owner", "POST", `/api/conversations/${id}/messages`, {
+        text: "그사이 쓴 말",
+      });
+      expect(sent.statusCode).toBe(201);
+      await until(() => t.chatRuns(id).every((r) => ["done", "failed"].includes(r.status)));
+    };
+    const { s, run } = await runNow(t);
+    await until(() => t.finished(run.id) && t.runRow(run.id).notified_at !== null);
+    expect(t.runRow(run.id)).toMatchObject({ status: "succeeded", attempts: 2, error_code: null });
+    const convId = t.app.schedules!.store.byId(s.id)!.conversation_id!;
+    const active = t.messagesOf(convId);
+    expect(active.map((m) => [m.role, m.status, t.text(m.parts)])).toEqual([
+      ["user", "complete", create.prompt],
+      ["assistant", "error", ""],
+      ["user", "complete", "그사이 쓴 말"],
+      ["assistant", "complete", "답 2"],
+      ["user", "complete", create.prompt],
+      ["assistant", "complete", "답 3"],
+    ]);
+    expect(t.messagesOf(convId, true)).toHaveLength(active.length);
+    expect(t.runRow(run.id).result_ref).toBe(active.at(-1)!.id);
+  });
+
   for (const n of [1, 2])
     it(`#280: the conversation run's end refused ${n === 1 ? "once: the retry's reply is the result" : "at both attempts: run_failed"}`, async () => {
       const box: { end?: ReturnType<typeof refuseEnd> } = {};

@@ -19,6 +19,7 @@ import {
   type DocApi,
 } from "../src/api.js";
 import { Outbox, OutboxContext } from "../src/chat/outbox.js";
+import { sendEntry } from "../src/chat/send.js";
 import { DreamingPanel } from "../src/instructions/DreamingPanel.js";
 import { isOuterExpired, outerConfirmed, outerEra, outerExpired } from "../src/outer-login.js";
 import { ChatPage } from "../src/pages/ChatPage.js";
@@ -199,7 +200,7 @@ async function show(view: ReactNode, path = "/") {
   await tick();
   return {
     ...{ tick, button, click, area, type, versions, submit, again, read, away, back },
-    ...{ notes, errors, list, has, kept, text, bubbles, focused, focusOn },
+    ...{ notes, errors, list, has, kept, text, bubbles, focused, focusOn, qc, outbox },
   };
 }
 const held = <T>() => {
@@ -965,6 +966,110 @@ describe("a sent message being changed (#570)", () => {
     expect([t.button(again) !== undefined, t.button(again, 1)]).toEqual([id !== undefined, undefined]);
     if (id) await t.click(again);
     expect(regenerate.mock.calls.map((c) => c[1])).toEqual(id ? [id] : []);
+  });
+
+  describe("an answer something was said after (#600)", () => {
+    const LATER = "이 답변 뒤에 새 메시지가 있어 다시 생성하지 않았어요. 화면을 새로 고치면 보여요.";
+    /** The conversation as the server has it (`talk` first), read by the screen; what is sent there is answered at once. */
+    async function served() {
+      const all = [...talk];
+      const t = await open([...all]);
+      const add = (text: string) => {
+        const n = all.length;
+        all.push(sent(`Q${n / 2 + 1}`, n + 1, text), answered(`A${n / 2 + 1}`, n + 2, `${text}의 답`));
+        return { run: { id: `R${n}`, conversationId: "C", endedAt: 1 }, message: all.at(-2) } as never;
+      };
+      const reads = (ok: boolean) =>
+        ok
+          ? t.list.mockImplementation(async () => ({ items: [...all], nextBefore: null }) as never)
+          : t.list.mockRejectedValue(lost);
+      reads(true);
+      const regenerate = vi.spyOn(conversations, "regenerate");
+      regenerate.mockRejectedValue(new ApiError(409, "later_message"));
+      const post = vi.spyOn(conversations, "send").mockImplementation(async (_, text) => add(text));
+      const { outbox, qc, tick } = t.t;
+      const send = async (key: string, text: string) => {
+        const files = { attachments: [], fileIds: [] };
+        outbox.add({ key, target: "C", draft: null, text, input: text, ...files } as never);
+        await sendEntry(qc, outbox, key);
+        await tick();
+      };
+      /** The messages shown and the answer "다시 생성" is under (pressed: which one the server is asked for). */
+      const now = async () => {
+        const shown = t.t.button(again) !== undefined;
+        expect(t.t.button(again, 1)).toBeUndefined();
+        if (shown) await t.t.click(again);
+        return [t.t.bubbles(), shown ? regenerate.mock.lastCall![1] : undefined];
+      };
+      return { ...t.t, list: t.list, add, reads, regenerate, post, send, now };
+    }
+
+    it("sent and answered, the list not read: not under the answer before; read, under the new one", async () => {
+      const t = await served();
+      t.reads(false);
+      await t.send("k1", "질문2");
+      expect(t.outbox.snapshot().map((e) => !!e.confirmed)).toEqual([true]);
+      expect(await t.now()).toEqual([["질문1", "질문2"], undefined]);
+      t.reads(true);
+      await t.again();
+      expect(await t.now()).toEqual([["질문1", "질문2"], "A2"]);
+    });
+
+    it("one not known to have arrived does not hide it; sent again with its key and taken, it does", async () => {
+      const t = await served();
+      t.reads(false);
+      t.post.mockImplementationOnce(async (_, text) => (t.add(text), Promise.reject(lost)));
+      await t.send("k1", "질문2");
+      expect(t.outbox.snapshot().map((e) => [e.state, !!e.confirmed])).toEqual([["unknown", false]]);
+      expect(await t.now()).toEqual([["질문1", "질문2"], "A1"]);
+      const run = { id: "R", conversationId: "C", endedAt: 1 };
+      t.post.mockResolvedValueOnce({ run, message: sent("Q2", 3, "질문2") } as never);
+      await t.click("다시 보내기");
+      expect(t.post.mock.calls.map((c) => c.includes("k1" as never))).toEqual([true, true]);
+      expect(await t.now()).toEqual([["질문1", "질문2"], undefined]);
+      t.reads(true);
+      await t.again();
+      expect(await t.now()).toEqual([["질문1", "질문2"], "A2"]);
+    });
+
+    it("one that never arrived stays under the next question's answer: that one can be made again", async () => {
+      const t = await served();
+      t.post.mockRejectedValueOnce(lost);
+      await t.send("k1", "못 간 말");
+      await t.send("k2", "질문2");
+      expect(t.outbox.snapshot().map((e) => [e.key, e.state])).toEqual([["k1", "unknown"]]);
+      expect(await t.now()).toEqual([["질문1", "질문2", "못 간 말"], "A2"]);
+    });
+
+    it("refused, twice: it says why, reads nothing and keeps what is being typed", async () => {
+      const t = await served();
+      await t.click("✎ 수정");
+      await t.type("고치던 글", "메시지 수정");
+      t.add("다른 창에서 보낸 말");
+      const reads = t.list.mock.calls.length;
+      for (let i = 1; i <= 2; i++) {
+        await t.click(again);
+        expect(t.regenerate.mock.calls.map((c) => c[1])).toEqual(Array(i).fill("A1"));
+        expect(t.text().split(LATER)).toHaveLength(2);
+        expect([t.area("메시지 수정")!.value, holds(), t.bubbles()]).toEqual(["고치던 글", true, []]);
+        expect(t.list.mock.calls.length).toBe(reads);
+      }
+      await t.click("취소");
+      expect([t.bubbles(), t.list.mock.calls.length]).toEqual([["질문1"], reads]);
+    });
+
+    it("refused while the list cannot be read: both are said, and 다시 시도 brings the message", async () => {
+      const t = await served();
+      t.add("다른 창에서 보낸 말");
+      t.reads(false);
+      await t.again();
+      await t.click(again);
+      const failed = "메시지를 불러오지 못했어요";
+      expect([t.text().includes(LATER), t.text().includes(failed)]).toEqual([true, true]);
+      t.reads(true);
+      await t.click("다시 시도");
+      expect([t.bubbles(), t.text().includes(failed)]).toEqual([["질문1", "다른 창에서 보낸 말"], false]);
+    });
   });
 
   it.each([

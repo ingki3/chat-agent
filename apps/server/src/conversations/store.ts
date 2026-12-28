@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { and, asc, desc, eq, gte, lt, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, gte, lt, ne, or, sql } from "drizzle-orm";
 import {
   autoTitle,
   MessagePart,
@@ -176,6 +176,9 @@ function decodeCursor(s: string): Cursor | undefined {
   }
 }
 const likeEscape = (s: string) => s.replace(/[\\%_]/g, (c) => `\\${c}`);
+
+/** "다시 생성" of an answer something was said after (#600): nothing was changed. */
+export class LaterMessageError extends Error {}
 
 export class ConversationStore {
   private readonly deleteHooks: DeleteHook[] = [];
@@ -812,6 +815,16 @@ export class ConversationStore {
       const conv = this.get(conversationId);
       const target = this.message(conversationId, messageId);
       if (!conv || !target || !target.active || target.role !== "assistant") return undefined;
+      // Something said after it, maybe not on the asking screen yet (#600: written in another window, a list not read):
+      // it would be cut off. A divider is nothing said.
+      const later = and(
+        eq(messages.conversationId, conversationId),
+        eq(messages.active, true),
+        ne(messages.role, "system"),
+        gt(messages.seq, target.seq),
+      );
+      if (this.db.select({ id: messages.id }).from(messages).where(later).get())
+        throw new LaterMessageError();
       this.truncateFrom(conv, target);
       afterCut?.();
       return this.append(conversationId, {
