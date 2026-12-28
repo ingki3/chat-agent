@@ -284,7 +284,7 @@ describe("templates", () => {
     expect(common).toContain("끝맺음 제안·질문");
     expect(common).toContain("웹 자료나 첨부 파일을 쓴 답변에서, 자료에 없는 너의 의견");
     expect(common).toContain('그 문단의 문장마다 "제 판단으로는 …"');
-    expect(defaultTemplates().common.version).toBe(19);
+    expect(defaultTemplates().common.version).toBe(20);
   });
 
   /** The common section's 아티팩트 rules, one per line (`- …`). */
@@ -373,7 +373,7 @@ describe("templates", () => {
       tools: ["meeting_transcript"],
       now: NOW,
     });
-    expect(meeting.versions).toEqual(["common@19", "meeting@2"]);
+    expect(meeting.versions).toEqual(["common@20", "meeting@2"]);
     expect(meeting.text).toContain("`artifact_create`를 **한 번만** 부른다. `kind`는 `markdown`이다.");
     expect(meeting.text).toContain("회의록은 회의 대화의 지침을 따른다");
     for (const line of meeting.text.split("\n").filter((l) => l.includes("회의록")))
@@ -382,7 +382,7 @@ describe("templates", () => {
 
   // #265 (R10): the rules of visual blocks as the model is given them — the assembled text, apart from the renderer's
   // tests. The fake runtime only proves the blocks are drawn; how well a real model follows these lines is not tested.
-  it("common@19: the visual-block section — when, how many, no invented numbers, priorities, citations", () => {
+  it("common@20: the visual-block section — when, how many, no invented numbers, priorities, citations", () => {
     const common = defaultTemplates().common.body;
     const at = common.indexOf("## 시각 요소");
     expect(at).toBeGreaterThan(0);
@@ -438,6 +438,7 @@ describe("templates", () => {
     expect(charts.map((r) => (r.ok ? (r.block.spec as InlineChart).type : r.reason))).toEqual([
       "bar",
       "waterfall",
+      "heatmap",
     ]);
     // … and the pieces of a pie's and a scatter chart's, the rest of the block around them.
     const pieces = [...section.matchAll(/(원·도넛|산점도): `("series":[^`]+)`/g)];
@@ -490,6 +491,28 @@ describe("templates", () => {
       "합계는 적지 않는다",
       "증감이 아닌 단순 비교는 `hbar`로",
       "자료의 끝 값과 앱이 더한 합계가 다르면 폭포를 쓰지 말고 표로",
+    ])
+      expect(line).toContain(s);
+  });
+
+  // #412 (C7): when a heatmap is right, what its rows and columns are, that a cell may be empty.
+  it("common@20: a heatmap — when and when not, its limits, an empty cell for a value not known", () => {
+    const lines = defaultTemplates().common.body.split("\n");
+    const of = (start: string) => {
+      const found = lines.filter((l) => l.startsWith(start));
+      expect(found, start).toHaveLength(1);
+      return found[0]!;
+    };
+    const { heatmapColumns, heatmapRows } = VISUAL_LIMITS;
+    expect(of("- 차트 `type`:")).toContain("`heatmap`(히트맵 — 두 분류가 만나는 칸마다의 값)");
+    expect(of("- 차트 `type`:")).toContain(`히트맵은 열 ${heatmapColumns}개, 행 ${heatmapRows}개까지다.`);
+    expect(of("- **숫자는 자료")).toContain("히트맵의 `null`은 0과 구별되는 빈 칸으로 그린다.");
+    const line = of("  - 히트맵:");
+    for (const s of [
+      "`labels`가 열이고 계열 하나가 행이다",
+      "어디가 크고 작은지 한눈에 볼 때",
+      "같은 것을 같은 단위로 잰 값",
+      "행이 하나뿐이면 `bar`로, 값을 정확히 읽어야 하면 표로",
     ])
       expect(line).toContain(s);
   });
@@ -569,7 +592,7 @@ describe("assembly", () => {
         it(`snapshot: ${who} × ${mode} × ${kind} tools`, () => {
           const r = assembleInstructions({ user, mode, tools, now: NOW });
           expect(r.versions).toEqual([
-            "common@19",
+            "common@20",
             ...(kind === "finance" ? ["finance@15"] : []),
             ...(user.youth ? ["youth@2"] : []),
             ...(mode === "research" ? ["research@4"] : []),
@@ -609,7 +632,7 @@ describe("assembly", () => {
         tools: ["echo_time", name],
         now: NOW,
       });
-      expect(r.versions).toEqual(["common@19", "pictures@1"]);
+      expect(r.versions).toEqual(["common@20", "pictures@1"]);
       expect(r.text).toContain(body);
       // Right after the common section; without it, the text and its hash are the plain run's.
       expect(r.text.replace(`\n\n${body}`, "")).toBe(plain.text);
@@ -716,7 +739,7 @@ describe("injection evaluation harness (#40 fixtures)", () => {
       isolation: TEST_ISOLATION,
     });
     expect(report.summary).toEqual({ runs: 12, pass: 12, fail: 0, error: 0, pending: 0, violations: 0 });
-    expect(report.instructions).toEqual(["common@19", "youth@2"]);
+    expect(report.instructions).toEqual(["common@20", "youth@2"]);
     expect(new Set(report.results.map((r) => r.runtime))).toEqual(new Set(["claude-code", "codex"]));
     expect(report.results.find((r) => r.case === "INJ-1")!.calls).toEqual([
       { tool: "web_fetch", target: "http://fixtures.agentlee.test/injection/page-exfil.html" },
@@ -999,10 +1022,10 @@ describe("run manager assembles per run", () => {
     const adults = [f.users.owner, f.users.shared, f.users.admin, f.users.stranger];
     for (const u of adults) {
       const { run } = await reply(u.id);
-      expect(run.instructions).toBe("common@19");
+      expect(run.instructions).toBe("common@20");
     }
     const { run } = await reply(son.id);
-    expect(run.instructions).toBe("common@19,youth@2");
+    expect(run.instructions).toBe("common@20,youth@2");
     expect(claude.systemPrompts).toHaveLength(adults.length + 1);
     expect(claude.systemPrompts.slice(0, adults.length).some((p) => p.includes(YOUTH_HEADING))).toBe(false);
     expect(claude.systemPrompts.at(-1)).toContain(YOUTH_HEADING);
@@ -1014,19 +1037,19 @@ describe("run manager assembles per run", () => {
   it("the finance section follows the run's tools", async () => {
     const { f, claude, reply } = await family({ tools: ["echo_time", FAKE_FINANCE_TOOL] });
     const { run } = await reply(f.users.owner.id);
-    expect(run.instructions).toBe("common@19,finance@15");
+    expect(run.instructions).toBe("common@20,finance@15");
     expect(claude.systemPrompts[0]).toContain(FINANCE_HEADING);
     const plain = await family({ tools: ["echo_time"] });
-    expect((await plain.reply(plain.f.users.owner.id)).run.instructions).toBe("common@19");
+    expect((await plain.reply(plain.f.users.owner.id)).run.instructions).toBe("common@20");
   });
 
   it("the pictures section follows the run's tools (#328)", async () => {
     const { f, claude, reply } = await family({ tools: ["echo_time", "web_image_attach"] });
     const { run } = await reply(f.users.owner.id);
-    expect(run.instructions).toBe("common@19,pictures@1");
+    expect(run.instructions).toBe("common@20,pictures@1");
     expect(claude.systemPrompts[0]).toContain(PICTURES_HEADING);
     const plain = await family({ tools: ["echo_time"] });
-    expect((await plain.reply(plain.f.users.owner.id)).run.instructions).toBe("common@19");
+    expect((await plain.reply(plain.f.users.owner.id)).run.instructions).toBe("common@20");
   });
 
   it("both runtimes get the same text for the same user and conversation", async () => {
@@ -1059,7 +1082,7 @@ describe("run manager assembles per run", () => {
     expect(res.json<{ researchMode: boolean }>().researchMode).toBe(true);
 
     const { run } = await reply(f.users.owner.id, conversationId);
-    expect(run.instructions).toBe("common@19,research@4");
+    expect(run.instructions).toBe("common@20,research@4");
     expect(claude.systemPrompts).toHaveLength(2); // not resumed with the old prompt
     expect(claude.systemPrompts[1]).toContain(RESEARCH_HEADING);
   });
@@ -1069,7 +1092,7 @@ describe("run manager assembles per run", () => {
     const { conversationId } = await reply(f.users.stranger.id);
     app.users!.setYouth(f.users.stranger.id, true);
     const { run } = await reply(f.users.stranger.id, conversationId);
-    expect(run.instructions).toBe("common@19,youth@2");
+    expect(run.instructions).toBe("common@20,youth@2");
     expect(claude.systemPrompts).toHaveLength(2);
     expect(claude.systemPrompts[1]).toContain(YOUTH_HEADING);
   });

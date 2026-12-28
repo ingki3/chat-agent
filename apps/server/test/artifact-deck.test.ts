@@ -56,6 +56,19 @@ const waterfall = (values: (number | null)[] = Array.from({ length: 20 }, (_, i)
     note: "아".repeat(300),
   })}\n${FENCE}`;
 
+/** The largest heatmap there may be: 24 rows, 31 columns, numbers short enough to be written in every cell (#412). */
+const heatmap = (value: (i: number) => number | null = (i) => i % 100) =>
+  `${FENCE}chart\n${JSON.stringify({
+    type: "heatmap",
+    title: "가".repeat(100),
+    labels: Array.from({ length: 31 }, (_, c) => `${c + 1}일`),
+    series: Array.from({ length: 24 }, (_, r) => ({
+      name: `${r}시`,
+      values: Array.from({ length: 31 }, (_, c) => value(r * 31 + c)),
+    })),
+    unit: "보",
+  })}\n${FENCE}`;
+
 /** A runtime whose calls are run before their start is told (Codex tells it through a queue). */
 class CallsFirst extends FakeRuntime {
   override async start(ctx: StartContext): Promise<RuntimeSession> {
@@ -222,6 +235,7 @@ describe("a deck's slides over the real MCP path (#478 C3)", () => {
       "Too big",
     ],
     ["over 512 KB of waterfalls", { slides: Array(12).fill(waterfall()) }, "artifact_too_large"],
+    ["over 512 KB of heatmaps", { slides: Array(4).fill(heatmap()) }, "artifact_too_large"],
   ])("are refused, made or changed, and nothing is saved: %s", async (_what, body, error, kind = "html") => {
     const w = await world();
     const { id } = w.store.create(
@@ -272,6 +286,19 @@ describe("a deck's slides over the real MCP path (#478 C3)", () => {
     expect(content.split('data-chart="waterfall"')).toHaveLength(2);
     // This one, as long as every text may be, is under a sixth of what a deck may be.
     expect(Buffer.byteLength(deckHtml("발표", [waterfall()]))).toBeLessThan(ARTIFACT_LIMITS.contentBytes / 6);
+  });
+
+  it("the largest heatmap, 24 rows of 31: drawn, its cells without hover texts, a deck under a third of what one may be (#412)", async () => {
+    const w = await world();
+    const id = await w.make("발표", [heatmap(), heatmap(() => null)]);
+    const { content } = w.store.version(id, 1)!;
+    expect(content.split('data-chart="heatmap"')).toHaveLength(2);
+    expect(content).toContain("차트를 그리지 못했어요: series: 값이 모두 비어 있어요(null)");
+    // Its numbers are in the cells of the wide drawing: the most a heatmap takes.
+    expect(content.split(">99</text>").length).toBeGreaterThan(5);
+    // The name of each of its two drawings, and the page's.
+    expect(content.split("<title>")).toHaveLength(4);
+    expect(Buffer.byteLength(deckHtml("발표", [heatmap()]))).toBeLessThan(ARTIFACT_LIMITS.contentBytes / 3);
   });
 
   it("change nothing of another conversation: its artifact is not found", async () => {
@@ -535,6 +562,10 @@ describe("what the model is told of decks (#478 C9)", () => {
     [
       "a waterfall's limit",
       `a waterfall: ${VISUAL_LIMITS.waterfall} items and ${VISUAL_LIMITS.waterfallSeries} series`,
+    ],
+    [
+      "a heatmap's limit",
+      `a heatmap: ${VISUAL_LIMITS.heatmapColumns} labels and ${VISUAL_LIMITS.heatmapRows} series`,
     ],
     [
       "too large (#412)",

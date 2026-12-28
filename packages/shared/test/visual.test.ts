@@ -123,6 +123,15 @@ const SPECS: Record<string, unknown> = {
     series: [{ name: "생활비", values: [234, 26, -3] }],
     unit: "만 원",
   },
+  heatmap: {
+    type: "heatmap",
+    labels: ["월", "화"],
+    series: [
+      { name: "오전", values: [10, null] },
+      { name: "오후", values: [0, 25] },
+    ],
+    unit: "분",
+  },
 };
 
 describe("visual blocks: schemas and limits (#265, R9)", () => {
@@ -747,8 +756,8 @@ describe("#265 review: precision, dense bars, missing slices, tiny and narrow ra
       const fall = type === "waterfall"; // every value there, one series
       const value = (neg: boolean) => (!fall && rnd() < 0.1 ? null : always(neg));
       const pie = type === "pie" || type === "donut";
-      const n = pie ? int(1, 8) : fall ? int(2, 20) : int(1, 60);
-      const m = pie || fall ? 1 : int(type === "combo" ? 2 : 1, 8);
+      const n = pie ? int(1, 8) : fall ? int(2, 20) : int(1, type === "heatmap" ? 31 : 60);
+      const m = pie || fall ? 1 : int(type === "combo" ? 2 : 1, type === "heatmap" ? 24 : 8);
       const spec =
         type === "scatter"
           ? {

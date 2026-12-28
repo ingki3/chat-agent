@@ -12,8 +12,8 @@ const DECK_STYLE =
   ".md code{font-size:.85em}.md :is(th,td)[align=right]{text-align:right}" +
   // The narrow drawing at every width: its letters are twice as large in the same height.
   ".vz-w{display:none}.vz-n{display:block}.vz svg{--c:60vh;width:100%;max-height:var(--c)}@media print{.vz svg{max-height:4.6in}}" +
-  // Horizontal bars and a waterfall grow with their rows: up to the drawing's own height, where its letters are 11px, and 1800px.
-  "@media screen{:is([data-chart=hbar],[data-chart=waterfall]) svg{max-height:max(var(--c),min(var(--h),1800px))}}" +
+  // Horizontal bars, a waterfall and a heatmap grow with their rows: up to the drawing's own height, where its letters are 11px, and 1800px.
+  "@media screen{:is([data-chart=hbar],[data-chart=waterfall],[data-chart=heatmap]) svg{max-height:max(var(--c),min(var(--h),1800px))}}" +
   "@media screen and (min-width:1100px) and (min-height:620px){.vz-stats,.vz-steps,.vz-compare,.vz-timeline,.callout{zoom:1.4}}" +
   "nav{display:flex;align-items:center;justify-content:center;gap:16px;padding:6px;font-size:14px}nav[hidden]{display:none}" +
   "nav button{font:inherit;font-size:20px;min-width:56px;height:40px;border:1px solid #8886;border-radius:10px;background:none;color:inherit;cursor:pointer}nav button:disabled{opacity:.35}" +

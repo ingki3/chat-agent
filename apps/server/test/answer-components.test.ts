@@ -108,8 +108,10 @@ describe("the registry (#367 F9 — C12)", () => {
     const doc = read("docs/decisions/answer-components.md");
     for (const type of ["waterfall", "heatmap", "dumbbell"]) expect(doc).toContain(`| \`${type}\` `);
     expect(doc).toContain(`| 2~${VISUAL_LIMITS.waterfall}개`);
+    expect(doc).toContain(`| 열 1~${VISUAL_LIMITS.heatmapColumns}개 | 행 1~${VISUAL_LIMITS.heatmapRows}개 |`);
     expect(CHART_TYPES.filter((t) => ["waterfall", "heatmap", "dumbbell"].includes(t))).toEqual([
       "waterfall",
+      "heatmap",
     ]);
   });
 
@@ -232,15 +234,16 @@ function lineStarting(t: string, start: string): string {
 }
 
 describe("the earlier components' instructions are unchanged (#367 C8, #362 C17)", () => {
-  it("common.md: '다이어그램' and '시각 요소' (mermaid, visual blocks) — the section as at common@19", () => {
+  it("common.md: '다이어그램' and '시각 요소' (mermaid, visual blocks) — the section as at common@20", () => {
     const t = read("apps/server/instructions/common.md");
     // common@14 (#383) and common@15 (#386) changed the '출처' and '아티팩트' sections only; common@16 (#391, on dev)
     // added one line to '시각 요소' (a report's notes in a `[!NOTE]` box) — dev's, not this PR's: pinned as dev has it.
     // common@17 (#396) changed the opening words only. common@18 (#478) names slide decks in one line of '시각 요소' (and
-    // one of '아티팩트'). common@19 (#412) adds the waterfall to '시각 요소': its type and limits, no `null`, an example.
-    expect(versionOf(t)).toBe("19");
+    // one of '아티팩트'). common@19 (#412) adds the waterfall to '시각 요소': its type and limits, no `null`, an example;
+    // common@20 (#412) the heatmap: its type and limits, a `null` as an empty cell, an example.
+    expect(versionOf(t)).toBe("20");
     expect(sha(section(t, "## 다이어그램", "## 출처"))).toBe(
-      "a348106120bb3b5c9bd92aa2898b3e87deb350530c02eb62a47f005eec4a1d7f",
+      "6d6339207f3108ad864685e60271975f79840762032b50042f236d234ab32fd6",
     );
   });
 

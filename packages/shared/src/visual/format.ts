@@ -227,10 +227,22 @@ export function fitText(s: string, size: number, max: number, wide = false): str
   return `${chars.join("")}…`;
 }
 
-/** `s` in lines of at most `max` px (at spaces where it can, anywhere where it must), at most `lines` of them. */
+/**
+ * A number as a sentence has it: a sign (no hyphen, as in 10-20), thousands or digits, a fraction. `2021,2022` is two;
+ * `100,200` reads as thousands.
+ */
+const NUMBER = /(?:(?<!\w)[+\-\u2212])?(?:\d{1,3}(?:,\d{3})+(?!\d)|\d+)(?:\.\d+)?/g;
+
+/**
+ * `s` in lines of at most `max` px (at spaces where it can, anywhere where it must), at most `lines` of them.
+ * With `Infinity` lines nothing is left out, and a number that has room on a line is on one; a longer one goes on
+ * after its last comma there, or anywhere where it has none (a heatmap's, #412).
+ */
 export function wrapText(s: string, size: number, max: number, lines: number, wide = false): string[] {
   const out: string[] = [];
-  let rest = s.trim();
+  const text = s.trim();
+  const numbers = lines === Infinity ? [...text.matchAll(NUMBER)] : [];
+  let rest = text;
   while (rest && out.length < lines) {
     if (textWidth(rest, size, wide) <= max) {
       out.push(rest);
@@ -244,7 +256,17 @@ export function wrapText(s: string, size: number, max: number, lines: number, wi
       w += textWidth(chars[n++]!, size, wide);
     n = Math.max(1, n);
     const space = chars.slice(0, n).join("").lastIndexOf(" ");
-    const cut = space > n * 0.4 ? [...chars.slice(0, n).join("").slice(0, space)].length : n;
+    let cut = space > n * 0.4 ? [...chars.slice(0, n).join("").slice(0, space)].length : n;
+    const from = text.length - rest.length;
+    const end = from + chars.slice(0, cut).join("").length;
+    const parted = numbers.find((m) => m.index < end && end < m.index + m[0].length);
+    if (parted) {
+      const start = parted.index;
+      let at = Math.max(start, text.lastIndexOf(",", end - 1) + 1);
+      // One that has room: whole on the next line, or on this one where it is the first (the widths' sum is rounded).
+      if (textWidth(parted[0], size, wide) <= max) at = start > from ? start : start + parted[0].length;
+      if (at > from) cut += at - end;
+    }
     out.push(chars.slice(0, cut).join("").trimEnd());
     rest = chars.slice(cut).join("").trimStart();
   }
