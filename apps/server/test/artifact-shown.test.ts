@@ -114,10 +114,30 @@ shown.push([
   `\`\`\`stats\n${JSON.stringify({ items: [{ label: "값", value: "1" }], source: "Synth-source-77" })}\n\`\`\`\n\n&amp;`,
 ]);
 
+// #602: more documents, of each kind. The value itself, and cut by its last character.
+const MORE = "Synth Made 9 up-77";
+const moreCases = (v: string, lines: string): [ArtifactKind, string][] => {
+  const [cut, rest] = [v.slice(0, 10), v.slice(10)];
+  const two = lines.replace("\n", "\r\n");
+  return [
+    ["markdown", `글 \`${cut}\n${rest.slice(1)}\` 끝`],
+    ["markdown", `![${v.slice(0, 6)}**${v.slice(6)}**](https://a.example/a.png)`],
+    ["markdown", `> \`\`\`\n> ${lines.replace("\n", "\n> ")}\n> \`\`\``],
+    ["html", `<p>${two}</p>`],
+    ["html", `<table>${cut}<tr><td>칸</td></tr>${rest}</table>`],
+    ["html", `<p>${cut}</b>${rest}</p>`],
+    ["svg", svg(`<text>${two}</text>`)],
+  ];
+};
+moreCases(MORE, LINES).forEach(([kind, content], n) => shown.push([kind, `more, case ${n}`, content]));
+moreCases(MORE.slice(0, -1), LINES.slice(0, -1)).forEach(([kind, content], n) =>
+  notShown.push([kind, `more, all but its last character, case ${n}`, content]),
+);
+
 describe("a document that shows a whole known value (#423)", () => {
   it("is found, in each kind, place and way of writing it", () => {
     expect(shown.length).toBeGreaterThanOrEqual(50);
-    register(...VALUES, BARE, LINES, SOURCE);
+    register(...VALUES, BARE, LINES, SOURCE, MORE);
     for (const [kind, name, content] of shown) {
       expect(scrubKnown(content), name).toBe(content); // the scrub of its text sees none
       expect(showsKnown(kind, content), `${kind} ${name}`).toBe(true);
@@ -128,7 +148,7 @@ describe("a document that shows a whole known value (#423)", () => {
     expect(notShown.length).toBeGreaterThanOrEqual(shown.length);
     for (const [kind, name, content] of [...shown, ...notShown])
       expect(showsKnown(kind, content), name).toBe(false);
-    register(...VALUES, BARE, LINES, SOURCE);
+    register(...VALUES, BARE, LINES, SOURCE, MORE);
     for (const [kind, name, content] of notShown)
       expect(showsKnown(kind, content), `${kind} ${name}`).toBe(false);
   });
@@ -337,7 +357,7 @@ describe("the kind of the document a call changes (#543)", () => {
     const of = { artifactId: "a" };
     expect(asked("artifact_update", { ...of, content: `<p>${at}</p>` })).toEqual([true, [["a"]]]);
     expect(asked("artifact_update", { ...of, content: "<p>가 &amp; 나</p>" })).toEqual([false, [["a"]]]);
-    expect(asked("artifact_update", { ...of, content: "<p>가</p>" })).toEqual([false, []]);
+    expect(asked("artifact_update", { ...of, content: "<p>가</p>" })).toEqual([false, [["a"]]]);
     expect(asked("artifact_update", { ...of, slides: ["가 &amp; 나", "```\n글", at] })).toEqual([true, []]);
     expect(asked("artifact_update", { ...of, slides: ["가 &amp; 나", `\`${at}\``] })).toEqual([false, []]);
     // Such calls are refused: every kind that is read.
@@ -348,6 +368,27 @@ describe("the kind of the document a call changes (#543)", () => {
     expect(asked("artifact_read", { ...of, content: at })).toEqual([false, []]);
     knownSecrets.clear();
     expect(asked("artifact_update", { ...of, content: at })).toEqual([false, []]);
+  });
+});
+
+describe("the call of a document that shows a known value (#602)", () => {
+  const cases = moreCases(MORE, LINES);
+  const cut = moreCases(MORE.slice(0, -1), LINES.slice(0, -1));
+  const withheldOf = (input: object) => callShown("artifact_create", input, () => undefined) !== input;
+
+  it("is recorded without its text", () => {
+    register(MORE, LINES);
+    for (const [kind, content] of cases) expect(withheldOf({ kind, content }), content).toBe(true);
+    for (const [kind, content] of cut) expect(withheldOf({ kind, content }), content).toBe(false);
+  });
+
+  it("is recorded without its slides", () => {
+    register(MORE, LINES);
+    const slidesOf = (list: typeof cases) =>
+      list.flatMap(([kind, s]) => (kind === "markdown" ? [["# 하나", s]] : []));
+    expect(slidesOf(cases)).toHaveLength(3);
+    for (const slides of slidesOf(cases)) expect(withheldOf({ kind: "html", slides }), slides[1]).toBe(true);
+    for (const slides of slidesOf(cut)) expect(withheldOf({ kind: "html", slides }), slides[1]).toBe(false);
   });
 });
 
