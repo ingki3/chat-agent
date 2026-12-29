@@ -236,4 +236,24 @@ describe.skipIf(!BROWSER)("a deck's files (real headless shell)", { timeout: 120
     expect(measured[0]!.letters).toBeGreaterThanOrEqual(10);
     expect(measured[0]!.chart).toBeGreaterThan(24 * 26);
   });
+
+  it("a dumbbell of 60 items is as high as the picture lets it be, the slide after it is there (#412)", async () => {
+    const of = (n: number) =>
+      `## dumbbell\n\n${"```"}chart\n${JSON.stringify({
+        type: "dumbbell",
+        labels: Array.from({ length: n }, (_, i) => `item ${i + 1}`),
+        series: ["before", "after"].map((name, k) => ({
+          name,
+          values: Array.from({ length: n }, (_, i) => 100 + i * (k + 1)),
+        })),
+      })}\n${"```"}`;
+    const { rows } = darkRows(await render("png", [of(30), of(60), "## last"]));
+    const [some, most] = measured;
+    expect(some!.letters).toBeGreaterThanOrEqual(10);
+    expect(some!.chart).toBeGreaterThan(30 * 28);
+    // As a horizontal bar chart of the most items: every letter still over 10px.
+    expect(most!.letters).toBeGreaterThanOrEqual(10);
+    expect(most!.chart).toBeGreaterThan(60 * 28);
+    expect(rows.slice(-900, -4).some((dark) => dark > 0)).toBe(true);
+  });
 });

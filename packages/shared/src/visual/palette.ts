@@ -113,6 +113,9 @@ export const CHART_SERIES: { readonly light: readonly string[]; readonly dark: r
   dark: ["#4a8fe0", "#d95926", "#199e70", "#c98500", "#d55181", "#2f9a2f", "#9085e9", "#e66767"],
 };
 
+/** A heatmap's deepest cell, as much of its colour over the panel: the text colour still reads on it at 4.5:1 (a unit test). */
+export const HEAT_DEEPEST = 0.6;
+
 /** Most series (or pie slices) one chart may have: one colour each, never a generated ninth. */
 export const CHART_SERIES_MAX = 8;
 

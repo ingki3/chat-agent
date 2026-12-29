@@ -11,9 +11,9 @@ import {
 } from "../src/index.js";
 
 /**
- * #412 C6: the chart types there were before the heatmap are drawn as they were, to the letter — the layout with its
+ * #412 C6: the chart types there were before the dumbbell are drawn as they were, to the letter — the layout with its
  * hover texts, the SVG, the table and the CSV at three widths, pinned by SHA-256: the nine as made at dev `5dbac2e0`,
- * the waterfall at `51a8d15b`. A change to one of them on purpose updates its pin here.
+ * the waterfall at `51a8d15b`, the heatmap at `8f08fa08`. A change to one of them on purpose updates its pin here.
  */
 const months = (n: number) => Array.from({ length: n }, (_, i) => `${i + 1}월`);
 const wave = (n: number, k: number) =>
@@ -89,6 +89,18 @@ const SPECS: Record<string, object[]> = {
     },
     { labels: long, series: [{ name: "값", values: [-999_999_999_999_999, 0.000000001, 5] }] },
   ],
+  heatmap: [
+    { labels: months(6), series: two(6), ...axes, ...words },
+    {
+      labels: long,
+      series: [
+        { name: "평일", values: [12, 0, 7.5] },
+        { name: "주말", values: [null, null, null] },
+      ],
+      note: `${"나".repeat(22)}12345678${"나".repeat(270)}`,
+    },
+    { labels: ["가", "나"], series: [{ name: "x", values: [4, 4] }] },
+  ],
 };
 
 const PINS: Record<string, string> = {
@@ -102,6 +114,7 @@ const PINS: Record<string, string> = {
   scatter: "48b816ebb595fd27d20277925d78ce58355c5b51281702c74e657f5683910b29",
   combo: "806582eca7fdbd316b91528110e7f25c5e96f69f5d974e94c2e3eb4f48114138",
   waterfall: "9a3a7fc3bb201cf3496bd4ce57e714b330fa7227ad45fdb46c7f966a941e4d7a",
+  heatmap: "b9fd167dcf9c1dfe92117cd9d9c3e2da8caa72e243fc01f4176ffe71e54109b4",
 };
 
 describe("the earlier chart types (#412 C6)", () => {
@@ -125,7 +138,8 @@ describe("the earlier chart types (#412 C6)", () => {
     expect(hash.digest("hex")).toBe(PINS[type]);
   });
 
-  it.each(Object.entries(SPECS))(
+  // Not the heatmap's: it takes the lines they need (visual-heatmap.test.ts).
+  it.each(Object.entries(SPECS).filter(([type]) => type !== "heatmap"))(
     "%s: a long source and note take three lines each, a line may end within a number, as before",
     (type, specs) => {
       const long = { source: "가".repeat(200), note: `${"나".repeat(22)}12345678${"나".repeat(270)}` };

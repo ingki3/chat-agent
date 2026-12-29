@@ -685,6 +685,103 @@ const PIES = ["pie", "donut"].map(
     `## 원\n\n${block("chart", { type, labels: COLUMNS, series: [{ name: "밤", values: Array(8).fill(10) }] })}`,
 );
 
+/**
+ * The texts of the page that stand out less than 4.5:1 from what is behind them. Not a pie's: its numbers stand on their
+ * slices (the test of every slice). A heatmap's number stands on its cell, the colour of its depth over the drawing's.
+ */
+const faint = (page: Page) =>
+  page.evaluate(() => {
+    const rgb = (c: string) => (c.match(/[\d.]+/g) ?? []).map(Number);
+    const mix = (top: number[], under: number[]) => {
+      const a = top[3] ?? 1;
+      return [0, 1, 2].map((i) => top[i]! * a + under[i]! * (1 - a));
+    };
+    const behind = (e: Element | null): number[] =>
+      e ? mix(rgb(getComputedStyle(e).backgroundColor), behind(e.parentElement)) : [255, 255, 255];
+    const light = (c: number[]) => {
+      const [r, g, b] = c
+        .map((v) => v / 255)
+        .map((v) => (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4));
+      return 0.2126 * r! + 0.7152 * g! + 0.0722 * b!;
+    };
+    /** The cell a heatmap's number is written on: the shape of one depth that its middle is in. */
+    const cellOf = (e: Element) => {
+      const at = e.closest("svg")?.createSVGPoint();
+      if (!at || !e.closest("[data-chart=heatmap]")) return null;
+      at.x = +e.getAttribute("x")!;
+      at.y = +e.getAttribute("y")! - 4;
+      const on = [...e.parentElement!.querySelectorAll<SVGPathElement>('path[style*="fill-opacity"]')];
+      const c = on.map((p) => (p.isPointInFill(at) ? getComputedStyle(p) : null)).find((x) => x);
+      return c ? [...rgb(c.fill).slice(0, 3), +c.fillOpacity] : null;
+    };
+    const seen = new Map<string, number>();
+    const walk = document.createTreeWalker(document.querySelector("main")!, NodeFilter.SHOW_TEXT);
+    for (let t = walk.nextNode(); t; t = walk.nextNode()) {
+      const e = t.parentElement!;
+      if (!t.nodeValue?.trim() || !e.checkVisibility() || e.closest("title, [data-chart=pie]")) continue;
+      const svg = e.closest("svg");
+      const c = getComputedStyle(e);
+      const cell = cellOf(e);
+      const back = behind(svg ? svg.parentElement : e);
+      const under = cell ? mix(cell, back) : back;
+      // None is passed over: a number between the names and the scale has a cell.
+      if (!cell && e.matches('[data-chart=heatmap] [text-anchor=middle][style*="vz-fg"]'))
+        seen.set(`no cell: ${t.nodeValue}`, 0);
+      // A quote is a little see-through.
+      const alpha = +getComputedStyle(e.closest("blockquote") ?? e).opacity;
+      const top = mix([...rgb(svg ? c.fill : c.color).slice(0, 3), alpha], under);
+      const [a, b] = [light(top), light(under)].sort((x, y) => y - x);
+      const ratio = (a! + 0.05) / (b! + 0.05);
+      if (ratio < 4.5)
+        seen.set(
+          `${e.tagName}.${e.getAttribute("class")} in ${e.closest("[data-kind], .in > *")?.className}: ${t.nodeValue.slice(0, 12)}`,
+          +ratio.toFixed(2),
+        );
+    }
+    return [...seen];
+  });
+
+/** A heatmap of one colour, one of two that part at 0 and a dumbbell (#412): depths of all, the deepest of both colours too. */
+const ON_COLOUR = [
+  ...[(i: number) => i * 5, (i: number) => (i - 10) * 5, (i: number) => (i - 14) * 5].map((v) =>
+    block("chart", {
+      type: "heatmap",
+      title: "요일별 걸은 시간",
+      labels: ["월", "화", "수", "목"],
+      series: ["아침", "낮", "저녁", "밤", "새벽"].map((name, r) => ({
+        name,
+        values: [0, 1, 2, 3].map((c) => v(r * 4 + c + 1)),
+      })),
+      unit: "분",
+    }),
+  ),
+  block("chart", {
+    type: "dumbbell",
+    title: "지난달과 이번 달",
+    labels: ["식비", "교육", "통신"],
+    series: [
+      { name: "10월", values: [92, 60, 18] },
+      { name: "11월", values: [118, 60, null] },
+    ],
+    yLabel: "쓴 돈",
+    unit: "만 원",
+    source: "지어낸 자료",
+  }),
+].map((b, i) => `## 차트 ${i + 1}\n\n${b}`);
+
+test.describe("the numbers on a heatmap's cells and a dumbbell's texts read in every style (#412 C5)", () => {
+  for (const id of STYLES)
+    for (const view of [...VIEWS, PAPER])
+      test(`${id}, ${name(view)}`, async ({ page }) => {
+        await show(page, deckHtml("발표", ON_COLOUR, id), view);
+        // What is looked at is there: a number in each of the 60 cells; the dots of both sides.
+        const cells = page.locator('.vz-n [text-anchor=middle][style*="vz-fg"]');
+        await expect(cells).toHaveCount(60);
+        await expect(page.locator('[data-chart=dumbbell] .vz-n circle[style*="vz-s1"]')).toHaveCount(3);
+        expect(await faint(page)).toEqual([]);
+      });
+});
+
 test.describe("the report style (C3)", () => {
   for (const view of [VIEWS[0]!, VIEWS[1]!, PAPER])
     test(`every slice's number stands out from its slice, ${name(view)}`, async ({ page }) => {
@@ -833,44 +930,8 @@ test.describe("the report style (C3)", () => {
 
   for (const view of [VIEWS[0]!, VIEWS[1]!, PAPER])
     test(`every text stands out from what is behind it, ${name(view)}`, async ({ page }) => {
-      await show(page, deckHtml("발표", [...REPORT, ...DECK_SLIDES], "conclusion"), view);
-      const low = await page.evaluate(() => {
-        const rgb = (c: string) => (c.match(/[\d.]+/g) ?? []).map(Number);
-        const mix = (top: number[], under: number[]) => {
-          const a = top[3] ?? 1;
-          return [0, 1, 2].map((i) => top[i]! * a + under[i]! * (1 - a));
-        };
-        const behind = (e: Element | null): number[] =>
-          e ? mix(rgb(getComputedStyle(e).backgroundColor), behind(e.parentElement)) : [255, 255, 255];
-        const light = (c: number[]) => {
-          const [r, g, b] = c
-            .map((v) => v / 255)
-            .map((v) => (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4));
-          return 0.2126 * r! + 0.7152 * g! + 0.0722 * b!;
-        };
-        const seen = new Map<string, number>();
-        // Not a pie's: its numbers stand on their slices (the test of every slice above).
-        const walk = document.createTreeWalker(document.querySelector("main")!, NodeFilter.SHOW_TEXT);
-        for (let t = walk.nextNode(); t; t = walk.nextNode()) {
-          const e = t.parentElement!;
-          if (!t.nodeValue?.trim() || !e.checkVisibility() || e.closest("title, [data-chart=pie]")) continue;
-          const svg = e.closest("svg");
-          const c = getComputedStyle(e);
-          const under = behind(svg ? svg.parentElement : e);
-          // A quote is a little see-through.
-          const alpha = +getComputedStyle(e.closest("blockquote") ?? e).opacity;
-          const top = mix([...rgb(svg ? c.fill : c.color).slice(0, 3), alpha], under);
-          const [a, b] = [light(top), light(under)].sort((x, y) => y - x);
-          const ratio = (a! + 0.05) / (b! + 0.05);
-          if (ratio < 4.5)
-            seen.set(
-              `${e.tagName}.${e.getAttribute("class")} in ${e.closest("[data-kind], .in > *")?.className}: ${t.nodeValue.slice(0, 12)}`,
-              +ratio.toFixed(2),
-            );
-        }
-        return [...seen];
-      });
-      expect(low).toEqual([]);
+      await show(page, deckHtml("발표", [...REPORT, ...DECK_SLIDES, ...ON_COLOUR], "conclusion"), view);
+      expect(await faint(page)).toEqual([]);
     });
 
   test("a cell is in the middle of its row, and no Korean word is cut, on paper too", async ({ page }) => {
