@@ -13,16 +13,18 @@ import {
   type Ticks,
 } from "./format.js";
 import { exactSum, toUnits, unitsNumber } from "./decimal.js";
-import { DIAGRAM_FONT } from "./palette.js";
+import { DIAGRAM_FONT, HEAT_DEEPEST } from "./palette.js";
 import {
   CHART_TYPE_NAME,
   type BarLikeChart,
   type ComboChart,
+  type DumbbellChart,
   type HeatmapChart,
   type InlineChart,
   type PieChart,
   type ScatterChart,
   type WaterfallChart,
+  dumbbellChanges,
   runningTotals,
 } from "./spec.js";
 
@@ -130,7 +132,8 @@ function hbar(y: number, h: number, x0: number, x1: number): string {
     : `M${X0} ${Y}H${n1(X1 + r)}A${r} ${r} 0 0 0 ${X1} ${n1(Y + r)}V${n1(Y + H - r)}A${r} ${r} 0 0 0 ${n1(X1 + r)} ${n1(Y + H)}H${X0}Z`;
 }
 
-type LegendItem = { name: string; paint: Paint; mark: "bar" | "line" | "dot" };
+/** `wide`: a name the model wrote, with the room it takes in a wide font (a dumbbell's, #412). */
+type LegendItem = { name: string; paint: Paint; mark: "bar" | "line" | "dot"; wide?: boolean };
 
 /** The one series' name (a chart of one series has no legend), or undefined. */
 const single = (spec: InlineChart): string | undefined =>
@@ -194,8 +197,8 @@ function header(
     const rowH = 18;
     let rowTop = y;
     for (const it of legend) {
-      const label = fitText(it.name, LEGEND, width - 2 * PAD - 22);
-      const w = 18 + textWidth(label, LEGEND) + 14;
+      const label = fitText(it.name, LEGEND, width - 2 * PAD - 22, it.wide);
+      const w = 18 + textWidth(label, LEGEND, it.wide) + 14;
       if (x > PAD && x + w > width - PAD) {
         x = PAD;
         rowTop += rowH;
@@ -1198,13 +1201,14 @@ type RowFrame = {
 const ROW_PLOT_MIN = 96;
 
 /**
- * A chart of one row an item (#412): its name, its bar on the one value axis, its value as text at the right edge. All
- * on one line where the bars keep `ROW_PLOT_MIN` px, else the name and the value over the bar. The values and the unit
- * are always whole (the longest is about 220px, the narrowest drawing 280): only a name without the room is cut. Texts
- * have the room they take in a wide font (`textWidth`'s `wide`), so each stays in the drawing and off the next.
+ * A chart of one row an item (#412): its name, its bar (or its dots) on the one value axis, its value as text at the
+ * right edge. All on one line where the bars keep `ROW_PLOT_MIN` px, else the name and the value over the bar. The
+ * values and the unit are always whole (the longest is about 220px, the narrowest drawing 280): only a name without the
+ * room is cut. Texts have the room they take in a wide font (`textWidth`'s `wide`), so each stays in the drawing and off
+ * the next.
  */
 function rowsChart(
-  spec: WaterfallChart,
+  spec: WaterfallChart | DumbbellChart,
   width: number,
   rows: {
     names: readonly string[];
@@ -1212,13 +1216,15 @@ function rowsChart(
     range: readonly [bigint, bigint];
     legend: readonly LegendItem[];
     what: string;
+    /** The most lines of the title, and of the source and the note, where not as many as in every chart. */
+    most?: number;
   },
   draw: (f: RowFrame, shapes: VzShape[]) => VzHit[],
 ): ChartLayout {
   const shapes: VzShape[] = [];
   const { names, ends } = rows;
   const small = smallText(shapes);
-  const top = header(shapes, width, heading(spec), rows.legend, true);
+  const top = header(shapes, width, heading(spec), rows.legend, true, rows.most);
   const inner = width - 2 * PAD;
   const room = (t: string) => textWidth(t, TICK, true);
   const endW = Math.max(...ends.map(room)) + 8;
@@ -1282,7 +1288,7 @@ function rowsChart(
     const end = ends[i]!;
     if (tall) small(PAD, y, fitText(l, TICK, inner - 8 - room(end), true), "start", "fg");
     else small(plotL - 8, y, fitText(l, TICK, nameRoom, true), "end", "fg");
-    small(width - PAD, y, end, "end", "fg");
+    if (end) small(width - PAD, y, end, "end", "fg");
   });
   const hits = draw(f, shapes);
   // Under the ticks what the values are, then their unit on a line of its own: cut with a long name, it would be lost.
@@ -1302,13 +1308,25 @@ function rowsChart(
     }
   return {
     width,
-    height: Math.ceil(footer(shapes, width, bottom, spec, true)),
+    height: Math.ceil(footer(shapes, width, bottom, spec, true, rows.most)),
     shapes,
     hits,
     label: chartLabel(spec, rows.what),
     axes: [{ side: "x", ticks: t.ticks, labels, px: t.ticks.map((v) => n1(f.x(v))), show }],
   };
 }
+
+/** What a pointer finds in row `i`: the whole row across the plot. */
+const rowHit = (f: RowFrame, i: number, tip: VzTip): VzHit => ({
+  area: { k: "rect", x: n1(f.plotL), y: n1(f.top(i)), w: n1(f.plotW), h: f.rowH },
+  tip,
+  band: { x: n1(f.plotL), y: n1(f.top(i) + f.barY - 4), w: n1(f.plotW), h: f.barH + 8 },
+  at: { x: n1(f.plotL + f.plotW / 2), y: n1(f.top(i)) },
+});
+/** A change with its sign: none for 0. */
+const signed = (u: bigint) => `${u > 0n ? "+" : ""}${formatUnits(u)}`;
+/** What an item's change is called, in a tooltip and a table's head. */
+export const CHANGE = "변화";
 
 /** What a waterfall's total is called where the spec does not say. */
 export const WATERFALL_TOTAL = "합계";
@@ -1327,7 +1345,7 @@ function waterfall(spec: WaterfallChart, width: number): ChartLayout {
   // The start and the total stand on 0; a sign is only for what changed.
   const whole = (i: number) => i === 0 || i === n;
   const amounts = [...s.values.map((v) => toUnits(v)), levels[n - 1]!];
-  const ends = amounts.map((u, i) => `${!whole(i) && u > 0n ? "+" : ""}${formatUnits(u)}`);
+  const ends = amounts.map((u, i) => (whole(i) ? formatUnits : signed)(u));
   const kindOf = (i: number) =>
     whole(i) ? WHOLE : amounts[i]! > 0n ? RISE : amounts[i]! < 0n ? FALL : undefined;
   const kinds = new Set(names.map((_, i) => kindOf(i)));
@@ -1362,27 +1380,80 @@ function waterfall(spec: WaterfallChart, width: number): ChartLayout {
           });
         }
         const value = withUnit(ends[i]!, spec.unit);
-        return {
-          area: { k: "rect", x: n1(f.plotL), y: n1(f.top(i)), w: n1(f.plotW), h: f.rowH },
-          tip: {
-            title: name,
-            rows: whole(i)
-              ? [{ name: s.name, value, paint: WHOLE.paint }]
-              : [
-                  { name: "변화", value, ...(paint ? { paint } : {}) },
-                  { name: "여기까지", value: withUnit(formatUnits(levels[i]!), spec.unit) },
-                ],
-          },
-          band: { x: n1(f.plotL), y: n1(y - 4), w: n1(f.plotW), h: f.barH + 8 },
-          at: { x: n1(f.plotL + f.plotW / 2), y: n1(f.top(i)) },
-        };
+        return rowHit(f, i, {
+          title: name,
+          rows: whole(i)
+            ? [{ name: s.name, value, paint: WHOLE.paint }]
+            : [
+                { name: CHANGE, value, ...(paint ? { paint } : {}) },
+                { name: "여기까지", value: withUnit(formatUnits(levels[i]!), spec.unit) },
+              ],
+        });
       }),
   );
 }
 
-/** The height of a heatmap's row; its deepest colour, on which the text colour still reads at 4.5:1 (a unit test). */
+/** Dots this near (px) lie on each other: the one before is a ring around the one after. */
+const DOTS_MEET = 3;
+
+/** Before and after (#412): two dots an item with a line between, the change at the edge; a missing side has no dot. */
+function dumbbell(spec: DumbbellChart, width: number): ChartLayout {
+  const change = dumbbellChanges(spec);
+  const all = spec.series.flatMap((s) => s.values.flatMap((v) => (v === null ? [] : [toUnits(v)])));
+  const legend = spec.series.map((s, i): LegendItem => ({
+    name: s.name,
+    paint: `s${i}`,
+    mark: "dot",
+    wide: true,
+  }));
+  return rowsChart(
+    spec,
+    width,
+    {
+      names: spec.labels,
+      ends: change.map((u) => (u === null ? "" : signed(u))),
+      range: [all.reduce((a, b) => (b < a ? b : a)), all.reduce((a, b) => (b > a ? b : a))],
+      legend,
+      what: `항목 ${spec.labels.length}개`,
+      most: Infinity,
+    },
+    (f, shapes) =>
+      spec.labels.map((title, i) => {
+        const cy = n1(f.top(i) + f.barY + f.barH / 2);
+        const values = spec.series.map((s) => s.values[i] ?? null);
+        const [from, to] = values.map((v) => (v === null ? null : n1(f.x(v))));
+        const both = from != null && to != null;
+        // In whole tenths of a pixel, as they are drawn: 65.4 - 62.4 is a little over 3.
+        const meet = both && Math.abs(Math.round(to * 10) - Math.round(from * 10)) <= DOTS_MEET * 10;
+        if (both && !meet)
+          shapes.push({ k: "line", x1: from, y1: cy, x2: to, y2: cy, stroke: "axis", sw: 3 });
+        if (from != null && !meet) shapes.push({ k: "circle", cx: from, cy, r: 5, fill: "s0", ring: 2 });
+        if (to != null) shapes.push({ k: "circle", cx: to, cy, r: 5, fill: "s1", ring: 2 });
+        if (meet)
+          shapes.push({
+            k: "path",
+            d: `M${n1(from - 6.5)} ${cy}a6.5 6.5 0 1 0 13 0a6.5 6.5 0 1 0 -13 0Z`,
+            stroke: "s0",
+            sw: 1.5,
+          });
+        const u = change[i]!;
+        return rowHit(f, i, {
+          title,
+          rows: [
+            ...legend.map(({ name, paint }, k) => ({
+              name,
+              value: formatValue(values[k], spec.unit),
+              paint,
+            })),
+            ...(u === null ? [] : [{ name: CHANGE, value: withUnit(signed(u), spec.unit) }]),
+          ],
+        });
+      }),
+  );
+}
+
+/** The height of a heatmap's row. */
 const HEAT_ROW = 26;
-const HEAT_DEEPEST = 0.6;
 const HEAT_FAINTEST = 0.08;
 
 /**
@@ -1531,6 +1602,8 @@ export function chartLayout(spec: InlineChart, width: number): ChartLayout {
       return waterfall(spec, w);
     case "heatmap":
       return heatmap(spec, w);
+    case "dumbbell":
+      return dumbbell(spec, w);
     default:
       return cartesian(spec, w);
   }

@@ -1,5 +1,6 @@
 import { formatNumber, formatUnits, withUnit } from "./format.js";
 import {
+  CHANGE,
   CHART_FONT,
   WATERFALL_TOTAL,
   percent,
@@ -9,7 +10,7 @@ import {
   type VzShape,
 } from "./layout.js";
 import { chartColors, diagramPalette, inkOn, CHART_SERIES_MAX } from "./palette.js";
-import { runningTotals, type InlineChart } from "./spec.js";
+import { dumbbellChanges, runningTotals, type InlineChart } from "./spec.js";
 import { exactSum, unitsText } from "./decimal.js";
 
 /** An exact decimal as a table cell: a number when the double is it exactly, else its text. */
@@ -166,7 +167,18 @@ export function chartTable(spec: InlineChart): ChartTable {
       numeric: [false, true, true],
     };
   }
-  const c = spec as Exclude<InlineChart, { type: "pie" | "donut" | "scatter" | "waterfall" }>;
+  if (spec.type === "dumbbell") {
+    const change = dumbbellChanges(spec);
+    return {
+      columns: [
+        spec.xLabel ?? "항목",
+        ...[...spec.series.map((s) => s.name), CHANGE].map((c) => head(c, spec.unit)),
+      ],
+      rows: spec.labels.map((l, i): Cell[] => [l, ...spec.series.map((s) => s.values[i]!), change[i]!]),
+      numeric: [false, true, true, true],
+    };
+  }
+  const c = spec as Exclude<InlineChart, { type: "pie" | "donut" | "scatter" | "waterfall" | "dumbbell" }>;
   const unitOf = (s: (typeof c.series)[number]) =>
     c.type === "combo" && "axis" in s && s.axis === "right" ? c.unit2 : c.unit;
   return {

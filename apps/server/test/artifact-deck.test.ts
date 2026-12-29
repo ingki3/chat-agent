@@ -60,6 +60,23 @@ const waterfall = (values: (number | null)[] = Array.from({ length: 20 }, (_, i)
     note: "아".repeat(300),
   })}\n${FENCE}`;
 
+/** The largest dumbbell: 60 items, every text as long as it may be (#412). */
+const dumbbell = (after: (i: number) => number | null = (i) => 99_999_990 - i * 1_000_003) =>
+  `${FENCE}chart\n${JSON.stringify({
+    type: "dumbbell",
+    title: "가".repeat(100),
+    labels: Array.from({ length: 60 }, (_, i) => `${i + 10}${"가".repeat(38)}`),
+    series: [
+      { name: "나".repeat(40), values: Array.from({ length: 60 }, (_, i) => 1_000_000 + i) },
+      { name: "다".repeat(40), values: Array.from({ length: 60 }, (_, i) => after(i)) },
+    ],
+    xLabel: "라".repeat(40),
+    yLabel: "마".repeat(40),
+    unit: "바".repeat(20),
+    source: "사".repeat(200),
+    note: "아".repeat(300),
+  })}\n${FENCE}`;
+
 /** The largest heatmap there may be: 24 rows, 31 columns, numbers short enough to be written in every cell (#412). */
 const heatmap = (value: (i: number) => number | null = (i) => i % 100) =>
   `${FENCE}chart\n${JSON.stringify({
@@ -248,6 +265,12 @@ describe("a deck's slides over the real MCP path (#478 C3)", () => {
     ],
     ["over 512 KB of waterfalls", { slides: Array(12).fill(waterfall()) }, "artifact_too_large"],
     ["over 512 KB of heatmaps", { slides: Array(4).fill(heatmap()) }, "artifact_too_large"],
+    [
+      "8,001 characters with a dumbbell",
+      { slides: ["# 하나", `${dumbbell()}\n`.padEnd(ARTIFACT_LIMITS.slideChars + 1, "가")] },
+      "Too big",
+    ],
+    ["over 512 KB of dumbbells", { slides: Array(6).fill(dumbbell()) }, "artifact_too_large"],
     // #591 C2: a style is one of the list's, and only of slides.
     ["an unknown style", { slides: ["# 둘"], style: "evidence" }, "style"],
     ["a style with content", { content: "<p>둘</p>", style: "conclusion" }, "artifact_bad_input"],
@@ -321,6 +344,18 @@ describe("a deck's slides over the real MCP path (#478 C3)", () => {
     // The name of each of its two drawings, and the page's.
     expect(content.split("<title>")).toHaveLength(4);
     expect(Buffer.byteLength(deckHtml("발표", [heatmap()]))).toBeLessThan(ARTIFACT_LIMITS.contentBytes / 3);
+  });
+
+  it("the largest dumbbell, 60 items: drawn, a deck under half of what one may be; one without an after stays code (#412)", async () => {
+    const w = await world();
+    const id = await w.make("발표", [dumbbell(), dumbbell(() => null)]);
+    const { content } = w.store.version(id, 1)!;
+    expect(content.split('data-chart="dumbbell"')).toHaveLength(2);
+    expect(content).toContain("차트를 그리지 못했어요: series[1].values: 값이 모두 비어 있어요(null)");
+    expect(content.split(">+98,999,990</text>")).toHaveLength(3);
+    // Its unit is whole on a line of its own in both widths (#412 C5).
+    expect(content.split(`>단위: ${"바".repeat(20)}</text>`)).toHaveLength(3);
+    expect(Buffer.byteLength(deckHtml("발표", [dumbbell()]))).toBeLessThan(ARTIFACT_LIMITS.contentBytes / 2);
   });
 
   it("change nothing of another conversation: its artifact is not found", async () => {
@@ -791,6 +826,7 @@ describe("what the model is told of decks (#478 C9)", () => {
       "a heatmap's limit",
       `a heatmap: ${VISUAL_LIMITS.heatmapColumns} labels and ${VISUAL_LIMITS.heatmapRows} series`,
     ],
+    ["a dumbbell's limit", `a dumbbell: ${VISUAL_LIMITS.dumbbellSeries} series`],
     [
       "too large (#412)",
       "If a call is refused with Too big or artifact_too_large, nothing was saved: make it again with that slide or its large charts smaller or split up, and if that is refused too, tell the user.",

@@ -200,7 +200,7 @@ export const FINANCE_CHART_COMPONENT: AnswerComponent = {
 
 /**
  * `visual` — 시각 블록 (#265): charts and cards the model writes as JSON in a fenced block, one component whatever the
- * block's language. A chart type (the waterfall, the heatmap, #412) is a part of it: a new one adds its tests to T1 and T6 here.
+ * block's language. A chart type (the waterfall, the heatmap, the dumbbell, #412) is a part of it: a new one adds its tests to T1 and T6 here.
  */
 export const VISUAL_COMPONENT: AnswerComponent = {
   id: "visual",
@@ -224,6 +224,7 @@ export const VISUAL_COMPONENT: AnswerComponent = {
       { file: "e2e/visual.spec.ts", test: "at 390px: charts are laid out for the column" },
       { file: "e2e/visual.spec.ts", test: "waterfall: no letter on another at the narrowest" },
       { file: "e2e/visual.spec.ts", test: "heatmap: no letter on another at the narrowest" },
+      { file: "e2e/visual.spec.ts", test: "dumbbell: no letter on another at the narrowest" },
       { file: "e2e/visual.spec.ts", test: "only answers and markdown artifacts draw" },
       { file: "e2e/visual.spec.ts", test: "public link and PDFs draw the same blocks" },
       {
@@ -244,6 +245,12 @@ export const VISUAL_COMPONENT: AnswerComponent = {
         file: "apps/server/test/artifact-deck-export.test.ts",
         test: "a heatmap of the most rows is as high",
       },
+      {
+        file: "apps/server/test/visual-blocks-runs.test.ts",
+        test: "a dumbbell in a Markdown artifact's original and its public link",
+      },
+      { file: "apps/server/test/artifact-deck.test.ts", test: "the largest dumbbell, 60 items" },
+      { file: "apps/server/test/artifact-deck-export.test.ts", test: "a dumbbell of 60 items is as high" },
     ],
     // T2 the code and why in its place: refused, left open, masked. A block is text: no access or load of its own.
     T2: [
@@ -253,11 +260,11 @@ export const VISUAL_COMPONENT: AnswerComponent = {
       { file: "apps/server/test/artifact-deck.test.ts", test: "a block that is not drawn refuses no deck" },
       { file: "apps/server/test/visual-blocks-runs.test.ts", test: "is masked in the answer" },
     ],
-    // T3 a build from before the waterfall and the heatmap: the message is text to it, the types none of its nine.
+    // T3 a build from before the waterfall, the heatmap and the dumbbell: the message is text to it, the types none of its nine.
     T3: [
       {
         file: "apps/server/test/visual-blocks-runs.test.ts",
-        test: "a build from before the waterfall reads both",
+        test: "a build from before the waterfall reads each",
       },
     ],
     // T4 the drawing's name, the table by keyboard.
@@ -286,6 +293,7 @@ export const VISUAL_COMPONENT: AnswerComponent = {
       { file: "packages/shared/test/visual.test.ts", test: "the supported range" },
       { file: "packages/shared/test/visual-waterfall.test.ts", test: "2 to 20 items" },
       { file: "packages/shared/test/visual-heatmap.test.ts", test: "up to 24 rows and 31 columns" },
+      { file: "packages/shared/test/visual-dumbbell.test.ts", test: "1 to 60 items" },
     ],
   },
 };

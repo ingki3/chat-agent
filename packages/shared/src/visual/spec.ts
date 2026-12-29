@@ -36,6 +36,7 @@ export const CHART_TYPES = [
   "combo",
   "waterfall",
   "heatmap",
+  "dumbbell",
 ] as const;
 export type ChartType = (typeof CHART_TYPES)[number];
 
@@ -52,6 +53,7 @@ export const CHART_TYPE_NAME: Record<ChartType, string> = {
   combo: "막대·선 이중 축",
   waterfall: "폭포",
   heatmap: "히트맵",
+  dumbbell: "덤벨",
 };
 
 /** Limits of one block (characters are UTF-16 units, as `string.length`). */
@@ -68,6 +70,8 @@ export const VISUAL_LIMITS = {
   /** Rows (series) and columns (labels) of a heatmap: one colour for all, so not the series' limit (#412). */
   heatmapRows: 24,
   heatmapColumns: 31,
+  /** Series of a dumbbell (#412): before and after. */
+  dumbbellSeries: 2,
   /** Slices of a pie or donut. */
   slices: CHART_SERIES_MAX,
   /** Points of a scatter chart, all series together. */
@@ -199,13 +203,22 @@ const Heatmap = z.strictObject({
   series: z.array(catSeries).min(1).max(L.heatmapRows),
 });
 
+/** Two values an item: the first series is before, the second after; the change is worked out here, never written (#412). */
+const Dumbbell = z.strictObject({
+  type: z.literal("dumbbell"),
+  ...categorical,
+  series: z.array(catSeries).length(L.dumbbellSeries),
+});
+
 export type BarLikeChart = z.infer<typeof BarLike>;
 export type PieChart = z.infer<typeof Pie>;
 export type ScatterChart = z.infer<typeof Scatter>;
 export type ComboChart = z.infer<typeof Combo>;
 export type WaterfallChart = z.infer<typeof Waterfall>;
 export type HeatmapChart = z.infer<typeof Heatmap>;
-export type InlineChart = BarLikeChart | PieChart | ScatterChart | ComboChart | WaterfallChart | HeatmapChart;
+export type DumbbellChart = z.infer<typeof Dumbbell>;
+export type InlineChart =
+  BarLikeChart | PieChart | ScatterChart | ComboChart | WaterfallChart | HeatmapChart | DumbbellChart;
 
 const Trend = z.enum(["up", "down", "flat"]);
 export const StatsBlock = z.strictObject({
@@ -403,6 +416,15 @@ export function runningTotals(values: readonly number[]): bigint[] {
   return values.map((v) => (sum += toUnits(v)));
 }
 
+/** How much each item of a dumbbell changed (#412), in exact decimal units; null where a side is missing. */
+export function dumbbellChanges({ series }: DumbbellChart): (bigint | null)[] {
+  const [before, after] = series;
+  return before!.values.map((a, i) => {
+    const b = after!.values[i] ?? null;
+    return a === null || b === null ? null : toUnits(b) - toUnits(a);
+  });
+}
+
 function chartShape(c: InlineChart): string | null {
   if (c.type === "scatter") {
     const total = c.series.reduce((n, s) => n + s.points.length, 0);
@@ -530,7 +552,9 @@ export function parseVisualBlock(lang: VisualLang, raw: string): VisualParse {
               ? Waterfall
               : type === "heatmap"
                 ? Heatmap
-                : BarLike;
+                : type === "dumbbell"
+                  ? Dumbbell
+                  : BarLike;
     const r = schema.safeParse(data, { reportInput: true });
     if (!r.success) return { ok: false, reason: issueText(r.error.issues[0]!) };
     const spec = r.data as InlineChart;

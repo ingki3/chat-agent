@@ -132,6 +132,15 @@ const SPECS: Record<string, unknown> = {
     ],
     unit: "분",
   },
+  dumbbell: {
+    type: "dumbbell",
+    labels: ["식비", "통신"],
+    series: [
+      { name: "10월", values: [92, 18] },
+      { name: "11월", values: [118, null] },
+    ],
+    unit: "만 원",
+  },
 };
 
 describe("visual blocks: schemas and limits (#265, R9)", () => {
@@ -757,7 +766,12 @@ describe("#265 review: precision, dense bars, missing slices, tiny and narrow ra
       const value = (neg: boolean) => (!fall && rnd() < 0.1 ? null : always(neg));
       const pie = type === "pie" || type === "donut";
       const n = pie ? int(1, 8) : fall ? int(2, 20) : int(1, type === "heatmap" ? 31 : 60);
-      const m = pie || fall ? 1 : int(type === "combo" ? 2 : 1, type === "heatmap" ? 24 : 8);
+      const m =
+        pie || fall
+          ? 1
+          : type === "dumbbell"
+            ? 2
+            : int(type === "combo" ? 2 : 1, type === "heatmap" ? 24 : 8);
       const spec =
         type === "scatter"
           ? {
@@ -876,7 +890,7 @@ describe("#265 review: precision, dense bars, missing slices, tiny and narrow ra
                     ]
                   : [
                       {
-                        side: c.type === "hbar" ? "x" : "left",
+                        side: c.type === "hbar" || c.type === "dumbbell" ? "x" : "left",
                         vs: c.series.flatMap((s) => s.values.filter((v): v is number => v !== null)),
                       },
                     ];
