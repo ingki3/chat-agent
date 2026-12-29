@@ -428,14 +428,24 @@ test("another account in the same tab (no reload): nothing of the chart stays at
   page,
   baseURL,
 }) => {
-  const reply = await ask(page, baseURL!, "NVDA 캔들 차트 3개월");
+  const asked = "NVDA 캔들 차트 3개월";
+  const reply = await ask(page, baseURL!, asked);
   await answerChart(reply);
+  const id = new URL(page.url()).pathname.split("/").pop()!;
+  const { title } = (await (await page.request.get(`/api/conversations/${id}`)).json()) as { title: string };
+  const screen = () => page.evaluate(() => document.title + document.body.innerHTML);
+  const before = await screen();
+  for (const words of [title, asked]) expect(before).toContain(words);
   // The session becomes the son's (who may not read this conversation), the page is not reloaded.
   await useAccount(page, SON);
   await page.evaluate(() => window.dispatchEvent(new Event("focus")));
-  await expect(reply.getByTestId("finance-chart-off")).toBeVisible({ timeout: 10_000 });
-  await expect(reply.getByTestId("finance-chart")).toHaveCount(0);
-  await expect(reply.getByTestId("finance-chart-open")).toHaveCount(0);
+  // Only an answer confirmed for the account that opened the screen is used (#591): the son's own screens come.
+  await expect(page.getByTestId("whoami")).toHaveText(SON.name, { timeout: 10_000 });
+  await expect(page.getByTestId("auth-lock")).toHaveCount(0);
+  for (const gone of ["finance-chart", "finance-chart-open", "assistant", "user-message"])
+    await expect(page.getByTestId(gone)).toHaveCount(0);
+  const after = await screen();
+  for (const words of [title, asked]) expect(after).not.toContain(words);
 });
 
 test("offline when the conversation's 60 s re-read starts: its charts and links are hidden until it can read again", async ({
