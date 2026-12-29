@@ -7,7 +7,8 @@ import {
   Message,
   MessagePart,
   NOT_COMPONENTS,
-  listed as table,
+  catalogued,
+  inOrder,
 } from "@agentlee/shared";
 import { LIST_IT, named, partNames, unknownShape } from "./helpers/answer-parts.js";
 
@@ -301,38 +302,53 @@ describe("a new part or field of an answer is listed first (#608)", () => {
 });
 
 /**
- * The tables an answer's cards, marks and blocks are drawn from (`listed`: `Parts.tsx`, `Markdown.tsx`, the server's
- * `markdown.ts` and `visual.ts`) take only names of the catalogue. The type check says so, not this run: `pnpm typecheck`
- * fails here ("Unused '@ts-expect-error' directive") when a name that is not listed gets through.
+ * The places an answer's cards, marks and blocks go into (`inOrder`: `Parts.tsx`, `Markdown.tsx`, the server's
+ * `markdown.ts` and `visual.ts`) take only things that say a name of the catalogue (`catalogued`). The type check says
+ * so, not this run: `pnpm typecheck` fails here ("Unused '@ts-expect-error' directive") when another name gets through.
  */
-describe("a card, a mark or a block goes into its table by a name that is listed first (#608)", () => {
+describe("a card, a mark or a block goes in by a name that is listed first (#608)", () => {
   const on = Math.random() < 2;
-  it("takes the names of the catalogue, in the order they are written, and gives the table back as it is", () => {
-    const cards = { visual: 1, "card.schedule": 2, ...(on ? { "md.math": 3 } : {}) };
-    expect(table(cards)).toBe(cards);
-    expect(Object.values(table({ visual: 1, "card.schedule": 2, "md.math": 3 }))).toEqual([1, 2, 3]);
+  const base = [catalogued("md.base", 1), catalogued("md.html", 2)];
+  it("takes the names of the catalogue and gives the things back in the order they are written", () => {
+    expect(inOrder(...base, ...(on ? [catalogued("md.math", 3)] : []), catalogued("visual", 4))).toEqual([
+      1, 2, 3, 4,
+    ]);
+    expect(inOrder(...base, ...(on ? [] : [catalogued("md.math", 3)]))).toEqual([1, 2]);
+    expect(inOrder(catalogued(on ? "md.math" : "card.schedule", 5))).toEqual([5]);
+    // The same name twice: both stay, neither takes the other's place.
+    expect(inOrder(...base, catalogued("md.base", 6))).toEqual([1, 2, 6]);
     for (const [name, why] of Object.entries(CARDS_AND_MARKS)) expect(why.trim(), name).not.toBe("");
     expect(ANSWER_COMPONENTS.map((c) => c.id).filter((id) => id in CARDS_AND_MARKS)).toEqual([]);
   });
 
   it("any other name is a type error", () => {
     // @ts-expect-error a card that is not listed
-    table({ "card.schedule": 1, "card.form": 2 });
+    inOrder(...base, catalogued("card.form", 3));
     // @ts-expect-error … nor one added by a condition
-    table({ "card.schedule": 1, ...(on ? { "card.form": 2 } : {}) });
+    inOrder(...base, ...(on ? [catalogued("card.form", 3)] : []));
+    // @ts-expect-error … nor one of two branches
+    inOrder(...base, ...(on ? [catalogued("card.form", 3)] : [catalogued("md.math", 3)]));
+    // @ts-expect-error … nor a name a condition chooses
+    inOrder(...base, catalogued(on ? "card.form" : "md.math", 3));
     // @ts-expect-error … nor one whose value has no type of its own (a plugin without types)
-    table({ "card.schedule": 1, "card.form": JSON.parse("2") });
+    inOrder(...base, catalogued("card.form", JSON.parse("3")));
     // @ts-expect-error a message field is no name for a card or a mark
-    table({ "table.source": 1 });
-    // @ts-expect-error a table that does not say its names
-    table({} as Record<string, number>);
+    inOrder(...base, catalogued("table.source", 3));
+    // @ts-expect-error a name of any text
+    inOrder(...base, catalogued(String(on), 3));
+    // @ts-expect-error … nor the names of a table that does not say them
+    inOrder(...Object.entries({} as Record<string, number>).map(([name, n]) => catalogued(name, n)));
+    // @ts-expect-error a thing put in without a name
+    inOrder(...base, 3);
+    // @ts-expect-error … nor one made to look as if it had one
+    inOrder(...base, { item: 3 });
   });
 
   it("the error names what is missing and says how to list it, in the words of the failures above", () => {
     const said =
       "목록에 없는 것: card.form — 답변에 그림, 차트, 지도, 카드처럼 보이는 요소이면 규약(docs/decisions/answer-components.md)대로 ANSWER_COMPONENTS에 먼저 올리고, 요소가 아니면 packages/shared/src/answer-components.ts의 CARDS_AND_MARKS에 까닭을 한 줄 적는다.";
-    // The type `listed` asks of such a table is this very text.
-    type Asked = Parameters<typeof table<{ "card.form": number }>>[0];
+    // The type `catalogued` asks of such a name is this very text.
+    type Asked = Parameters<typeof catalogued<"card.form", number>>[0];
     const same: Asked extends typeof said ? true : false = true;
     expect(same).toBe(true);
     expect(TODO(["card.form"]).replace("NOT_COMPONENTS", "CARDS_AND_MARKS")).toBe(said);

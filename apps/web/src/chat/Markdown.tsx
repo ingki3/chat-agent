@@ -6,6 +6,7 @@ import {
   useEffect,
   useMemo,
   type ComponentProps,
+  type ReactElement,
   type ReactNode,
 } from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
@@ -18,14 +19,15 @@ import { rehypeListMarkers } from "./list-markers.js";
 import { CopyButton } from "./CopyButton.js";
 import { fenceClosed } from "./mermaid.js";
 import { MermaidBlock } from "./MermaidBlock.js";
-import { GFM_OPTIONS, type CalloutType, type TextRange } from "@agentlee/shared";
+import { GFM_OPTIONS, type CalloutType, type Catalogued, type TextRange } from "@agentlee/shared";
 import {
   CITATION_MISSING_MARK,
+  catalogued,
   figureNumber,
+  inOrder,
   isBreakTag,
   isVisualLang,
   keepSourcePositions,
-  listed,
 } from "@agentlee/shared";
 import { AnswerFigures, FigurePending, WebFigure } from "./WebFigure.js";
 import { remarkCallouts } from "./visual/callout.js";
@@ -287,8 +289,8 @@ type Fence = {
   children: ReactNode;
 };
 /** The blocks drawn from a fence (#608): the first that takes it draws it, else it is code. A new one goes in here. */
-const BLOCKS = listed({
-  visual: ({ lang, text, md, block, visual, node, mark, children }: Fence) => {
+const BLOCKS = inOrder<(f: Fence) => ReactElement | undefined>(
+  catalogued("visual", ({ lang, text, md, block, visual, node, mark, children }) => {
     if (!visual.on || !isVisualLang(lang)) return undefined;
     const at = node?.position;
     return (
@@ -314,13 +316,14 @@ const BLOCKS = listed({
         mark={mark}
       />
     );
-  },
+  }),
   // Drawn only once the closing fence has arrived (a streaming reply shows the code until then, #182).
-  mermaid: ({ lang, text, md, children }: Fence) =>
+  catalogued("mermaid", ({ lang, text, md, children }) =>
     lang === "mermaid" ? (
       <MermaidBlock source={text} closed={fenceClosed(md, text)} code={children} />
     ) : undefined,
-});
+  ),
+);
 
 function CodeBlock({
   children,
@@ -348,7 +351,7 @@ function CodeBlock({
       ? block.slice(at.start.offset, at.end.offset)
       : "";
   const fence: Fence = { lang, text, md, block, visual, node, mark, children };
-  for (const view of Object.values(BLOCKS)) {
+  for (const view of BLOCKS) {
     const drawn = view(fence);
     if (drawn) return drawn;
   }
@@ -482,28 +485,28 @@ function remarkSourcePositions() {
 
 type Plugin = NonNullable<ComponentProps<typeof ReactMarkdown>["rehypePlugins"]>[number];
 /** The steps that read a text, in order, each by the name of what it shows (#608): a new mark's step goes in here. */
-const remarkSteps = listed({
-  "md.positions": remarkSourcePositions,
-  "md.base": [remarkGfm, GFM_OPTIONS] satisfies Plugin,
-  "md.math": remarkMath,
-  "md.html": remarkHtmlAsText,
-});
-const remarkPlugins: Plugin[] = Object.values(remarkSteps);
-const remarkVisualPlugins: Plugin[] = Object.values(listed({ ...remarkSteps, visual: remarkCallouts }));
-const rehypeSteps = listed({
+const remarkSteps: Catalogued<Plugin>[] = [
+  catalogued("md.positions", remarkSourcePositions),
+  catalogued("md.base", [remarkGfm, GFM_OPTIONS]),
+  catalogued("md.math", remarkMath),
+  catalogued("md.html", remarkHtmlAsText),
+];
+const remarkPlugins = inOrder(...remarkSteps);
+const remarkVisualPlugins = inOrder(...remarkSteps, catalogued("visual", remarkCallouts));
+const rehypeSteps: Catalogued<Plugin>[] = [
   // While every element still has its source position (#265 review 8).
-  visual: rehypeFenceContainers(),
+  catalogued("visual", rehypeFenceContainers()),
   // Figure markers (#307): top-level paragraphs only.
-  picture: rehypeFigureMarks,
-  "md.math": [
+  catalogued("picture", rehypeFigureMarks),
+  catalogued("md.math", [
     rehypeKatex,
     { throwOnError: false, trust: false, strict: "ignore", output: "htmlAndMathml" },
-  ] satisfies Plugin,
-  "md.highlight": [rehypeHighlight, { detect: false }] satisfies Plugin,
+  ]),
+  catalogued("md.highlight", [rehypeHighlight, { detect: false }]),
   // Each numbered list's marker width as a style variable (#261): only `ol` gets `--marker-digits`.
-  "md.base": rehypeListMarkers,
-});
-const rehypePlugins: Plugin[] = Object.values(rehypeSteps);
+  catalogued("md.base", rehypeListMarkers),
+];
+const rehypePlugins = inOrder(...rehypeSteps);
 
 /**
  * Citation markers of a finished answer (#25): which `[n]` are citations, and how one is drawn. Without it the
@@ -540,25 +543,24 @@ export const MarkdownBlock = memo(function MarkdownBlock({
     () =>
       cite
         ? {
-            rehype: Object.values<Plugin>(
-              listed({
-                // First, while every element still has its source position (#202 review 2차).
-                ...(cite.missing?.length && cite.markId
-                  ? {
-                      "md.missing": rehypeMissingMarks(
-                        cite.missing,
-                        offset,
-                        offset + text.length,
-                        cite.markId,
-                      ),
-                    }
-                  : {}),
-                ...rehypeSteps,
-                "md.citation": rehypeCitationMarkers(
+            rehype: inOrder<Plugin>(
+              // First, while every element still has its source position (#202 review 2차).
+              ...(cite.missing?.length && cite.markId
+                ? [
+                    catalogued(
+                      "md.missing",
+                      rehypeMissingMarks(cite.missing, offset, offset + text.length, cite.markId),
+                    ),
+                  ]
+                : []),
+              ...rehypeSteps,
+              catalogued(
+                "md.citation",
+                rehypeCitationMarkers(
                   cite.numbers,
                   cite.markers ? { offset, markers: cite.markers, source: text } : undefined,
                 ),
-              }),
+              ),
             ),
             components: {
               ...components,

@@ -10,7 +10,7 @@ import { WEB_IMAGE_LIMITS } from "./web-images.js";
  * chart (#306, #402), the third the visual blocks (#265, #412), then the answer's pictures and the diagrams (#608).
  * Kept small on purpose: what the code can check, not the whole document. A message part, or a field of one that may be
  * left out, is a component's here or is in `NOT_COMPONENTS` with why (answer-catalog.test.ts); a card, a mark of the
- * text or a block goes into its table by a name that is here or in `CARDS_AND_MARKS` (`listed`).
+ * text or a block goes into its place by a name that is here or in `CARDS_AND_MARKS` (`catalogued`).
  */
 export const ANSWER_COMPONENT_CONVENTION = "v1";
 
@@ -502,22 +502,25 @@ export const CARDS_AND_MARKS = {
   "md.missing": "출처 없는 문단 표시",
 } as const;
 
-/** What to do with a name that is in no list (#608), written here alone: what `listed` and answer-catalog.test.ts say. */
+/** What to do with a name that is in no list (#608), written here alone: what `catalogued` and answer-catalog.test.ts say. */
 export const listIt = <Others extends string>(others: Others) =>
   `답변에 그림, 차트, 지도, 카드처럼 보이는 요소이면 규약(docs/decisions/answer-components.md)대로 ANSWER_COMPONENTS에 먼저 올리고, 요소가 아니면 packages/shared/src/answer-components.ts의 ${others}에 까닭을 한 줄 적는다.` as const;
 
-/** What a table of an answer's cards, marks or blocks may have as a key. */
+/** The names a card, a mark or a block of an answer goes in by. */
 export type CatalogId = (typeof ANSWER_COMPONENTS)[number]["id"] | keyof typeof CARDS_AND_MARKS;
-/** A type that does not say its keys (a `Record`) has some that are not in the catalogue. */
-type Unlisted<T> = Exclude<keyof T, CatalogId> & (string | number);
-type ListFirst<Name extends string | number> =
+type ListFirst<Name extends string> =
   `목록에 없는 것: ${Name} — ${ReturnType<typeof listIt<"CARDS_AND_MARKS">>}`;
+declare const inCatalogue: unique symbol;
+/** A thing an answer draws that went through `catalogued`: nothing else makes one. */
+export type Catalogued<T> = { readonly item: T; readonly [inCatalogue]: true };
 /**
- * A table of what an answer draws, keyed by the names of the catalogue (#608): the cards of a tool's result, the steps
- * that read its text, the blocks drawn from a fence — in the app and in the server's pages, each in the table's order.
- * A key that is not in the catalogue, also one added by a condition (`...(on ? { … } : {})`), is a type error that names
- * it and says how to list it. The table is returned as it is.
+ * One thing an answer draws (#608) — a card of a tool's result, a step that reads its text, a block drawn from a fence —
+ * by its name in the catalogue. A name that is not there, also one of several a condition chooses from, is a type error
+ * at that very line, which names it and says how to list it.
  */
-export const listed = <T extends object>(
-  table: T & ([Unlisted<T>] extends [never] ? unknown : ListFirst<Unlisted<T>>),
-): T => table;
+export const catalogued = <Name extends string, T>(
+  _name: Name extends CatalogId ? Name : ListFirst<Name>,
+  item: T,
+) => ({ item }) as Catalogued<T>;
+/** The things of one place, in the order they are written: it takes `catalogued` ones only. */
+export const inOrder = <T>(...things: readonly Catalogued<T>[]): T[] => things.map((t) => t.item);

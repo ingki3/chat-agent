@@ -10,10 +10,11 @@ import {
   type ReactElement,
 } from "react";
 import {
+  catalogued,
   exactNumber,
   figureMarkers,
   fileKindOf,
-  listed,
+  inOrder,
   redactForDisplay,
   type CitationNotePart,
   type PublicPart,
@@ -312,18 +313,17 @@ const PartView = memo(function PartView({
 });
 
 type ToolCard = { ids: (parts: readonly PublicPart[]) => string[]; view: (id: string) => ReactElement };
-const toolCard = (ids: ToolCard["ids"], view: ToolCard["view"]): ToolCard => ({ ids, view });
 /** The cards drawn from a tool's result, under the tool line in this order (#608): a new one goes in here. */
-const TOOL_CARDS = listed({
+const TOOL_CARDS = inOrder<ToolCard>(
   // `schedule_create` (#55): its proposal's confirmation card.
-  "card.schedule": toolCard(proposalIds, (id) => <ScheduleCard key={id} id={id} />),
+  catalogued("card.schedule", { ids: proposalIds, view: (id) => <ScheduleCard key={id} id={id} /> }),
   // `memory_propose` (#145): its bundle's card — the owner's only.
-  "card.memory": toolCard(memoryProposalIds, (id) => <MemoryCard key={id} id={id} />),
+  catalogued("card.memory", { ids: memoryProposalIds, view: (id) => <MemoryCard key={id} id={id} /> }),
   // `video_generate` (#238 stage 3): its confirmation card, then its progress and the video.
-  "card.video": toolCard(videoJobIds, (id) => <VideoCard key={id} jobId={id} />),
+  catalogued("card.video", { ids: videoJobIds, view: (id) => <VideoCard key={id} jobId={id} /> }),
   // `compose_video` (#238 stage 4, review R10): its job's card — linked by the call's id to its result.
-  "card.compose": toolCard(composeJobIds, (id) => <ComposeCard key={id} jobId={id} />),
-});
+  catalogued("card.compose", { ids: composeJobIds, view: (id) => <ComposeCard key={id} jobId={id} /> }),
+);
 
 /** No account (a shared page, a screen alone): nothing to hear of. */
 const noLists = () => () => {};
@@ -491,7 +491,7 @@ export function Parts({
           s.kind === "tools" ? (
             <Fragment key={`t${s.index}`}>
               <Tools calls={s.calls} results={s.results} streaming={streaming} />
-              {Object.values(TOOL_CARDS).map((card) =>
+              {TOOL_CARDS.map((card) =>
                 card
                   .ids([
                     ...s.calls,

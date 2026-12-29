@@ -3,6 +3,7 @@ import {
   CALLOUT_TITLE,
   UNCLOSED_REASON,
   calloutType,
+  catalogued,
   markerIsLink,
   normalizeLabel,
   cellText,
@@ -11,8 +12,8 @@ import {
   chartTable,
   fenceClosed,
   formatNumber,
+  inOrder,
   isVisualLang,
-  listed,
   parseVisualBlock,
   svgMarkup,
   visualFailText,
@@ -205,14 +206,14 @@ export function visualHtmlExtension(markdown: string, diagrams = false): HtmlExt
     /** Its closing fence is missing. */
     open: boolean;
   };
-  const BLOCKS = listed({
-    mermaid: (f: Written) => {
+  const BLOCKS = inOrder<(f: Written) => string | undefined>(
+    catalogued("mermaid", (f) => {
       if (!diagrams || f.lang !== "mermaid" || f.fences.length < 2) return undefined;
       const code = codeOf(f, (breaks ??= markdown.match(/\r\n?|\n/g) ?? []));
       // Finished as the app sees it: the same function over the same source.
       return fenceClosed(f.source, code) ? diagramBlock(esc(code)) : undefined;
-    },
-    visual: (f: Written) => {
+    }),
+    catalogued("visual", (f) => {
       const { lang } = f;
       if (!isVisualLang(lang)) return undefined;
       const failed = (reason: string) =>
@@ -220,8 +221,8 @@ export function visualHtmlExtension(markdown: string, diagrams = false): HtmlExt
       if (f.open) return failed(UNCLOSED_REASON);
       const r = parseVisualBlock(lang, codeOf(f));
       return r.ok ? visualBlockHtml(r.block) : failed(r.reason);
-    },
-  });
+    }),
+  );
 
   const tight = (ctx: Ctx) => {
     const stack = ctx.getData("tightStack");
@@ -326,7 +327,7 @@ export function visualHtmlExtension(markdown: string, diagrams = false): HtmlExt
           open: count === undefined || count < 2,
         };
         fence = null;
-        for (const block of f ? Object.values(BLOCKS) : []) {
+        for (const block of f ? BLOCKS : []) {
           const drawn = block(f!);
           if (drawn !== undefined) return this.raw(drawn);
         }

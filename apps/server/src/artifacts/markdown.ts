@@ -1,4 +1,4 @@
-import { GFM_OPTIONS, isBreakTag, listed } from "@agentlee/shared";
+import { GFM_OPTIONS, catalogued, inOrder, isBreakTag } from "@agentlee/shared";
 import { type Options, micromark } from "micromark";
 import { gfm, gfmHtml } from "micromark-extension-gfm";
 import { math, mathHtml } from "micromark-extension-math";
@@ -26,13 +26,14 @@ export function markdownHtml(markdown: string, diagrams = false, breaks = false)
     allowDangerousProtocol: false,
     extensions: [gfm(GFM_OPTIONS), math()],
     // In order, each by the name of what it writes (#608): a new mark's extension goes in here.
-    htmlExtensions: Object.values(
-      listed({
-        "md.base": gfmHtml(),
-        ...(breaks ? { "md.html": cellBreaks } : {}),
-        "md.math": mathHtml({ output: "mathml", throwOnError: false, trust: false, strict: "ignore" }),
-        visual: visualHtmlExtension(markdown, diagrams),
-      }),
+    htmlExtensions: inOrder(
+      catalogued("md.base", gfmHtml()),
+      ...(breaks ? [catalogued("md.html", cellBreaks)] : []),
+      catalogued(
+        "md.math",
+        mathHtml({ output: "mathml", throwOnError: false, trust: false, strict: "ignore" }),
+      ),
+      catalogued("visual", visualHtmlExtension(markdown, diagrams)),
     ),
   });
   // Every `<img` in the output is micromark's own (raw HTML is escaped), with its attributes escaped.
