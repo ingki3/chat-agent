@@ -273,6 +273,12 @@ describe("a new part or field of an answer is listed first (#608)", () => {
         `그 이름을 목록에 올린다: ${how}`,
     ],
     [
+      "a part whose name cannot be read",
+      [z.object({ type: text })],
+      "이 시험이 모르는 스키마 꼴: 1번째 파트의 `type`(`string`) — `literal`이나 `enum`으로 바꾸거나 apps/server/test/helpers/answer-parts.ts의 `partNames`에 읽는 법을 더하고, " +
+        `그 이름을 목록에 올린다: ${how}`,
+    ],
+    [
       "one name in two choices",
       table(z.union([zoom, zoom.extend({ a: text })])),
       `두 자리의 이름이 같다(table.display.zoom): table.display[union 1].zoom, table.display[union 2].zoom — 한쪽의 이름을 바꾸고 목록에 올린다: ${how}`,
