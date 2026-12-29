@@ -29,16 +29,20 @@ type Id = keyof typeof IDS;
 type Places = Partial<Record<Id, { x: number; y: number; width: number; height: number }>>;
 const at = (page: Page, id: Id) => page.getByTestId(IDS[id]);
 
-/** Where each button is, two frames on: what an answer just changed is drawn. */
+/** Where each button that is seen is, two frames on: what an answer just changed is drawn. */
 const places = (page: Page): Promise<Places> =>
   page.evaluate(async (ids) => {
     for (let i = 0; i < 2; i++) await new Promise((done) => requestAnimationFrame(done));
     return Object.fromEntries(
       Object.entries(ids).flatMap(([id, testid]) => {
-        const box = document
-          .querySelector(`.artifact-bar [data-testid="${testid}"]`)
-          ?.getBoundingClientRect();
-        return box ? [[id, { x: box.x, y: box.y, width: box.width, height: box.height }]] : [];
+        const button = document.querySelector(`.artifact-bar [data-testid="${testid}"]`);
+        const box = button?.getBoundingClientRect();
+        // One that is there but hidden (or of no size) is not seen, and makes no line.
+        return button?.checkVisibility({ visibilityProperty: true, opacityProperty: true }) &&
+          box?.width &&
+          box.height
+          ? [[id, { x: box.x, y: box.y, width: box.width, height: box.height }]]
+          : [];
       }),
     );
   }, IDS);
@@ -200,10 +204,13 @@ test("a PNG or PDF being made moves nothing, as it starts and as it ends (#601 C
   await page.goto(`/a/${id}`);
   await expect(at(page, "link")).toBeVisible();
   const before = await places(page);
-  // Narrow and close enough for one line at 1280 in a wide font too, whatever the font here.
+  // Side by side, as wide (5.4em + 8px) and as far apart (6px) as one line at 1280 in a wide font takes: half a pixel
+  // more or less, whatever the font here.
   const { png, pdf } = before;
-  expect(Math.max(png!.width, pdf!.width)).toBeLessThanOrEqual(84);
-  expect(pdf!.x - png!.x - png!.width).toBeLessThanOrEqual(6.1);
+  expect(Math.abs(pdf!.y - png!.y), "PNG and PDF on one line").toBeLessThan(1);
+  for (const { width } of [png!, pdf!]) expect(Math.abs(width - 83.6), `${width}px wide`).toBeLessThan(0.5);
+  const gap = pdf!.x - png!.x - png!.width;
+  expect(Math.abs(gap - 6), `${gap}px apart`).toBeLessThan(0.5);
   for (const format of ["png", "pdf"] as const) {
     a.hold("file");
     await at(page, format).click();
