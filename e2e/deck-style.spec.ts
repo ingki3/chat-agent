@@ -741,7 +741,7 @@ const faint = (page: Page) =>
     return [...seen];
   });
 
-/** A heatmap of one colour, one of two that part at 0 (every depth, a number in each cell) and a dumbbell (#412). */
+/** A heatmap of one colour, one of two that part at 0 and a dumbbell (#412): depths of all, the deepest of both colours too. */
 const ON_COLOUR = [
   ...[(i: number) => i * 5, (i: number) => (i - 10) * 5, (i: number) => (i - 14) * 5].map((v) =>
     block("chart", {

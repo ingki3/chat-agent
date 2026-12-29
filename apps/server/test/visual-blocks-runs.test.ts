@@ -263,6 +263,11 @@ describe("a registered value in a visual block (#412 C8)", () => {
     const scope = { userId: w.f.users.owner.id, conversationId: w.c.id, runId: "none" };
     const masked = w.app.artifacts!.create(scope, { kind: "markdown", title: "가린 것", content: block });
     const deck = w.app.artifacts!.create(scope, { kind: "html", title: "발표", slides: ["# 하나", block] });
+    // As stored: what is read later is masked once more, so it would not tell.
+    for (const { version } of [masked, deck]) {
+      expect(version.content).not.toContain(secret);
+      expect(version.content).toContain(KNOWN_PLACEHOLDER);
+    }
     for (const id of [masked.artifact.id, deck.artifact.id]) {
       const raw = await w.owner.get(`/a/${id}/v/1/raw`);
       expect(raw.statusCode).toBe(200);

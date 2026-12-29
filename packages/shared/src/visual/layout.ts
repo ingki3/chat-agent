@@ -1393,7 +1393,7 @@ function waterfall(spec: WaterfallChart, width: number): ChartLayout {
   );
 }
 
-/** Dots this near lie on each other: the one before is a ring around the one after. */
+/** Dots this near (px) lie on each other: the one before is a ring around the one after. */
 const DOTS_MEET = 3;
 
 /** Before and after (#412): two dots an item with a line between, the change at the edge; a missing side has no dot. */
@@ -1423,7 +1423,8 @@ function dumbbell(spec: DumbbellChart, width: number): ChartLayout {
         const values = spec.series.map((s) => s.values[i] ?? null);
         const [from, to] = values.map((v) => (v === null ? null : n1(f.x(v))));
         const both = from != null && to != null;
-        const meet = both && Math.abs(to - from) <= DOTS_MEET;
+        // In whole tenths of a pixel, as they are drawn: 65.4 - 62.4 is a little over 3.
+        const meet = both && Math.abs(Math.round(to * 10) - Math.round(from * 10)) <= DOTS_MEET * 10;
         if (both && !meet)
           shapes.push({ k: "line", x1: from, y1: cy, x2: to, y2: cy, stroke: "axis", sw: 3 });
         if (from != null && !meet) shapes.push({ k: "circle", cx: from, cy, r: 5, fill: "s0", ring: 2 });

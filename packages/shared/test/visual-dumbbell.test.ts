@@ -71,6 +71,19 @@ function row(l: ChartLayout, i: number) {
     ),
   };
 }
+/** The two dots of a row as drawn: how far apart, in the tenths of a pixel every place is written to, and in which form. */
+function pair(l: ChartLayout, i: number) {
+  const { dots, rings, lines } = row(l, i);
+  const [before, after] = [rings[0] ?? dots[0]!, dots.at(-1)!];
+  const form = [
+    ...rings.map((r) => `ring ${r.paint}`),
+    ...dots.map((d) => d.paint),
+    ...lines.map(() => "line"),
+  ];
+  return { before: before.x, gap: Math.abs(Math.round(after.x * 10) - Math.round(before.x * 10)), form };
+}
+const RING = ["ring s0", "s1"];
+const TWO = ["s0", "s1", "line"];
 /** The changes written at the drawing's edge, from the top. */
 const ends = (l: ChartLayout) =>
   texts(l)
@@ -146,29 +159,62 @@ describe("what a dumbbell says (#412 C1's exact sums, C3)", () => {
       ),
       640,
     );
-    let [close, apart] = [0, 0];
-    for (const [i, v] of after.entries()) {
-      const r = row(l, i);
-      const gap = at(l, v) - at(l, 500);
-      if (Math.abs(gap - 3) < 0.1) continue; // on the edge, by a rounding
-      if (gap < 3) {
-        close++;
-        expect(r.dots.map((d) => d.paint)).toEqual(["s1"]);
-        expect(r.rings).toEqual([{ x: expect.closeTo(at(l, 500), 0), paint: "s0" }]);
-        expect(r.lines).toEqual([]);
-      } else {
-        apart++;
-        expect(r.dots.map((d) => d.paint)).toEqual(["s0", "s1"]);
-        expect([r.rings.length, r.lines.length]).toEqual([0, 1]);
-      }
+    const rows = after.map((_, i) => pair(l, i));
+    for (const [i, { before, gap, form }] of rows.entries()) {
+      expect(before).toBeCloseTo(at(l, 500), 0);
+      expect(form, `${i}: ${gap / 10}px`).toEqual(gap <= 30 ? RING : TWO);
     }
-    expect(Math.min(close, apart)).toBeGreaterThan(3);
+    const close = rows.filter((r) => r.gap <= 30).length;
+    expect(Math.min(close, rows.length - close)).toBeGreaterThan(3);
     // The same on the other side of it, and no other mark of theirs on the ring.
     const back = chartLayout(of([500, 1000], [499, 0]), 640);
     expect(row(back, 0)).toMatchObject({ dots: [{ paint: "s1" }], rings: [{ paint: "s0" }], lines: [] });
     const marks = back.shapes.filter((s) => s.k === "circle" || (s.k === "path" && !s.fill));
     // The key's two, then the first row's: its dot and the ring over it.
     expect(marks.slice(2, 4).map((s) => s.k)).toEqual(["circle", "path"]);
+  });
+
+  it.each([
+    // 65.4 - 62.4 is 3.000000000000007 where 66 - 63 is 3 (#638 review 1).
+    ["3px apart is a ring", 374, 30, RING],
+    ["3.1px apart is two dots", 384, 31, TWO],
+  ] as const)("the same distance is the same form, wherever the dots are: %s", (_what, width, gap, form) => {
+    const [low, high] = [
+      [98, 100, 1000],
+      [108, 110, 1000],
+    ];
+    const labels = ["가", "나", "다"];
+    for (const spec of [of(low!, high!, { labels }), of(high!, low!, { labels })]) {
+      const l = chartLayout(spec, width);
+      expect([0, 1].map((i) => pair(l, i))).toMatchObject([
+        { gap, form },
+        { gap, form },
+      ]);
+    }
+  });
+
+  it("every width from 280 to 900: the form follows the distance as drawn, to the tenth of a pixel", () => {
+    // All along an axis to 1,000, up and down by what is about 3px at the width (the names and changes take some 75px).
+    const from = Array.from({ length: 59 }, (_, i) => 16 * i + 20);
+    const wrong: string[] = [];
+    const seen = new Map<number, number>();
+    for (let width = 280; width <= 900; width++) {
+      const by = Math.round(3000 / (width - 75));
+      const to = from.map((v, i) => (i % 2 ? v - by : v + by));
+      const l = chartLayout(
+        of([...from, 1000], [...to, 1000], { labels: [...from, 1000].map((_, i) => `${i}`) }),
+        width,
+      );
+      for (let i = 0; i <= from.length; i++) {
+        const { gap, form } = pair(l, i);
+        seen.set(gap, (seen.get(gap) ?? 0) + 1);
+        if (form.join() !== (gap <= 30 ? RING : TWO).join())
+          wrong.push(`${width} row ${i}: ${gap / 10}px ${form.join()}`);
+      }
+    }
+    expect(wrong).toEqual([]);
+    // Both sides of the edge, and the edge itself, many times.
+    for (const gap of [29, 30, 31]) expect(seen.get(gap), `${gap / 10}px`).toBeGreaterThan(100);
   });
 
   it("a missing side: one dot, no line, no change — not a 0; both missing: the name alone", () => {

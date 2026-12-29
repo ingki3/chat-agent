@@ -745,9 +745,21 @@ test("dumbbell: no letter on another at the narrowest, in either form; two dots,
   const file = (await saved(page, chart, "svg")).bytes.toString("utf8");
   for (const t of [">+26.5</text>", ">단위: 만 원</text>", ">10월</text>"]) expect(file).toContain(t);
   const png = await saved(page, chart, "png");
-  // Both sides are in the picture, each in its own colour (light: blue before, orange after).
-  for (const colour of [THEME.light.s0, "#e0682e"])
-    expect(await pngColumn(browser, png.bytes, colour), colour).not.toBeNull();
+  // The first item's two dots are in the picture, each in its colour at its place (light: blue before, orange after) —
+  // in the drawing they come after the key's two.
+  const dots = await svg.evaluate((el) => {
+    const box = el.getBoundingClientRect();
+    return [...el.querySelectorAll("circle")].slice(2, 4).map((c) => {
+      const b = c.getBoundingClientRect();
+      return { x: b.x + b.width / 2 - box.x, y: b.y + b.height / 2 - box.y, width: box.width };
+    });
+  });
+  expect(dots).toHaveLength(2);
+  const { width } = await pngPixel(browser, png.bytes, 1, 1);
+  for (const [i, colour] of [THEME.light.s0, "#e0682e"].entries()) {
+    const [x, y] = [dots[i]!.x, dots[i]!.y].map((v) => Math.round((v * width) / dots[i]!.width));
+    expect((await pngPixel(browser, png.bytes, x!, y!)).rgb, i ? "after" : "before").toBe(rgb(colour));
+  }
 });
 
 test("a tooltip taller than a short chart is shown whole: nothing around it clips its last row", async ({
