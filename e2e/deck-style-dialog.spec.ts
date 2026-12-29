@@ -236,6 +236,14 @@ const GONE: [string, (r: Route) => Promise<void>, (page: Page) => Promise<void>]
     },
     (page) => expect(page.getByTestId("artifact-redacted")).toHaveText(ARTIFACT_REDACTED_NOTICE),
   ],
+  [
+    "no longer said to be theirs",
+    async (r) => {
+      const d = (await (await r.fetch()).json()) as object;
+      await r.fulfill({ json: { ...d, mine: undefined } });
+    },
+    (page) => expect(page.getByTestId("artifact-title")).toContainText(TITLE),
+  ],
 ];
 for (const [name, answer, said] of GONE)
   test(`B3: ${name}: the window closes, the page says so, nothing is filled in`, async ({
@@ -252,6 +260,55 @@ for (const [name, answer, said] of GONE)
     await h.here();
     expect(h.writes).toEqual([]);
   });
+
+test("B3: no longer said to be theirs, with speech still there: the menu stays, without the window or what opens it", async ({
+  page,
+  baseURL,
+}) => {
+  const h = await openDocument(page, baseURL!);
+  let mine = true;
+  await page.route(`**/api/artifacts/${h.id}`, async (r) => {
+    const d = (await (await r.fetch()).json()) as object;
+    await r.fulfill({ json: { ...d, speech: true, mine: mine || undefined } });
+  });
+  await comeBack(page);
+  await openDialog(page);
+  mine = false;
+  await comeBack(page);
+  await shut(page);
+  await menu(page).click();
+  await expect(page.getByTestId("artifact-speech")).toBeVisible();
+  await expect(page.getByTestId("artifact-slides")).toHaveCount(0);
+  // Said again: the window does not come back by itself.
+  mine = true;
+  await comeBack(page);
+  await menu(page).click();
+  await expect(page.getByTestId("artifact-slides")).toBeVisible();
+  await shut(page);
+  await h.here();
+  expect(h.writes).toEqual([]);
+});
+
+test("B1: put back to an older version, the menu stays while the document is read again", async ({
+  page,
+  baseURL,
+}) => {
+  const h = await openDocument(page, baseURL!);
+  await h.update(2);
+  await comeBack(page);
+  await expect(page.getByTestId("artifact-version")).toHaveValue("2");
+  await page.getByTestId("artifact-version").selectOption("1");
+  await expect(page.getByTestId("artifact-revert")).toBeVisible();
+  h.s.holding = true;
+  await page.getByTestId("artifact-revert").click();
+  await expect(page.getByTestId("artifact-version")).toHaveValue("3");
+  await expect.poll(() => h.held.length).toBeGreaterThan(0);
+  await expect(menu(page)).toBeVisible();
+  await h.release();
+  await openDialog(page);
+  await put(page).click();
+  await expect(composer(page)).toHaveValue(slidesRequest(h.id, 3, "기본형(basic)"));
+});
 
 /** A new member, and their cookies. */
 async function member(browser: Browser, baseURL: string) {
@@ -326,6 +383,40 @@ for (const [name, shared, back] of [
     await h.here();
     expect(h.writes).toEqual([]);
   });
+
+test("B3: the window opens only by an answer confirmed for the page's account", async ({
+  page,
+  baseURL,
+  browser,
+}, info) => {
+  test.skip(info.project.name !== "desktop", "nothing of it is a phone's own");
+  const h = await openDocument(page, baseURL!);
+  const other = await member(browser, baseURL!);
+  const share = await page.request.post(`/api/artifacts/${h.id}/shares`, {
+    data: { target: { audience: "users", userIds: [other.id] }, mode: "live" },
+    headers: csrf(baseURL!),
+  });
+  expect(share.status()).toBe(201);
+  const access: Route[] = [];
+  await page.route(`**/api/artifacts/${h.id}/access**`, (r) => void access.push(r));
+  await other.use(page);
+  await page.goto(`/a/${h.id}`);
+  await expect(page.getByTestId("whoami")).toHaveText(other.name);
+  await expect(page.getByTestId("artifact-title")).toContainText(TITLE);
+  await expect.poll(() => access.length).toBeGreaterThan(0);
+  await expect(menu(page)).toHaveCount(0);
+
+  await useAccount(page, SON);
+  await page.unroute(`**/api/artifacts/${h.id}/access**`);
+  for (const r of access) await r.continue().catch(() => {}); // one may have been given up
+  // The page has heard it.
+  await expect(page.locator(".artifact-bar").getByTestId("share-open")).toBeVisible();
+  await expect(page.getByTestId("whoami")).toHaveText(other.name);
+  await expect(menu(page)).toHaveCount(0);
+  await shut(page);
+  await h.here();
+  expect(h.writes).toEqual([]);
+});
 
 test("B9: the list cannot be read: why, and 다시 시도 in the window, until it can", async ({
   page,

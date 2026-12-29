@@ -2656,6 +2656,9 @@ fieldset.plain {
   padding: 8px 0;
   background: var(--panel);
 }
+.deck-put .primary {
+  color: var(--panel);
+}
 @media (max-width: 800px) {
   .deck-styles {
     --k: 0.222;

@@ -168,7 +168,12 @@ export function registerArtifactRoutes(
             versions: store.versionInfos(a.id).filter((v) => visible.includes(v.version)),
           };
         })()
-      : { ...toArtifact(a), versions: store.versionInfos(a.id, true), ...speechFor(req.ctx.user!.id) };
+      : {
+          ...toArtifact(a),
+          versions: store.versionInfos(a.id, true),
+          ...speechFor(req.ctx.user!.id),
+          mine: true,
+        };
     return reply.header("Cache-Control", "no-store").send(detail);
   });
 
@@ -200,6 +205,7 @@ export function registerArtifactRoutes(
         const detail: ArtifactDetail = {
           ...toArtifact(artifact),
           versions: store.versionInfos(artifact.id, true),
+          mine: true, // only its owner may write
         };
         return reply.header("Cache-Control", "no-store").send(detail);
       } catch (e) {

@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { DeckStyle, DeckStylesResponse } from "@agentlee/shared";
 import { buildApp } from "../src/app.js";
 import { deckHtml } from "../src/artifacts/deck.js";
-import { deckStyles } from "../src/artifacts/deck-sample.js";
+import { SAMPLES, deckStyles } from "../src/artifacts/deck-sample.js";
 import { readStyles, StyleError } from "../src/artifacts/deck-style.js";
 import { loadConfig } from "../src/config.js";
 import { createTestDb } from "../src/db/client.js";
@@ -55,13 +55,12 @@ describe("the styles to pick from (#591 ②)", () => {
       expect(sample).toContain(`data-style="${id}"`);
       for (const no of ["<script", "http", "src=", 'class="vz-failed'])
         expect(sample, `${id}: ${no}`).not.toContain(no);
-      // The slide's own words, put through the deck's function again.
-      const page = deckHtml(name, ["# 하나"], id);
-      const script = /<script>[\s\S]*?<\/script>/.exec(page)![0];
-      const shell = page.replace(script, "").split(/<section[\s\S]*<\/section>/);
-      expect(shell).toHaveLength(2);
-      expect(sample.startsWith(shell[0]!), id).toBe(true);
-      expect(sample.endsWith(shell[1]!), id).toBe(true);
+      // All of the page a deck of these words is, up to its script and from there on.
+      const page = deckHtml(name, [SAMPLES[id]], id);
+      const [from, to] = [page.indexOf("<script>"), page.indexOf("</script>") + "</script>".length];
+      expect(from).toBeGreaterThan(0);
+      expect(page.indexOf("<script", from + 1)).toBe(-1);
+      expect(sample, id).toBe(page.slice(0, from) + page.slice(to));
       expect(sample.match(/<section /g)).toHaveLength(1);
     }
   });

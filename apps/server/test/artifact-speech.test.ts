@@ -163,6 +163,53 @@ const parsed = (text: string) => {
   }
 };
 
+describe("the owner's artifact detail says it is theirs (#591 ②, B3)", () => {
+  it("read and reverted; never to an account it is shared with, by itself or with its conversation, nor to another; a copy is its own maker's", async () => {
+    const t = await start();
+    const { artifact } = t.app.artifacts!.create(t.scope, {
+      kind: "markdown",
+      title: "보고서",
+      content: "# 글",
+    });
+    t.app.artifacts!.update(t.scope, artifact.id, { content: "# 새 글" });
+    t.db.$client.prepare("UPDATE runs SET ended_at = 1 WHERE id = ?").run(t.scope.runId);
+    const { owner, shared: reader, stranger } = t.f.cookies;
+    expect(ArtifactDetail.parse((await t.detail(artifact.id, owner)).json()).mine).toBe(true);
+
+    const target = { audience: "users", userIds: [t.f.users.shared.id] };
+    let shareId = "";
+    for (const [what, mode] of [
+      [`artifacts/${artifact.id}`, "snapshot"],
+      [`artifacts/${artifact.id}`, "live"],
+      [`conversations/${t.scope.conversationId}`, "live"],
+    ]) {
+      const share = await t.post(`/api/${what}/shares`, owner, { target, mode });
+      expect(share.statusCode, share.body).toBe(201);
+      shareId = share.json<{ id: string }>().id;
+      const theirs = await t.detail(artifact.id, reader);
+      expect(theirs.statusCode).toBe(200);
+      expect(theirs.json()).not.toHaveProperty("mine");
+      expect((await t.detail(artifact.id, stranger)).statusCode).toBe(403);
+    }
+
+    // The answer to a revert is the page's next detail: it says so too, and nobody else may ask for one.
+    const revert = (cookie: string) => t.post(`/api/artifacts/${artifact.id}/revert`, cookie, { version: 1 });
+    expect((await revert(reader)).statusCode).toBe(403);
+    const reverted = await revert(owner);
+    expect(reverted.statusCode, reverted.body).toBe(200);
+    expect(ArtifactDetail.parse(reverted.json())).toMatchObject({ latestVersion: 3, mine: true });
+
+    // "이어서 대화하기": the copy is the reader's own, the first one still is not.
+    const fork = await t.post(`/api/shares/${shareId}/fork`, reader, {});
+    expect(fork.statusCode, fork.body).toBe(201);
+    const copy = t.db.$client
+      .prepare("SELECT id FROM artifacts WHERE conversation_id = ?")
+      .get(fork.json<{ conversation: { id: string } }>().conversation.id) as { id: string };
+    expect((await t.detail(copy.id, reader)).json()).toMatchObject({ id: copy.id, mine: true });
+    expect((await t.detail(artifact.id, reader)).json()).not.toHaveProperty("mine");
+  });
+});
+
 describe("the owner's artifact detail says whether speech can be made (#478 C8, T9)", () => {
   it("on, off, without a model: as the tool list — and nothing else is added; a shared reader never gets it", async () => {
     const t = await start();

@@ -302,6 +302,8 @@ export const ArtifactDetail = Artifact.extend({
   versions: z.array(ArtifactVersionInfo),
   /** The owner's own detail (`GET /api/artifacts/:id`) while speech can be made (#478): the page offers "음성" then. */
   speech: z.literal(true).optional(),
+  /** The owner's own detail, a revert's answer too (#591 ②): the page offers "발표 자료" only then. */
+  mine: z.literal(true).optional(),
 });
 export type ArtifactDetail = z.infer<typeof ArtifactDetail>;
 

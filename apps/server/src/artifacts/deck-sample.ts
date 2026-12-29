@@ -6,7 +6,7 @@ import { deckStyle, StyleError } from "./deck-style.js";
  * What the window that picks a deck's style shows (#591 ②): one slide a style, the same made-up plan told in each
  * one's own way, drawn by the function that draws every deck. The words and the numbers are invented.
  */
-const SAMPLES: Record<DeckStyle, string> = {
+export const SAMPLES: Record<DeckStyle, string> = {
   basic: `## 야간 개방은 금·토에만 하는 안이 알맞다
 
 - 매일 열기: 이용은 가장 많지만 인력이 모자람

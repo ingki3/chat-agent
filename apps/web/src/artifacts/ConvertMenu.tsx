@@ -17,10 +17,13 @@ const ASKS: Record<Ask, { label: string; words: string }> = {
   },
 };
 
-/** What it can be made into: speech while the owner's detail says so, slides for its owner. */
-export const convertAsks = (data: Pick<ArtifactDetail, "kind" | "speech">, owner: boolean): Ask[] =>
+/**
+ * What it can be made into: speech while the owner's detail says so, slides for its owner — said by the detail too, the
+ * answer confirmed for the page's account (#591 ②).
+ */
+export const convertAsks = (data: Pick<ArtifactDetail, "kind" | "speech" | "mine">, owner: boolean): Ask[] =>
   CONVERT_KINDS.has(data.kind)
-    ? [...(data.speech ? ["speech" as const] : []), ...(owner ? ["slides" as const] : [])]
+    ? [...(data.speech ? ["speech" as const] : []), ...(owner && data.mine ? ["slides" as const] : [])]
     : [];
 
 /**
@@ -44,12 +47,13 @@ export function ConvertMenu(props: {
   const { data, version, ready } = props;
   /** "changed": open again, saying why the window with the styles went. */
   const [open, setOpen] = useState<boolean | "changed">(false);
-  /** What that window was opened for (#591 ②): another version on screen meanwhile closes it. */
+  /** What that window was opened for (#591 ②): another version on screen, or slides not offered, closes it. */
   const [picking, setPicking] = useState<string>();
   const target = `${data.id}:${version}`;
-  if (picking !== undefined && picking !== target) {
+  const slides = props.asks.includes("slides");
+  if (picking !== undefined && (picking !== target || !slides)) {
     setPicking(undefined);
-    setOpen("changed");
+    if (slides) setOpen("changed");
   }
   const navigate = useNavigate();
   // Once: a held Enter or a double click adds no second history entry.

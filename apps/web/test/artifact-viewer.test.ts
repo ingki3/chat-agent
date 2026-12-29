@@ -67,10 +67,10 @@ describe('"다른 형식으로" (#478 C1, T1)', () => {
     ...(redacted ? { redacted } : {}),
   });
   const page = (
-    o: { kind?: string; speech?: true; confirmed?: boolean; at?: number; owner?: boolean },
+    o: { kind?: string; speech?: true; confirmed?: boolean; at?: number; owner?: boolean; mine?: boolean },
     item = "artifact-convert",
   ) => {
-    const { kind = "markdown", confirmed = true, at = 1, owner = true, speech } = o;
+    const { kind = "markdown", confirmed = true, at = 1, owner = true, mine = owner, speech } = o;
     const v = viewer({
       data: {
         id: "a1",
@@ -85,6 +85,7 @@ describe('"다른 형식으로" (#478 C1, T1)', () => {
         updatedAt: 1,
         versions: [version(1), version(2, true)],
         ...(speech ? { speech } : {}),
+        ...(mine ? { mine } : {}),
       },
       version: at,
       title: "제목",
@@ -100,8 +101,8 @@ describe('"다른 형식으로" (#478 C1, T1)', () => {
       ),
     ).includes(`data-testid="${item}"`);
   };
-  const asks = (kind: string, speech: boolean, owner: boolean) =>
-    convertAsks({ kind, ...(speech ? { speech } : {}) } as never, owner);
+  const asks = (kind: string, speech: boolean, owner: boolean, mine = owner) =>
+    convertAsks({ kind, ...(speech ? { speech } : {}), ...(mine ? { mine } : {}) } as never, owner);
 
   it("is there for the four kinds with something to tell — not for code, SVG or a document's file", () => {
     for (const speech of [true, undefined]) {
@@ -117,6 +118,9 @@ describe('"다른 형식으로" (#478 C1, T1)', () => {
     // Speech off: slides are still there.
     expect(page({})).toBe(true);
     expect(page({ owner: false })).toBe(false);
+    // The detail and the page must both say it is theirs (#591 ②).
+    expect(page({ mine: false })).toBe(false);
+    expect(page({ owner: false, mine: true })).toBe(false);
     for (const speech of [{ speech: true } as const, {}]) {
       // Being read again: in its place (#563), with nothing in it until it is confirmed (the e2e).
       expect(page({ ...speech, confirmed: false })).toBe(true);
@@ -142,8 +146,11 @@ describe('"다른 형식으로" (#478 C1, T1)', () => {
     }
   });
 
-  it("offers speech when the detail says it can be made, and slides to the owner", () => {
+  it("offers speech when the detail says it can be made, and slides to the owner, once the detail says so too", () => {
     for (const kind of ["markdown", "html", "table", "chart"]) {
+      expect(asks(kind, true, true, false)).toEqual(["speech"]);
+      expect(asks(kind, false, true, false)).toEqual([]);
+      expect(asks(kind, false, false, true)).toEqual([]);
       expect(asks(kind, true, true)).toEqual(["speech", "slides"]);
       expect(asks(kind, false, true)).toEqual(["slides"]);
       expect(asks(kind, true, false)).toEqual(["speech"]);
