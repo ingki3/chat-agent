@@ -247,6 +247,7 @@ describe("a title from the first question (#557)", () => {
     await t.waitRun(r.run.id);
     await until(() => asks(t) === 1);
     const e = await t.mom.post(`/api/conversations/${c.id}/messages/${r.message.id}/edit`, {
+      lastSeq: 9999,
       text: "다른 회사 두 곳의 배당 수익률을 표로 정리해서 보여줘",
     });
     await t.waitRun(e.json().run.id);

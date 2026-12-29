@@ -1318,7 +1318,7 @@ test("결과 링크로 찾은 뒤 그 답을 다시 생성·앞 질문을 수정
   ).items.find((m) => m.role === "user")!;
   const edited = await page.request.post(
     `/api/conversations/${conversationId}/messages/${firstUser.id}/edit`,
-    { data: { text: "고친 질문" }, headers: csrf(baseURL!) },
+    { data: { lastSeq: 9999, text: "고친 질문" }, headers: csrf(baseURL!) },
   );
   expect(edited.status()).toBe(200);
   await idleConversation(page, conversationId);

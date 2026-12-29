@@ -1,0 +1,294 @@
+import { describe, expect, it } from "vitest";
+import { z } from "zod";
+import * as mini from "zod/mini";
+import { ANSWER_COMPONENTS, Message, MessagePart, NOT_COMPONENTS } from "@agentlee/shared";
+import { LIST_IT, named, partNames, unknownShape } from "./helpers/answer-parts.js";
+
+/**
+ * Every message part, and every field of one that may be left out (however deep), is in the catalogue (#608): a
+ * component's, or listed with why it is none. The schema itself is asked, never the text of the code.
+ */
+const TODO = (what: string[]) => `목록에 없는 것: ${what.join(", ")} — ${LIST_IT}`;
+
+/** Whether an object may leave this field out — asked of an object, as a message is read (`exactOptional` too). */
+const mayBeLeftOut = (s: z.ZodType) => z.object({ k: s }).safeParse({}).success;
+
+/**
+ * The shapes the walk knows, each with the places of its definition that hold inner schemas. Any other shape, or a schema
+ * anywhere else in one of these, stops the test with its place and name: nothing is passed over in silence.
+ */
+const SHAPES: Readonly<Record<string, readonly string[]>> = {
+  string: [],
+  number: [],
+  boolean: [],
+  null: [],
+  unknown: [],
+  literal: [],
+  enum: [],
+  optional: ["innerType"],
+  nullable: ["innerType"],
+  array: ["element"],
+  tuple: ["items", "rest"],
+  union: ["options"],
+  record: ["keyType", "valueType"],
+  object: ["shape", "catchall"],
+};
+
+/**
+ * Every field in `s` that may be left out, however deep, by its place: `table.display[union 2].zoom`. What is in brackets
+ * tells two places apart and is no part of the name. `choices`: the other shapes a message may have here instead.
+ */
+function fieldsLeftOut(
+  s: z.ZodType,
+  at: string,
+  above: readonly z.ZodType[] = [],
+  choices: readonly z.ZodType[] = [],
+): string[] {
+  const def = s.def as unknown as { type: string } & Record<string, unknown>;
+  const places = SHAPES[def.type];
+  if (!places) throw unknownShape(at, `\`${def.type}\``);
+  if (!(s instanceof z.ZodType)) throw unknownShape(at, `\`${def.type}\`(zod/mini)`);
+  if (above.includes(s)) throw unknownShape(at, `\`${def.type}\`(자기를 다시 담음)`);
+  // `checks` (`.int()`, `.min()`) narrow a value and name no field.
+  for (const [k, v] of Object.entries(def))
+    if (k !== "checks" && !places.includes(k) && [v].flat().some((x) => x instanceof z.core.$ZodType))
+      throw unknownShape(at, `\`${def.type}\`의 \`${k}\``);
+
+  const within = [...above, s];
+  const field = (k: string, v: z.ZodType, leftOut: boolean) => {
+    const place = `${at}.${named(k, at)}`;
+    return [...fieldsLeftOut(v, place, within), ...(leftOut ? [place] : [])];
+  };
+  if (s instanceof z.ZodObject) {
+    const rest = s.def.catchall as z.ZodType | undefined;
+    // `strictObject` has `never` there: no other field.
+    const others = rest && rest.def.type !== "never" ? fieldsLeftOut(rest, `${at}[catchall]`, within) : [];
+    // `looseObject`, `.catchall(z.string())`: a field of any name gets through, and none of them can be told here.
+    if (rest && rest.def.type !== "never" && !others.length)
+      throw unknownShape(at, "`object`(이름을 적지 않은 필드도 받음)");
+    // A field only one of the choices has may be left out, too: the message then has another choice.
+    const lacked = (k: string) => choices.some((o) => !(o instanceof z.ZodObject && k in o.shape));
+    return [
+      ...Object.entries(s.shape as Record<string, z.ZodType>).flatMap(([k, v]) =>
+        field(k, v, mayBeLeftOut(v) || lacked(k)),
+      ),
+      ...others,
+    ];
+  }
+  if (s instanceof z.ZodRecord) {
+    const { keyType, valueType, mode, partial } = s.def as unknown as {
+      keyType: z.ZodType;
+      valueType: z.ZodType;
+      mode?: string;
+      partial?: boolean;
+    };
+    const loose = mode === "loose";
+    // Any name (a table's row): no field of its own, only what each value holds.
+    if (keyType.def.type === "string" && !loose) return fieldsLeftOut(valueType, at, within);
+    if (loose || !(keyType instanceof z.ZodEnum || keyType instanceof z.ZodLiteral))
+      throw unknownShape(at, `\`record\`(${loose ? "loose" : `키가 \`${keyType.def.type}\``})`);
+    // Named keys are fields: `partialRecord` leaves any of them out, `record` one whose value may be left out.
+    const keys = keyType instanceof z.ZodEnum ? keyType.options : [...keyType.values];
+    return keys.flatMap((k) => field(String(k), valueType, partial === true || mayBeLeftOut(valueType)));
+  }
+  return places.flatMap((k) =>
+    [def[k]].flat().flatMap((v, i, all) => {
+      if (!(v instanceof z.core.$ZodType)) return [];
+      const place = Array.isArray(def[k]) ? `${at}[${def.type} ${i + 1}]` : k === "rest" ? `${at}[rest]` : at;
+      const instead = s instanceof z.ZodUnion ? (all as z.ZodType[]).filter((o) => o !== v) : [];
+      return fieldsLeftOut(v as z.ZodType, place, within, [...choices, ...instead]);
+    }),
+  );
+}
+
+/** Each part by every name its `type` may have, and its fields that may be left out. No two places have one name. */
+function namesIn(parts: readonly z.ZodType[]): string[] {
+  const places = new Map<string, string>();
+  const add = (name: string, place: string) => {
+    const first = places.get(name);
+    if (first !== undefined)
+      throw new Error(
+        `두 자리의 이름이 같다(${name}): ${first}, ${place} — 한쪽의 이름을 바꾸고 목록에 올린다: ${LIST_IT}`,
+      );
+    places.set(name, place);
+  };
+  for (const [i, part] of parts.entries())
+    for (const name of partNames(part, `${i + 1}번째 파트`)) {
+      add(name, `${i + 1}번째 파트`);
+      for (const place of fieldsLeftOut(part, name)) add(place.replace(/\[[^\]]*\]/g, ""), place);
+    }
+  return [...places.keys()];
+}
+
+const components = ANSWER_COMPONENTS.flatMap(({ message: m }) =>
+  m.kind === "optional-field" ? [`${m.part}.${m.field}`] : m.kind === "part" ? [m.part] : [],
+);
+const listed = [...components, ...Object.keys(NOT_COMPONENTS)];
+const missingFrom = (parts: readonly z.ZodType[]) => namesIn(parts).filter((s) => !listed.includes(s));
+
+describe("a new part or field of an answer is listed first (#608)", () => {
+  it("every message part and every field of one that may be left out: a component's, or listed with why it is none", () => {
+    expect(
+      Message.shape.parts.element,
+      `메시지의 파트가 이 시험이 읽는 \`MessagePart\`와 다르다 — 새 파트는 \`MessagePart\`에 더하고 그 이름을 목록에 올린다: ${LIST_IT}`,
+    ).toBe(MessagePart);
+    const missing = missingFrom(MessagePart.options);
+    expect(missing, TODO(missing)).toEqual([]);
+    // Each by its own name, once: no line for a group, none left behind by a field that is gone.
+    expect([...listed].sort(), "목록에만 있거나 두 번 적힌 것이 있다").toEqual(
+      namesIn(MessagePart.options).sort(),
+    );
+    for (const [name, why] of Object.entries(NOT_COMPONENTS)) expect(why.trim(), name).not.toBe("");
+  });
+
+  // The walk itself, on parts of our own: a field added to the real ones fails the test above alone.
+  const table = (display: z.ZodType) => [z.object({ type: z.literal("table"), display })];
+  const text = z.string();
+  it.each<[string, z.ZodType[], string[]]>([
+    ["a required field", table(text), []],
+    ["a field left out", table(text.optional()), ["table.display"]],
+    ["… or `exactOptional`", table(z.exactOptional(text)), ["table.display"]],
+    [
+      "named keys, each left out (`partialRecord`)",
+      table(z.partialRecord(z.enum(["gauge", "sparkline"]), z.object({ zoom: text.optional() }))),
+      [
+        "table.display.gauge.zoom",
+        "table.display.gauge",
+        "table.display.sparkline.zoom",
+        "table.display.sparkline",
+      ],
+    ],
+    ["named keys, all required", table(z.record(z.literal(["gauge", "sparkline"]), text)), []],
+    [
+      "named keys whose value may be left out",
+      table(z.record(z.literal("gauge"), text.optional())),
+      ["table.display.gauge"],
+    ],
+    [
+      "the value of any other field (`catchall`)",
+      table(z.object({}).catchall(z.object({ zoom: text.optional() }))),
+      ["table.display.zoom"],
+    ],
+    [
+      "no other field (`strictObject`)",
+      table(z.strictObject({ zoom: text.optional() })),
+      ["table.display.zoom"],
+    ],
+    [
+      "deep: a list, a pair, a choice",
+      table(
+        z.array(
+          z.tuple([z.union([z.object({ a: text.optional() }), z.object({ b: text.nullable().optional() })])]),
+        ),
+      ),
+      ["table.display.a", "table.display.b"],
+    ],
+    [
+      "what only one of the choices has",
+      table(z.union([text, z.array(z.object({ zoom: z.object({ min: text }) }))])),
+      ["table.display.zoom"],
+    ],
+    ["a new part", [z.object({ type: z.literal("gauge") })], ["gauge"]],
+    [
+      "a part of two names",
+      [z.object({ type: z.literal(["text", "notice"]), text, zoom: text.optional() })],
+      ["text.zoom", "notice", "notice.zoom"],
+    ],
+  ])("the walk names %s", (_n, parts, names) => {
+    expect(missingFrom(parts)).toEqual(names);
+  });
+
+  const loop: z.ZodType = z.object({
+    get next() {
+      return loop.optional();
+    },
+  });
+  it.each<[string, z.ZodType[], string]>([
+    ["a shape", table(z.lazy(() => z.object({ zoom: text.optional() }))), "table.display의 `lazy`"],
+    ["a shape around a known one", table(text.default("")), "table.display의 `default`"],
+    [
+      "a shape deep in a list",
+      table(z.array(z.object({ a: text.transform(Number) }))),
+      "table.display.a의 `pipe`",
+    ],
+    ["fields of any name", table(z.looseObject({})), "table.display의 `object`"],
+    [
+      "keys of another kind",
+      table(z.record(z.templateLiteral(["g", z.number()]), text)),
+      "table.display의 `record`",
+    ],
+    ["a loose record", table(z.looseRecord(z.enum(["gauge"]), text)), "table.display의 `record`(loose)"],
+    ["fields of any name, of one kind", table(z.object({}).catchall(text)), "table.display의 `object`"],
+    ["a shape that holds itself", table(loop), "table.display.next의 `object`(자기를 다시 담음)"],
+    [
+      "a shape of zod/mini",
+      table(mini.object({}) as unknown as z.ZodType),
+      "table.display의 `object`(zod/mini)",
+    ],
+    ["a part whose name cannot be read", [z.object({ type: text })], "1번째 파트의 `type`(`string`)"],
+  ])("what the walk does not know stops it, with its place and name: %s", (_n, parts, said) => {
+    expect(() => namesIn(parts)).toThrow(`이 시험이 모르는 스키마 꼴: ${said}`);
+  });
+
+  // What a developer reads, whole: the place, what is wrong, and how to list it.
+  const how =
+    "답변에 그림, 차트, 지도, 카드처럼 보이는 요소이면 규약(docs/decisions/answer-components.md)대로 ANSWER_COMPONENTS에 먼저 올리고, " +
+    "요소가 아니면 packages/shared/src/answer-components.ts의 NOT_COMPONENTS에 까닭을 한 줄 적는다.";
+  const badName = (at: string, name: string) =>
+    `쓸 수 없는 이름: ${at}의 "${name}" — 빈 이름과 \`.\`, \`[\`, \`]\`가 든 이름은 다른 자리와 구별되지 않는다. 이름을 바꾸고 목록에 올린다: ${how}`;
+  const said = (parts: z.ZodType[]) => {
+    try {
+      return TODO(missingFrom(parts));
+    } catch (e) {
+      return (e as Error).message;
+    }
+  };
+  const zoom = z.object({ zoom: text.optional() });
+  it.each<[string, z.ZodType[], string]>([
+    [
+      "a part named as a field's place",
+      [
+        z.object({ type: z.literal("table"), chart: text.optional() }),
+        z.object({ type: z.literal("table.chart") }),
+      ],
+      badName("2번째 파트의 `type`", "table.chart"),
+    ],
+    [
+      "a field named as a deeper field's place",
+      [z.object({ type: z.literal("table"), "columns.unit": text.optional() })],
+      badName("table", "columns.unit"),
+    ],
+    ["a required field with a bracket", table(z.object({ "a[0]": zoom })), badName("table.display", "a[0]")],
+    ["a named key", table(z.partialRecord(z.enum(["a]"]), text)), badName("table.display", "a]")],
+    ["an empty name", [z.object({ type: z.literal("") })], badName("1번째 파트의 `type`", "")],
+    [
+      "a part named by an enum",
+      [z.object({ type: z.enum(["text", "notice"]) })],
+      `목록에 없는 것: notice — ${how}`,
+    ],
+    [
+      "a shape the walk does not know",
+      table(text.default("")),
+      "이 시험이 모르는 스키마 꼴: table.display의 `default` — 아는 꼴로 바꾸거나 apps/server/test/answer-catalog.test.ts에 읽는 법을 더하고, " +
+        `그 이름을 목록에 올린다: ${how}`,
+    ],
+    [
+      "a part whose name cannot be read",
+      [z.object({ type: text })],
+      "이 시험이 모르는 스키마 꼴: 1번째 파트의 `type`(`string`) — `literal`이나 `enum`으로 바꾸거나 apps/server/test/helpers/answer-parts.ts의 `partNames`에 읽는 법을 더하고, " +
+        `그 이름을 목록에 올린다: ${how}`,
+    ],
+    [
+      "one name in two choices",
+      table(z.union([zoom, zoom.extend({ a: text })])),
+      `두 자리의 이름이 같다(table.display.zoom): table.display[union 1].zoom, table.display[union 2].zoom — 한쪽의 이름을 바꾸고 목록에 올린다: ${how}`,
+    ],
+    [
+      "one name for two parts",
+      [...table(text), ...table(text)],
+      `두 자리의 이름이 같다(table): 1번째 파트, 2번째 파트 — 한쪽의 이름을 바꾸고 목록에 올린다: ${how}`,
+    ],
+  ])("the whole of what it says: %s", (_n, parts, whole) => {
+    expect(said(parts)).toBe(whole);
+  });
+});

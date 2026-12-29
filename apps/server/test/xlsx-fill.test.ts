@@ -1117,9 +1117,7 @@ describe("C2 · C10 · C13 through the run and the service", () => {
       t.f.cookies.owner,
       "POST",
       `/api/conversations/${c.id}/messages/${first.id}/edit`,
-      {
-        text: "다시",
-      },
+      { lastSeq: 9999, text: "다시" },
     );
     expect(edited.statusCode, edited.body).toBe(200);
     const now = await waitRun(t.app, (edited.json() as { run: Run }).run.id);

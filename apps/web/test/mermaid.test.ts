@@ -36,6 +36,7 @@ import {
   FRAME_RENDER,
   FRAME_RESULT,
 } from "../src/chat/mermaid-config.js";
+import { FakeElement, stage } from "./helpers/fake-page.js";
 
 /**
  * Mermaid diagrams (#182): source cleaning, fence detection, the SVG → image step, the frame host's protocol and
@@ -724,6 +725,51 @@ describe("Markdown mermaid blocks", () => {
     expect(html).toContain('data-state="limit"');
     expect(html).toContain("너무 길어");
     expect(html).not.toContain("<img");
+  });
+
+  // Last here: the fake page's globals stay for the rest of the file (helpers/fake-page.ts).
+  it("#608: the drawing program that cannot load: the code stays, with a notice and no fix button", async () => {
+    const f = fakeFrames(undefined, { code: () => Promise.reject(new Error("offline")) });
+    vi.stubGlobal(
+      "MutationObserver",
+      class {
+        observe() {}
+        disconnect() {}
+      },
+    );
+    const block = createElement(Markdown, { text: "```mermaid\ngraph TD\n  A-->B\n```" });
+    const page = stage(() => createElement(DiagramFixContext.Provider, { value: { send: () => {} } }, block));
+    try {
+      Object.assign(page.win.document, {
+        documentElement: { getAttribute: () => null },
+        createTextNode: (s: string) =>
+          Object.assign(new FakeElement("span", page.win.document), { nodeType: 3, nodeValue: s }),
+      });
+      type Node = FakeElement & { kids: Node[]; nodeValue?: string };
+      const all = (n: Node): Node[] => [n, ...n.kids.flatMap(all)];
+      const said = (n: Node) =>
+        all(n)
+          .map((x) => x.nodeValue ?? x.textContent)
+          .join("");
+      const byId = (id: string) =>
+        all(page.box as unknown as Node).find((n) => n.attrs.get("data-testid") === id);
+      await vi.waitFor(async () => {
+        await page.caughtUp();
+        expect(byId("mermaid-notice")).toBeDefined();
+      });
+      expect(f.frames[0]!.removed).toBe(true);
+      expect(said(byId("mermaid-notice")!)).toBe(
+        "다이어그램 도구를 불러오지 못했어요. 새로 고침 뒤에 다시 시도해 주세요.",
+      );
+      const shown = byId("mermaid")!;
+      expect(shown.attrs.get("data-state")).toBe("limit");
+      expect(said(all(shown).find((n) => n.nodeName === "PRE")!)).toContain("graph TD\n  A-->B");
+      expect(all(shown).some((n) => n.nodeName === "IMG")).toBe(false);
+      expect(byId("mermaid-fix")).toBeUndefined(); // the code is not at fault
+    } finally {
+      page.unmount();
+      vi.unstubAllGlobals();
+    }
   });
 });
 

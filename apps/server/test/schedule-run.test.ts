@@ -443,11 +443,13 @@ describe("schedule runs in the result conversation (#56)", () => {
     ]);
   });
 
-  it("#600: the owner writes there between the two attempts: the retry is a new message, nothing is cut", async () => {
+  /** A schedule whose first attempt fails; `box.between` runs before the second one. Every answer is "답 n". */
+  async function twoAttempts(slow?: number) {
     let n = 0;
     const box: { between?: (conversationId: string) => Promise<void> } = {};
     const t = await world({
-      script: () => (++n === 1 ? fail : reply(`답 ${n}`)),
+      script: () =>
+        ++n === 1 ? fail : n === slow ? [{ delayMs: 300 }, ...reply(`답 ${n}`)] : reply(`답 ${n}`),
       wrap: (h) => ({
         saveResult: (c, r) => h.saveResult(c, r),
         notify: (c, r, s) => h.notify(c, r, s),
@@ -458,12 +460,25 @@ describe("schedule runs in the result conversation (#56)", () => {
         },
       }),
     });
-    box.between = async (id) => {
+    const change = async (id: string, messageId: string, lastSeq: number) => {
+      const url = `/api/conversations/${id}/messages/${messageId}/edit`;
+      const r = await t.req("owner", "POST", url, { text: "고친 말", lastSeq });
+      return [r.statusCode, r.json<{ error?: string }>().error];
+    };
+    const ended = (id: string) =>
+      until(() => t.chatRuns(id).every((r) => ["done", "failed"].includes(r.status)));
+    const said = (id: string) => t.messagesOf(id).map((m) => [m.role, m.status, t.text(m.parts)]);
+    return { ...t, box, change, ended, said };
+  }
+
+  it("#600: the owner writes there between the two attempts: the retry is a new message, nothing is cut", async () => {
+    const t = await twoAttempts();
+    t.box.between = async (id) => {
       const sent = await t.req("owner", "POST", `/api/conversations/${id}/messages`, {
         text: "그사이 쓴 말",
       });
       expect(sent.statusCode).toBe(201);
-      await until(() => t.chatRuns(id).every((r) => ["done", "failed"].includes(r.status)));
+      await t.ended(id);
     };
     const { s, run } = await runNow(t);
     await until(() => t.finished(run.id) && t.runRow(run.id).notified_at !== null);
@@ -480,6 +495,53 @@ describe("schedule runs in the result conversation (#56)", () => {
     ]);
     expect(t.messagesOf(convId, true)).toHaveLength(active.length);
     expect(t.runRow(run.id).result_ref).toBe(active.at(-1)!.id);
+  });
+
+  it("#606: the retry has made the answer again: an edit of a screen that shows the failed one is refused", async () => {
+    const t = await twoAttempts();
+    let shown = 0;
+    t.box.between = async (id) => void (shown = t.app.conversations!.messages(id, { limit: 9 }).at(-1)!.seq);
+    const { s, run } = await runNow(t);
+    await until(() => t.finished(run.id) && t.runRow(run.id).notified_at !== null);
+    const id = t.app.schedules!.store.byId(s.id)!.conversation_id!;
+    const [asked, result] = t.app.conversations!.messages(id, { limit: 9 });
+    const before = t.messagesOf(id, true);
+    expect(t.said(id)[1]).toEqual(["assistant", "complete", "답 2"]);
+    expect(await t.change(id, asked!.id, shown)).toEqual([409, "unseen_message"]);
+    expect(t.messagesOf(id, true)).toEqual(before);
+    expect(await t.change(id, asked!.id, result!.seq)).toEqual([200, undefined]);
+    await t.ended(id);
+  });
+
+  it.each([
+    ["answered: the retry is a new message after it", false],
+    ["still being answered: the retry ends as `run_failed`", true],
+  ])("#606: the failed attempt's message changed before the retry, %s", async (_, going) => {
+    const t = await twoAttempts(going ? 2 : undefined);
+    t.box.between = async (id) => {
+      const [asked, failed] = t.app.conversations!.messages(id, { limit: 9 });
+      expect(await t.change(id, asked!.id, failed!.seq)).toEqual([200, undefined]);
+      if (!going) await t.ended(id);
+    };
+    const { s, run } = await runNow(t);
+    await until(() => t.finished(run.id) && t.runRow(run.id).notified_at !== null);
+    const id = t.app.schedules!.store.byId(s.id)!.conversation_id!;
+    await t.ended(id);
+    expect(t.runRow(run.id)).toMatchObject(
+      going
+        ? { status: "failed", attempts: 2, error_code: "run_failed" }
+        : { status: "succeeded", attempts: 2, error_code: null },
+    );
+    expect(t.said(id)).toEqual([
+      ["user", "complete", "고친 말"],
+      ["assistant", "complete", "답 2"],
+      ...(going
+        ? [["assistant", "complete", expect.stringContaining("다른 응답이 진행 중이었어요")]]
+        : [
+            ["user", "complete", create.prompt],
+            ["assistant", "complete", "답 3"],
+          ]),
+    ]);
   });
 
   for (const n of [1, 2])
@@ -542,6 +604,8 @@ describe("schedule runs in the result conversation (#56)", () => {
     expect(t.runRow(run.id).status).toBe("succeeded");
     expect(t.runtime.systemPrompts).toHaveLength(1);
     expect(t.runtime.systemPrompts[0]).toContain("\n## 시각 요소\n");
+    // The diagrams' too (#608): the same common instructions.
+    expect(t.runtime.systemPrompts[0]).toContain("\n## 다이어그램\n");
     expect(t.runtime.systemPrompts[0]).toContain("`waterfall`(폭포");
     expect(t.text(t.messagesOf(await conversationOf(t, s.id)).at(-1)!.parts)).toBe(block);
   });
@@ -1090,6 +1154,7 @@ describe("a result that leaves the history takes its '새 결과' along (review 
     expect((await conv()).newResultMessageId).toBe(r2);
     const firstUser = t.messagesOf(c.id).find((m) => m.role === "user")!;
     const edit = await t.req("owner", "POST", `/api/conversations/${c.id}/messages/${firstUser.id}/edit`, {
+      lastSeq: 9999,
       text: "고쳐서",
     });
     expect(edit.statusCode).toBe(200);
@@ -1101,7 +1166,10 @@ describe("a result that leaves the history takes its '새 결과' along (review 
       .messagesOf(c.id)
       .filter((m) => m.role === "user")
       .at(-1)!;
-    await t.req("owner", "POST", `/api/conversations/${c.id}/messages/${user3.id}/edit`, { text: "다른 탭" });
+    await t.req("owner", "POST", `/api/conversations/${c.id}/messages/${user3.id}/edit`, {
+      lastSeq: 9999,
+      text: "다른 탭",
+    });
     await chatEnd();
     const late = await t.req("owner", "POST", `/api/conversations/${c.id}/result-seen`, { messageId: r3 });
     expect(Conversation.parse(late.json()).newResult).toBe(false);
@@ -1114,7 +1182,10 @@ describe("a result that leaves the history takes its '새 결과' along (review 
       .filter((m) => m.role === "user")
       .at(-1)!;
     expect(tail.id).not.toBe(before.id);
-    await t.req("owner", "POST", `/api/conversations/${c.id}/messages/${tail.id}/edit`, { text: "끝만" });
+    await t.req("owner", "POST", `/api/conversations/${c.id}/messages/${tail.id}/edit`, {
+      lastSeq: 9999,
+      text: "끝만",
+    });
     await chatEnd();
     expect(await conv()).toMatchObject({ newResult: true, newResultMessageId: before.id });
     expect(r4).not.toBe(before.id);

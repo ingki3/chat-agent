@@ -179,6 +179,8 @@ const likeEscape = (s: string) => s.replace(/[\\%_]/g, (c) => `\\${c}`);
 
 /** "다시 생성" of an answer something was said after (#600): nothing was changed. */
 export class LaterMessageError extends Error {}
+/** A message to change has something after it that the asking screen does not show (#606): nothing was changed. */
+export class UnseenMessageError extends Error {}
 
 export class ConversationStore {
   private readonly deleteHooks: DeleteHook[] = [];
@@ -780,6 +782,17 @@ export class ConversationStore {
     return revision;
   }
 
+  /** Whether a message or an answer (not a divider) of the history comes after `seq`. */
+  private saidAfter(conversationId: string, seq: number): boolean {
+    const later = and(
+      eq(messages.conversationId, conversationId),
+      eq(messages.active, true),
+      ne(messages.role, "system"),
+      gt(messages.seq, seq),
+    );
+    return !!this.db.select({ id: messages.id }).from(messages).where(later).get();
+  }
+
   /** "수정 후 다시 보내기": replaces an active user message; later messages are cut off (kept as versions). */
   edit(
     conversationId: string,
@@ -787,11 +800,14 @@ export class ConversationStore {
     text: string,
     /** Runs after the cut, before the new message (the switch divider, #19). */
     afterCut?: () => void,
+    /** The last message the asking screen shows (#606): what was said after it is not cut off unseen. */
+    lastSeq?: number,
   ): MessageRow | undefined {
     return this.db.$client.transaction(() => {
       const conv = this.get(conversationId);
       const target = this.message(conversationId, messageId);
       if (!conv || !target || !target.active || target.role !== "user") return undefined;
+      if (lastSeq !== undefined && this.saidAfter(conversationId, lastSeq)) throw new UnseenMessageError();
       this.truncateFrom(conv, target);
       afterCut?.();
       // The edit changes the text only: files sent with the message stay with it (#22 review 2). The files' own
@@ -817,14 +833,7 @@ export class ConversationStore {
       if (!conv || !target || !target.active || target.role !== "assistant") return undefined;
       // Something said after it, maybe not on the asking screen yet (#600: written in another window, a list not read):
       // it would be cut off. A divider is nothing said.
-      const later = and(
-        eq(messages.conversationId, conversationId),
-        eq(messages.active, true),
-        ne(messages.role, "system"),
-        gt(messages.seq, target.seq),
-      );
-      if (this.db.select({ id: messages.id }).from(messages).where(later).get())
-        throw new LaterMessageError();
+      if (this.saidAfter(conversationId, target.seq)) throw new LaterMessageError();
       this.truncateFrom(conv, target);
       afterCut?.();
       return this.append(conversationId, {

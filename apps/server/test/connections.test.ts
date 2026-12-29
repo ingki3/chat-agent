@@ -626,6 +626,7 @@ describe("run checks and connection choice (#17, FR-1.6 / FR-11.3, acceptance 9â
     });
     expect(regen.json()).toEqual({ error: "effort_not_allowed" });
     const edit = await t.owner.post(`/api/conversations/${conv.id}/messages/${msgs[0]!.id}/edit`, {
+      lastSeq: 9999,
       text: "b",
       model: "fake-small",
     });
@@ -908,7 +909,10 @@ describe("review #84 round 1", () => {
     for (const r of [
       await t.send(t.owner, conv.id, { text: "b" }),
       await t.send(t.owner, conv.id, { text: "b", model: "fake-large" }),
-      await t.owner.post(`/api/conversations/${conv.id}/messages/${msgs[0]!.id}/edit`, { text: "c" }),
+      await t.owner.post(`/api/conversations/${conv.id}/messages/${msgs[0]!.id}/edit`, {
+        lastSeq: 9999,
+        text: "c",
+      }),
       await t.owner.post(`/api/conversations/${conv.id}/messages/${msgs[1]!.id}/regenerate`, {}),
     ])
       expect(r.statusCode).toBe(403);

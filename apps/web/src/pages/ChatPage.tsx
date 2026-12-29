@@ -537,20 +537,24 @@ export function ChatPage() {
     queryFn: ({ signal }) => (big ? big.lists.read(id, signal, filesApi.list) : filesApi.list(id, signal)),
   });
   const conversationId = useCallback(async () => id, [id]);
+  // What this screen shows of the conversation, to its end (#606): of the list as drawn, never one read but not drawn yet
+  // (the button pressed is that drawing's).
+  const lastSeq = shown?.at(-1)?.seq;
   // Stable callbacks: messages are memoised and must not re-render on every streamed frame.
   /** Done once the server took it; the list is read again on its own. */
   const edit = useCallback(
     (messageId: string, text: string) =>
       new Promise<void>((taken, refused) => {
         const call = async () => {
-          const r = await conversations.edit(id, messageId, text);
+          if (lastSeq === undefined) throw new ApiError(409, "unseen_message");
+          const r = await conversations.edit(id, messageId, text, lastSeq);
           showChanged(qc, id, messageId, r);
           taken();
           return r;
         };
         start(call).catch(refused);
       }),
-    [id, qc, start],
+    [id, qc, start, lastSeq],
   );
   const regenerate = useCallback(
     (messageId: string) =>
@@ -792,7 +796,7 @@ export function ChatPage() {
                 )}
                 {shown?.map((m) =>
                   m.role === "user" ? (
-                    <UserMessage key={m.id} m={m} canEdit={!busy} onEdit={edit} />
+                    <UserMessage key={m.id} m={m} canEdit={!busy} onEdit={edit} lastSeq={lastSeq} />
                   ) : m.role === "system" ? (
                     <SystemMessage key={m.id} m={m} />
                   ) : m.role === "assistant" ? (
@@ -1479,6 +1483,7 @@ const UserMessage = memo(function UserMessage({
   m,
   canEdit,
   onEdit,
+  lastSeq,
   pending,
   sendTag,
 }: {
@@ -1486,6 +1491,8 @@ const UserMessage = memo(function UserMessage({
   canEdit: boolean;
   /** Done once the server took it: the list then shows its answer in this message's place. */
   onEdit: (messageId: string, text: string) => Promise<void>;
+  /** The end of the list as drawn, which `onEdit` sends (#606). */
+  lastSeq?: number | undefined;
   /** #308: the send's answer, shown until the list has it. */
   pending?: "sent";
   /** …and its send's tag (`sendTagOfKey`): the bubble it replaced is found again by it (#279 `threadBox`). */
@@ -1508,14 +1515,18 @@ const UserMessage = memo(function UserMessage({
   const cancel = () => {
     refocus.current = true;
     setEditing(null);
+    setError(null);
   };
   const [saving, setSaving] = useState(false);
   const box = useRef<HTMLDivElement>(null);
   useHoldReload(editing !== null && editing !== text);
-  const [error, setError] = useState<string | null>(null);
+  // `unseenAfter`: refused for a message not shown here (#606), this one the last shown; said until a later one is.
+  const [error, setError] = useState<{ text: string; unseenAfter?: number } | null>(null);
+  const outdated = error?.unseenAfter !== undefined && (lastSeq ?? 0) > error.unseenAfter;
   const submit = async () => {
     const t = editing?.trim();
-    if (!t || saving) return;
+    // (Enter too: not while the button is locked.)
+    if (!t || saving || !canEdit) return;
     setSaving(true);
     setError(null);
     try {
@@ -1526,7 +1537,8 @@ const UserMessage = memo(function UserMessage({
       if (box.current && (!at || at === document.body || box.current.contains(at)))
         document.getElementById(COMPOSER_INPUT)?.focus();
     } catch (e) {
-      setError(errorText(e));
+      const unseen = e instanceof ApiError && e.code === "unseen_message";
+      setError({ text: errorText(e), ...(unseen && { unseenAfter: lastSeq ?? 0 }) });
       setSaving(false);
     }
   };
@@ -1550,9 +1562,9 @@ const UserMessage = memo(function UserMessage({
             }}
           />
           <div className="small muted">수정하면 이 메시지 뒤의 대화는 새 답으로 바뀌어요.</div>
-          {error && (
+          {error && !outdated && (
             <div className="error small" role="alert">
-              {error}
+              {error.text}
             </div>
           )}
           <div className="row">
