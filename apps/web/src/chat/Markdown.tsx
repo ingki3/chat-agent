@@ -25,6 +25,7 @@ import {
   isBreakTag,
   isVisualLang,
   keepSourcePositions,
+  listed,
 } from "@agentlee/shared";
 import { AnswerFigures, FigurePending, WebFigure } from "./WebFigure.js";
 import { remarkCallouts } from "./visual/callout.js";
@@ -274,32 +275,22 @@ function FigureSlot({ n, children, ...rest }: { n: number } & ComponentPropsWith
   return <p {...rest}>{children}</p>;
 }
 
-function CodeBlock({
-  children,
-  node,
-  mark,
-}: {
-  children?: ReactNode;
+type Fence = {
+  lang: string | undefined;
+  text: string;
+  /** Its own markdown, fences included, and the block of the answer it stands in. */
+  md: string;
+  block: string;
+  visual: { on: boolean; live: boolean };
   node: HastNode | undefined;
-  /** A missing-citation mark on this block (`rehypeMissingMarks`: a drawn chart or card, #265 R2). */
-  mark?: { className?: string; target?: string } | undefined;
-}) {
-  const code = node?.children?.find((c) => c.tagName === "code") as
-    (HastNode & { properties?: { className?: unknown } }) | undefined;
-  const classes = code?.properties?.className;
-  const lang = (Array.isArray(classes) ? classes : [])
-    .map(String)
-    .find((c) => c.startsWith("language-"))
-    ?.slice("language-".length);
-  const text = hastText(code).replace(/\n$/, "");
-  const block = useContext(BlockText);
-  const visual = useContext(VisualMode);
-  if (visual.on && isVisualLang(lang)) {
+  mark: { className?: string; target?: string } | undefined;
+  children: ReactNode;
+};
+/** The blocks drawn from a fence (#608): the first that takes it draws it, else it is code. A new one goes in here. */
+const BLOCKS = listed({
+  visual: ({ lang, text, md, block, visual, node, mark, children }: Fence) => {
+    if (!visual.on || !isVisualLang(lang)) return undefined;
     const at = node?.position;
-    const md =
-      at?.start.offset !== undefined && at.end.offset !== undefined
-        ? block.slice(at.start.offset, at.end.offset)
-        : "";
     return (
       <VisualFence
         lang={lang}
@@ -323,15 +314,43 @@ function CodeBlock({
         mark={mark}
       />
     );
-  }
-  if (lang === "mermaid") {
-    // Drawn only once the closing fence has arrived (a streaming reply shows the code until then, #182).
-    const at = node?.position;
-    const md =
-      at?.start.offset !== undefined && at.end.offset !== undefined
-        ? block.slice(at.start.offset, at.end.offset)
-        : "";
-    return <MermaidBlock source={text} closed={fenceClosed(md, text)} code={children} />;
+  },
+  // Drawn only once the closing fence has arrived (a streaming reply shows the code until then, #182).
+  mermaid: ({ lang, text, md, children }: Fence) =>
+    lang === "mermaid" ? (
+      <MermaidBlock source={text} closed={fenceClosed(md, text)} code={children} />
+    ) : undefined,
+});
+
+function CodeBlock({
+  children,
+  node,
+  mark,
+}: {
+  children?: ReactNode;
+  node: HastNode | undefined;
+  /** A missing-citation mark on this block (`rehypeMissingMarks`: a drawn chart or card, #265 R2). */
+  mark?: { className?: string; target?: string } | undefined;
+}) {
+  const code = node?.children?.find((c) => c.tagName === "code") as
+    (HastNode & { properties?: { className?: unknown } }) | undefined;
+  const classes = code?.properties?.className;
+  const lang = (Array.isArray(classes) ? classes : [])
+    .map(String)
+    .find((c) => c.startsWith("language-"))
+    ?.slice("language-".length);
+  const text = hastText(code).replace(/\n$/, "");
+  const block = useContext(BlockText);
+  const visual = useContext(VisualMode);
+  const at = node?.position;
+  const md =
+    at?.start.offset !== undefined && at.end.offset !== undefined
+      ? block.slice(at.start.offset, at.end.offset)
+      : "";
+  const fence: Fence = { lang, text, md, block, visual, node, mark, children };
+  for (const view of Object.values(BLOCKS)) {
+    const drawn = view(fence);
+    if (drawn) return drawn;
   }
   return (
     <div className="codeblk">
@@ -461,26 +480,30 @@ function remarkSourcePositions() {
     keepSourcePositions(tree, typeof file.value === "string" ? file.value : "");
 }
 
-const remarkPlugins: ComponentProps<typeof ReactMarkdown>["remarkPlugins"] = [
-  remarkSourcePositions,
-  [remarkGfm, GFM_OPTIONS],
-  remarkMath,
-  remarkHtmlAsText,
-];
-const remarkVisualPlugins: ComponentProps<typeof ReactMarkdown>["remarkPlugins"] = [
-  ...remarkPlugins!,
-  remarkCallouts,
-];
-const rehypePlugins: ComponentProps<typeof ReactMarkdown>["rehypePlugins"] = [
+type Plugin = NonNullable<ComponentProps<typeof ReactMarkdown>["rehypePlugins"]>[number];
+/** The steps that read a text, in order, each by the name of what it shows (#608): a new mark's step goes in here. */
+const remarkSteps = listed({
+  "md.positions": remarkSourcePositions,
+  "md.base": [remarkGfm, GFM_OPTIONS] satisfies Plugin,
+  "md.math": remarkMath,
+  "md.html": remarkHtmlAsText,
+});
+const remarkPlugins: Plugin[] = Object.values(remarkSteps);
+const remarkVisualPlugins: Plugin[] = Object.values(listed({ ...remarkSteps, visual: remarkCallouts }));
+const rehypeSteps = listed({
   // While every element still has its source position (#265 review 8).
-  rehypeFenceContainers(),
+  visual: rehypeFenceContainers(),
   // Figure markers (#307): top-level paragraphs only.
-  rehypeFigureMarks,
-  [rehypeKatex, { throwOnError: false, trust: false, strict: "ignore", output: "htmlAndMathml" }],
-  [rehypeHighlight, { detect: false }],
+  picture: rehypeFigureMarks,
+  "md.math": [
+    rehypeKatex,
+    { throwOnError: false, trust: false, strict: "ignore", output: "htmlAndMathml" },
+  ] satisfies Plugin,
+  "md.highlight": [rehypeHighlight, { detect: false }] satisfies Plugin,
   // Each numbered list's marker width as a style variable (#261): only `ol` gets `--marker-digits`.
-  rehypeListMarkers,
-];
+  "md.base": rehypeListMarkers,
+});
+const rehypePlugins: Plugin[] = Object.values(rehypeSteps);
 
 /**
  * Citation markers of a finished answer (#25): which `[n]` are citations, and how one is drawn. Without it the
@@ -517,17 +540,26 @@ export const MarkdownBlock = memo(function MarkdownBlock({
     () =>
       cite
         ? {
-            rehype: [
-              // First, while every element still has its source position (#202 review 2차).
-              ...(cite.missing?.length && cite.markId
-                ? [rehypeMissingMarks(cite.missing, offset, offset + text.length, cite.markId)]
-                : []),
-              ...(rehypePlugins ?? []),
-              rehypeCitationMarkers(
-                cite.numbers,
-                cite.markers ? { offset, markers: cite.markers, source: text } : undefined,
-              ),
-            ],
+            rehype: Object.values<Plugin>(
+              listed({
+                // First, while every element still has its source position (#202 review 2차).
+                ...(cite.missing?.length && cite.markId
+                  ? {
+                      "md.missing": rehypeMissingMarks(
+                        cite.missing,
+                        offset,
+                        offset + text.length,
+                        cite.markId,
+                      ),
+                    }
+                  : {}),
+                ...rehypeSteps,
+                "md.citation": rehypeCitationMarkers(
+                  cite.numbers,
+                  cite.markers ? { offset, markers: cite.markers, source: text } : undefined,
+                ),
+              }),
+            ),
             components: {
               ...components,
               sup: ({ node, children }: { node?: unknown; children?: ReactNode }) => {

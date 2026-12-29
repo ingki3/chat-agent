@@ -12,6 +12,7 @@ import {
   fenceClosed,
   formatNumber,
   isVisualLang,
+  listed,
   parseVisualBlock,
   svgMarkup,
   visualFailText,
@@ -195,6 +196,33 @@ export function visualHtmlExtension(markdown: string, diagrams = false): HtmlExt
     return all.replace(/^(\r?\n|\r)|(\r?\n|\r)$/g, "");
   };
 
+  /** The blocks written from a fence (#608): the first that takes it writes it, else it is code. A new one goes in here. */
+  type Written = Fence & {
+    /** What is written when no block takes it. */
+    html: string;
+    /** Its own markdown, fences included. */
+    source: string;
+    /** Its closing fence is missing. */
+    open: boolean;
+  };
+  const BLOCKS = listed({
+    mermaid: (f: Written) => {
+      if (!diagrams || f.lang !== "mermaid" || f.fences.length < 2) return undefined;
+      const code = codeOf(f, (breaks ??= markdown.match(/\r\n?|\n/g) ?? []));
+      // Finished as the app sees it: the same function over the same source.
+      return fenceClosed(f.source, code) ? diagramBlock(esc(code)) : undefined;
+    },
+    visual: (f: Written) => {
+      const { lang } = f;
+      if (!isVisualLang(lang)) return undefined;
+      const failed = (reason: string) =>
+        `<div class="vz-failed">${f.html}<p class="vz-reason">${esc(visualFailText(lang, reason))}</p></div>`;
+      if (f.open) return failed(UNCLOSED_REASON);
+      const r = parseVisualBlock(lang, codeOf(f));
+      return r.ok ? visualBlockHtml(r.block) : failed(r.reason);
+    },
+  });
+
   const tight = (ctx: Ctx) => {
     const stack = ctx.getData("tightStack");
     return stack[stack.length - 1];
@@ -291,24 +319,18 @@ export function visualHtmlExtension(markdown: string, diagrams = false): HtmlExt
         this.setData("fencesCount");
         this.setData("slurpOneLineEnding");
         const html = this.resume();
-        const f = fence;
+        const f = fence && {
+          ...fence,
+          html,
+          source: markdown.slice(token.start.offset, token.end.offset),
+          open: count === undefined || count < 2,
+        };
         fence = null;
-        if (diagrams && f?.lang === "mermaid" && f.fences.length > 1) {
-          const code = codeOf(f, (breaks ??= markdown.match(/\r\n?|\n/g) ?? []));
-          // Finished as the app sees it: the same function over the same source.
-          if (fenceClosed(markdown.slice(token.start.offset, token.end.offset), code))
-            return this.raw(diagramBlock(esc(code)));
+        for (const block of f ? Object.values(BLOCKS) : []) {
+          const drawn = block(f!);
+          if (drawn !== undefined) return this.raw(drawn);
         }
-        if (!f || !isVisualLang(f.lang)) return this.raw(html);
-        const lang = f.lang;
-        const failed = (reason: string) =>
-          this.raw(
-            `<div class="vz-failed">${html}<p class="vz-reason">${esc(visualFailText(lang, reason))}</p></div>`,
-          );
-        if (count === undefined || count < 2) return failed(UNCLOSED_REASON);
-        const r = parseVisualBlock(lang, codeOf(f));
-        if (!r.ok) return failed(r.reason);
-        this.raw(visualBlockHtml(r.block));
+        this.raw(html);
       },
       blockQuote(this: Ctx) {
         const q = quotes.pop();

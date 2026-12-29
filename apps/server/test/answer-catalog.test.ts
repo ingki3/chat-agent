@@ -1,7 +1,14 @@
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
 import * as mini from "zod/mini";
-import { ANSWER_COMPONENTS, Message, MessagePart, NOT_COMPONENTS } from "@agentlee/shared";
+import {
+  ANSWER_COMPONENTS,
+  CARDS_AND_MARKS,
+  Message,
+  MessagePart,
+  NOT_COMPONENTS,
+  listed as table,
+} from "@agentlee/shared";
 import { LIST_IT, named, partNames, unknownShape } from "./helpers/answer-parts.js";
 
 /**
@@ -290,5 +297,44 @@ describe("a new part or field of an answer is listed first (#608)", () => {
     ],
   ])("the whole of what it says: %s", (_n, parts, whole) => {
     expect(said(parts)).toBe(whole);
+  });
+});
+
+/**
+ * The tables an answer's cards, marks and blocks are drawn from (`listed`: `Parts.tsx`, `Markdown.tsx`, the server's
+ * `markdown.ts` and `visual.ts`) take only names of the catalogue. The type check says so, not this run: `pnpm typecheck`
+ * fails here ("Unused '@ts-expect-error' directive") when a name that is not listed gets through.
+ */
+describe("a card, a mark or a block goes into its table by a name that is listed first (#608)", () => {
+  const on = Math.random() < 2;
+  it("takes the names of the catalogue, in the order they are written, and gives the table back as it is", () => {
+    const cards = { visual: 1, "card.schedule": 2, ...(on ? { "md.math": 3 } : {}) };
+    expect(table(cards)).toBe(cards);
+    expect(Object.values(table({ visual: 1, "card.schedule": 2, "md.math": 3 }))).toEqual([1, 2, 3]);
+    for (const [name, why] of Object.entries(CARDS_AND_MARKS)) expect(why.trim(), name).not.toBe("");
+    expect(ANSWER_COMPONENTS.map((c) => c.id).filter((id) => id in CARDS_AND_MARKS)).toEqual([]);
+  });
+
+  it("any other name is a type error", () => {
+    // @ts-expect-error a card that is not listed
+    table({ "card.schedule": 1, "card.form": 2 });
+    // @ts-expect-error … nor one added by a condition
+    table({ "card.schedule": 1, ...(on ? { "card.form": 2 } : {}) });
+    // @ts-expect-error … nor one whose value has no type of its own (a plugin without types)
+    table({ "card.schedule": 1, "card.form": JSON.parse("2") });
+    // @ts-expect-error a message field is no name for a card or a mark
+    table({ "table.source": 1 });
+    // @ts-expect-error a table that does not say its names
+    table({} as Record<string, number>);
+  });
+
+  it("the error names what is missing and says how to list it, in the words of the failures above", () => {
+    const said =
+      "목록에 없는 것: card.form — 답변에 그림, 차트, 지도, 카드처럼 보이는 요소이면 규약(docs/decisions/answer-components.md)대로 ANSWER_COMPONENTS에 먼저 올리고, 요소가 아니면 packages/shared/src/answer-components.ts의 CARDS_AND_MARKS에 까닭을 한 줄 적는다.";
+    // The type `listed` asks of such a table is this very text.
+    type Asked = Parameters<typeof table<{ "card.form": number }>>[0];
+    const same: Asked extends typeof said ? true : false = true;
+    expect(same).toBe(true);
+    expect(TODO(["card.form"]).replace("NOT_COMPONENTS", "CARDS_AND_MARKS")).toBe(said);
   });
 });

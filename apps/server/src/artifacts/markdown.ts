@@ -1,4 +1,4 @@
-import { GFM_OPTIONS, isBreakTag } from "@agentlee/shared";
+import { GFM_OPTIONS, isBreakTag, listed } from "@agentlee/shared";
 import { type Options, micromark } from "micromark";
 import { gfm, gfmHtml } from "micromark-extension-gfm";
 import { math, mathHtml } from "micromark-extension-math";
@@ -25,12 +25,15 @@ export function markdownHtml(markdown: string, diagrams = false, breaks = false)
     allowDangerousHtml: false,
     allowDangerousProtocol: false,
     extensions: [gfm(GFM_OPTIONS), math()],
-    htmlExtensions: [
-      gfmHtml(),
-      ...(breaks ? [cellBreaks] : []),
-      mathHtml({ output: "mathml", throwOnError: false, trust: false, strict: "ignore" }),
-      visualHtmlExtension(markdown, diagrams),
-    ],
+    // In order, each by the name of what it writes (#608): a new mark's extension goes in here.
+    htmlExtensions: Object.values(
+      listed({
+        "md.base": gfmHtml(),
+        ...(breaks ? { "md.html": cellBreaks } : {}),
+        "md.math": mathHtml({ output: "mathml", throwOnError: false, trust: false, strict: "ignore" }),
+        visual: visualHtmlExtension(markdown, diagrams),
+      }),
+    ),
   });
   // Every `<img` in the output is micromark's own (raw HTML is escaped), with its attributes escaped.
   return html.replace(IMG, (_, src: string, alt: string) =>
