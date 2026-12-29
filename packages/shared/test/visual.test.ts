@@ -31,6 +31,7 @@ import {
   type InlineChart,
   type VzShape,
 } from "../src/index.js";
+import { overlaps as widestOverlaps, texts } from "./visual-letters.js";
 
 /** The spec of a valid chart (the test fails on a reason). */
 function chart(spec: unknown): InlineChart {
@@ -1004,6 +1005,74 @@ describe("#265 review 2차: direct labels never sit on category labels", () => {
           const labelled = l.shapes.filter((s) => s.k === "text" && values.map(String).includes(s.t)).length;
           expect(labelled + 0, `${type} ${values} ${width}`).toBeGreaterThanOrEqual(values.length - 1);
         }
+      }
+  });
+});
+
+describe("#575: a horizontal bar's name is cut only where it has no room", () => {
+  const hbar = (labels: string[]) =>
+    chart({ type: "hbar", labels, series: [{ name: "생활비", values: labels.map((_, i) => 120 + i) }] });
+  const names = (l: ChartLayout) =>
+    texts(l)
+      .filter((t) => t.fill === "fg" && t.anchor === "end")
+      .map((t) => t.t);
+  const months = (from: number, to: number) =>
+    Array.from({ length: to - from + 1 }, (_, i) => `${from + i}월`);
+  const HANGUL = Array.from({ length: 20 }, (_, i) =>
+    "가나다라마바사아자차카타파하거너더러머버".slice(0, i + 1),
+  );
+  const MIXED = [
+    "2026년 10월",
+    "Q3 매출",
+    "iPhone 17 Pro",
+    "KTX-산천",
+    "A동 1203호",
+    "CO2 배출량",
+    "서울 25개 구",
+    "Wi-Fi 6E",
+  ];
+  const CHARTS = [
+    months(8, 12),
+    months(1, 40),
+    ...[...months(1, 40), ...HANGUL, ...MIXED].map((l) => [l]),
+    HANGUL,
+    MIXED,
+  ];
+
+  it("August to December are written whole (C1)", () => {
+    for (const width of [280, 360, 390, 760])
+      expect(names(chartLayout(hbar(months(8, 12)), width))).toEqual(["8월", "9월", "10월", "11월", "12월"]);
+  });
+
+  it("only a name wider than 34% of the drawing ends in …, whatever the names beside it (C1)", () => {
+    for (const labels of CHARTS)
+      for (const width of [280, 360, 760])
+        expect(
+          names(chartLayout(hbar(labels), width)).map((t) => t.endsWith("…")),
+          `${labels} ${width}`,
+        ).toEqual(labels.map((l) => textWidth(l, 11) > width * 0.34));
+    // To the pixel: the narrowest drawing a name is whole in, and the one 1px narrower.
+    for (const l of HANGUL.slice(9)) {
+      const width = Math.ceil(textWidth(l, 11) / 0.34);
+      expect(names(chartLayout(hbar([l]), width))).toEqual([l]);
+      expect(names(chartLayout(hbar([l]), width - 1))[0]).toMatch(/…$/);
+    }
+  });
+
+  it("a name that was whole at the very edge of its room still is (C2)", () => {
+    // 127.16000000000003px wide, where 34% of 374 is 127.16000000000001: only `+ 10 - 10` rounds it to a fit.
+    expect(names(chartLayout(hbar(["1234567890123456rriiA"]), 374))).toEqual(["1234567890123456rriiA"]);
+  });
+
+  it("no name leaves the drawing or lies on another text, even in the widest letters (C3)", () => {
+    for (const labels of CHARTS)
+      for (const width of [280, 360, 760]) {
+        const l = chartLayout(hbar(labels), width);
+        const drawn = names(l);
+        expect(
+          widestOverlaps(l).filter((o) => drawn.some((t) => o.includes(t))),
+          `${labels} ${width}`,
+        ).toEqual([]);
       }
   });
 });

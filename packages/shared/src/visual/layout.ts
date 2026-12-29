@@ -674,7 +674,10 @@ function horizontal(spec: BarLikeChart, width: number): ChartLayout {
   const vs = series.flatMap((s) => s.values.filter((v): v is number => v !== null));
   const rowH = Math.max(28, m * 14 + 12);
   const barT = Math.min(16, (rowH - 10 - (m - 1) * 2) / m);
-  const labelW = Math.min(width * 0.34, Math.max(...spec.labels.map((l) => textWidth(l, TICK)))) + 10;
+  const nameW = Math.min(width * 0.34, Math.max(...spec.labels.map((l) => textWidth(l, TICK))));
+  const labelW = nameW + 10;
+  // `+ 10 - 10` may round to a hair less than the longest name ("10월" became "10…", #575) or a hair more: the wider.
+  const nameRoom = Math.max(nameW, labelW - 10);
   const ends = m === 1 && n <= 30;
   const endW = ends ? Math.max(...vs.map((v) => textWidth(formatNumber(v), TICK))) + 8 : 0;
   // A negative bar's value label goes left of its end: room for it before the category labels (#265 review).
@@ -743,7 +746,7 @@ function horizontal(spec: BarLikeChart, width: number): ChartLayout {
       k: "text",
       x: n1(plotL - 8),
       y: n1(y0 + rowH / 2 + 4),
-      t: fitText(l, TICK, labelW - 10),
+      t: fitText(l, TICK, nameRoom),
       size: TICK,
       fill: "fg",
       anchor: "end",
