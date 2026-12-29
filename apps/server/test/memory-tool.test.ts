@@ -432,9 +432,7 @@ describe("refusals (spec §3–§4)", () => {
       "owner",
       "POST",
       `/api/conversations/${mine.conversationId}/messages/${old}/edit`,
-      {
-        text: "평범한 대화(고침)",
-      },
+      { lastSeq: 9999, text: "평범한 대화(고침)" },
     );
     expect(ed.statusCode).toBe(200);
     await t.waitRun(ed.json<{ run: { id: string } }>().run.id);
@@ -546,9 +544,7 @@ describe("deletion linkage (spec §10.3)", () => {
       "owner",
       "POST",
       `/api/conversations/${r.conversationId}/messages/${r.userMessageId}/edit`,
-      {
-        text: "그냥 인사",
-      },
+      { lastSeq: 9999, text: "그냥 인사" },
     );
     await t.waitRun(ed.json<{ run: { id: string } }>().run.id);
     // Gone with its source (review #154, P1): no row, no text, the card 404 — it can never be applied.
@@ -615,7 +611,7 @@ describe("review #154 round 1", () => {
       "owner",
       "POST",
       `/api/conversations/${r.conversationId}/messages/${r.userMessageId}/edit`,
-      { text: "다른 말" },
+      { lastSeq: 9999, text: "다른 말" },
     );
     await t.waitRun(ed.json<{ run: { id: string } }>().run.id);
     // (The edited message itself stays in the conversation's record, as every old revision does.)
@@ -747,7 +743,7 @@ describe("review #154 round 2", () => {
       "owner",
       "POST",
       `/api/conversations/${made.conversationId}/messages/${made.userMessageId}/edit`,
-      { text: "계속해" },
+      { lastSeq: 9999, text: "계속해" },
     );
     await t.waitRun(ed.json<{ run: { id: string } }>().run.id);
     const r = await t.say("기억해줘: 메모에 적힌 내용", { conversationId: made.conversationId });

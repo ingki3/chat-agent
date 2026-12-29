@@ -312,6 +312,7 @@ describe("family sharing — snapshot scope (#29, decision #3)", () => {
       expect((await viewer.get(url)).statusCode).toBe(403);
     // An edit of a message inside the boundary: a new revision, not in the snapshot.
     const edited = await owner.send("POST", `/api/conversations/${c.id}/messages/${w.t1.user.id}/edit`, {
+      lastSeq: 9999,
       text: "고친 질문",
     });
     expect(edited.statusCode).toBe(200);
@@ -844,7 +845,7 @@ describe("family sharing — a viewer is read-only (#29)", () => {
     const runsBefore = w.db.$client.prepare("select count(*) as n from runs").get() as { n: number };
     const writes: [Parameters<typeof w.viewer.send>[0], string, object][] = [
       ["POST", `/api/conversations/${c.id}/messages`, { text: "끼어들기" }],
-      ["POST", `/api/conversations/${c.id}/messages/${t1.user.id}/edit`, { text: "바꾸기" }],
+      ["POST", `/api/conversations/${c.id}/messages/${t1.user.id}/edit`, { lastSeq: 9999, text: "바꾸기" }],
       ["POST", `/api/conversations/${c.id}/messages/${t1.assistant.id}/regenerate`, {}],
       ["PATCH", `/api/conversations/${c.id}`, { title: "내 것" }],
       ["PUT", `/api/conversations/${c.id}/settings`, { runtime: "codex" }],
@@ -1012,6 +1013,7 @@ describe("family sharing — artifact shares (#29, FR-14.4)", () => {
     // Live to `stranger`, after turn 1's question is changed (so the answer that made v1 and its PDF is cut) and
     // the owner restores v1 as v4: v4 is shown, and so is the PDF it names.
     const edited = await w.owner.send("POST", `/api/conversations/${c.id}/messages/${t1.user.id}/edit`, {
+      lastSeq: 9999,
       text: "보고서 다시",
     });
     expect(edited.statusCode).toBe(200);

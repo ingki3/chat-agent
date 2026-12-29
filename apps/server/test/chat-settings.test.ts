@@ -716,6 +716,7 @@ describe("the chip changes a conversation from its next message on (FR-3.5, FR-1
     await t.owner.put(`/api/conversations/${c.id}/settings`, { runtime: "claude-code" });
     const second = (await t.messages(c.id)).filter((m) => m.role === "user").at(-1)!;
     const r = await t.owner.post(`/api/conversations/${c.id}/messages/${second.id}/edit`, {
+      lastSeq: 9999,
       text: "고친 둘째",
     });
     expect(r.statusCode).toBe(200);
@@ -731,6 +732,7 @@ describe("the chip changes a conversation from its next message on (FR-3.5, FR-1
     await t.owner.put(`/api/conversations/${c.id}/settings`, { runtime: "codex" });
     const edited = (await t.messages(c.id)).filter((m) => m.role === "user").at(-1)!;
     const r2 = await t.owner.post(`/api/conversations/${c.id}/messages/${edited.id}/edit`, {
+      lastSeq: 9999,
       text: "다시 고침",
     });
     await t.settle(StartRunResponse.parse(r2.json()).run.id);

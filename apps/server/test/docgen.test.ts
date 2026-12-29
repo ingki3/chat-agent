@@ -698,9 +698,7 @@ describe("guards: limits, pictures, secrets, validation (#49)", () => {
       f.cookies.owner,
       "POST",
       `/api/conversations/${c.id}/messages/${first.id}/edit`,
-      {
-        text: "처음부터 다시",
-      },
+      { lastSeq: 9999, text: "처음부터 다시" },
     );
     expect(edited.statusCode, edited.body).toBe(200);
     const run = await waitRun(app, (edited.json() as { run: Run }).run.id);

@@ -1085,7 +1085,10 @@ describe("review #102 round 2: editing keeps the attachments", () => {
     expect(sent.statusCode, sent.body).toBe(201);
     const first = sent.json<{ message: { id: string } }>().message.id;
     await idle();
-    const edited = await post(`/api/conversations/${conv.id}/messages/${first}/edit`, { text: "고친 질문" });
+    const edited = await post(`/api/conversations/${conv.id}/messages/${first}/edit`, {
+      lastSeq: 9999,
+      text: "고친 질문",
+    });
     expect(edited.statusCode, edited.body).toBe(200);
     const msg = edited.json<{ message: { id: string; parts: unknown[] } }>().message;
     expect(msg.id).not.toBe(first);
@@ -1098,7 +1101,10 @@ describe("review #102 round 2: editing keeps the attachments", () => {
     expect(app.files!.get(b.id)!.messageId).toBe(msg.id);
     // Edited again: still there.
     await idle();
-    const again = await post(`/api/conversations/${conv.id}/messages/${msg.id}/edit`, { text: "또 고침" });
+    const again = await post(`/api/conversations/${conv.id}/messages/${msg.id}/edit`, {
+      lastSeq: 9999,
+      text: "또 고침",
+    });
     const third = again.json<{ message: { id: string; parts: { type: string }[] } }>().message;
     expect(third.parts.filter((p) => p.type === "file_ref")).toHaveLength(2);
     expect(app.files!.get(a.id)!.messageId).toBe(third.id);
@@ -1108,7 +1114,7 @@ describe("review #102 round 2: editing keeps the attachments", () => {
     await idle();
     const plainEdit = await post(
       `/api/conversations/${conv.id}/messages/${plain.json<{ message: { id: string } }>().message.id}/edit`,
-      { text: "여전히 없음" },
+      { lastSeq: 9999, text: "여전히 없음" },
     );
     expect(plainEdit.json<{ message: { parts: unknown[] } }>().message.parts).toEqual([
       { type: "text", text: "여전히 없음" },

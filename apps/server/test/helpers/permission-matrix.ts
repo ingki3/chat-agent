@@ -547,7 +547,7 @@ export const APP_MATRIX: MatrixRow[] = [
     route: "POST /api/conversations/:id/messages/:messageId/edit",
     expect: OWNER_ONLY,
     fixture: withMessage("userMessageId"),
-    body: { text: "고친 질문" },
+    body: { lastSeq: 9999, text: "고친 질문" },
   },
   {
     route: "POST /api/conversations/:id/messages/:messageId/regenerate",

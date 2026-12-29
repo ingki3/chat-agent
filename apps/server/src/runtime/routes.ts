@@ -1,6 +1,6 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { watchAccess } from "../authz/resources.js";
-import { LaterMessageError, type ConversationStore } from "../conversations/store.js";
+import { LaterMessageError, UnseenMessageError, type ConversationStore } from "../conversations/store.js";
 import { RunAccessDenied } from "../connections/access.js";
 import { AttachmentError } from "../files/store.js";
 import { openSse } from "../sse.js";
@@ -25,6 +25,8 @@ const KIND = "run";
 
 /** Thrown by a `prepare` step when the message to edit / regenerate is not (or no longer) in the history. */
 export class MessageNotFoundError extends Error {}
+/** …when the request is of an older page, which has to be loaded again first (#606). Its own words for it: #262. */
+export class StaleScreenError extends Error {}
 
 /** Reads a valid `Idempotency-Key` (or none). Invalid keys are refused rather than ignored. */
 export function idempotencyKey(req: FastifyRequest): string | undefined | false {
@@ -57,6 +59,8 @@ export function startRun(
     if (e instanceof ShuttingDownError) return reply.code(503).send({ error: "shutting_down" });
     if (e instanceof IdempotencyConflictError) return reply.code(409).send({ error: "idempotency_conflict" });
     if (e instanceof LaterMessageError) return reply.code(409).send({ error: "later_message" });
+    if (e instanceof UnseenMessageError) return reply.code(409).send({ error: "unseen_message" });
+    if (e instanceof StaleScreenError) return reply.code(409).send({ error: "stale_build" });
     if (e instanceof MessageNotFoundError) return reply.code(404).send({ error: "not_found" });
     // `fileIds` that are not this conversation's unsent files (#22): nothing was created.
     if (e instanceof AttachmentError) return reply.code(400).send({ error: "invalid_attachment" });
