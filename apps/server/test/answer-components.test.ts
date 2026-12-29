@@ -7,15 +7,20 @@ import {
   CHART_TYPES,
   FINANCE_CHART_COMPONENT,
   MAP_COMPONENT,
+  MERMAID_COMPONENT,
+  PICTURE_COMPONENT,
   PLACE_LIMITS,
   VISUAL_COMPONENT,
   VISUAL_LANGS,
   VISUAL_LIMITS,
+  WEB_IMAGE_LIMITS,
   type TemplateLine,
 } from "@agentlee/shared";
 import { FINANCE_CHART_TOOL } from "@agentlee/mcp-tools/finance";
 import { MAP_PLACES_DESCRIPTION, MAP_PLACES_SKILL, SKILL_CATALOGUE } from "@agentlee/mcp-tools/skills";
 import { REPO_ROOT } from "../src/config.js";
+import { createTestDb } from "../src/db/client.js";
+import { fixtureImageDecoder, WebImages } from "../src/web/images.js";
 
 /**
  * 답변 구성 요소 규약 (#367 v1, docs/decisions/answer-components.md) as code (#362 C12, C17): every component in the
@@ -32,7 +37,13 @@ const TEST_NAME = /\b(?:it|test)\(\s*(["'`])((?:(?!\1)[^\\]|\\.)*)\1/g;
 
 describe("the registry (#367 F9 — C12)", () => {
   it("each component names tests for T1–T6, and each named test is in its file", () => {
-    expect(ANSWER_COMPONENTS.map((c) => c.id)).toEqual(["map", "finance-chart", "visual"]);
+    expect(ANSWER_COMPONENTS.map((c) => c.id)).toEqual([
+      "map",
+      "finance-chart",
+      "visual",
+      "picture",
+      "mermaid",
+    ]);
     for (const c of ANSWER_COMPONENTS)
       for (const line of LINES) {
         expect(c.tests[line].length, `${c.id} ${line}`).toBeGreaterThan(0);
@@ -50,6 +61,8 @@ describe("the registry (#367 F9 — C12)", () => {
       map: /places|map-frame|place-list/,
       "finance-chart": /finance-chart/,
       visual: /visual/,
+      picture: /web-images|web-figure/,
+      mermaid: /mermaid/,
     };
     for (const c of ANSWER_COMPONENTS)
       for (const line of ["T2", "T4", "T6"] as const)
@@ -102,6 +115,61 @@ describe("the registry (#367 F9 — C12)", () => {
     expect(lineStarting(read("apps/server/instructions/common.md"), "- **적합할 때만**")).toContain(
       `**최대 ${VISUAL_COMPONENT.policy.maxPerAnswer}개**`,
     );
+  });
+
+  it("the pictures' policies are the ones in force: the server gives the tool to an adult's own turn only, three an answer (#608)", async () => {
+    expect(PICTURE_COMPONENT).toMatchObject({
+      message: { kind: "optional-field", part: "file_ref", field: "figure" },
+      values: "server",
+      exceptions: [],
+    });
+    expect(PICTURE_COMPONENT.policy).toEqual({
+      youth: "off",
+      scheduled: "off",
+      maxPerAnswer: WEB_IMAGE_LIMITS.perAnswer,
+      enforcedBy: "server",
+      switchNames: [],
+    });
+    expect(WEB_IMAGE_LIMITS.perAnswer).toBe(3);
+    // P1, P2: the server's own decision (`offered`). P3: the attach refuses a fourth — web-images.test.ts, T6.
+    let youth = false;
+    const images = new WebImages({
+      db: createTestDb(),
+      users: { byId: () => ({ active: true, youth }) },
+      decoder: () => fixtureImageDecoder(),
+    } as unknown as ConstructorParameters<typeof WebImages>[0]);
+    expect(await images.warm()).toBe(true);
+    expect(images.offered({ userId: "u" })).toBe(true);
+    // A scheduled run's token always carries the skills the schedule chose.
+    expect(images.offered({ userId: "u", skills: ["search-google"] })).toBe(false);
+    youth = true;
+    expect(images.offered({ userId: "u" })).toBe(false);
+    expect(read("apps/server/instructions/pictures.md")).toContain(
+      `한 답에 최대 ${PICTURE_COMPONENT.policy.maxPerAnswer}장이다.`,
+    );
+  });
+
+  it("the diagrams' policies are the ones in force: nothing switches them, and no number is set, by anyone (#608)", () => {
+    expect(MERMAID_COMPONENT).toMatchObject({
+      message: { kind: "fence", langs: ["mermaid"] },
+      values: "model",
+      exceptions: [],
+    });
+    // P1, P2, P4: in every run's common instructions, no skill or tool of its own (`schedule-run.test.ts`, T5).
+    expect(MERMAID_COMPONENT.policy).toEqual({
+      youth: "on",
+      scheduled: "on",
+      maxPerAnswer: null,
+      enforcedBy: null,
+      switchNames: [],
+    });
+    // P3: the section limits a diagram's size, not how many; the visual blocks' limit leaves diagrams out.
+    const common = read("apps/server/instructions/common.md");
+    const own = section(common, "## 다이어그램", "## 시각 요소");
+    expect(own).toContain("` ```mermaid ` 블록으로 그린다");
+    expect(own).toContain("노드는 15개 이하");
+    expect(own).not.toMatch(/한 답변?에|최대 \d+개/);
+    expect(lineStarting(common, "- **적합할 때만**")).toContain("mermaid 다이어그램은 이 개수에 넣지 않는다");
   });
 
   it("the document gives the fields and limits of the three chart types of #412; only those that are drawn are types", () => {
@@ -168,12 +236,30 @@ describe("the registry (#367 F9 — C12)", () => {
     expect(at, title).toBeGreaterThan(-1);
     return doc.slice(at + 1, doc.indexOf("\n## ", at + 1)).split("\n");
   };
-  const ENTRIES = { map: "지도 항목", "finance-chart": "금융 차트 항목", visual: "시각 블록 항목" };
+  const ENTRIES = {
+    map: "지도 항목",
+    "finance-chart": "금융 차트 항목",
+    visual: "시각 블록 항목",
+    picture: "답변 그림 항목",
+    mermaid: "다이어그램 항목",
+  };
+
+  it("#608: a component's F2 row names each language of its blocks: a new one is written there first", () => {
+    for (const { id, message: m } of ANSWER_COMPONENTS)
+      if (m.kind === "fence") {
+        const title = ENTRIES[id as keyof typeof ENTRIES];
+        const f2 = entryOf(title).find((l) => l.startsWith("| F2 "))!;
+        const missing = m.langs.filter((l) => !f2.includes(`\`${l}\``));
+        expect(missing, `docs/decisions/answer-components.md의 '${title}' F2에 먼저 적는다`).toEqual([]);
+      }
+  });
 
   it.each([
     [ENTRIES.map, 15],
     [ENTRIES["finance-chart"], 12],
     [ENTRIES.visual, 7],
+    [ENTRIES.picture, 12],
+    [ENTRIES.mermaid, 10],
   ])(
     "the evidence of %s: every bound B1–B7 has its own, each `name` (`file:line`) a file of the repository whose lines hold that name",
     (title, least) => {

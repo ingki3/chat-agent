@@ -542,6 +542,8 @@ describe("schedule runs in the result conversation (#56)", () => {
     expect(t.runRow(run.id).status).toBe("succeeded");
     expect(t.runtime.systemPrompts).toHaveLength(1);
     expect(t.runtime.systemPrompts[0]).toContain("\n## 시각 요소\n");
+    // The diagrams' too (#608): the same common instructions.
+    expect(t.runtime.systemPrompts[0]).toContain("\n## 다이어그램\n");
     expect(t.runtime.systemPrompts[0]).toContain("`waterfall`(폭포");
     expect(t.text(t.messagesOf(await conversationOf(t, s.id)).at(-1)!.parts)).toBe(block);
   });
