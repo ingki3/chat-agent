@@ -58,6 +58,7 @@ import {
   WEB_IMAGE_CHECKS,
   type ImageDecoder,
 } from "../src/web/images.js";
+import { partNames } from "./helpers/answer-parts.js";
 import { createFamily } from "./helpers/permission-matrix.js";
 import { startWebFixture, type WebFixture } from "./helpers/web-fixture.js";
 import {
@@ -2796,9 +2797,7 @@ describe("a picture's caption and an earlier build (#608)", () => {
       fileId: z.string(),
       name: z.string().optional(),
     });
-    const others = MessagePartSchema.options.filter(
-      (o) => !(o.shape.type.values as ReadonlySet<string>).has("file_ref"),
-    );
+    const others = MessagePartSchema.options.filter((o) => !partNames(o).includes("file_ref"));
     const BeforeMessage = Message.extend({ parts: z.array(z.union([BeforeFile, ...others])) });
     const answers = [
       ...lists.map((r) => BeforeMessage.array().parse(r.json<{ items: unknown }>().items)),
