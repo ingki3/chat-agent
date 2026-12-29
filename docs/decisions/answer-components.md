@@ -147,26 +147,26 @@
 |---|---|
 | F1 이름·상태 | `visual` · 시각 블록 · #265(차트와 카드), #412(차트 종류 더하기) · 규약대로 |
 | F2 메시지 형태 | (나) 글 파트 안 펜스 블록 다섯(`chart`, `stats`, `steps`, `compare`, `timeline`), 값 내장(JSON 객체 하나, 원본 20,000자까지). 스키마 `packages/shared/src/visual/spec.ts` 한 곳. 강조 상자 다섯(`[!NOTE]`, `[!TIP]`, `[!IMPORTANT]`, `[!WARNING]`, `[!CAUTION]`)도 이 구성 요소의 것이지만 펜스가 아니라 인용문 표식이다(`packages/shared/src/visual/callout.ts`) |
-| F3 값의 출처 | (나) 모델이 쓴 값. 형식과 한도는 `parseVisualBlock`이 앱, 서버, 인용 검사에서 똑같이 정하고, 어긋나면 그리지 않는다. 숫자를 자료나 사용자가 준 값만 쓰라는 것은 지침이다. 폭포의 누계와 합계는 앱이 십진수로 정확히 더한다 |
+| F3 값의 출처 | (나) 모델이 쓴 값. 형식과 한도는 `parseVisualBlock`이 앱, 서버, 인용 검사에서 똑같이 정하고, 어긋나면 그리지 않는다. 숫자를 자료나 사용자가 준 값만 쓰라는 것은 지침이다. 폭포의 누계와 합계, 덤벨의 변화는 앱이 십진수로 정확히 계산한다 |
 | F4 그리는 곳 | 앱(React SVG, `apps/web/src/chat/visual/VisualBlock.tsx`)과 서버(스크립트 없는 SVG·HTML, `apps/server/src/artifacts/visual.ts`)가 같은 배치(`layout.ts`)를 쓴다 |
 | F5 표면별 표시 | S1 그림. 어긋나면 그 자리에 코드와 까닭 한 줄, 쓰는 중에는 자리 표시. S2·S3 S1과 같다(글이라 그대로 간다). S4 마크다운 아티팩트는 S1과 같고, 발표 자료는 만들 때의 그림이 HTML에 저장된다. S5·S6 서버의 그림(넓은 것과 좁은 것)과 접힌 표. 서버의 히트맵 칸에는 도움말이 없고 값은 표에 있다. S7 폭에 맞춰 다시 그리고, 값은 누르거나 '표로 보기'로 읽는다. S8 모르는 차트 종류면 코드와 까닭 |
-| F6 보안 경계 | 예외 없음. **B1** 해당 없음(키를 쓰는 곳이 없다. 값은 모두 답변 글에 있다). **B2** 바깥 자원을 부르지 않고, 원본의 CSP도 막는다(`artifactCsp` (`apps/server/src/artifacts/serve.ts:133`)). **B3** 해당 없음(바깥 자원을 받지 않는다). **B4** 모델의 스크립트를 돌리지 않는다. JSON을 검사해 정해진 도형으로만 그리고 글은 이스케이프한다(`escapeXml` (`packages/shared/src/visual/render.ts:50`), `esc` (`apps/server/src/artifacts/visual.ts:45`)). **B5** 블록은 글 파트의 글이라 답변과 함께 가려진다(`PART_FREE` (`apps/server/src/secrets/serialized.ts:368-372`)). 아티팩트는 저장하고 읽을 때 가리고(`scrubStored` (`apps/server/src/artifacts/store.ts:184`)), 발표 자료는 그리기 전에 장의 글을 가린다(`pageOf` (`apps/server/src/artifacts/store.ts:195`)). **B6** 마크다운 아티팩트로 공개 링크에 나갈 수 있고, 사전 검사가 그려진 그림의 글까지 읽는다(`parseVisualBlock` (`apps/server/src/public-links/markdown-links.ts:1043`), `checkVersion` (`apps/server/src/public-links/check.ts:441`)). **B7** 해당 없음(블록은 링크를 만들지 않는다. 주소도 글로만 보인다) |
+| F6 보안 경계 | 예외 없음. **B1** 해당 없음(키를 쓰는 곳이 없다. 값은 모두 답변 글에 있다). **B2** 바깥 자원을 부르지 않고, 원본의 CSP도 막는다(`artifactCsp` (`apps/server/src/artifacts/serve.ts:133`)). **B3** 해당 없음(바깥 자원을 받지 않는다). **B4** 모델의 스크립트를 돌리지 않는다. JSON을 검사해 정해진 도형으로만 그리고 글은 이스케이프한다(`escapeXml` (`packages/shared/src/visual/render.ts:51`), `esc` (`apps/server/src/artifacts/visual.ts:45`)). **B5** 블록은 글 파트의 글이라 답변과 함께 가려진다(`PART_FREE` (`apps/server/src/secrets/serialized.ts:368-372`)). 아티팩트는 저장하고 읽을 때 가리고(`scrubStored` (`apps/server/src/artifacts/store.ts:184`)), 발표 자료는 그리기 전에 장의 글을 가린다(`pageOf` (`apps/server/src/artifacts/store.ts:195`)). **B6** 마크다운 아티팩트로 공개 링크에 나갈 수 있고, 사전 검사가 그려진 그림의 글까지 읽는다(`parseVisualBlock` (`apps/server/src/public-links/markdown-links.ts:1043`), `checkVersion` (`apps/server/src/public-links/check.ts:441`)). **B7** 해당 없음(블록은 링크를 만들지 않는다. 주소도 글로만 보인다) |
 | F7 정책 | P1 청소년 계정 켬. P2 예약 실행 켬. P3 한 답에 3개까지 — 지침(서버 상한 없음). P4 켜고 끄는 곳 없음(늘 켜짐). #412에서 바꾸지 않고 있던 그대로 적었다 |
-| F8 모델 지침 | `apps/server/instructions/common.md`(`common@20`)의 '시각 요소' 절. 발표 자료의 규칙은 도구 설명 `ARTIFACT_CREATE_TOOL`(`packages/mcp-tools/src/artifacts.ts`) |
+| F8 모델 지침 | `apps/server/instructions/common.md`(`common@21`)의 '시각 요소' 절. 발표 자료의 규칙은 도구 설명 `ARTIFACT_CREATE_TOOL`(`packages/mcp-tools/src/artifacts.ts`) |
 | F9 시험 | 레지스트리 `VISUAL_COMPONENT.tests` |
 | F10 문서 | `docs/ops.md` §60, PRD FR-3.2, `docs/traceability.md` FR-3.2 |
 | F11 외부 형식 대응(참고) | 없음 — #267에서 정함 |
 
-**#412에서 더하는 차트 종류.** 폭포와 히트맵은 들어 있다. 덤벨은 이름, 필드, 한도만 정해 두었고 자기 PR에서 그린다. 그 전까지 지원하지 않는 종류로 거절된다.
+**#412에서 더한 차트 종류.** 폭포, 히트맵, 덤벨이 모두 들어 있다.
 
 - 공통 선택 필드: `title`(100자), `source`(200자), `note`(300자), `unit`(20자), `xLabel`·`yLabel`(40자. `xLabel`은 항목이나 히트맵 열의 이름, `yLabel`은 값이나 히트맵 행의 이름). 항목과 계열의 이름은 1~40자다. 표에 없는 필드가 있으면 거절한다.
-- 세 종류 모두 단위를 `단위: …`로 자기 줄에 온전히 적는다. 자리가 모자라면 이름만 줄인다. 숫자는 줄이거나 반올림하지 않는다. 히트맵의 제목·출처·설명은 필요한 만큼 줄을 바꿔 끝까지 보인다.
+- 세 종류 모두 단위를 `단위: …`로 자기 줄에 온전히 적는다. 자리가 모자라면 이름만 줄인다. 숫자는 줄이거나 반올림하지 않는다. 히트맵과 덤벨의 제목·출처·설명은 필요한 만큼 줄을 바꿔 끝까지 보인다.
 
 | `type` | `labels` | `series` | 빈 값(`null`) | 더하는 필드 |
 |---|---|---|---|---|
 | `waterfall` 폭포 | 2~20개. 첫 항목이 처음 값이고 나머지가 증감이다. 앱이 만드는 합계는 세지 않는다 | 1개 | 거절 | `totalLabel`(1~40자, 없으면 "합계") |
 | `heatmap` 히트맵 | 열 1~31개 | 행 1~24개 | 빈 칸. 모든 칸이 비었을 때만 거절 | 없음 |
-| `dumbbell` 덤벨(아직 그리지 않음) | 1~60개 | 2개. 앞의 것이 전, 뒤의 것이 후 | 그 점만 없음. 한 계열이 모두 비면 거절 | 없음 |
+| `dumbbell` 덤벨 | 1~60개 | 2개. 앞의 것이 전, 뒤의 것이 후 | 그 점만 없음. 한 계열이 모두 비면 거절 | 없음 |
 
 ## 답변 그림 항목 (#307, #328, #332)
 
@@ -195,7 +195,7 @@
 | F5 표면별 표시 | S1 그림(원본 보기, 크게 보기, SVG·PNG 저장). 쓰는 중에는 코드. 문법 오류, 너무 긴 원본, 너무 큰 그림, 시간 초과, 도구를 불러오지 못함은 코드와 까닭 한 줄이고, 문법 오류에는 대화에서 '다이어그램 고치기'가 있다. S2·S3 S1과 같다(글이라 그대로 간다. 공유 화면에는 고치기 단추가 없다). S4 마크다운 아티팩트는 S1과 같고 고치기 단추가 없다. S5 대체 표현: 코드. S6 PDF는 그림(공개 링크에서 받아도 같다). 그리지 못한 블록과 한도를 넘긴 뒤의 블록은 코드. S7 폭에 맞춰 줄이고 '크게 보기'로 읽는다. S8 코드 |
 | F6 보안 경계 | 예외 없음. **B1** 해당 없음(키를 쓰는 곳이 없다. 값은 모두 답변 글에 있다). **B2** 그리는 프레임의 정책이 바깥 자원과 연결을 막고(`MERMAID_FRAME_CSP` (`apps/server/src/mermaid-frame.ts:35-53`)) 그리는 묶음은 앱이 우리 출처에서 받아 넣는다(`FRAME_BUNDLE_URL` (`apps/web/src/chat/mermaid.ts:322-325`)). PDF의 그리는 탭은 문서 하나 말고는 모든 요청을 막는다(`DRAW_CSP` (`apps/server/src/artifacts/diagrams.ts:28-31`), `Fetch.failRequest` (`apps/server/src/artifacts/diagrams.ts:191-194`)). **B3** 해당 없음(바깥 자원을 받지 않는다). **B4** 모델의 코드는 자기 출처가 없는 샌드박스 프레임에서만 읽고(`iframeEnv` (`apps/web/src/chat/mermaid.ts:292-296`)) 설정은 먼저 지운다(`prepareSource` (`apps/web/src/chat/mermaid-config.ts:51`), `securityLevel` (`apps/web/src/chat/mermaid-config.ts:216`)). 앱 문서에는 이미지 하나만 들어온다(`DiagramImage` (`apps/web/src/chat/MermaidBlock.tsx:127-141`)). **B5** 블록은 글 파트의 글이라 답변과 함께 가려진다(`PART_FREE` (`apps/server/src/secrets/serialized.ts:368-372`)). 아티팩트는 저장하고 읽을 때 가리고(`scrubStored` (`apps/server/src/artifacts/store.ts:184`)), PDF는 그림의 글자에 알려진 비밀이 보이면 그 블록을 코드로 둔다(`o.known.in` (`apps/server/src/artifacts/diagrams.ts:224`)). **B6** 마크다운 아티팩트로 공개 링크에 나갈 수 있고, 사전 검사가 코드의 글까지 읽는다(`checkVersion` (`apps/server/src/public-links/check.ts:441`)). 비밀이 있으면 링크를 만들지 않는다(`public_link_secret` (`apps/server/src/public-links/routes.ts:328-331`)). **B7** 해당 없음(그림은 이미지라 안에 적힌 링크를 누를 수 없다) |
 | F7 정책 | P1 청소년 계정 켬. P2 예약 실행 켬. P3 정한 개수 없음(레지스트리에서 `null`). 지침은 그림 하나의 크기(노드 15개 이하)만 말하고, 시각 블록의 3개에도 넣지 않는다. P4 켜고 끄는 곳 없음(늘 켜짐). 있던 그대로 적었다 |
-| F8 모델 지침 | `apps/server/instructions/common.md`(`common@20`)의 '다이어그램' 절 |
+| F8 모델 지침 | `apps/server/instructions/common.md`(`common@21`)의 '다이어그램' 절 |
 | F9 시험 | 레지스트리 `MERMAID_COMPONENT.tests` |
 | F10 문서 | `docs/ops.md` §47(다이어그램)·§18.4(PDF), `docs/decisions/isolation.md` 'mermaid 다이어그램 (#182)', PRD FR-3.2, `docs/traceability.md` FR-3.2 |
 | F11 외부 형식 대응(참고) | 없음 — #267에서 정함 |
@@ -230,3 +230,9 @@
   - 차이 표의 답변 그림 F9·F10과 다이어그램 F4·S5·S6·P1·P2·P3·F9는 지금 동작을 그대로 적어 채웠다. PDF의 그림은 #183에서 이미 들어왔고, 원본 페이지와 공개 링크의 화면은 코드가 대체 표현이다. 차이 표는 확정본이라 그대로 둔다.
   - 레지스트리의 메시지 형태에 새 파트(규약 F2의 (다))를, 최대 개수에 `null`(정한 것 없음)을 더했다.
   - 카드와 글 표식을 넣는 자리를 정해 목록에 없는 이름을 막는 것은 #608의 다음 PR이다.
+- 2026-12-29 #412 — 차트에 덤벨을 더했다(세 번째이자 마지막 종류). 이름, 필드, 한도는 위 표에 적어 둔 그대로다.
+  - 폭포와 같은 줄 차트의 틀(`rowsChart`)을 쓴다. 값 축은 늘 0을 포함하므로 값이 서로 가깝다는 까닭으로 거절되지 않는다.
+  - 두 점이 3px 안으로 겹치면 전의 점을 테두리로 그려 둘 다 보인다. 한쪽이 `null`이면 점 하나만 있고 변화는 비운다(0으로 적지 않는다).
+  - 계열 이름은 모델이 쓴 글이라 범례에서도 넓은 글꼴의 자리로 잰다.
+  - 보고서형 발표 자료의 어두운 화면에서 진한 히트맵 칸의 숫자가 3.93:1이던 것을 고쳤다. 스타일 파일의 색은 그대로 두고, 원 차트의 조각 위 숫자처럼 칸의 색에서 숫자의 색을 정한다.
+  - 공통 지침을 `common@21`로 올렸다(덤벨의 쓰임, 한도, `null`, 예 하나). 앞의 열한 종류는 그림, 표, CSV가 그대로다(고정값 시험).

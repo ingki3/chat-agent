@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import type { DeckStyle } from "@agentlee/shared";
-import { chartColors, contrastRatio, inkOn } from "@agentlee/shared/visual-palette";
+import { chartColors, contrastRatio, HEAT_DEEPEST, inkOn } from "@agentlee/shared/visual-palette";
 
 /**
  * A deck's style (#591): one `deck-styles/<id>/DESIGN.md` a style. Its front matter (colours, fonts, sizes, weights,
@@ -181,15 +181,24 @@ const PAINT =
 /** Black or white, whichever stands out more: 4.58 on the worst fill there is, so 4.5 on any. */
 const strongest = (fill: string): string =>
   contrastRatio("#ffffff", fill) >= contrastRatio("#000000", fill) ? "#ffffff" : "#000000";
+/** What a heatmap's numbers are written in: the text's colour where it reads on the deepest cell, else the panel's strongest ink. */
+const heatInk = (text: string, chart: string, panel: string): string => {
+  const [top, under] = [chart, panel].map((c) => [1, 3, 5].map((i) => parseInt(c.slice(i, i + 2), 16)));
+  const cell = top!.map((v, i) => Math.round(v * HEAT_DEEPEST + under![i]! * (1 - HEAT_DEEPEST)));
+  const deepest = `#${cell.map((v) => v.toString(16).padStart(2, "0")).join("")}`;
+  return contrastRatio(text, deepest) >= 4.5 ? text : strongest(panel);
+};
 /** `on0`, … are no places of the file: the inks that read on its `chart` and, in a framed style, on the other slices too. */
 const paints = (t: Tokens, mode: "light" | "dark", framed: boolean): string => {
   const chart = t.get(`colors.${mode}.chart`)!;
   // The default look's drawings stay as they are.
   const inks = framed ? [chart, ...chartColors(mode === "dark").slice(1)].map(strongest) : [inkOn(chart)];
+  const [text, panel] = ["on-surface", "panel"].map((c) => t.get(`colors.${mode}.${c}`)!);
   return [...t]
     .filter(([k]) => k.startsWith(`colors.${mode}.`))
     .map(([k, v]) => `--${k.slice(8 + mode.length)}:${v}`)
     .concat(inks.map((ink, i) => `--on${i}:${ink}`))
+    .concat(framed ? `--on-heat:${heatInk(text!, chart, panel!)}` : [])
     .join(";");
 };
 /** The other values' names in the CSS: `hs` the headline's size, `bf` the body's font, `lw` the label's weight, …; the corners and the slide's padding. */
@@ -218,6 +227,8 @@ const FRAME_CSS =
     .slice(1)
     .map((_, i) => `--vz-on${i + 1}:var(--on${i + 1})`)
     .join(";")};--ri:calc(var(--r)*1.25)}` +
+  // A heatmap's numbers are the only texts of its drawing in the middle of a place and in the text's colour.
+  '.st [data-chart=heatmap] [text-anchor=middle][style*="vz-fg"]{fill:var(--on-heat)!important}' +
   ".st .md{word-break:keep-all}.st .in{align-self:flex-start;max-width:none;margin:0;padding:calc(var(--pad)*var(--kp,1));min-height:100%;display:flex;flex-direction:column;box-sizing:border-box}" +
   ".st header :is(h1,h2){font-family:var(--hf);font-size:var(--hs);font-weight:var(--hw);line-height:var(--hh);--hc:calc(var(--hh)*1.153847);margin:0;text-wrap:pretty}" +
   ".st .k{font-family:var(--lf);font-size:calc(var(--ls)*var(--kl,1));color:var(--muted);margin:0 0 .5em;font-weight:var(--lw);line-height:var(--lh)}.st .n{margin-right:.9em;font-variant-numeric:tabular-nums}" +
