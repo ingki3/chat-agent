@@ -1098,6 +1098,55 @@ describe("a sent message being changed (#570)", () => {
       expect([box(), t.bubbles()]).toEqual([undefined, ["고친 말"]]);
     });
 
+    it("refused, cancelled, opened again: nothing is said of it", async () => {
+      const { t, send } = await open(talk);
+      send.mockRejectedValue(new ApiError(409, "unseen_message"));
+      await t.click("✎ 수정");
+      await t.type("고친 말", "메시지 수정");
+      await t.click("다시 보내기");
+      expect(t.text()).toContain(UNSEEN);
+      await t.click("취소");
+      await t.click("✎ 수정");
+      expect([t.area("메시지 수정")!.value, t.text().includes(UNSEEN)]).toEqual(["질문1", false]);
+    });
+
+    it.each([
+      ["unseen_message", "the list read again as it was", false, true],
+      ["unseen_message", "the new message shown", true, false],
+      ["run_in_progress", "the new message shown", true, true],
+    ])("refused (%s), then %s: the text stays, and what was said: %#", async (code, _, grown, said) => {
+      const { t, send, list, box } = await open(talk);
+      const words = code === "unseen_message" ? UNSEEN : "아직 답하는 중이에요.";
+      send.mockRejectedValue(new ApiError(409, code));
+      await t.click("✎ 수정");
+      await t.type("고친 말", "메시지 수정");
+      await t.click("다시 보내기");
+      expect(t.text()).toContain(words);
+      if (grown) list.mockResolvedValue({ items: talk2, nextBefore: null } as never);
+      await t.again();
+      expect(t.bubbles()).toEqual(grown ? ["질문2"] : []);
+      expect([box()!.value, holds(), t.text().includes(words)]).toEqual(["고친 말", true, said]);
+      // Refused once more, for one later still: said again.
+      await t.click("다시 보내기");
+      expect(send.mock.lastCall).toEqual(["C", "Q1", "고친 말", grown ? 4 : 2]);
+      expect(t.text()).toContain(words);
+    });
+
+    it("refused after the new message came to be shown: nothing left to say", async () => {
+      const { t, send, list, box } = await open(talk);
+      await t.click("✎ 수정");
+      await t.type("고친 말", "메시지 수정");
+      const answer = held<never>();
+      send.mockReturnValueOnce(answer.promise);
+      await t.click("다시 보내기");
+      list.mockResolvedValue({ items: talk2, nextBefore: null } as never);
+      await t.again();
+      expect(t.bubbles()).toEqual(["질문2"]);
+      answer.no(new ApiError(409, "unseen_message"));
+      await t.tick();
+      expect([box()!.value, box()!.readOnly, t.text().includes(UNSEEN)]).toEqual(["고친 말", false, false]);
+    });
+
     it("the page is from before an update (`stale_build`): the words it has for that, in the box", async () => {
       const { t, send, box } = await open(talk);
       send.mockRejectedValue(new ApiError(409, "stale_build"));

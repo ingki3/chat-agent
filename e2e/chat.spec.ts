@@ -94,6 +94,8 @@ test("a message is not changed while another window has written after it; loaded
   await send(page, "첫 질문");
   await expect(reply(page)).toHaveAttribute("data-status", "complete");
   const mine = page.getByTestId("user-message");
+  // The list read after the answer is in: the other window's message is not in it.
+  await expect(mine.getByRole("button", { name: "✎ 수정" })).toBeVisible();
   const change = async (text: string) => {
     await mine.first().getByRole("button", { name: "✎ 수정" }).click();
     await page.getByLabel("메시지 수정").fill(text);
