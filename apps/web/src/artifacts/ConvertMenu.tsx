@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { useNavigate } from "react-router";
 import type { ArtifactDetail } from "@agentlee/shared";
 import type { Handover, HandoverState } from "../chat/handover.js";
+import { DeckStyleDialog, type PickedStyle } from "./DeckStyleDialog.js";
 
 type Ask = NonNullable<Handover["ask"]>;
 
@@ -22,9 +23,12 @@ export const convertAsks = (data: Pick<ArtifactDetail, "kind" | "speech">, owner
     ? [...(data.speech ? ["speech" as const] : []), ...(owner ? ["slides" as const] : [])]
     : [];
 
-/** The request filled in: the id and version on screen — never the title, which is data and not the user's words. */
-export const convertRequest = (ask: Ask, id: string, version: number) =>
-  `아티팩트 /a/${id}?v=${version} (버전 ${version})을 ${ASKS[ask].words}\n추가 지시: `;
+/**
+ * The request filled in: the id and version on screen — never the title, which is data and not the user's words — and
+ * the style picked, by its file's name and the one the tool takes.
+ */
+export const convertRequest = (ask: Ask, id: string, version: number, style?: PickedStyle) =>
+  `아티팩트 /a/${id}?v=${version} (버전 ${version})을 ${ASKS[ask].words}${style ? ` 스타일: ${style.name}(${style.id}).` : ""}\n추가 지시: `;
 
 /**
  * "다른 형식으로 ▾" (#478): what is picked opens the artifact's conversation with the request in its composer. Nothing is
@@ -37,8 +41,28 @@ export function ConvertMenu(props: {
   /** The three above are from the detail read again (#563): until then nothing of them is offered; opened, it waits. */
   ready: boolean;
 }) {
-  const { ready } = props;
-  const [open, setOpen] = useState(false);
+  const { data, version, ready } = props;
+  /** "changed": open again, saying why the window with the styles went. */
+  const [open, setOpen] = useState<boolean | "changed">(false);
+  /** What that window was opened for (#591 ②): another version on screen meanwhile closes it. */
+  const [picking, setPicking] = useState<string>();
+  const target = `${data.id}:${version}`;
+  if (picking !== undefined && picking !== target) {
+    setPicking(undefined);
+    setOpen("changed");
+  }
+  const navigate = useNavigate();
+  // Once: a held Enter or a double click adds no second history entry.
+  const handed = useRef(false);
+  const hand = (ask: Ask, style?: PickedStyle) => {
+    if (handed.current) return;
+    handed.current = true;
+    void navigate(`/c/${encodeURIComponent(data.conversationId)}`, {
+      state: {
+        handover: { text: convertRequest(ask, data.id, version, style), chips: [], ask },
+      } satisfies HandoverState,
+    });
+  };
   const wrap = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (open && ready) wrap.current?.querySelector<HTMLElement>("[role=menuitem]")?.focus();
@@ -84,53 +108,54 @@ export function ConvertMenu(props: {
       <button
         type="button"
         aria-haspopup="menu"
-        aria-expanded={open}
+        aria-expanded={!!open}
         onClick={() => setOpen((o) => !o)}
         data-testid="artifact-convert"
       >
         다른 형식으로 <span aria-hidden>▾</span>
       </button>
-      {open && !ready && (
-        <div className="menu muted small" role="status">
-          확인하는 중…
+      {open && (
+        <div className="menu">
+          {open === "changed" && (
+            <p className="small" role="status">
+              문서가 바뀌어 창을 닫았어요. 다시 골라 주세요.
+            </p>
+          )}
+          {!ready ? (
+            <div className="muted small" role="status">
+              확인하는 중…
+            </div>
+          ) : (
+            <div role="menu" aria-label="다른 형식으로">
+              {props.asks.map((ask) => (
+                <button
+                  key={ask}
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    if (ask !== "slides") return hand(ask);
+                    setOpen(false);
+                    setPicking(target);
+                  }}
+                  data-testid={`artifact-${ask}`}
+                >
+                  {ASKS[ask].label}
+                </button>
+              ))}
+            </div>
+          )}
         </div>
       )}
-      {open && ready && (
-        <div className="menu" role="menu" aria-label="다른 형식으로">
-          <Items {...props} />
-        </div>
+      {picking === target && (
+        <DeckStyleDialog
+          ready={ready}
+          onPick={(style) => hand("slides", style)}
+          onClose={() => {
+            setPicking(undefined);
+            wrap.current?.querySelector("button")?.focus();
+          }}
+        />
       )}
     </div>
-  );
-}
-
-/** What the open menu offers, from the detail as confirmed. */
-function Items({ data, version, asks }: { data: ArtifactDetail; version: number; asks: readonly Ask[] }) {
-  const navigate = useNavigate();
-  // Once: a held Enter or a double click adds no second history entry.
-  const handed = useRef(false);
-  const hand = (ask: Ask) => {
-    if (handed.current) return;
-    handed.current = true;
-    void navigate(`/c/${encodeURIComponent(data.conversationId)}`, {
-      state: {
-        handover: { text: convertRequest(ask, data.id, version), chips: [], ask },
-      } satisfies HandoverState,
-    });
-  };
-  return (
-    <>
-      {asks.map((ask) => (
-        <button
-          key={ask}
-          type="button"
-          role="menuitem"
-          onClick={() => hand(ask)}
-          data-testid={`artifact-${ask}`}
-        >
-          {ASKS[ask].label}
-        </button>
-      ))}
-    </>
   );
 }

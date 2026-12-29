@@ -12,6 +12,7 @@ import { deny } from "../auth/plugin.js";
 import type { ConversationStore } from "../conversations/store.js";
 import { BASE_HEADERS } from "../headers.js";
 import { logEvent } from "../logging.js";
+import { deckStyles } from "./deck-sample.js";
 import { EXPORT_FORMATS, exportDocument, exportFormats, type ExportCode, type Renderer } from "./export.js";
 import { artifactCsp, attachment, downloadVersion, serveVersion } from "./serve.js";
 import { ArtifactError, toArtifact, type ArtifactRow, type ArtifactStore } from "./store.js";
@@ -145,6 +146,12 @@ export function registerArtifactRoutes(
         nextCursor: page.next ? `${page.next.updatedAt}:${page.next.id}` : null,
       } satisfies MyArtifactsResponse);
     },
+  );
+
+  app.get(
+    "/api/deck-styles",
+    { config: { noResource: "the app's own deck styles and made-up samples, the same for everyone" } },
+    async (_req, reply) => reply.header("Cache-Control", "no-store").send(deckStyles()),
   );
 
   app.get<{ Params: { id: string } }>("/api/artifacts/:id", { config: read }, async (req, reply) => {

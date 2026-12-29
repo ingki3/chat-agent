@@ -32,7 +32,11 @@ const viewer = (v: Partial<ArtifactViewer>) =>
   ({ revoked: false, data: undefined, error: null, ...v }) as ArtifactViewer;
 const render = (v: Partial<ArtifactViewer>, qc = new QueryClient()) =>
   renderToStaticMarkup(
-    createElement(QueryClientProvider, { client: qc }, createElement(ViewerBody, { v: viewer(v) })),
+    createElement(
+      MemoryRouter,
+      null,
+      createElement(QueryClientProvider, { client: qc }, createElement(ViewerBody, { v: viewer(v) })),
+    ),
   );
 
 describe("the artifact page body (#29, review #117)", () => {
@@ -148,12 +152,12 @@ describe('"다른 형식으로" (#478 C1, T1)', () => {
     for (const kind of ["code", "svg", "document"]) expect(asks(kind, true, true)).toEqual([]);
   });
 
-  it("T4: the request names the id and version on screen — a copy's own after a fork —, and ends for the user to go on", () => {
+  it("T4: the request names the id and version on screen — a copy's own after a fork —, the slides' style by both its names, and ends for the user to go on", () => {
     expect(convertRequest("speech", "abc-1", 3)).toBe(
       "아티팩트 /a/abc-1?v=3 (버전 3)을 음성으로 만들어 줘. 풀어서 5분 안팎으로.\n추가 지시: ",
     );
-    expect(convertRequest("slides", "abc-1", 3)).toBe(
-      "아티팩트 /a/abc-1?v=3 (버전 3)을 화면에서 넘겨 보는 HTML 발표 자료로 만들어 줘. 10장 안팎으로.\n추가 지시: ",
+    expect(convertRequest("slides", "abc-1", 3, { id: "conclusion", name: "결론 먼저 보고서형" })).toBe(
+      "아티팩트 /a/abc-1?v=3 (버전 3)을 화면에서 넘겨 보는 HTML 발표 자료로 만들어 줘. 10장 안팎으로. 스타일: 결론 먼저 보고서형(conclusion).\n추가 지시: ",
     );
     expect(convertRequest("speech", "copy-9", 1)).toContain("/a/copy-9?v=1 (버전 1)");
   });

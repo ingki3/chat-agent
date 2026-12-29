@@ -11,6 +11,13 @@ export type ArtifactKind = z.infer<typeof ArtifactKind>;
 /** A deck's styles (#591), the first the default: each has its `apps/server/deck-styles/<id>/DESIGN.md`. */
 export const DeckStyle = z.enum(["basic", "conclusion"]);
 export type DeckStyle = z.infer<typeof DeckStyle>;
+/** What the window that picks one shows (#591 ②): the name and the line its file gives, and one made-up slide as a page. */
+export const DeckStylesResponse = z.object({
+  styles: z.array(z.object({ id: DeckStyle, name: z.string(), description: z.string(), sample: z.string() })),
+  /** Left out: their file is wrong. */
+  broken: z.array(DeckStyle),
+});
+export type DeckStylesResponse = z.infer<typeof DeckStylesResponse>;
 
 /** Bounds of what one artifact may hold. Content is measured in UTF-8 bytes of what is stored. */
 export const ARTIFACT_LIMITS = {

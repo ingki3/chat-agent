@@ -300,8 +300,8 @@ export const LAYOUTS: Record<DeckStyle, Layout> = {
 /** Paper and the PDF: the padding of before (.5in .7in) for a file's 1.4em. */
 const PRINT = "@media print{.in{padding:calc(var(--pad)*1.31869) calc(var(--pad)*1.84616)!important}}";
 
-/** What a style's file makes: the page's CSS, and the rules the model reads. */
-export function fromDesign(id: DeckStyle, source: string): { css: string; rules: string } {
+/** What a style's file makes: the page's CSS, the rules the model reads, and what the window that picks one says. */
+export function fromDesign(id: DeckStyle, source: string) {
   const { unused, framed, css, phone } = LAYOUTS[id];
   const { tokens, rules } = parseDesign(source, unused);
   const values =
@@ -311,7 +311,12 @@ export function fromDesign(id: DeckStyle, source: string): { css: string; rules:
   const own = tokens.get("typography.body.fontFamily") === fonts("system-ui");
   const drawn = own ? "" : ".vz svg{font-family:inherit}";
   const small = `@media screen and (max-width:600px){${framed ? FRAME_PHONE : ""}${phone}}`;
-  return { css: values + COMMON_CSS + drawn + (framed ? FRAME_CSS : "") + css + small + PRINT, rules };
+  return {
+    css: values + COMMON_CSS + drawn + (framed ? FRAME_CSS : "") + css + small + PRINT,
+    rules,
+    name: tokens.get("name")!,
+    description: tokens.get("description")!,
+  };
 }
 
 /** What each style's file was read as, or why it could not be: read once, when first asked for, until a restart. */

@@ -25,7 +25,9 @@ const tag = () => crypto.randomBytes(4).toString("hex");
 const request = (id: string, v: number) =>
   `아티팩트 /a/${id}?v=${v} (버전 ${v})을 음성으로 만들어 줘. 풀어서 5분 안팎으로.\n추가 지시: `;
 const slidesRequest = (id: string, v: number) =>
-  `아티팩트 /a/${id}?v=${v} (버전 ${v})을 화면에서 넘겨 보는 HTML 발표 자료로 만들어 줘. 10장 안팎으로.\n추가 지시: `;
+  `아티팩트 /a/${id}?v=${v} (버전 ${v})을 화면에서 넘겨 보는 HTML 발표 자료로 만들어 줘. 10장 안팎으로. 스타일: 기본형(basic).\n추가 지시: `;
+/** In the window of the styles (#591 ②), which "발표 자료" opens: the default one, put into the composer. */
+const putStyle = (page: Page) => page.getByTestId("deck-style-put").click();
 /** The menu, opened if it is not: `item` is in it. */
 const offered = async (page: Page, item = button) => {
   await expect(menu(page)).toBeVisible();
@@ -208,6 +210,7 @@ test("the first press after the document itself was pressed opens the menu: what
   await h.release();
   await expect(slides(page)).toBeFocused();
   await page.keyboard.press("Enter");
+  await putStyle(page);
   await expect(box(page)).toHaveValue(slidesRequest(h.id, 1));
   expect(h.sends).toEqual([]);
   await page.unrouteAll({ behavior: "ignoreErrors" });
@@ -735,6 +738,8 @@ test("slides, speech being off: a held Enter only fills the composer in, with no
   await onlySlides(page);
   const pick = async () => {
     await expect(slides(page)).toBeFocused();
+    await page.keyboard.press("Enter");
+    await expect(page.getByRole("radio", { name: "기본형" })).toBeFocused();
     const runRead = page.waitForResponse(`**/api/conversations/${h.c.id}/active-run`);
     await page.keyboard.down("Enter");
     await expect(box(page)).toBeFocused();
@@ -784,6 +789,7 @@ test("slides: an Enter sends nothing until the run state is read, when that read
     return route.fulfill(unavailable);
   });
   await slides(page).click();
+  await putStyle(page);
   await expect.poll(() => reads.length).toBeGreaterThan(0);
   const refused = async () => {
     await box(page).press("Enter");
@@ -850,6 +856,7 @@ test("slides picked while words said before are still being written: they never 
   await page.locator(`a[href^="/a/${h.id}"]`).first().click();
   await offered(page, slides);
   await slides(page).click();
+  await putStyle(page);
   await expect(box(page)).toHaveValue(slidesRequest(h.id, 1));
   await written[0]!.fulfill({ json: { text: "앞에서 한 말" } }).catch(() => undefined); // given up on meanwhile
   await say(2);
@@ -880,6 +887,7 @@ const asked = async (page: Page, h: { c: { id: string }; id: string }, item = bu
   await viaChat(page, h, messages);
   const read = page.waitForResponse(`**/api/conversations/${h.c.id}/active-run`);
   await item(page).click();
+  if (item === slides) await putStyle(page);
   await (await read).finished();
   await expect(box(page)).toHaveValue(item === button ? request(h.id, 1) : slidesRequest(h.id, 1));
 };

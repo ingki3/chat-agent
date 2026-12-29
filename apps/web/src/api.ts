@@ -20,6 +20,7 @@ import {
   type ModelPrice,
   ArtifactDetail,
   ArtifactVersionContent,
+  DeckStylesResponse,
   DocumentRef,
   ArtifactListResponse,
   MyArtifactsResponse,
@@ -1421,9 +1422,17 @@ export const meetingsApi = {
 
 /** Artifacts (#27): one with its versions, a conversation's list, and revert (a copy as the newest version). */
 export const artifacts = {
-  get: async (id: string) => read(ArtifactDetail, await ask("GET", `/api/artifacts/${enc(id)}`)),
+  /** Says the page's account, as a write does (#591 ②): only an answer confirmed for it is used. */
+  get: async (id: string) =>
+    read(
+      ArtifactDetail,
+      await ask("GET", `/api/artifacts/${enc(id)}`, undefined, accountHeader(pageAccount)),
+    ),
   list: async (conversationId: string) =>
     read(ArtifactListResponse, await ask("GET", `/api/conversations/${enc(conversationId)}/artifacts`)).items,
+  /** A deck's styles to pick from (#591 ②). */
+  deckStyles: async (signal: AbortSignal) =>
+    read(DeckStylesResponse, await ask("GET", "/api/deck-styles", undefined, {}, signal)),
   revert: async (id: string, version: number) =>
     read(ArtifactDetail, await ask("POST", `/api/artifacts/${enc(id)}/revert`, { version })),
   /** One version's stored content (a `document` artifact: the generated file it names, #49). */

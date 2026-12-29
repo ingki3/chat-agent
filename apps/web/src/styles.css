@@ -348,6 +348,12 @@ h2 {
   border: 0;
   text-align: left;
 }
+.menu p {
+  margin: 4px 8px;
+}
+.menu [role="menu"] {
+  display: grid;
+}
 .menu button:hover {
   background: var(--chip);
 }
@@ -2599,4 +2605,69 @@ fieldset.plain {
 .meeting-translation.failed {
   font-style: italic;
   font-size: 12px;
+}
+/* Picking a deck's style (#591 ②): a sample is the page as on a 1280px screen, made `--k` as large: whole in its card
+   also beside a scrollbar of 17px. */
+.deck-styles {
+  --k: 0.275;
+  width: min(800px, calc(100vw - 32px));
+}
+.deck-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, calc(1280px * var(--k) + 18px)), 1fr));
+  gap: 12px;
+}
+.deck-cards label {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
+  gap: 4px;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+.deck-cards label.on {
+  border-color: var(--accent);
+  background: var(--accent-weak);
+}
+.deck-shot {
+  width: calc(1280px * var(--k));
+  height: calc(720px * var(--k));
+  margin: 0 auto 4px;
+  overflow: hidden;
+  box-shadow: 0 0 0 1px var(--line);
+  border-radius: 6px;
+}
+.deck-shot iframe {
+  width: 1280px;
+  height: 720px;
+  border: 0;
+  transform: scale(var(--k));
+  transform-origin: 0 0;
+  pointer-events: none;
+}
+.deck-put {
+  position: sticky;
+  bottom: 0;
+  display: flex;
+  justify-content: flex-end;
+  padding: 8px 0;
+  background: var(--panel);
+}
+@media (max-width: 800px) {
+  .deck-styles {
+    --k: 0.222;
+  }
+}
+@media (max-width: 389px) {
+  .deck-styles {
+    --k: 0.198;
+  }
+}
+@media (max-width: 358px) {
+  .deck-styles {
+    --k: 0.167;
+  }
 }
