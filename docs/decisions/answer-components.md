@@ -109,6 +109,23 @@
   - 이 문서: 규약 본문이 확정본 그대로인지(고정값), 다섯 항목의 F1~F11이 모두 찼는지, 펜스 블록의 언어가 모두 F2에 적혀 있는지, F6의 B1~B7마다 근거가 하나 이상 있는지(해당 없으면 까닭), 그 `file:line`이 있는 파일·줄이고 그 줄에 적은 이름이 있는지.
   - 기존 넷의 지침(`common.md`의 '다이어그램'·'시각 요소', `finance.md`의 차트 줄 여섯, `pictures.md`)과 버전이 그대로인지(#367 C8 — 바꾸면 G3대로 버전을 올리고 시험의 고정값을 고친다).
 
+### 넣는 자리 (#608)
+답변에 그리는 것을 더하는 자리는 아래 여섯이다. 메시지의 자리는 시험이, 나머지 다섯은 타입 검사가 본다. 다섯은 읽기 전용 목록(`readonly Catalogued<…>[]`)이고 `catalogued(이름, 넣을 것)`(`packages/shared/src/answer-components.ts`)만 받는다. **이름은 `ANSWER_COMPONENTS`의 id이거나 `CARDS_AND_MARKS`(구성 요소가 아닌 카드 넷과 글 단계 일곱, 이름마다 까닭)의 이름이다.** 두 목록에 없는 이름을 넣으면 `pnpm typecheck`가 넣은 줄에서 그 이름과 목록에 올리는 방법을 말하며 실패한다. 조건을 붙여 넣거나, 두 갈래에 다른 이름을 넣거나, 이름을 조건으로 골라도 같다. 이름 없이 넣어도 실패한다. 이름이 타입에 구체적으로 남아 있을 때 오류가 이름과 방법을 말한다. 이름의 타입이 `string`으로 넓어지면 실패는 하지만 이름을 말하지 못하고 한글 안내가 문자 번호로 나온다. **이미 만든 목록에 나중에 넣거나(`push`, `splice`) 자리를 바꿔 넣는 것(`[0] =`)도 실패한다.** 새 것은 목록을 만드는 곳에 적는다.
+
+| 넣는 것 | 자리 | 파일 | 잡는 것 |
+|---|---|---|---|
+| 메시지의 파트와 필드 | `MessagePart` | `packages/shared/src/chat.ts` | `answer-catalog.test.ts` |
+| 도구 결과 카드 | `TOOL_CARDS` | `apps/web/src/chat/Parts.tsx` | 타입 |
+| 앱의 글 표식 | `remarkSteps`(강조 상자가 켜지면 하나 더), `rehypeSteps`(출처가 있는 답변은 뒤에 `md.citation`을 더하고, 출처 없는 범위와 표시 이름(`markId`)까지 있을 때만 앞에 `md.missing`을 더한다) | `apps/web/src/chat/Markdown.tsx` | 타입 |
+| 앱의 블록 | `BLOCKS` | `apps/web/src/chat/Markdown.tsx` | 타입 |
+| 서버의 글 표식 | `markdownHtml`의 `steps`(`htmlExtensions`는 이름을 풀어 라이브러리에 넘기는 곳이다) | `apps/server/src/artifacts/markdown.ts` | 타입 |
+| 서버의 블록 | `BLOCKS` | `apps/server/src/artifacts/visual.ts` | 타입 |
+
+- 적은 순서가 그리는 순서다. 블록은 먼저 받는 것이 그리고, 받는 것이 없으면 코드로 남는다. 같은 이름을 두 번 넣으면 둘 다 적은 순서대로 들어간다.
+- 목록에 올리는 방법의 문장은 `listIt` 한 곳에 있고, 시험과 타입 오류가 함께 쓴다(이름의 타입이 `string`이면 위에 적은 대로 읽을 수 있는 글로 나오지 않는다).
+- 카드와 블록은 이름이 붙은 채로 돌며 `.item`을 쓴다. 글 표식은 라이브러리가 고칠 수 있는 배열을 요구하므로 **넘기는 그 자리에서만** `inOrder`로 이름을 풀고, 푼 배열을 이름에 담지 않는다. 앱에서는 그 자리의 `useMemo`가 배열을 지녀 그릴 때마다 새로 만들지 않는다.
+- **자리가 아닌 곳에 그린 것은 자동으로 잡지 않는다.** 이미 있는 보기나 단계의 안, 다섯 자리를 거치지 않고 따로 붙인 것, 답변의 둘레, 서버가 만든 HTML을 고치는 곳이 그렇다. 이름이나 넣을 것의 타입을 `any`나 타입 단언으로 지운 것, 목록에 있는 다른 이름을 붙여 넣은 것, `{...catalogued(…), item: 다른 것}`처럼 이름이 붙은 것을 베껴 속만 바꾼 것, 라이브러리에 넘기는 자리에서 푼 배열에 더 붙인 것도 타입에 보이지 않는다. 다른 곳에 그려야 하면 PR에 까닭을 적어 리뷰에서 본다.
+
 ## 지도 항목 (#362)
 
 | 필드 | 값 |
@@ -150,7 +167,7 @@
 | F3 값의 출처 | (나) 모델이 쓴 값. 형식과 한도는 `parseVisualBlock`이 앱, 서버, 인용 검사에서 똑같이 정하고, 어긋나면 그리지 않는다. 숫자를 자료나 사용자가 준 값만 쓰라는 것은 지침이다. 폭포의 누계와 합계, 덤벨의 변화는 앱이 십진수로 정확히 계산한다 |
 | F4 그리는 곳 | 앱(React SVG, `apps/web/src/chat/visual/VisualBlock.tsx`)과 서버(스크립트 없는 SVG·HTML, `apps/server/src/artifacts/visual.ts`)가 같은 배치(`layout.ts`)를 쓴다 |
 | F5 표면별 표시 | S1 그림. 어긋나면 그 자리에 코드와 까닭 한 줄, 쓰는 중에는 자리 표시. S2·S3 S1과 같다(글이라 그대로 간다). S4 마크다운 아티팩트는 S1과 같고, 발표 자료는 만들 때의 그림이 HTML에 저장된다. S5·S6 서버의 그림(넓은 것과 좁은 것)과 접힌 표. 서버의 히트맵 칸에는 도움말이 없고 값은 표에 있다. S7 폭에 맞춰 다시 그리고, 값은 누르거나 '표로 보기'로 읽는다. S8 모르는 차트 종류면 코드와 까닭 |
-| F6 보안 경계 | 예외 없음. **B1** 해당 없음(키를 쓰는 곳이 없다. 값은 모두 답변 글에 있다). **B2** 바깥 자원을 부르지 않고, 원본의 CSP도 막는다(`artifactCsp` (`apps/server/src/artifacts/serve.ts:133`)). **B3** 해당 없음(바깥 자원을 받지 않는다). **B4** 모델의 스크립트를 돌리지 않는다. JSON을 검사해 정해진 도형으로만 그리고 글은 이스케이프한다(`escapeXml` (`packages/shared/src/visual/render.ts:51`), `esc` (`apps/server/src/artifacts/visual.ts:45`)). **B5** 블록은 글 파트의 글이라 답변과 함께 가려진다(`PART_FREE` (`apps/server/src/secrets/serialized.ts:368-372`)). 아티팩트는 저장하고 읽을 때 가리고(`scrubStored` (`apps/server/src/artifacts/store.ts:184`)), 발표 자료는 그리기 전에 장의 글을 가린다(`pageOf` (`apps/server/src/artifacts/store.ts:195`)). **B6** 마크다운 아티팩트로 공개 링크에 나갈 수 있고, 사전 검사가 그려진 그림의 글까지 읽는다(`parseVisualBlock` (`apps/server/src/public-links/markdown-links.ts:1043`), `checkVersion` (`apps/server/src/public-links/check.ts:441`)). **B7** 해당 없음(블록은 링크를 만들지 않는다. 주소도 글로만 보인다) |
+| F6 보안 경계 | 예외 없음. **B1** 해당 없음(키를 쓰는 곳이 없다. 값은 모두 답변 글에 있다). **B2** 바깥 자원을 부르지 않고, 원본의 CSP도 막는다(`artifactCsp` (`apps/server/src/artifacts/serve.ts:133`)). **B3** 해당 없음(바깥 자원을 받지 않는다). **B4** 모델의 스크립트를 돌리지 않는다. JSON을 검사해 정해진 도형으로만 그리고 글은 이스케이프한다(`escapeXml` (`packages/shared/src/visual/render.ts:51`), `esc` (`apps/server/src/artifacts/visual.ts:47`)). **B5** 블록은 글 파트의 글이라 답변과 함께 가려진다(`PART_FREE` (`apps/server/src/secrets/serialized.ts:368-372`)). 아티팩트는 저장하고 읽을 때 가리고(`scrubStored` (`apps/server/src/artifacts/store.ts:184`)), 발표 자료는 그리기 전에 장의 글을 가린다(`pageOf` (`apps/server/src/artifacts/store.ts:195`)). **B6** 마크다운 아티팩트로 공개 링크에 나갈 수 있고, 사전 검사가 그려진 그림의 글까지 읽는다(`parseVisualBlock` (`apps/server/src/public-links/markdown-links.ts:1043`), `checkVersion` (`apps/server/src/public-links/check.ts:441`)). **B7** 해당 없음(블록은 링크를 만들지 않는다. 주소도 글로만 보인다) |
 | F7 정책 | P1 청소년 계정 켬. P2 예약 실행 켬. P3 한 답에 3개까지 — 지침(서버 상한 없음). P4 켜고 끄는 곳 없음(늘 켜짐). #412에서 바꾸지 않고 있던 그대로 적었다 |
 | F8 모델 지침 | `apps/server/instructions/common.md`(`common@21`)의 '시각 요소' 절. 발표 자료의 규칙은 도구 설명 `ARTIFACT_CREATE_TOOL`(`packages/mcp-tools/src/artifacts.ts`) |
 | F9 시험 | 레지스트리 `VISUAL_COMPONENT.tests` |
@@ -236,3 +253,6 @@
   - 계열 이름은 모델이 쓴 글이라 범례에서도 넓은 글꼴의 자리로 잰다.
   - 보고서형 발표 자료의 어두운 화면에서 진한 히트맵 칸의 숫자가 3.93:1이던 것을 고쳤다. 스타일 파일의 색은 그대로 두고, 원 차트의 조각 위 숫자처럼 칸의 색에서 숫자의 색을 정한다.
   - 공통 지침을 `common@21`로 올렸다(덤벨의 쓰임, 한도, `null`, 예 하나). 앞의 열한 종류는 그림, 표, CSV가 그대로다(고정값 시험).
+- 2026-12-29 #608 — 카드, 글 표식, 블록을 목록에 있는 이름으로만 넣게 했다('넣는 자리'. 사용자 결정: 자리를 정하고, 자리 밖은 원칙과 리뷰로 본다).
+  - 앱과 서버의 배열과 갈래를 이름을 붙여 넣는 자리 다섯으로 옮겼다. 이름은 객체의 열쇠가 아니라 함수의 인자로 받는다(열쇠로 받으면 조건에 따라 이름이 타입에서 사라져 목록에 없는 것이 지나갔다). 목록은 읽기 전용이라 만든 뒤에 끼워 넣지 못한다(사용자 결정: 목록을 잠그기). 순서와 조건은 그대로이고, 시험 자료의 HTML이 앞뒤로 바이트까지 같다(그릴 때마다 바뀌는 id는 빼고 견줌).
+  - 구성 요소가 아닌 카드 넷과 글 단계 일곱을 까닭과 함께 `CARDS_AND_MARKS`에 적었다. 저장 형식과 지침은 그대로다.

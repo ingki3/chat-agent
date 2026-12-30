@@ -9,7 +9,8 @@ import { WEB_IMAGE_LIMITS } from "./web-images.js";
  * checked by apps/server/test/answer-components.test.ts. The first entry is the map (#362), the second the finance
  * chart (#306, #402), the third the visual blocks (#265, #412), then the answer's pictures and the diagrams (#608).
  * Kept small on purpose: what the code can check, not the whole document. A message part, or a field of one that may be
- * left out, is a component's here or is in `NOT_COMPONENTS` with why (answer-catalog.test.ts).
+ * left out, is a component's here or is in `NOT_COMPONENTS` with why (answer-catalog.test.ts); a card, a mark of the
+ * text or a block goes into its place by a name that is here or in `CARDS_AND_MARKS` (`catalogued`).
  */
 export const ANSWER_COMPONENT_CONVENTION = "v1";
 
@@ -18,9 +19,9 @@ export type ComponentTest = { file: string; test: string };
 
 export type TemplateLine = "T1" | "T2" | "T3" | "T4" | "T5" | "T6";
 
-export type AnswerComponent = {
+export type AnswerComponent<Id extends string> = {
   /** F1: the component's id, its name on screen, its issue. */
-  id: string;
+  id: Id;
   name: string;
   issue: number;
   /** F2: (가) an optional field of an existing part (M2), (나) a fenced block in a text part, by its languages, (다) a part. */
@@ -46,7 +47,7 @@ export type AnswerComponent = {
 };
 
 /** `map` — 장소 목록과 지도 (#362): the `table` part's optional `map` field, Naver's map in a frame of its own. */
-export const MAP_COMPONENT: AnswerComponent = {
+export const MAP_COMPONENT: AnswerComponent<"map"> = {
   id: "map",
   name: "장소 목록과 지도",
   issue: 362,
@@ -119,7 +120,7 @@ export const MAP_COMPONENT: AnswerComponent = {
  * field, the exact version of a chart artifact the server drew. An indicator is a part of this component, never one of
  * its own: a new one adds its tests to T1 and T6 here.
  */
-export const FINANCE_CHART_COMPONENT: AnswerComponent = {
+export const FINANCE_CHART_COMPONENT: AnswerComponent<"finance-chart"> = {
   id: "finance-chart",
   name: "금융 차트",
   issue: 306,
@@ -202,7 +203,7 @@ export const FINANCE_CHART_COMPONENT: AnswerComponent = {
  * `visual` — 시각 블록 (#265): charts and cards the model writes as JSON in a fenced block, one component whatever the
  * block's language. A chart type (the waterfall, the heatmap, the dumbbell, #412) is a part of it: a new one adds its tests to T1 and T6 here.
  */
-export const VISUAL_COMPONENT: AnswerComponent = {
+export const VISUAL_COMPONENT: AnswerComponent<"visual"> = {
   id: "visual",
   name: "시각 블록",
   issue: 265,
@@ -302,7 +303,7 @@ export const VISUAL_COMPONENT: AnswerComponent = {
  * `picture` — 답변 그림 (#307, #328, #332): the `file_ref` part's optional `figure` field, the server's own copy of a
  * web picture. Its caption is text the model wrote; everything else is the server's record.
  */
-export const PICTURE_COMPONENT: AnswerComponent = {
+export const PICTURE_COMPONENT: AnswerComponent<"picture"> = {
   id: "picture",
   name: "답변 그림",
   issue: 307,
@@ -360,7 +361,7 @@ export const PICTURE_COMPONENT: AnswerComponent = {
 };
 
 /** `mermaid` — 다이어그램 (#182, #200, #183): a diagram the model writes as code in a fenced block. */
-export const MERMAID_COMPONENT: AnswerComponent = {
+export const MERMAID_COMPONENT: AnswerComponent<"mermaid"> = {
   id: "mermaid",
   name: "다이어그램",
   issue: 182,
@@ -419,13 +420,13 @@ export const MERMAID_COMPONENT: AnswerComponent = {
 };
 
 /** The registry: components made to the convention. */
-export const ANSWER_COMPONENTS: readonly AnswerComponent[] = [
+export const ANSWER_COMPONENTS = [
   MAP_COMPONENT,
   FINANCE_CHART_COMPONENT,
   VISUAL_COMPONENT,
   PICTURE_COMPONENT,
   MERMAID_COMPONENT,
-];
+] as const satisfies readonly AnswerComponent<string>[];
 
 /**
  * The other message parts and the fields of one that may be left out — `part.field`, however deep, each by its own name —
@@ -485,3 +486,44 @@ export const NOT_COMPONENTS: Readonly<Record<string, string>> = {
   research: "깊이 조사 카드. 규약은 #267에서 정한다",
   reasoning: "밖으로 나가지 않는 파트",
 };
+
+/** The cards drawn from a tool's result and the marks of the text that are no component, with why (#608). */
+export const CARDS_AND_MARKS = {
+  "card.schedule": "예약 확인 카드. 규약은 #267에서 정한다",
+  "card.memory": "기억 확인 카드. 규약은 #267에서 정한다",
+  "card.video": "영상 만들기 카드. 규약은 #267에서 정한다",
+  "card.compose": "영상 합치기 카드. 규약은 #267에서 정한다",
+  "md.positions": "보이는 것 없음(글의 위치)",
+  "md.base": "글의 기본 모양(문단, 목록, 표, 링크, 코드)",
+  "md.html": "글에 든 HTML을 글자로 보인다. 표 칸의 줄바꿈 포함",
+  "md.math": "수식",
+  "md.highlight": "코드의 색",
+  "md.citation": "출처 번호",
+  "md.missing": "출처 없는 문단 표시",
+} as const;
+
+/** What to do with a name that is in no list (#608), written here alone: what `catalogued` and answer-catalog.test.ts say. */
+export const listIt = <Others extends string>(others: Others) =>
+  `답변에 그림, 차트, 지도, 카드처럼 보이는 요소이면 규약(docs/decisions/answer-components.md)대로 ANSWER_COMPONENTS에 먼저 올리고, 요소가 아니면 packages/shared/src/answer-components.ts의 ${others}에 까닭을 한 줄 적는다.` as const;
+
+/** The names a card, a mark or a block of an answer goes in by. */
+export type CatalogId = (typeof ANSWER_COMPONENTS)[number]["id"] | keyof typeof CARDS_AND_MARKS;
+type ListFirst<Name extends string> =
+  `목록에 없는 것: ${Name} — ${ReturnType<typeof listIt<"CARDS_AND_MARKS">>}`;
+declare const inCatalogue: unique symbol;
+/** A thing an answer draws that went through `catalogued`: nothing else makes one. */
+export type Catalogued<T> = { readonly item: T; readonly [inCatalogue]: true };
+/**
+ * One thing an answer draws (#608) — a card of a tool's result, a step that reads its text, a block drawn from a fence —
+ * by its name in the catalogue. A name that is not there, also one of several a condition chooses from, is a type error
+ * at that very line, which names it and says how to list it.
+ */
+export const catalogued = <Name extends string, T>(
+  _name: Name extends CatalogId ? Name : ListFirst<Name>,
+  item: T,
+) => ({ item }) as Catalogued<T>;
+/**
+ * The things themselves, in their order, for a library that takes a plain array: made right where it is handed over. A
+ * place is kept as a `readonly Catalogued<T>[]`, so that nothing can be put into it once it is made.
+ */
+export const inOrder = <T>(...things: readonly Catalogued<T>[]): T[] => things.map((t) => t.item);

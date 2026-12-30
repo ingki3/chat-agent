@@ -1,7 +1,16 @@
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
 import * as mini from "zod/mini";
-import { ANSWER_COMPONENTS, Message, MessagePart, NOT_COMPONENTS } from "@agentlee/shared";
+import {
+  ANSWER_COMPONENTS,
+  CARDS_AND_MARKS,
+  type Catalogued,
+  Message,
+  MessagePart,
+  NOT_COMPONENTS,
+  catalogued,
+  inOrder,
+} from "@agentlee/shared";
 import { LIST_IT, named, partNames, unknownShape } from "./helpers/answer-parts.js";
 
 /**
@@ -290,5 +299,80 @@ describe("a new part or field of an answer is listed first (#608)", () => {
     ],
   ])("the whole of what it says: %s", (_n, parts, whole) => {
     expect(said(parts)).toBe(whole);
+  });
+});
+
+/**
+ * The places an answer's cards, marks and blocks go into (`readonly Catalogued<T>[]`: `Parts.tsx`, `Markdown.tsx`, the
+ * server's `markdown.ts` and `visual.ts`) take only things that say a name of the catalogue (`catalogued`), and nothing
+ * once they are made. The type check says so, not this run: `pnpm typecheck` fails here ("Unused '@ts-expect-error'
+ * directive") when another name, or a late one, gets through.
+ */
+describe("a card, a mark or a block goes in by a name that is listed first (#608)", () => {
+  const on = Math.random() < 2;
+  const base = [catalogued("md.base", 1), catalogued("md.html", 2)];
+  it("takes the names of the catalogue and gives the things back in the order they are written", () => {
+    expect(inOrder(...base, ...(on ? [catalogued("md.math", 3)] : []), catalogued("visual", 4))).toEqual([
+      1, 2, 3, 4,
+    ]);
+    expect(inOrder(...base, ...(on ? [] : [catalogued("md.math", 3)]))).toEqual([1, 2]);
+    expect(inOrder(catalogued(on ? "md.math" : "card.schedule", 5))).toEqual([5]);
+    // The same name twice: both stay, neither takes the other's place.
+    expect(inOrder(...base, catalogued("md.base", 6))).toEqual([1, 2, 6]);
+    for (const [name, why] of Object.entries(CARDS_AND_MARKS)) expect(why.trim(), name).not.toBe("");
+    expect(ANSWER_COMPONENTS.map((c) => c.id).filter((id) => id in CARDS_AND_MARKS)).toEqual([]);
+  });
+
+  it("any other name is a type error", () => {
+    // @ts-expect-error a card that is not listed
+    inOrder(...base, catalogued("card.form", 3));
+    // @ts-expect-error … nor one added by a condition
+    inOrder(...base, ...(on ? [catalogued("card.form", 3)] : []));
+    // @ts-expect-error … nor one of two branches
+    inOrder(...base, ...(on ? [catalogued("card.form", 3)] : [catalogued("md.math", 3)]));
+    // @ts-expect-error … nor a name a condition chooses
+    inOrder(...base, catalogued(on ? "card.form" : "md.math", 3));
+    // @ts-expect-error … nor one whose value has no type of its own (a plugin without types)
+    inOrder(...base, catalogued("card.form", JSON.parse("3")));
+    // @ts-expect-error a message field is no name for a card or a mark
+    inOrder(...base, catalogued("table.source", 3));
+    // @ts-expect-error a name of any text
+    inOrder(...base, catalogued(String(on), 3));
+    // @ts-expect-error … nor the names of a table that does not say them
+    inOrder(...Object.entries({} as Record<string, number>).map(([name, n]) => catalogued(name, n)));
+    // @ts-expect-error a thing put in without a name
+    inOrder(...base, 3);
+    // @ts-expect-error … nor one made to look as if it had one
+    inOrder(...base, { item: 3 });
+  });
+
+  it("nothing goes into a place once it is made", () => {
+    const place: readonly Catalogued<number>[] = [...base];
+    const late = () => {
+      // @ts-expect-error a thing without a name put at the end
+      place.push(3);
+      // @ts-expect-error … nor one with a name of the catalogue: it is written where the place is made
+      place.push(catalogued("md.math", 3));
+      // @ts-expect-error put in another's stead
+      place[0] = 3;
+      // @ts-expect-error … nor one with a name
+      place[0] = catalogued("md.math", 3);
+      // @ts-expect-error put in between
+      place.splice(0, 1, 3);
+      // @ts-expect-error the thing under a name changed for another
+      place[0]!.item = 3;
+    };
+    expect(late).toBeTypeOf("function");
+    expect(inOrder(...place)).toEqual([1, 2]);
+  });
+
+  it("the error names what is missing and says how to list it, in the words of the failures above", () => {
+    const said =
+      "목록에 없는 것: card.form — 답변에 그림, 차트, 지도, 카드처럼 보이는 요소이면 규약(docs/decisions/answer-components.md)대로 ANSWER_COMPONENTS에 먼저 올리고, 요소가 아니면 packages/shared/src/answer-components.ts의 CARDS_AND_MARKS에 까닭을 한 줄 적는다.";
+    // The type `catalogued` asks of such a name is this very text.
+    type Asked = Parameters<typeof catalogued<"card.form", number>>[0];
+    const same: Asked extends typeof said ? true : false = true;
+    expect(same).toBe(true);
+    expect(TODO(["card.form"]).replace("NOT_COMPONENTS", "CARDS_AND_MARKS")).toBe(said);
   });
 });
