@@ -400,6 +400,7 @@ test("document PDF from the isolated renderer; another family member gets 403 on
   if (!SERVER_RENDERS) {
     // No isolation here, so no PDF: the page says so. Then a stand-in answer shows what the button saves (#641).
     expect(await press()).toBe(503);
+    await expect(error).toBeVisible();
     await expect(error).toHaveText("PDF 파일을 만들지 못했어요. 잠시 뒤 다시 해 보세요.");
     const disposition = `attachment; filename="artifact.pdf"; filename*=UTF-8''${encodeURIComponent("여행 계획.pdf")}`;
     await page.route(`**${pdf}`, (r) =>
