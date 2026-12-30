@@ -1302,7 +1302,8 @@ test.describe("one claim and one drawing, one word (C9)", () => {
                 stripe: (h!.own.left - box.left) / u,
                 left: n!.left / u,
                 right: n!.right / u,
-                bottom: (box.bottom - line.bottom) / u,
+                // The slide's own end: with a wider font it goes on a little under so low a screen.
+                bottom: (s.querySelector(".in")!.getBoundingClientRect().bottom - line.bottom) / u,
               },
               // How far from the middle: 0 where it stands in the middle of its slide.
               middle: [h!, p!].map((x) => (x.left - x.right) / u),

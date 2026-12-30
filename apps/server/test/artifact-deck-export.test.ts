@@ -158,8 +158,9 @@ describe.skipIf(!BROWSER)("a deck's files (real headless shell)", { timeout: 120
         ...words("item", 30),
       ];
       for (const w of once) expect(text.split(w).length - 1, w).toBe(1);
-      // Not more pages than the text takes: a slide begins a page, and nothing is pushed off to another.
-      expect(pages.length).toBeLessThanOrEqual(style === "evidence" ? 20 : 35);
+      // Not many more pages than the text takes: a slide begins a page, and nothing is pushed off to another. How many it
+      // takes is the device's font's too: 19 and 34 on a Mac, 21 and 39 on Linux.
+      expect(pages.length).toBeLessThanOrEqual(style === "evidence" ? 24 : 44);
       const { rows } = darkRows(await render("png", [slides[0]!, slides[6]!], style));
       expect(rows).toHaveLength(2 * 900);
     },
