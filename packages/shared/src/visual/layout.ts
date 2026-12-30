@@ -1,4 +1,5 @@
 import {
+  ampleWidth,
   alignedTicks,
   axisLabels,
   fitText,
@@ -676,8 +677,6 @@ function horizontal(spec: BarLikeChart, width: number): ChartLayout {
   const barT = Math.min(16, (rowH - 10 - (m - 1) * 2) / m);
   const nameW = Math.min(width * 0.34, Math.max(...spec.labels.map((l) => textWidth(l, TICK))));
   const labelW = nameW + 10;
-  // `+ 10 - 10` may round to a hair less than the longest name ("10월" became "10…", #575) or a hair more: the wider.
-  const nameRoom = Math.max(nameW, labelW - 10);
   const ends = m === 1 && n <= 30;
   const endW = ends ? Math.max(...vs.map((v) => textWidth(formatNumber(v), TICK))) + 8 : 0;
   // A negative bar's value label goes left of its end: room for it before the category labels (#265 review).
@@ -715,6 +714,10 @@ function horizontal(spec: BarLikeChart, width: number): ChartLayout {
   const plotTop = top + (cap ? 20 : 4);
   const plotH = rowH * n;
   const plotBottom = plotTop + plotH;
+  // `+ 10 - 10` may round to a hair less than the longest name ("10월" became "10…", #575): one that surely has room
+  // between the drawing's edge and the plot is written whole, any other as it always was.
+  const nameText = (l: string) =>
+    textWidth(l, TICK) <= nameW && ampleWidth(l, TICK) <= n1(plotL - 8) ? l : fitText(l, TICK, labelW - 10);
   const x = (v: number) => plotL + ((v - t0.lo) / (t0.hi - t0.lo)) * plotW;
   t0.ticks.forEach((t, k) => {
     const X = n1(x(t));
@@ -746,7 +749,7 @@ function horizontal(spec: BarLikeChart, width: number): ChartLayout {
       k: "text",
       x: n1(plotL - 8),
       y: n1(y0 + rowH / 2 + 4),
-      t: fitText(l, TICK, nameRoom),
+      t: nameText(l),
       size: TICK,
       fill: "fg",
       anchor: "end",

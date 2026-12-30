@@ -219,6 +219,33 @@ export function textWidth(s: string, size: number, wide = false): number {
   return w * size;
 }
 
+/**
+ * The most each kind of letter takes, in ems (#575): not under `textWidth`'s wide estimate, nor under what Chromium drew
+ * at 11px in the drawing's fonts, Apple SD Gothic Neo, AppleGothic and Arial. The first kind a letter is of counts.
+ */
+const AMPLE: [RegExp, number][] = [
+  [/ /, 0.32],
+  [/[il.,:()]/, 0.5],
+  [/[MWmw%@]/, 1.03],
+  [/[A-Z&=~]/, 0.82],
+  [/[!-~]/, 0.69],
+  // Hangul, kana, ideographs, full-width forms, Latin-1, dashes and quotes, arrows, circled letters, shapes, units.
+  [
+    /[\uac00-\ud7a3\u3041-\u3096\u30a0-\u30ff\u3400-\u9fff\uff01-\uff5e\u00a0-\u00ff\u2010-\u2027\u2190-\u2199\u2460-\u25fc\u3001-\u3029\u3380-\u33dd]/,
+    1,
+  ],
+  [/[\u2000-\u2bff\u{1f000}-\u{1faff}]/u, 1.75],
+];
+/** A letter of none of these: more than any measured (the widest took 6.49 ems). */
+const AMPLE_ELSE = 6.5;
+
+/**
+ * The width `s` surely has room in, whichever of those fonts draws it: for what is written whole only then. Wider than
+ * most texts are; `textWidth` stays the measure for the rest.
+ */
+export const ampleWidth = (s: string, size: number): number =>
+  size * [...s].reduce((w, ch) => w + (AMPLE.find(([kind]) => kind.test(ch))?.[1] ?? AMPLE_ELSE), 0);
+
 /** `s` cut with "…" to fit `max` px. */
 export function fitText(s: string, size: number, max: number, wide = false): string {
   if (textWidth(s, size, wide) <= max) return s;

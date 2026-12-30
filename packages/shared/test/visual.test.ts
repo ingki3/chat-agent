@@ -6,6 +6,7 @@ import {
   DIAGRAM_PALETTE,
   VISUAL_LIMITS,
   alignedTicks,
+  ampleWidth,
   axisLabels,
   exactSum,
   formatTotal,
@@ -19,6 +20,7 @@ import {
   contrastRatio,
   csvText,
   fenceClosed,
+  fitText,
   formatNumber,
   niceTicks,
   parseVisualBlock,
@@ -31,7 +33,7 @@ import {
   type InlineChart,
   type VzShape,
 } from "../src/index.js";
-import { overlaps as widestOverlaps, texts } from "./visual-letters.js";
+import { overlaps as widestOverlaps, texts, widest } from "./visual-letters.js";
 
 /** The spec of a valid chart (the test fails on a reason). */
 function chart(spec: unknown): InlineChart {
@@ -1009,7 +1011,7 @@ describe("#265 review 2차: direct labels never sit on category labels", () => {
   });
 });
 
-describe("#575: a horizontal bar's name is cut only where it has no room", () => {
+describe("#575: a horizontal bar's name is not cut where it surely has room", () => {
   const hbar = (labels: string[]) =>
     chart({ type: "hbar", labels, series: [{ name: "생활비", values: labels.map((_, i) => 120 + i) }] });
   const names = (l: ChartLayout) =>
@@ -1044,8 +1046,15 @@ describe("#575: a horizontal bar's name is cut only where it has no room", () =>
       expect(names(chartLayout(hbar(months(8, 12)), width))).toEqual(["8월", "9월", "10월", "11월", "12월"]);
   });
 
-  it("only a name wider than 34% of the drawing ends in …, whatever the names beside it (C1)", () => {
-    for (const labels of CHARTS)
+  /** The names as they were drawn before #575 (at the same place, 11px). */
+  const before = (labels: string[], width: number) => {
+    const room = Math.min(width * 0.34, Math.max(...labels.map((l) => textWidth(l, 11)))) + 10 - 10;
+    return labels.map((l) => fitText(l, 11, room));
+  };
+  const nameOf = (l: ChartLayout) => texts(l).find((t) => t.fill === "fg" && t.anchor === "end")!;
+
+  it("a name of months or Hangul ends in … only where it is wider than 34%, whatever is beside it (C1)", () => {
+    for (const labels of [...[...months(1, 40), ...HANGUL].map((l) => [l]), months(1, 40), HANGUL])
       for (const width of [280, 360, 760])
         expect(
           names(chartLayout(hbar(labels), width)).map((t) => t.endsWith("…")),
@@ -1062,6 +1071,70 @@ describe("#575: a horizontal bar's name is cut only where it has no room", () =>
   it("a name that was whole at the very edge of its room still is (C2)", () => {
     // 127.16000000000003px wide, where 34% of 374 is 127.16000000000001: only `+ 10 - 10` rounds it to a fit.
     expect(names(chartLayout(hbar(["1234567890123456rriiA"]), 374))).toEqual(["1234567890123456rriiA"]);
+  });
+
+  it("names of digits and brackets that were cut inside the drawing are as they were (C3, reviews 1 and 2)", () => {
+    for (const [l, width] of [
+      ["12345678901234567A8", 360],
+      ["[0r](00)(00)(00)(00)0000", 390],
+    ] as const) {
+      const drawn = chartLayout(hbar([l]), width);
+      expect(before([l], width)[0]).toMatch(/…$/);
+      expect(names(drawn)).toEqual(before([l], width));
+      expect(nameOf(drawn).size).toBe(11);
+      expect(widestOverlaps(drawn)).toEqual([]);
+    }
+  });
+
+  it("the ample width is never under the wide estimate, the test's widest letters or a measured one", () => {
+    const under: string[] = [];
+    for (let c = 0x20; c < 0x20000; c++) {
+      if ((c >= 0x7f && c < 0xa0) || (c >= 0xd800 && c < 0xe000) || c === 0x2028 || c === 0x2029) continue;
+      const ch = String.fromCodePoint(c);
+      if (ampleWidth(ch, 1) < Math.max(textWidth(ch, 1, true), widest(ch, 1))) under.push(ch);
+    }
+    expect(under).toEqual([]);
+    // Chromium at 11px, the widest of the four fonts: the letters both estimates hold too narrow, one of each kind.
+    const MEASURED = { "(": 0.5, ":": 0.5, ".": 0.345, "0": 0.68, "~": 0.73, "=": 0.768, "&": 0.815, "%": 1 };
+    for (const [ch, w] of Object.entries({
+      ...MEASURED,
+      W: 1.023,
+      "@": 1.015,
+      "★": 1.022,
+      "℃": 1.193,
+      "🏠": 1.273,
+    }))
+      expect(ampleWidth(ch, 1), ch).toBeGreaterThanOrEqual(w);
+  });
+
+  it("no name that was inside is out now, and one is whole or as it was (C2, C3)", () => {
+    const LETTERS = {
+      digits: "1234567890",
+      capitals: "MANWOMBERS",
+      mixed: "2026년A동1203호KTXm",
+      brackets: "[0r](00):[1]r(2024):0",
+      // The review's own name, all of it: its counterexample is one of these.
+      review: "[0r](00)(00)(00)(00)0000",
+    };
+    let madeWhole = 0;
+    let asItWas = 0;
+    for (const letters of Object.values(LETTERS))
+      for (const width of [280, 360, 390, 760])
+        for (let from = 0; from < letters.length; from++)
+          for (let n = 2; n <= 40; n++) {
+            const l = letters.repeat(41).slice(from, from + n);
+            if (textWidth(l, 11) > width * 0.34) break;
+            const now = nameOf(chartLayout(hbar([l]), width));
+            const old = before([l], width)[0]!;
+            expect(now.size).toBe(11);
+            expect([l, old]).toContain(now.t);
+            if (old !== l && now.t === l) madeWhole++;
+            else if (old !== l) asItWas++;
+            if (widest(old, 11) <= now.x + 0.1)
+              expect(widest(now.t, 11), `${l} ${width}`).toBeLessThanOrEqual(now.x + 0.1);
+          }
+    expect(madeWhole).toBeGreaterThan(0);
+    expect(asItWas).toBeGreaterThan(0);
   });
 
   it("no name leaves the drawing or lies on another text, even in the widest letters (C3)", () => {
