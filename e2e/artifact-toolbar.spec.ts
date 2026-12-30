@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import { expect, test, type Page, type Route } from "@playwright/test";
+import { TITLE, comeBack, openDocument } from "./deck-style-dialog-helpers.js";
 import { SON, csrf, newConversation, newMember, signIn, useAccount } from "./helpers.js";
 
 /**
@@ -341,3 +342,109 @@ for (const kind of Object.keys(SCREENS) as Kind[])
     }
     await ctx.close();
   });
+
+/** What only the owner has (#646): the two buttons, and the window each opens. */
+const OWNERS = [
+  ["share-open", "share-dialog"],
+  ["public-link-open", "public-link-dialog"],
+] as const;
+const bothButtons = async (page: Page, n: 0 | 1) => {
+  for (const [button] of OWNERS) await expect(page.getByTestId(button)).toHaveCount(n);
+};
+/** From here on: which of them, or of the way back, were taken out of the page, even for a moment. */
+async function watchGone(page: Page) {
+  await page.evaluate(
+    (ids) => {
+      const gone: string[] = [];
+      Object.assign(window, { gone });
+      new MutationObserver((changes) => {
+        for (const node of changes.flatMap((c) => [...c.removedNodes]))
+          if (node instanceof Element)
+            for (const id of ids) {
+              const it = `[data-testid="${id}"]`;
+              if (node.matches(it) || node.querySelector(it)) gone.push(id);
+            }
+      }).observe(document.body, { childList: true, subtree: true });
+    },
+    [...OWNERS.flat(), "artifact-back"],
+  );
+  return () => page.evaluate(() => (window as unknown as { gone: string[] }).gone);
+}
+
+for (const [button, dialog] of OWNERS) {
+  test(`${button}: there only while said to be theirs; its window closes with it and does not come back by itself (#646 C3)`, async ({
+    page,
+    baseURL,
+  }) => {
+    const h = await openDocument(page, baseURL!);
+    await bothButtons(page, 1);
+    let mine = true;
+    await page.route(`**/api/artifacts/${h.id}`, async (r) => {
+      const d = (await (await r.fetch()).json()) as object;
+      await r.fulfill({ json: { ...d, mine: mine || undefined } });
+    });
+    await page.getByTestId(button).click();
+    await expect(page.getByTestId(dialog)).toBeVisible();
+    mine = false;
+    await comeBack(page);
+    await expect(page.getByTestId(dialog)).toHaveCount(0);
+    await bothButtons(page, 0);
+    mine = true;
+    await comeBack(page);
+    await bothButtons(page, 1);
+    await expect(page.getByTestId(dialog)).toHaveCount(0);
+    await h.here();
+    expect(h.writes).toEqual([]);
+  });
+
+  test(`${button}: it and its window stay while the document is read again and as a new version comes, and go with a failed read (#646 C2)`, async ({
+    page,
+    baseURL,
+  }) => {
+    const h = await openDocument(page, baseURL!);
+    await bothButtons(page, 1);
+    await page.getByTestId(button).click();
+    await expect(page.getByTestId(dialog)).toBeVisible();
+    const gone = await watchGone(page);
+    h.s.holding = true;
+    await comeBack(page);
+    await expect.poll(() => h.held.length).toBeGreaterThan(0);
+    await bothButtons(page, 1);
+    await expect(page.getByTestId(dialog)).toBeVisible();
+    await h.update(2);
+    await h.release();
+    await expect(page.getByTestId("artifact-version")).toHaveValue("2");
+    await expect(page.getByTestId("artifact-title")).toContainText(TITLE); // the read is confirmed
+    await bothButtons(page, 1);
+    await expect(page.getByTestId(dialog)).toBeVisible();
+    expect(await gone()).toEqual([]);
+
+    h.s.status = 500;
+    await comeBack(page);
+    await expect(page.getByText("불러오지 못했어요.")).toBeVisible();
+    await expect(page.getByTestId(dialog)).toHaveCount(0);
+    await bothButtons(page, 0);
+    await h.here();
+    expect(h.writes).toEqual([]);
+  });
+}
+
+test("the owner's buttons stay all through a revert (#646 C2)", async ({ page, baseURL }) => {
+  const h = await openDocument(page, baseURL!);
+  await h.update(2);
+  await comeBack(page);
+  await expect(page.getByTestId("artifact-version")).toHaveValue("2");
+  await page.getByTestId("artifact-version").selectOption("1");
+  await expect(page.getByTestId("artifact-revert")).toBeVisible();
+  await bothButtons(page, 1);
+  const gone = await watchGone(page);
+  h.s.holding = true;
+  await page.getByTestId("artifact-revert").click();
+  await expect(page.getByTestId("artifact-version")).toHaveValue("3");
+  await expect.poll(() => h.held.length).toBeGreaterThan(0);
+  await bothButtons(page, 1);
+  await h.release();
+  await expect(page.getByTestId("artifact-title")).toContainText(TITLE);
+  await bothButtons(page, 1);
+  expect(await gone()).toEqual([]);
+});
