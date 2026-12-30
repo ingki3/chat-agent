@@ -325,8 +325,8 @@ export function useArtifactViewer(id: string, control?: VersionControl) {
   return {
     // Access lost (#29): nothing of the artifact is shown any more.
     revoked,
-    /** The caller owns it (said by the access stream): sharing is offered (#52). */
-    owner,
+    /** The caller owns it, said by the access stream and by the detail both: sharing is offered (#52, #646). */
+    owner: owner && !!data?.mine,
     data: revoked ? undefined : data,
     error: query.error,
     version,

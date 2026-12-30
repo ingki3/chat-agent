@@ -384,6 +384,30 @@ for (const [name, shared, back] of [
     expect(h.writes).toEqual([]);
   });
 
+/**
+ * Before the page is opened: `await heard()` once the page itself has taken the answer that the caller owns the document
+ * (it closes that stream as it does, `useAccessWatch`) and has had two frames since to draw in.
+ */
+async function hearOwner(page: Page, id: string) {
+  await page.addInitScript((path) => {
+    const Native = window.EventSource;
+    window.EventSource = class extends Native {
+      constructor(url: string | URL, init?: EventSourceInit) {
+        super(url, init);
+        if (new URL(this.url).pathname !== path) return;
+        let owner = false;
+        this.addEventListener("owner", () => (owner = true));
+        this.close = () => {
+          super.close();
+          const drawn = () => (document.documentElement.dataset.heardOwner = "1");
+          if (owner) requestAnimationFrame(() => requestAnimationFrame(drawn));
+        };
+      }
+    };
+  }, `/api/artifacts/${id}/access`);
+  return () => expect(page.locator("html[data-heard-owner]")).toHaveCount(1);
+}
+
 test("B3: the window opens only by an answer confirmed for the page's account", async ({
   page,
   baseURL,
@@ -400,6 +424,7 @@ test("B3: the window opens only by an answer confirmed for the page's account", 
   const access: Route[] = [];
   await page.route(`**/api/artifacts/${h.id}/access**`, (r) => void access.push(r));
   await other.use(page);
+  const heard = await hearOwner(page, h.id);
   await page.goto(`/a/${h.id}`);
   await expect(page.getByTestId("whoami")).toHaveText(other.name);
   await expect(page.getByTestId("artifact-title")).toContainText(TITLE);
@@ -409,10 +434,12 @@ test("B3: the window opens only by an answer confirmed for the page's account", 
   await useAccount(page, SON);
   await page.unroute(`**/api/artifacts/${h.id}/access**`);
   for (const r of access) await r.continue().catch(() => {}); // one may have been given up
-  // The page has heard it.
-  await expect(page.locator(".artifact-bar").getByTestId("share-open")).toBeVisible();
+  // The page has heard it and had two frames to draw in: none of the owner's buttons (#646).
+  await heard();
   await expect(page.getByTestId("whoami")).toHaveText(other.name);
   await expect(menu(page)).toHaveCount(0);
+  await expect(page.getByTestId("share-open")).toHaveCount(0);
+  await expect(page.getByTestId("public-link-open")).toHaveCount(0);
   await shut(page);
   await h.here();
   expect(h.writes).toEqual([]);
