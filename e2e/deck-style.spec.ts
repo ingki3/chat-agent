@@ -7,8 +7,9 @@ import { DECK_SLIDES, deckBefore } from "../apps/server/test/helpers/deck-before
 
 /**
  * How the styles of a deck look in a browser (#591): every value of a DESIGN.md shows on a wide screen, a phone and
- * paper (C1), the basic style looks as decks did before (C2), and the report style as its approved sample (C3). The page
- * alone, without the app: its paging there is e2e/artifact-deck.spec.ts. Every slide is made up.
+ * paper (C1), the basic style looks as decks did before (C2), and the report style as its approved sample (C3), and so
+ * do the style of one drawing and the style of one word (C9). The page alone, without the app: its paging there is
+ * e2e/artifact-deck.spec.ts. Every slide is made up.
  */
 test.skip(({ isMobile }) => isMobile, "the widths are set here");
 
@@ -184,11 +185,11 @@ const BOLD_FRAMED = `${BOLD},td:first-child,td[class^=v-],.qa h3+p`;
  * round spot, the Q) grows with them, not with `rounded.box`.
  */
 const CORNERS = ["top-left", "top-right", "bottom-right", "bottom-left"].map((c) => `border-${c}-radius`);
-const STAYS: [why: string, looks: RegExp, of: string, style?: Id][] = [
+const STAYS: [why: string, looks: RegExp, of: string, style?: "basic" | "framed"][] = [
   ["code is in a font of its own", /^font-family$/, "code"],
   ["a drawing's letters are as large as the drawing", /^font-size$/, "svg text"],
   ["what stands out", /^font-weight$/, BOLD, "basic"],
-  ["what stands out", /^font-weight$/, BOLD_FRAMED, "conclusion"],
+  ["what stands out", /^font-weight$/, BOLD_FRAMED, "framed"],
   ["what stands out: a mark, an arrow, the Q", /^font-weight$/, "li,.qa h3 | ::before ::first-letter"],
   ["a grey that is see-through, on any paper", /^(background|border-.*)-color$/, "code,pre,blockquote,hr"],
   ["the colours after a chart's first", /^(fill|stroke)$/, 'svg [style*="vz-s"]:not([style*="vz-s0"])'],
@@ -214,14 +215,27 @@ const BUT: Record<string, [basic: string, framed: string]> = {
   "line-height": ["", ""],
 };
 const FRAMED = "header :is(h1,h2)";
-const SHOWS: [place: string, look: string, basic: string, framed?: string][] = [
+type Own = Partial<Record<Id, string>>;
+/** What the two styles of ③ leave out of a framed one's: a topic's band, an answer's colour. */
+const REPORT_ONLY: Own = { evidence: "", bigword: "" };
+const SHOWS: [place: string, look: string, basic: string, framed?: string, own?: Own][] = [
   ["colors.surface", "background-color", "body"],
   [
     "colors.on-surface",
     "color",
     ".in>:is(h1,h2,h3,p),li:not(.vz *),td",
     `${FRAMED},.bd>p,li:not(.vz *,.qa *),td:not([class^=v-])`,
+    { evidence: `${FRAMED},li:not(.vz *),td:not([class^=v-])`, bigword: FRAMED },
   ],
+  [
+    "colors.muted",
+    "color",
+    "",
+    "",
+    { evidence: ".bd>p", bigword: ".bd>p,.bd>:is(ul,ol)>li,.bd>.tw td:not([class^=v-])" },
+  ],
+  ["colors.primary", "border-left-color", "", "", { evidence: "header h2" }],
+  ["colors.primary", "color", "", "", { bigword: "header strong" }],
   ["colors.on-surface", "fill", 'svg text[style*="vz-fg"]'],
   [
     "colors.muted",
@@ -231,13 +245,14 @@ const SHOWS: [place: string, look: string, basic: string, framed?: string][] = [
   ],
   ["colors.muted", "color", ".vz-point li::before"],
   ["colors.muted", "color", "", ".vz-step-list li+li::before"],
-  ["colors.muted", "border-top-color", "", '.in[data-topic="0"]'],
+  ["colors.muted", "border-top-color", "", '.in[data-topic="0"]', REPORT_ONLY],
   ["colors.muted", "fill", 'svg text[style*="vz-muted"]'],
   [
     "colors.line",
     "border-bottom-color",
     "th,td,.vz,.vz-col",
     "th,td,.vz:not(.vz-steps),.vz-col,.vz-step-list li",
+    { evidence: "th,td,.cols .vz:not(.vz-steps),.vz-col,.vz-step-list li" },
   ],
   ["colors.line", "background-color", ".vz-tl::before"],
   ["colors.primary", "background-color", ".vz-tl-dot"],
@@ -246,9 +261,10 @@ const SHOWS: [place: string, look: string, basic: string, framed?: string][] = [
     "color",
     ".vz-step-n,.callout-note .callout-title",
     ".callout-note .callout-title,.qa h3+p",
+    { evidence: ".callout-note .callout-title", bigword: ".callout-note .callout-title" },
   ],
-  ["colors.primary", "color", "", ".qa h3::before"],
-  ["colors.primary-soft", "background-color", "", ".qa h3::before"],
+  ["colors.primary", "color", "", ".qa h3::before", REPORT_ONLY],
+  ["colors.primary-soft", "background-color", "", ".qa h3::before", REPORT_ONLY],
   ["colors.panel", "box-shadow", ".vz-tl-dot"],
   ["colors.primary", "border-left-color", ".callout-note", ".callout-note,.callout-important"],
   ["colors.primary-soft", "background-color", ".callout-note,.vz-step-n", ".callout-note,.callout-important"],
@@ -324,6 +340,7 @@ const ALL = [
   ...REPORT,
   "# ✕ 제목\n\n##### 다섯째\n\n###### 여섯째",
   "## △ 제목의 `코드`\n\n- △ 항목 `코드`\n\n###### 여섯째",
+  "## 한마디는 **하나**",
 ];
 
 test.describe("every value of a style's file shows (C1)", () => {
@@ -332,11 +349,17 @@ test.describe("every value of a style's file shows (C1)", () => {
       test(`${id}, ${name(view)}`, async ({ page }) => {
         const dark = view.colorScheme === "dark";
         const all = changes(id).filter((c) => c.key.startsWith("colors.dark") === dark);
-        expect(all.length).toBe(id === "basic" ? (dark ? 19 : 29) : dark ? 22 : 36);
+        const [colours, others] = {
+          basic: [19, 10],
+          conclusion: [22, 14],
+          evidence: [19, 14],
+          bigword: [19, 14],
+        }[id];
+        expect(all.length).toBe(dark ? colours : colours! + others!);
         const framed = LAYOUTS[id].framed;
-        const rows = SHOWS.flatMap(([place, looks, basic, report]) =>
+        const rows = SHOWS.flatMap(([place, looks, basic, report, own]) =>
           looks.split(" ").map((look) => {
-            const [of, part] = ((framed && report) || basic).split(/(?=::)/);
+            const [of, part] = (own?.[id] ?? ((framed && report) || basic)).split(/(?=::)/);
             return { place, look, of, part, but: BUT[look]?.[framed ? 1 : 0] };
           }),
         );
@@ -431,7 +454,9 @@ test.describe("nothing but `STAYS` keeps its look when every value of the file c
           .replace(/(fontSize|page|lineHeight): ([\d.]+)/g, (_, k, v) => `${k}: ${Math.round(v * 110) / 100}`)
           .replace(/(box): .*/, "$1: 33px");
         await show(page, deckHtml("발표", [...ALL, ...DECK_SLIDES], id), view);
-        const stays = STAYS.filter(([, , , only]) => !only || only === id).map(([, looks, of]) => {
+        const stays = STAYS.filter(
+          ([, , , only]) => !only || only === (LAYOUTS[id].framed ? "framed" : "basic"),
+        ).map(([, looks, of]) => {
           const [sel, parts] = of.split(" | ");
           return { looks: looks.source, sel: sel!, parts: parts?.split(" ") ?? [""] };
         });
@@ -928,11 +953,12 @@ test.describe("the report style (C3)", () => {
         expect(cols.split(" ")).toHaveLength(view.width > 600 ? 2 : 1);
       });
 
-  for (const view of [VIEWS[0]!, VIEWS[1]!, PAPER])
-    test(`every text stands out from what is behind it, ${name(view)}`, async ({ page }) => {
-      await show(page, deckHtml("발표", [...REPORT, ...DECK_SLIDES, ...ON_COLOUR], "conclusion"), view);
-      expect(await faint(page)).toEqual([]);
-    });
+  for (const id of STYLES.filter((s) => LAYOUTS[s].framed))
+    for (const view of [VIEWS[0]!, VIEWS[1]!, PAPER])
+      test(`every text stands out from what is behind it, ${id}, ${name(view)}`, async ({ page }) => {
+        await show(page, deckHtml("발표", [...ALL, ...DECK_SLIDES, ...ON_COLOUR], id), view);
+        expect(await faint(page)).toEqual([]);
+      });
 
   test("a cell is in the middle of its row, and no Korean word is cut, on paper too", async ({ page }) => {
     for (const view of [VIEWS[0]!, PAPER]) {
@@ -976,4 +1002,487 @@ test.describe("the report style (C3)", () => {
     expect(await of(".bd svg text")).toBe('"Noto Serif KR", serif, system-ui, sans-serif');
     expect(await of(".k")).toBe("Verdana, system-ui, sans-serif");
   });
+});
+
+const many = (n: number, name: string) => Array.from({ length: n }, (_, i) => `${name} ${i + 1}`);
+const chart = (type: string, items: number, series = 1) =>
+  block("chart", {
+    type,
+    title: "밤 이용자",
+    labels: many(items, "항목"),
+    series: many(series, "계열").map((name, r) => ({
+      name,
+      values: many(items, "").map((_, i) => 10 + ((i * 7 * (r + 1)) % 40)),
+    })),
+    unit: "명",
+    source: "지어낸 자료",
+  });
+const table = (rows: number, columns: number) =>
+  [
+    many(columns, "열"),
+    Array<string>(columns).fill("---"),
+    ...many(rows, "행").map((r) => [r, ...Array<string>(columns - 2).fill("96명"), "✓ 가능"]),
+  ]
+    .map((r) => `| ${r.join(" | ")} |`)
+    .join("\n");
+const steps = (n: number) =>
+  block("steps", { steps: many(n, "단계").map((title) => ({ title, detail: "밤 근무 두 명을 정함" })) });
+const timeline = (n: number) =>
+  block("timeline", {
+    events: many(n, "일").map((title, i) => ({ date: `${2001 + i}-01`, title, detail: "금요일과 토요일만" })),
+  });
+const stats = (n: number) =>
+  block("stats", {
+    items: many(n, "값").map((label) => ({
+      label,
+      value: 96,
+      unit: "명",
+      delta: "+16",
+      trend: "up",
+      note: "지난달보다",
+    })),
+  });
+/** One drawing of each kind, as much in it as the style's rules advise. */
+const ADVISED: Record<string, string> = {
+  bar: chart("bar", 12, 3),
+  line: chart("line", 12, 4),
+  hbar: chart("hbar", 8),
+  waterfall: chart("waterfall", 8),
+  dumbbell: chart("dumbbell", 8, 2),
+  heatmap: chart("heatmap", 7, 8),
+  pie: chart("pie", 4),
+  donut: chart("donut", 4),
+  steps: steps(4),
+  stats: stats(4),
+  timeline: timeline(3),
+  compare: block("compare", {
+    columns: many(2, "안").map((title) => ({
+      title,
+      summary: "지금 인력으로",
+      pros: many(2, "좋은 점"),
+      cons: ["나쁜 점"],
+    })),
+  }),
+  table: table(6, 5),
+};
+const ONE_LINE = "밤 이용의 70%는 금요일과 토요일에 몰린다";
+const TWO_LINES = {
+  evidence: "시험하는 여섯 달 동안 밤 이용자가 두 배 넘게 늘었고 넉 달째부터는 기준을 넘었다",
+  bigword: "금요일과 토요일에만 열어도 **열에 일곱**을 받는다",
+};
+const claim = (c: string, d: string) => `## ${c}\n\n${d}\n\n오른쪽 끝을 본다.`;
+const nights = (type: string, labels: string[], values: number[]) =>
+  block("chart", { type, labels, series: [{ name: "밤 이용자", values }], unit: "명" });
+/** The approved samples' two slides of each style. */
+const APPROVED = {
+  evidence: [
+    `## ${ONE_LINE}\n\n${nights("bar", ["월", "화", "수", "목", "금", "토"], [9, 8, 10, 11, 42, 46])}\n\n오른쪽 두 막대가 나머지 네 요일을 모두 더한 것보다 크다.`,
+    `## 시험하는 여섯 달 동안 밤 이용자가 두 배 넘게 늘었다\n\n${nights("line", ["1월", "2월", "3월", "4월", "5월", "6월"], [40, 46, 58, 71, 88, 96])}\n\n4월부터는 정식 운영의 기준인 70명을 넘었다.`,
+  ],
+  bigword: [
+    "## 밤에도 **열자**\n\n금요일과 토요일, 밤 9시까지",
+    "## 40명에서 **96명**\n\n여섯 달 사이의 하루 밤 이용자",
+  ],
+};
+/** The slides that must be whole on one screen and one page of paper: the approved samples' and the advised. */
+const WHOLE: Record<"evidence" | "bigword", string[]> = {
+  evidence: [
+    ...APPROVED.evidence,
+    ...Object.values(ADVISED).map((d) => claim(ONE_LINE, d)),
+    ...["bar", "line", "steps", "stats", "timeline"].map((k) => claim(TWO_LINES.evidence, ADVISED[k]!)),
+  ],
+  bigword: [...APPROVED.bigword, "## **70%**", `## ${TWO_LINES.bigword}\n\n지금 있는 사람으로 된다`],
+};
+const PLACES = [
+  [1280, 720],
+  [1920, 1080],
+  [1024, 768],
+  [390, 844],
+  [320, 640],
+] as const;
+/** By slide: how far it goes past its screen, down and to the side, how high it is and its page number stands, and the lines its heading really takes. */
+const past = (page: Page) =>
+  page.locator("section.md").evaluateAll((l) =>
+    l.map((s) => {
+      const r = document.createRange();
+      r.selectNodeContents(s.querySelector("h2")!);
+      return {
+        down: s.scrollHeight - s.clientHeight,
+        side: s.scrollWidth - s.clientWidth,
+        high: s.getBoundingClientRect().height,
+        number: s.getBoundingClientRect().bottom - s.querySelector(".k .n")!.getBoundingClientRect().bottom,
+        lines: new Set([...r.getClientRects()].map((x) => Math.round(x.bottom))).size,
+      };
+    }),
+  );
+/**
+ * How deep a letter of the corner (the page number and the topic) is in the slide's other letters and drawings, and
+ * whether all of it is on the slide. Up to a quarter of its size is not one over another: a text's box is its font's
+ * whole height, with room over and under what is drawn, so the boxes of two lines that only touch are a little in each
+ * other when a line is lower than its font.
+ */
+const corners = (page: Page) =>
+  page.locator("section.md").evaluateAll((l) =>
+    l.map((s) => {
+      const k = s.querySelector(".k")!;
+      const mine: DOMRect[] = [];
+      const others: DOMRect[] = [];
+      const walk = document.createTreeWalker(s, NodeFilter.SHOW_TEXT);
+      for (let t = walk.nextNode(); t; t = walk.nextNode()) {
+        if (!t.nodeValue!.trim() || !t.parentElement!.checkVisibility()) continue;
+        const r = document.createRange();
+        r.selectNodeContents(t);
+        (k.contains(t) ? mine : others).push(...[...r.getClientRects()].filter((q) => q.width > 1));
+      }
+      for (const g of s.querySelectorAll("svg"))
+        if (g.checkVisibility()) others.push(g.getBoundingClientRect());
+      const box = s.getBoundingClientRect();
+      let deep = 0;
+      for (const a of mine)
+        for (const b of others)
+          if (Math.min(a.right, b.right) - Math.max(a.left, b.left) > 1)
+            deep = Math.max(deep, Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top));
+      const high = Math.max(s.scrollHeight, box.height);
+      const whole = mine.every((a) => a.top >= box.top && a.bottom <= box.top + high + 0.5);
+      return deep <= parseFloat(getComputedStyle(k).fontSize) / 4 && whole
+        ? ""
+        : `${deep} deep, whole: ${whole}`;
+    }),
+  );
+const WORDS = "도서관 야간 개방 시험 운영 결과와 다음 단계의 결정 ";
+const TOPICS = ["", "작은 제목", WORDS.repeat(8), WORDS.repeat(260), "가나다라마바사아자차".repeat(40)];
+
+/**
+ * The approved samples' two slides (C9), as measured in the sample's own frames, on a wide screen and on a phone. Every
+ * length is over its slide's letters; `spacing` over the heading's own. `at`: the heading's box from the top, the stripe
+ * from the left, the page number from its side and its line from the bottom — the slide's edges. A line and not its
+ * letters, whose height is the device's font's.
+ */
+const LOOKS = {
+  evidence: {
+    side: "right",
+    colours: [
+      {
+        page: "#fbfaf7",
+        heading: "#1f2430",
+        strong: "",
+        number: "#666a75",
+        under: "#666a75",
+        stripe: "#a8431b",
+      },
+      {
+        page: "#17181d",
+        heading: "#eceae4",
+        strong: "",
+        number: "#a3a4ab",
+        under: "#a3a4ab",
+        stripe: "#f0956c",
+      },
+    ],
+    weights: { heading: "700", strong: "", number: "600", under: "400" },
+    frames: [
+      {
+        frame: [1118, 629],
+        sizes: { heading: 1.65, spacing: 0, number: 0.68, under: 0.85, stripe: 0.203 },
+        at: { heading: 1.8, letters: 2.803, stripe: 1.8, side: 1.835, bottom: 0.68 },
+      },
+      {
+        frame: [356, 500],
+        sizes: { heading: 1.45, spacing: 0, number: 0.8, under: 1, stripe: 0.176 },
+        at: { heading: 1.2, letters: 2.176, stripe: 1.2, side: 1.679, bottom: 0.8 },
+      },
+    ],
+  },
+  bigword: {
+    side: "left",
+    colours: [
+      {
+        page: "#16325c",
+        heading: "#ffffff",
+        strong: "#ffd166",
+        number: "#c3d0e6",
+        under: "#c3d0e6",
+        stripe: "",
+      },
+      {
+        page: "#0c1a30",
+        heading: "#f2f5fa",
+        strong: "#ffd166",
+        number: "#a9b8d0",
+        under: "#a9b8d0",
+        stripe: "",
+      },
+    ],
+    weights: { heading: "800", strong: "900", number: "600", under: "400" },
+    frames: [
+      {
+        frame: [1118, 629],
+        sizes: { heading: 3.6, spacing: -0.02, number: 0.8, under: 1.1, stripe: 0 },
+        at: { heading: 9.175, side: 1.2, bottom: 0.8 },
+      },
+      {
+        frame: [356, 420],
+        sizes: { heading: 2.5, spacing: -0.02, number: 0.8, under: 1, stripe: 0 },
+        at: { heading: 9.528, side: 0.96, bottom: 0.8 },
+      },
+    ],
+  },
+} as const;
+
+test.describe("one claim and one drawing, one word (C9)", () => {
+  for (const id of ["evidence", "bigword"] as const)
+    for (const [phone, dark] of [
+      [0, 0],
+      [0, 1],
+      [1, 0],
+      [1, 1],
+    ] as const)
+      test(`${id}: as the approved samples, ${phone ? "a phone" : "wide"}, ${dark ? "dark" : "light"}`, async ({
+        page,
+      }) => {
+        const { side, colours, weights, frames } = LOOKS[id];
+        const { frame, sizes, at } = frames[phone];
+        // The bar that pages takes 52px under the slide; the sample's frames have none.
+        const view = { width: frame[0], height: frame[1] + 52, media: "screen" as const };
+        await show(page, deckHtml("발표", APPROVED[id], id), {
+          ...view,
+          colorScheme: dark ? "dark" : "light",
+        });
+        const slides = await page.locator("section.md").evaluateAll((l) =>
+          l.map((s) => {
+            const u = parseFloat(getComputedStyle(s).fontSize);
+            const box = s.getBoundingClientRect();
+            const of = (sel: string) => {
+              const e = s.querySelector(sel);
+              if (!e) return undefined;
+              const r = document.createRange();
+              r.selectNodeContents(e);
+              const [c, own, text] = [
+                getComputedStyle(e),
+                e.getBoundingClientRect(),
+                r.getBoundingClientRect(),
+              ];
+              return {
+                c,
+                own,
+                size: parseFloat(c.fontSize) / u,
+                left: text.left - box.left,
+                right: box.right - text.right,
+              };
+            };
+            const [h, strong, n, p] = ["h2", "h2 strong", ".k .n", ".bd>p"].map(of);
+            const line = s.querySelector(".k")!.getBoundingClientRect();
+            const stripe = parseFloat(h!.c.borderLeftWidth) / u;
+            return {
+              frame: [box.width, box.height],
+              colours: {
+                page: getComputedStyle(document.body).backgroundColor,
+                heading: h!.c.color,
+                strong: strong?.c.color ?? "",
+                number: n!.c.color,
+                under: p!.c.color,
+                stripe: stripe ? h!.c.borderLeftColor : "",
+              },
+              weights: {
+                heading: h!.c.fontWeight,
+                strong: strong?.c.fontWeight ?? "",
+                number: n!.c.fontWeight,
+                under: p!.c.fontWeight,
+              },
+              sizes: {
+                heading: h!.size,
+                spacing: parseFloat(h!.c.letterSpacing) / parseFloat(h!.c.fontSize) || 0,
+                number: n!.size,
+                under: p!.size,
+                stripe,
+              },
+              at: {
+                heading: (h!.own.top - box.top) / u,
+                letters: h!.left / u,
+                stripe: (h!.own.left - box.left) / u,
+                left: n!.left / u,
+                right: n!.right / u,
+                bottom: (box.bottom - line.bottom) / u,
+              },
+              // How far from the middle: 0 where it stands in the middle of its slide.
+              middle: [h!, p!].map((x) => (x.left - x.right) / u),
+              under: p!.left / u,
+            };
+          }),
+        );
+        expect(slides).toHaveLength(2);
+        for (const got of slides) {
+          expect(got.frame.map(Math.round)).toEqual(frame);
+          const painted = Object.entries(got.colours).map(([k, c]) => [k, c && hex(c)]);
+          expect(Object.fromEntries(painted)).toEqual(colours[dark]);
+          expect(got.weights).toEqual(weights);
+          for (const [k, v] of Object.entries(sizes))
+            expect(Math.abs(got.sizes[k as keyof typeof sizes] - v), `size: ${k}`).toBeLessThan(0.01);
+          for (const [k, v] of Object.entries(at)) {
+            const place = got.at[(k === "side" ? side : k) as keyof typeof got.at];
+            expect(Math.abs(place - v), `place: ${k}`).toBeLessThan(0.1);
+          }
+          if (id === "bigword")
+            for (const off of got.middle) expect(Math.abs(off), "middle").toBeLessThan(0.1);
+          // The line under the drawing begins where the stripe does.
+          else
+            expect(Math.abs(got.under - LOOKS.evidence.frames[phone].at.stripe), "under").toBeLessThan(0.1);
+        }
+      });
+  for (const id of ["evidence", "bigword"] as const) {
+    for (const [width, height] of PLACES.filter(([w]) => id === "bigword" || w !== 320))
+      test(`${id}: the approved samples' slides and the advised are whole on ${width}x${height} and on one page`, async ({
+        page,
+      }) => {
+        await show(page, deckHtml("발표", WHOLE[id], id), { ...VIEWS[0]!, width, height });
+        const got = await past(page);
+        expect(got.map(({ down, side }) => [down, side])).toEqual(WHOLE[id].map(() => [0, 0]));
+        // What is called two lines is.
+        if (width === 1280)
+          expect(got.filter((_, i) => WHOLE[id][i]!.includes(TWO_LINES[id])).map((s) => s.lines)).toEqual(
+            Array(id === "evidence" ? 5 : 1).fill(2),
+          );
+        if (width !== 1280) return;
+        await page.emulateMedia({ media: "print" });
+        expect((await past(page)).filter((s) => s.high > 720)).toEqual([]);
+      });
+    for (const [width, height] of PLACES)
+      test(`${id}: a topic of any length covers nothing and is whole, ${width}x${height} and on paper`, async ({
+        page,
+      }) => {
+        const rest = [LINE, table(3, 4), `${"글이 아래까지 이어진다. ".repeat(80)}끝`];
+        const slides = TOPICS.flatMap((t) => rest.map((r) => `${t && `${t}\n\n`}## 밤에도 **열자**\n\n${r}`));
+        await show(page, deckHtml("발표", slides, id), { ...VIEWS[0]!, width, height });
+        /** A short topic leaves the page number where it is without one, on a slide that is whole on its screen or its page. A longer one's number has no height of its own. */
+        const sameHeight = async (paper = Infinity) => {
+          const all = await past(page);
+          const fits = rest.flatMap((_, i) =>
+            [all[i]!, all[i + rest.length]!].every((s) => s.down === 0 && s.high <= paper) ? [i] : [],
+          );
+          // The table at least.
+          expect(fits).toContain(1);
+          for (const i of fits)
+            expect(Math.abs(all[i + rest.length]!.number - all[i]!.number), `slide ${i}`).toBeLessThan(1);
+        };
+        expect(await corners(page)).toEqual(slides.map(() => ""));
+        expect((await past(page)).every((s) => s.side === 0)).toBe(true);
+        await sameHeight();
+        await page.emulateMedia({ media: "print" });
+        expect(await corners(page)).toEqual(slides.map(() => ""));
+        // A sheet is 1,280px wide: at another width this is no page.
+        if (width === 1280) await sameHeight(720);
+      });
+    test(`${id}: more than advised is all there, down in its slide`, async ({ page }) => {
+      const more = [
+        timeline(20),
+        chart("hbar", 24),
+        steps(10),
+        table(20, 6),
+        `${ADVISED.bar}\n\n${ADVISED.line}\n\n${TABLE}\n\n- 하나\n- 둘`,
+        "가".repeat(3000),
+      ];
+      const slides = more.map((m, i) => `## 많이 담은 장 ${i}\n\n${m}\n\n끝의 글 ${i}`);
+      for (const [width, height] of PLACES) {
+        await show(page, deckHtml("발표", slides, id), { ...VIEWS[0]!, width, height });
+        expect((await past(page)).map((s) => s.side)).toEqual(slides.map(() => 0));
+        for (const [i] of slides.entries()) {
+          const s = page.locator("section.md").nth(i);
+          await s.evaluate((e, k) => {
+            e.scrollTop = 0;
+            e.parentElement!.scrollLeft = k * e.clientWidth;
+          }, i);
+          await expect(s.locator("h2")).toBeInViewport();
+          await s.evaluate((e) => (e.scrollTop = e.scrollHeight));
+          await expect(s.getByText(`끝의 글 ${i}`)).toBeInViewport({ ratio: 1 });
+        }
+      }
+    });
+  }
+});
+
+/** The approved files' own colours for a drawing's values, light then dark. */
+const SERIES = {
+  evidence: [
+    ["#a8431b", "#2f6db5", "#1a9e72", "#b98500", "#d4628f", "#2f8a2a", "#6250d6", "#d64545"],
+    ["#f0956c", "#4a8fe0", "#199e70", "#c98500", "#d55181", "#2f9a2f", "#9085e9", "#e66767"],
+  ],
+  bigword: Array<string[]>(2).fill([
+    "#c9a24a",
+    "#4a8fe0",
+    "#d95926",
+    "#199e70",
+    "#d55181",
+    "#2f9a2f",
+    "#9085e9",
+    "#e66767",
+  ]),
+};
+/** How far apart two colours look: the distance in OKLab (black to white is 1). */
+const apart = (...pair: [string, string]) => {
+  const [x, y] = pair.map((h) => {
+    const [r, g, b] = [1, 3, 5]
+      .map((i) => parseInt(h.slice(i, i + 2), 16) / 255)
+      .map((v) => (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4)) as [number, number, number];
+    const l = Math.cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b);
+    const m = Math.cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b);
+    const s = Math.cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b);
+    return [
+      0.2104542553 * l + 0.793617785 * m - 0.0040720468 * s,
+      1.9779984951 * l - 2.428592205 * m + 0.4505937099 * s,
+      0.0259040371 * l + 0.7827717662 * m - 0.808675766 * s,
+    ];
+  });
+  return Math.hypot(...x!.map((v, i) => v - y![i]!));
+};
+test.describe("the colours of a drawing's values (C9)", () => {
+  for (const id of ["evidence", "bigword"] as const)
+    for (const view of [VIEWS[0]!, VIEWS[1]!, PAPER])
+      test(`${id}: before and after, more and less are told apart; every slice's number reads, ${name(view)}`, async ({
+        page,
+      }) => {
+        const want = SERIES[id][view.colorScheme === "dark" ? 1 : 0]!;
+        await show(
+          page,
+          deckHtml(
+            "발표",
+            [
+              `## 폭포\n\n${block("chart", { type: "waterfall", labels: ["처음", "늘다", "줄다"], series: [{ name: "값", values: [50, 20, -30] }], totalLabel: "끝" })}`,
+              ON_COLOUR[3]!,
+              ...PIES,
+            ],
+            id,
+          ),
+          view,
+        );
+        const fills = (sel: string) =>
+          page.locator(`.vz-n ${sel}`).evaluateAll((l) => l.map((e) => getComputedStyle(e).fill));
+        const of = async (sel: string) => {
+          const all = [...new Set((await fills(sel)).map(hex))];
+          expect(all, sel).toHaveLength(1);
+          return all[0]!;
+        };
+        const [before, after] = [await of('circle[style*="vz-s0"]'), await of('circle[style*="vz-s1"]')];
+        const more = await of('svg [style*="fill:var(--vz-s2)"]:not([data-chart=pie] *)');
+        const less = await of('svg [style*="fill:var(--vz-s1)"]:not([data-chart=pie] *)');
+        expect([before, after, more, less]).toEqual([want[0], want[1], want[2], want[1]]);
+        // The files' lowest is 0.19; the app's own orange beside `chart` is 0.14 and 0.16.
+        expect(apart(before, after)).toBeGreaterThan(0.18);
+        expect(apart(more, less)).toBeGreaterThan(0.18);
+        const panels = await page
+          .locator("figure.vz")
+          .evaluateAll((l) => [...new Set(l.map((e) => getComputedStyle(e).backgroundColor))]);
+        expect(panels).toHaveLength(1);
+        for (const kind of [2, 3]) {
+          const pie = page.locator("section").nth(kind).locator(".vz-n svg");
+          const get = (sel: string) =>
+            pie.locator(sel).evaluateAll((l) => l.map((e) => getComputedStyle(e).fill));
+          const slices = (await get('path[style*="vz-s"]')).slice(0, 8).map(hex);
+          const inks = (await get('text[style*="vz-on"]')).map(hex);
+          expect(slices).toEqual(want);
+          // Each is seen on what is really behind it, too: a line has no edge of its own.
+          for (const c of slices) expect(contrastRatio(c, hex(panels[0]!)), `${c} on it`).toBeGreaterThan(3);
+          expect(inks).toHaveLength(8);
+          for (const [i, ink] of inks.entries()) expect(contrastRatio(slices[i]!, ink)).toBeGreaterThan(4.5);
+        }
+      });
 });

@@ -146,7 +146,7 @@ describe.each(DeckStyle.options)("the DESIGN.md of %s (#591 C1)", (id) => {
             ),
           ];
     });
-    expect(cases).toHaveLength(id === "basic" ? 4 : 0);
+    expect(cases).toHaveLength({ basic: 4, conclusion: 0, evidence: 3, bigword: 3 }[id]);
     expect(passed(cases, /^unknown: /)).toEqual([]);
   });
 
@@ -467,7 +467,7 @@ describe("the page of a deck in a style (#591 C2, C4)", () => {
     ["a deck whose slide writes the mark", deckHtml("발표", ['<main data-style="conclusion">']), "basic"],
     ["a page of one's own with the mark", "<p>글</p><MAIN DATA-STYLE=conclusion>글</MAIN>", "conclusion"],
     ["a plain page", "<p>글</p>", "basic"],
-    ["an unknown name", '<main data-style="evidence">', "basic"],
+    ["an unknown name", '<main data-style="poster">', "basic"],
     ["a name of the language", '<main data-style="constructor">', "basic"],
     ["another case", '<main data-style="Conclusion">', "basic"],
     ["a space", '<main data-style=" conclusion">', "basic"],

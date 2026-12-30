@@ -519,7 +519,7 @@ test("B6: a style whose file is wrong is left out in one line; without the defau
   await page.keyboard.press("Escape");
 
   list = { styles: styles.slice(1), broken: ["basic"] };
-  await openDialog(page, 1);
+  await openDialog(page, 3);
   await expect(line).toHaveText("스타일 파일이 잘못되어 1개를 뺐어요: basic");
   await expect(radio(page, "결론 먼저 보고서형")).not.toBeChecked();
   await expect(put(page)).toBeDisabled();
@@ -535,4 +535,41 @@ test("B6: a style whose file is wrong is left out in one line; without the defau
   await expect(dialog(page)).not.toContainText("지어낸");
   await dialog(page).getByLabel("닫기").click();
   await shut(page);
+});
+
+test("C9: four styles by the arrow keys alone, the window scrolling to each; the put button in sight all along", async ({
+  page,
+  baseURL,
+}) => {
+  const h = await openDocument(page, baseURL!);
+  const names = ["기본형", "결론 먼저 보고서형", "주장과 그림 하나형", "큰 글자 한마디형"] as const;
+  for (const [width, height] of [
+    [1280, 800],
+    [390, 844],
+    [320, 640],
+  ] as const) {
+    await page.setViewportSize({ width, height });
+    await openDialog(page);
+    expect(await misfits(page)).toEqual([]);
+    await expect(put(page)).toBeInViewport({ ratio: 1 });
+    const scrolled = () => dialog(page).evaluate((d) => d.scrollTop);
+    expect(await scrolled()).toBe(0);
+    for (const name of names.slice(1)) {
+      await page.keyboard.press("ArrowDown");
+      await expect(radio(page, name)).toBeChecked();
+      await expect(radio(page, name)).toBeFocused();
+      await expect(radio(page, name)).toBeInViewport({ ratio: 1 });
+      await expect(put(page)).toBeInViewport({ ratio: 1 });
+      // Not under the button that stays at the bottom.
+      const [r, b] = [(await radio(page, name).boundingBox())!, (await put(page).boundingBox())!];
+      const over = r.y + r.height > b.y && r.x + r.width > b.x;
+      expect(over, `${name} at ${width}`).toBe(false);
+    }
+    expect((await scrolled()) > 0).toBe(width !== 1280);
+    await page.keyboard.press("Escape");
+  }
+  await openDialog(page);
+  for (let i = 0; i < 3; i++) await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("Enter");
+  await expect(composer(page)).toHaveValue(slidesRequest(h.id, 1, "큰 글자 한마디형(bigword)"));
 });

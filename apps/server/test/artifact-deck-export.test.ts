@@ -2,6 +2,7 @@
 // Every test here carries the tag `browser` (#377): in CI they run in the tagged shard, which installs the Chrome
 // Headless Shell (the other shards filter the tag out; loading this file needs no browser).
 import zlib from "node:zlib";
+import type { DeckStyle } from "@agentlee/shared";
 import { afterAll, describe, expect, it } from "vitest";
 import { findBrowser, sandboxedLauncher, unsandboxedLauncher } from "../src/artifacts/browser.js";
 import { deckHtml } from "../src/artifacts/deck.js";
@@ -34,7 +35,7 @@ const renderer = new Renderer({
   },
 });
 afterAll(() => renderer.close());
-const render = async (format: "png" | "pdf", slides: string[], style?: "conclusion") => {
+const render = async (format: "png" | "pdf", slides: string[], style?: DeckStyle) => {
   const doc = exportDocument("html", "deck", deckHtml("deck", slides, style))!;
   const r = await renderer.render({ format, doc, scripts: true });
   if (!r.ok) throw new Error(`render failed: ${r.code}`);
@@ -116,6 +117,53 @@ describe.skipIf(!BROWSER)("a deck's files (real headless shell)", { timeout: 120
     for (const n of [0, 1])
       expect(ink.slice(n * 900 + 20, (n + 1) * 900 - 4).some((dark) => dark > 0)).toBe(true);
   });
+
+  it.each(["evidence", "bigword"] as const)(
+    "%s: everything of a slide is in the PDF once, however much; no page is empty; the first slide fills its part of the picture (#591 C9)",
+    async (style) => {
+      const words = (name: string, n: number) => Array.from({ length: n }, (_, i) => `${name}${i + 1}z`);
+      const fence = (lang: string, spec: unknown) => `\`\`\`${lang}\n${JSON.stringify(spec)}\n\`\`\``;
+      const slides = [
+        "## first\n\nunder",
+        `topicstart ${"word ".repeat(700)}topicend\n\n## headtopic\n\n${"text ".repeat(300)}bodyend`,
+        `## headtime\n\n${fence("timeline", { events: words("event", 20).map((title) => ({ date: "2026", title })) })}`,
+        `## headsteps\n\n${fence("steps", { steps: words("step", 10).map((title) => ({ title })) })}`,
+        `## headmany\n\n| a | b |\n|---|---|\n${words("row", 30)
+          .map((r) => `| ${r} | ok |`)
+          .join("\n")}\n\n${words("item", 30)
+          .map((r) => `- ${r}`)
+          .join("\n")}\n\nmanyend`,
+        `## ${"long ".repeat(400)}headend`,
+        "## last",
+      ];
+      const { pages } = await readPdf(await render("pdf", slides, style));
+      for (const p of pages) expect(p.trim()).not.toBe("");
+      const text = pages.join(" ");
+      const once = [
+        "first",
+        "under",
+        "topicstart",
+        "topicend",
+        "headtopic",
+        "bodyend",
+        "headtime",
+        "headsteps",
+        "headmany",
+        "manyend",
+        "headend",
+        "last",
+        ...words("event", 20),
+        ...words("step", 10),
+        ...words("row", 30),
+        ...words("item", 30),
+      ];
+      for (const w of once) expect(text.split(w).length - 1, w).toBe(1);
+      // Not more pages than the text takes: a slide begins a page, and nothing is pushed off to another.
+      expect(pages.length).toBeLessThanOrEqual(style === "evidence" ? 20 : 35);
+      const { rows } = darkRows(await render("png", [slides[0]!, slides[6]!], style));
+      expect(rows).toHaveLength(2 * 900);
+    },
+  );
 
   it("PNG: a wide table is whole in the report style, in one of two columns too (#591 C3)", async () => {
     // The last cell is solid blocks, by far the darkest rows of the picture: as many of them as in a table that fits.

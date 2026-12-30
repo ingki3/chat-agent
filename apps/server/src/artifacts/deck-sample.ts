@@ -32,6 +32,16 @@ export const SAMPLES: Record<DeckStyle, string> = {
 - ✓ **지금 인력으로 된다.** 두 요일은 낮 근무 두 명을 밤으로 옮기면 채워진다
 - △ **매일 열려면 사람이 더 든다.** 밤 근무 5명을 새로 정해야 한다
 - ✕ **무인은 규정에 맞지 않는다.** 밤에는 안전 담당이 한 명 있어야 한다`,
+  evidence: `## 밤 이용의 70%는 금요일과 토요일에 몰린다
+
+\`\`\`chart
+{"type":"bar","labels":["월","화","수","목","금","토"],"series":[{"name":"밤 이용자","values":[9,8,10,11,42,46]}],"unit":"명"}
+\`\`\`
+
+오른쪽 두 막대가 나머지 네 요일을 모두 더한 것보다 크다.`,
+  bigword: `## 밤에도 **열자**
+
+금요일과 토요일, 밤 9시까지`,
 };
 
 /** Every style as its file says now; one whose file is wrong is left out and named. No script: a sample is not paged. */
