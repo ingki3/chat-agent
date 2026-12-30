@@ -118,7 +118,7 @@
 | 도구 결과 카드 | `TOOL_CARDS` | `apps/web/src/chat/Parts.tsx` | 타입 |
 | 앱의 글 표식 | `remarkSteps`(강조 상자가 켜지면 하나 더), `rehypeSteps`(출처가 있는 답변은 뒤에 `md.citation`을 더하고, 출처 없는 범위와 표시 이름(`markId`)까지 있을 때만 앞에 `md.missing`을 더한다) | `apps/web/src/chat/Markdown.tsx` | 타입 |
 | 앱의 블록 | `BLOCKS` | `apps/web/src/chat/Markdown.tsx` | 타입 |
-| 서버의 글 표식 | `markdownHtml`의 `htmlExtensions` | `apps/server/src/artifacts/markdown.ts` | 타입 |
+| 서버의 글 표식 | `markdownHtml`의 `steps`(`htmlExtensions`는 이름을 풀어 라이브러리에 넘기는 곳이다) | `apps/server/src/artifacts/markdown.ts` | 타입 |
 | 서버의 블록 | `BLOCKS` | `apps/server/src/artifacts/visual.ts` | 타입 |
 
 - 적은 순서가 그리는 순서다. 블록은 먼저 받는 것이 그리고, 받는 것이 없으면 코드로 남는다. 같은 이름을 두 번 넣으면 둘 다 적은 순서대로 들어간다.
