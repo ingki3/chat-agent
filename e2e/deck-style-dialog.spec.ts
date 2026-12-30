@@ -386,7 +386,7 @@ for (const [name, shared, back] of [
 
 /**
  * Before the page is opened: `await heard()` once the page itself has taken the answer that the caller owns the document
- * (it closes that stream as it does, `useAccessWatch`), and has drawn what that changes.
+ * (it closes that stream as it does, `useAccessWatch`) and has had two frames since to draw in.
  */
 async function hearOwner(page: Page, id: string) {
   await page.addInitScript((path) => {
@@ -434,7 +434,7 @@ test("B3: the window opens only by an answer confirmed for the page's account", 
   await useAccount(page, SON);
   await page.unroute(`**/api/artifacts/${h.id}/access**`);
   for (const r of access) await r.continue().catch(() => {}); // one may have been given up
-  // The page has heard it, and what it changes is drawn: none of the owner's buttons (#646).
+  // The page has heard it and had two frames to draw in: none of the owner's buttons (#646).
   await heard();
   await expect(page.getByTestId("whoami")).toHaveText(other.name);
   await expect(menu(page)).toHaveCount(0);
