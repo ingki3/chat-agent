@@ -380,22 +380,45 @@ test("document PDF from the isolated renderer; another family member gets 403 on
   baseURL,
 }) => {
   await useAccount(page, MOM);
+  // It asks for the app but stays where it is: one that leaves before the print is refused (#216, artifact-export.test.ts).
   const html = `<!doctype html><html lang="ko"><head><meta charset="utf-8"></head><body><h1>여행 계획</h1>
-<p>첫째 날</p><script>fetch("/api/conversations").catch(() => {}); setTimeout(() => { location.href = "/api/conversations"; }, 30);</script></body></html>`;
+<p>첫째 날</p><script>fetch("/api/conversations").catch(() => {});</script></body></html>`;
   const { id } = await makeArtifact(page, baseURL!, "html", "여행 계획", html);
   await page.goto(`/a/${id}`);
-  if (SERVER_RENDERS) {
-    const [download] = await Promise.all([
-      page.waitForEvent("download"),
+  const pdf = `/a/${id}/v/1/pdf`;
+  const error = page.getByTestId("artifact-export-error");
+  /** Presses the button; the status of the answer it got. */
+  const press = async () => {
+    const [answer] = await Promise.all([
+      page.waitForResponse((r) => new URL(r.url()).pathname === pdf),
       page.getByTestId("artifact-export-pdf").click(),
     ]);
-    expect(download.suggestedFilename()).toBe("여행 계획.pdf");
-    expect((await head((await download.path())!, 5)).toString("latin1")).toBe("%PDF-");
-  } else {
-    await page.getByTestId("artifact-export-pdf").click();
-    await expect(page.getByTestId("artifact-export-error")).toBeVisible();
-    expect((await page.request.get(`/a/${id}/v/1/pdf`)).status()).toBe(503);
+    return answer.status();
+  };
+  // Every byte value: a file cut short or read as text differs. It need not be a real PDF.
+  const standIn = Buffer.from(Array.from({ length: 256 }, (_, i) => i));
+  if (!SERVER_RENDERS) {
+    // No isolation here, so no PDF: the page says so. Then a stand-in answer shows what the button saves (#641).
+    expect(await press()).toBe(503);
+    await expect(error).toHaveText("PDF 파일을 만들지 못했어요. 잠시 뒤 다시 해 보세요.");
+    const disposition = `attachment; filename="artifact.pdf"; filename*=UTF-8''${encodeURIComponent("여행 계획.pdf")}`;
+    await page.route(`**${pdf}`, (r) =>
+      r.fulfill({
+        contentType: "application/pdf",
+        headers: { "content-disposition": disposition },
+        body: standIn,
+      }),
+    );
   }
+  const saved = page.waitForEvent("download");
+  saved.catch(() => {}); // none comes after a failure, which the status reports at once
+  expect(await press()).toBe(200);
+  const download = await saved;
+  expect(download.suggestedFilename()).toBe("여행 계획.pdf");
+  const bytes = await head((await download.path())!, Infinity);
+  if (SERVER_RENDERS) expect(bytes.subarray(0, 5).toString("latin1")).toBe("%PDF-");
+  else expect(bytes.equals(standIn), `${bytes.length} of ${standIn.length} bytes, all the same`).toBe(true);
+  await expect(error).toBeHidden();
   const ctx = await browser.newContext({ baseURL: baseURL! });
   const son = await ctx.newPage();
   await useAccount(son, SON);

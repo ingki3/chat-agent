@@ -771,6 +771,7 @@ pnpm skills:status                        # 설치 상태·python·설정된 비
 
 ### 18.3 확인 방법
 - `pnpm e2e e2e/artifacts.spec.ts`: 차트가 그려진 뒤 쿠키·API·부모·최상위 창 접근이 실패하고, 허용 밖 CDN이 막히고, 다른 가족은 403인지 본다.
+- 같은 명령의 문서 PDF 시험은 macOS에서는 격리된 진짜 브라우저가 만든 PDF가 저장되는지, CI(Linux)에서는 503과 오류 문구, 시험용 답이 이름과 내용 그대로 저장되는지 본다. 진짜 PDF 만들기는 CI에서 `artifact-export.test.ts`가 본다(#641).
 - 브라우저에서 원본 주소를 직접 열어도 개발자 도구 콘솔의 `self.origin`이 `"null"`이어야 한다(샌드박스).
 
 ### 18.4 PNG·PDF 내보내기 (#51)
