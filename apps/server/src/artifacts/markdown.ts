@@ -1,8 +1,10 @@
-import { GFM_OPTIONS, isBreakTag } from "@agentlee/shared";
+import { type Catalogued, GFM_OPTIONS, catalogued, inOrder, isBreakTag } from "@agentlee/shared";
 import { type Options, micromark } from "micromark";
 import { gfm, gfmHtml } from "micromark-extension-gfm";
 import { math, mathHtml } from "micromark-extension-math";
 import { visualHtmlExtension } from "./visual.js";
+
+type HtmlExtension = NonNullable<Options["htmlExtensions"]>[number];
 
 /**
  * A markdown artifact as HTML, made by the server (#172): the served original (`/a/:id/v/:ver/raw`) and the PDF
@@ -21,16 +23,21 @@ import { visualHtmlExtension } from "./visual.js";
  * The page around it has no script (`serve.ts`).
  */
 export function markdownHtml(markdown: string, diagrams = false, breaks = false): string {
+  // In order, each by the name of what it writes (#608): a new mark's extension goes in here.
+  const steps: readonly Catalogued<HtmlExtension>[] = [
+    catalogued("md.base", gfmHtml()),
+    ...(breaks ? [catalogued("md.html", cellBreaks)] : []),
+    catalogued(
+      "md.math",
+      mathHtml({ output: "mathml", throwOnError: false, trust: false, strict: "ignore" }),
+    ),
+    catalogued("visual", visualHtmlExtension(markdown, diagrams)),
+  ];
   const html = micromark(markdown, {
     allowDangerousHtml: false,
     allowDangerousProtocol: false,
     extensions: [gfm(GFM_OPTIONS), math()],
-    htmlExtensions: [
-      gfmHtml(),
-      ...(breaks ? [cellBreaks] : []),
-      mathHtml({ output: "mathml", throwOnError: false, trust: false, strict: "ignore" }),
-      visualHtmlExtension(markdown, diagrams),
-    ],
+    htmlExtensions: inOrder(...steps),
   });
   // Every `<img` in the output is micromark's own (raw HTML is escaped), with its attributes escaped.
   return html.replace(IMG, (_, src: string, alt: string) =>
@@ -41,7 +48,7 @@ export function markdownHtml(markdown: string, diagrams = false, breaks = false)
 }
 
 /** `<br>` in a table cell is a line break (#598); every other tag, and one in a picture's description, is text. */
-const cellBreaks: NonNullable<Options["htmlExtensions"]>[number] = {
+const cellBreaks: HtmlExtension = {
   exit: {
     htmlTextData(token) {
       const html = this.sliceSerialize(token);

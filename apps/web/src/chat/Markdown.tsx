@@ -6,6 +6,7 @@ import {
   useEffect,
   useMemo,
   type ComponentProps,
+  type ReactElement,
   type ReactNode,
 } from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
@@ -18,10 +19,12 @@ import { rehypeListMarkers } from "./list-markers.js";
 import { CopyButton } from "./CopyButton.js";
 import { fenceClosed } from "./mermaid.js";
 import { MermaidBlock } from "./MermaidBlock.js";
-import { GFM_OPTIONS, type CalloutType, type TextRange } from "@agentlee/shared";
+import { GFM_OPTIONS, type CalloutType, type Catalogued, type TextRange } from "@agentlee/shared";
 import {
   CITATION_MISSING_MARK,
+  catalogued,
   figureNumber,
+  inOrder,
   isBreakTag,
   isVisualLang,
   keepSourcePositions,
@@ -274,32 +277,22 @@ function FigureSlot({ n, children, ...rest }: { n: number } & ComponentPropsWith
   return <p {...rest}>{children}</p>;
 }
 
-function CodeBlock({
-  children,
-  node,
-  mark,
-}: {
-  children?: ReactNode;
+type Fence = {
+  lang: string | undefined;
+  text: string;
+  /** Its own markdown, fences included, and the block of the answer it stands in. */
+  md: string;
+  block: string;
+  visual: { on: boolean; live: boolean };
   node: HastNode | undefined;
-  /** A missing-citation mark on this block (`rehypeMissingMarks`: a drawn chart or card, #265 R2). */
-  mark?: { className?: string; target?: string } | undefined;
-}) {
-  const code = node?.children?.find((c) => c.tagName === "code") as
-    (HastNode & { properties?: { className?: unknown } }) | undefined;
-  const classes = code?.properties?.className;
-  const lang = (Array.isArray(classes) ? classes : [])
-    .map(String)
-    .find((c) => c.startsWith("language-"))
-    ?.slice("language-".length);
-  const text = hastText(code).replace(/\n$/, "");
-  const block = useContext(BlockText);
-  const visual = useContext(VisualMode);
-  if (visual.on && isVisualLang(lang)) {
+  mark: { className?: string; target?: string } | undefined;
+  children: ReactNode;
+};
+/** The blocks drawn from a fence (#608): the first that takes it draws it, else it is code. A new one goes in here. */
+const BLOCKS: readonly Catalogued<(f: Fence) => ReactElement | undefined>[] = [
+  catalogued("visual", ({ lang, text, md, block, visual, node, mark, children }) => {
+    if (!visual.on || !isVisualLang(lang)) return undefined;
     const at = node?.position;
-    const md =
-      at?.start.offset !== undefined && at.end.offset !== undefined
-        ? block.slice(at.start.offset, at.end.offset)
-        : "";
     return (
       <VisualFence
         lang={lang}
@@ -323,15 +316,44 @@ function CodeBlock({
         mark={mark}
       />
     );
-  }
-  if (lang === "mermaid") {
-    // Drawn only once the closing fence has arrived (a streaming reply shows the code until then, #182).
-    const at = node?.position;
-    const md =
-      at?.start.offset !== undefined && at.end.offset !== undefined
-        ? block.slice(at.start.offset, at.end.offset)
-        : "";
-    return <MermaidBlock source={text} closed={fenceClosed(md, text)} code={children} />;
+  }),
+  // Drawn only once the closing fence has arrived (a streaming reply shows the code until then, #182).
+  catalogued("mermaid", ({ lang, text, md, children }) =>
+    lang === "mermaid" ? (
+      <MermaidBlock source={text} closed={fenceClosed(md, text)} code={children} />
+    ) : undefined,
+  ),
+];
+
+function CodeBlock({
+  children,
+  node,
+  mark,
+}: {
+  children?: ReactNode;
+  node: HastNode | undefined;
+  /** A missing-citation mark on this block (`rehypeMissingMarks`: a drawn chart or card, #265 R2). */
+  mark?: { className?: string; target?: string } | undefined;
+}) {
+  const code = node?.children?.find((c) => c.tagName === "code") as
+    (HastNode & { properties?: { className?: unknown } }) | undefined;
+  const classes = code?.properties?.className;
+  const lang = (Array.isArray(classes) ? classes : [])
+    .map(String)
+    .find((c) => c.startsWith("language-"))
+    ?.slice("language-".length);
+  const text = hastText(code).replace(/\n$/, "");
+  const block = useContext(BlockText);
+  const visual = useContext(VisualMode);
+  const at = node?.position;
+  const md =
+    at?.start.offset !== undefined && at.end.offset !== undefined
+      ? block.slice(at.start.offset, at.end.offset)
+      : "";
+  const fence: Fence = { lang, text, md, block, visual, node, mark, children };
+  for (const { item: view } of BLOCKS) {
+    const drawn = view(fence);
+    if (drawn) return drawn;
   }
   return (
     <div className="codeblk">
@@ -461,25 +483,34 @@ function remarkSourcePositions() {
     keepSourcePositions(tree, typeof file.value === "string" ? file.value : "");
 }
 
-const remarkPlugins: ComponentProps<typeof ReactMarkdown>["remarkPlugins"] = [
-  remarkSourcePositions,
-  [remarkGfm, GFM_OPTIONS],
-  remarkMath,
-  remarkHtmlAsText,
+type Plugin = NonNullable<ComponentProps<typeof ReactMarkdown>["rehypePlugins"]>[number];
+/**
+ * The steps that read a text, in order, each by the name of what it shows (#608): a new mark's step goes in here. Only
+ * the lists with the names have a name of their own; the library's arrays, which it wants writable, are made where it
+ * takes them.
+ */
+const remarkSteps: readonly Catalogued<Plugin>[] = [
+  catalogued("md.positions", remarkSourcePositions),
+  catalogued("md.base", [remarkGfm, GFM_OPTIONS]),
+  catalogued("md.math", remarkMath),
+  catalogued("md.html", remarkHtmlAsText),
 ];
-const remarkVisualPlugins: ComponentProps<typeof ReactMarkdown>["remarkPlugins"] = [
-  ...remarkPlugins!,
-  remarkCallouts,
+const remarkVisualSteps: readonly Catalogued<Plugin>[] = [
+  ...remarkSteps,
+  catalogued("visual", remarkCallouts),
 ];
-const rehypePlugins: ComponentProps<typeof ReactMarkdown>["rehypePlugins"] = [
+const rehypeSteps: readonly Catalogued<Plugin>[] = [
   // While every element still has its source position (#265 review 8).
-  rehypeFenceContainers(),
+  catalogued("visual", rehypeFenceContainers()),
   // Figure markers (#307): top-level paragraphs only.
-  rehypeFigureMarks,
-  [rehypeKatex, { throwOnError: false, trust: false, strict: "ignore", output: "htmlAndMathml" }],
-  [rehypeHighlight, { detect: false }],
+  catalogued("picture", rehypeFigureMarks),
+  catalogued("md.math", [
+    rehypeKatex,
+    { throwOnError: false, trust: false, strict: "ignore", output: "htmlAndMathml" },
+  ]),
+  catalogued("md.highlight", [rehypeHighlight, { detect: false }]),
   // Each numbered list's marker width as a style variable (#261): only `ol` gets `--marker-digits`.
-  rehypeListMarkers,
+  catalogued("md.base", rehypeListMarkers),
 ];
 
 /**
@@ -514,18 +545,26 @@ export const MarkdownBlock = memo(function MarkdownBlock({
   live?: boolean;
 }) {
   const withCite = useMemo(
-    () =>
+    (): { rehype: readonly Catalogued<Plugin>[]; components: Components } | undefined =>
       cite
         ? {
             rehype: [
               // First, while every element still has its source position (#202 review 2차).
               ...(cite.missing?.length && cite.markId
-                ? [rehypeMissingMarks(cite.missing, offset, offset + text.length, cite.markId)]
+                ? [
+                    catalogued(
+                      "md.missing",
+                      rehypeMissingMarks(cite.missing, offset, offset + text.length, cite.markId),
+                    ),
+                  ]
                 : []),
-              ...(rehypePlugins ?? []),
-              rehypeCitationMarkers(
-                cite.numbers,
-                cite.markers ? { offset, markers: cite.markers, source: text } : undefined,
+              ...rehypeSteps,
+              catalogued(
+                "md.citation",
+                rehypeCitationMarkers(
+                  cite.numbers,
+                  cite.markers ? { offset, markers: cite.markers, source: text } : undefined,
+                ),
               ),
             ],
             components: {
@@ -553,8 +592,8 @@ export const MarkdownBlock = memo(function MarkdownBlock({
     <BlockText.Provider value={text}>
       <VisualMode.Provider value={mode}>
         <ReactMarkdown
-          remarkPlugins={visual ? remarkVisualPlugins : remarkPlugins}
-          rehypePlugins={withCite?.rehype ?? rehypePlugins}
+          remarkPlugins={useMemo(() => inOrder(...(visual ? remarkVisualSteps : remarkSteps)), [visual])}
+          rehypePlugins={useMemo(() => inOrder(...(withCite?.rehype ?? rehypeSteps)), [withCite])}
           components={withCite?.components ?? components}
           urlTransform={safeUrl}
           skipHtml={false}

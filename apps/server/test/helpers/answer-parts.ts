@@ -1,9 +1,8 @@
 import { z } from "zod";
+import { listIt } from "@agentlee/shared";
 
-/** What to do with a part or field that is in neither list (#608): every failure ends with this, written here alone. */
-export const LIST_IT =
-  "답변에 그림, 차트, 지도, 카드처럼 보이는 요소이면 규약(docs/decisions/answer-components.md)대로 ANSWER_COMPONENTS에 먼저 올리고, " +
-  "요소가 아니면 packages/shared/src/answer-components.ts의 NOT_COMPONENTS에 까닭을 한 줄 적는다.";
+/** What to do with a part or field that is in neither list (#608): every failure ends with this. */
+export const LIST_IT = listIt("NOT_COMPONENTS");
 
 /** `teach`: how to have the shape read — in the walk, unless said otherwise. */
 export const unknownShape = (
