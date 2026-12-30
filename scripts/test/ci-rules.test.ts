@@ -24,7 +24,7 @@ function job(id: string, text = ci) {
 /** How many shards the untagged vitest tests are split into (the `n-of-N` rows). */
 const SPLIT = 4;
 /** …and the e2e tests of desktop and mobile, without the @slow ones. */
-const E2E_SPLIT = 10;
+const E2E_SPLIT = 12;
 /** Loads only with the real Chrome Headless Shell: the untagged shards leave it out, `tagged` runs it. */
 const EXPORT_TEST = "apps/server/test/artifact-export.test.ts";
 const UNTAGGED = "!slow && !browser";
@@ -275,10 +275,10 @@ describe("ci.yml (#377)", () => {
 
   const row = (id: string) => new RegExp(`\\n {10}- \\{ id: "${id}",[^\\n]*`);
   it.each([
-    ["a part left out as a comment", row("3-of-10"), (r: string) => r.replace("- {", "# - {")],
+    ["a part left out as a comment", row("3-of-12"), (r: string) => r.replace("- {", "# - {")],
     ["the slow row left out as a comment", row("slow"), (r: string) => r.replace("- {", "# - {")],
-    ["a part gone", row("3-of-10"), () => ""],
-    ["a part twice", row("3-of-10"), (r: string) => r.replace("3/10", "4/10")],
+    ["a part gone", row("3-of-12"), () => ""],
+    ["a part twice", row("3-of-12"), (r: string) => r.replace("3/12", "4/12")],
     [
       "every test once more under another name",
       row("slow"),
