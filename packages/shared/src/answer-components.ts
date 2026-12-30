@@ -522,5 +522,8 @@ export const catalogued = <Name extends string, T>(
   _name: Name extends CatalogId ? Name : ListFirst<Name>,
   item: T,
 ) => ({ item }) as Catalogued<T>;
-/** The things of one place, in the order they are written: it takes `catalogued` ones only. */
+/**
+ * The things themselves, in their order, for a library that takes a plain array: made right where it is handed over. A
+ * place is kept as a `readonly Catalogued<T>[]`, so that nothing can be put into it once it is made.
+ */
 export const inOrder = <T>(...things: readonly Catalogued<T>[]): T[] => things.map((t) => t.item);

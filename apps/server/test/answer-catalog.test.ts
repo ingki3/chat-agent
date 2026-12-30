@@ -4,6 +4,7 @@ import * as mini from "zod/mini";
 import {
   ANSWER_COMPONENTS,
   CARDS_AND_MARKS,
+  type Catalogued,
   Message,
   MessagePart,
   NOT_COMPONENTS,
@@ -302,9 +303,10 @@ describe("a new part or field of an answer is listed first (#608)", () => {
 });
 
 /**
- * The places an answer's cards, marks and blocks go into (`inOrder`: `Parts.tsx`, `Markdown.tsx`, the server's
- * `markdown.ts` and `visual.ts`) take only things that say a name of the catalogue (`catalogued`). The type check says
- * so, not this run: `pnpm typecheck` fails here ("Unused '@ts-expect-error' directive") when another name gets through.
+ * The places an answer's cards, marks and blocks go into (`readonly Catalogued<T>[]`: `Parts.tsx`, `Markdown.tsx`, the
+ * server's `markdown.ts` and `visual.ts`) take only things that say a name of the catalogue (`catalogued`), and nothing
+ * once they are made. The type check says so, not this run: `pnpm typecheck` fails here ("Unused '@ts-expect-error'
+ * directive") when another name, or a late one, gets through.
  */
 describe("a card, a mark or a block goes in by a name that is listed first (#608)", () => {
   const on = Math.random() < 2;
@@ -342,6 +344,26 @@ describe("a card, a mark or a block goes in by a name that is listed first (#608
     inOrder(...base, 3);
     // @ts-expect-error … nor one made to look as if it had one
     inOrder(...base, { item: 3 });
+  });
+
+  it("nothing goes into a place once it is made", () => {
+    const place: readonly Catalogued<number>[] = [...base];
+    const late = () => {
+      // @ts-expect-error a thing without a name put at the end
+      place.push(3);
+      // @ts-expect-error … nor one with a name of the catalogue: it is written where the place is made
+      place.push(catalogued("md.math", 3));
+      // @ts-expect-error put in another's stead
+      place[0] = 3;
+      // @ts-expect-error … nor one with a name
+      place[0] = catalogued("md.math", 3);
+      // @ts-expect-error put in between
+      place.splice(0, 1, 3);
+      // @ts-expect-error the thing under a name changed for another
+      place[0]!.item = 3;
+    };
+    expect(late).toBeTypeOf("function");
+    expect(inOrder(...place)).toEqual([1, 2]);
   });
 
   it("the error names what is missing and says how to list it, in the words of the failures above", () => {

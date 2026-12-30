@@ -289,7 +289,7 @@ type Fence = {
   children: ReactNode;
 };
 /** The blocks drawn from a fence (#608): the first that takes it draws it, else it is code. A new one goes in here. */
-const BLOCKS = inOrder<(f: Fence) => ReactElement | undefined>(
+const BLOCKS: readonly Catalogued<(f: Fence) => ReactElement | undefined>[] = [
   catalogued("visual", ({ lang, text, md, block, visual, node, mark, children }) => {
     if (!visual.on || !isVisualLang(lang)) return undefined;
     const at = node?.position;
@@ -323,7 +323,7 @@ const BLOCKS = inOrder<(f: Fence) => ReactElement | undefined>(
       <MermaidBlock source={text} closed={fenceClosed(md, text)} code={children} />
     ) : undefined,
   ),
-);
+];
 
 function CodeBlock({
   children,
@@ -351,7 +351,7 @@ function CodeBlock({
       ? block.slice(at.start.offset, at.end.offset)
       : "";
   const fence: Fence = { lang, text, md, block, visual, node, mark, children };
-  for (const view of BLOCKS) {
+  for (const { item: view } of BLOCKS) {
     const drawn = view(fence);
     if (drawn) return drawn;
   }
@@ -484,16 +484,22 @@ function remarkSourcePositions() {
 }
 
 type Plugin = NonNullable<ComponentProps<typeof ReactMarkdown>["rehypePlugins"]>[number];
-/** The steps that read a text, in order, each by the name of what it shows (#608): a new mark's step goes in here. */
-const remarkSteps: Catalogued<Plugin>[] = [
+/**
+ * The steps that read a text, in order, each by the name of what it shows (#608): a new mark's step goes in here. Only
+ * the lists with the names have a name of their own; the library's arrays, which it wants writable, are made where it
+ * takes them.
+ */
+const remarkSteps: readonly Catalogued<Plugin>[] = [
   catalogued("md.positions", remarkSourcePositions),
   catalogued("md.base", [remarkGfm, GFM_OPTIONS]),
   catalogued("md.math", remarkMath),
   catalogued("md.html", remarkHtmlAsText),
 ];
-const remarkPlugins = inOrder(...remarkSteps);
-const remarkVisualPlugins = inOrder(...remarkSteps, catalogued("visual", remarkCallouts));
-const rehypeSteps: Catalogued<Plugin>[] = [
+const remarkVisualSteps: readonly Catalogued<Plugin>[] = [
+  ...remarkSteps,
+  catalogued("visual", remarkCallouts),
+];
+const rehypeSteps: readonly Catalogued<Plugin>[] = [
   // While every element still has its source position (#265 review 8).
   catalogued("visual", rehypeFenceContainers()),
   // Figure markers (#307): top-level paragraphs only.
@@ -506,7 +512,6 @@ const rehypeSteps: Catalogued<Plugin>[] = [
   // Each numbered list's marker width as a style variable (#261): only `ol` gets `--marker-digits`.
   catalogued("md.base", rehypeListMarkers),
 ];
-const rehypePlugins = inOrder(...rehypeSteps);
 
 /**
  * Citation markers of a finished answer (#25): which `[n]` are citations, and how one is drawn. Without it the
@@ -540,10 +545,10 @@ export const MarkdownBlock = memo(function MarkdownBlock({
   live?: boolean;
 }) {
   const withCite = useMemo(
-    () =>
+    (): { rehype: readonly Catalogued<Plugin>[]; components: Components } | undefined =>
       cite
         ? {
-            rehype: inOrder<Plugin>(
+            rehype: [
               // First, while every element still has its source position (#202 review 2차).
               ...(cite.missing?.length && cite.markId
                 ? [
@@ -561,7 +566,7 @@ export const MarkdownBlock = memo(function MarkdownBlock({
                   cite.markers ? { offset, markers: cite.markers, source: text } : undefined,
                 ),
               ),
-            ),
+            ],
             components: {
               ...components,
               sup: ({ node, children }: { node?: unknown; children?: ReactNode }) => {
@@ -587,8 +592,8 @@ export const MarkdownBlock = memo(function MarkdownBlock({
     <BlockText.Provider value={text}>
       <VisualMode.Provider value={mode}>
         <ReactMarkdown
-          remarkPlugins={visual ? remarkVisualPlugins : remarkPlugins}
-          rehypePlugins={withCite?.rehype ?? rehypePlugins}
+          remarkPlugins={useMemo(() => inOrder(...(visual ? remarkVisualSteps : remarkSteps)), [visual])}
+          rehypePlugins={useMemo(() => inOrder(...(withCite?.rehype ?? rehypeSteps)), [withCite])}
           components={withCite?.components ?? components}
           urlTransform={safeUrl}
           skipHtml={false}

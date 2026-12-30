@@ -4,6 +4,7 @@ import {
   UNCLOSED_REASON,
   calloutType,
   catalogued,
+  type Catalogued,
   markerIsLink,
   normalizeLabel,
   cellText,
@@ -12,7 +13,6 @@ import {
   chartTable,
   fenceClosed,
   formatNumber,
-  inOrder,
   isVisualLang,
   parseVisualBlock,
   svgMarkup,
@@ -206,7 +206,7 @@ export function visualHtmlExtension(markdown: string, diagrams = false): HtmlExt
     /** Its closing fence is missing. */
     open: boolean;
   };
-  const BLOCKS = inOrder<(f: Written) => string | undefined>(
+  const BLOCKS: readonly Catalogued<(f: Written) => string | undefined>[] = [
     catalogued("mermaid", (f) => {
       if (!diagrams || f.lang !== "mermaid" || f.fences.length < 2) return undefined;
       const code = codeOf(f, (breaks ??= markdown.match(/\r\n?|\n/g) ?? []));
@@ -222,7 +222,7 @@ export function visualHtmlExtension(markdown: string, diagrams = false): HtmlExt
       const r = parseVisualBlock(lang, codeOf(f));
       return r.ok ? visualBlockHtml(r.block) : failed(r.reason);
     }),
-  );
+  ];
 
   const tight = (ctx: Ctx) => {
     const stack = ctx.getData("tightStack");
@@ -327,7 +327,7 @@ export function visualHtmlExtension(markdown: string, diagrams = false): HtmlExt
           open: count === undefined || count < 2,
         };
         fence = null;
-        for (const block of f ? BLOCKS : []) {
+        for (const { item: block } of f ? BLOCKS : []) {
           const drawn = block(f!);
           if (drawn !== undefined) return this.raw(drawn);
         }
