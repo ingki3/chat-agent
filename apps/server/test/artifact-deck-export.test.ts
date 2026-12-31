@@ -42,8 +42,8 @@ const render = async (format: "png" | "pdf", slides: string[], style?: DeckStyle
   return r.body;
 };
 
-/** A picture's size and, a row at a time, how many of its pixels are dark (8-bit RGB or RGBA, as Chrome writes it). */
-function darkRows(png: Buffer): { width: number; rows: number[] } {
+/** A picture's size and, a row at a time, how many of its pixels are dark, or are `ink` by the sum of their three colours (8-bit RGB or RGBA, as Chrome writes it). */
+function darkRows(png: Buffer, ink = (sum: number) => sum < 300): { width: number; rows: number[] } {
   const width = png.readUInt32BE(16);
   const height = png.readUInt32BE(20);
   const n = png[25] === 6 ? 4 : 3;
@@ -68,7 +68,7 @@ function darkRows(png: Buffer): { width: number; rows: number[] } {
       line[x] = line[x]! + [0, a, b, (a + b) >> 1, paeth][filter]!;
     }
     let dark = 0;
-    for (let x = 0; x < stride; x += n) if (line[x]! + line[x + 1]! + line[x + 2]! < 300) dark++;
+    for (let x = 0; x < stride; x += n) if (ink(line[x]! + line[x + 1]! + line[x + 2]!)) dark++;
     rows.push(dark);
     above = line;
   }
@@ -172,8 +172,10 @@ describe.skipIf(!BROWSER)("a deck's files (real headless shell)", { timeout: 120
       let n = 0;
       const word = () => `w${++n}z`;
       const words = (k: number) => Array.from({ length: k }, word).join(" ");
-      const table = (columns: number, cell: (i: number) => string) =>
-        [(i: number) => `h${i}`, () => "---", cell]
+      let heads = 0;
+      const headWord = () => `h${++heads}z`;
+      const table = (columns: number, cell: (i: number) => string, head: (i: number) => string = headWord) =>
+        [head, () => "---", cell]
           .map((c) => `| ${Array.from({ length: columns }, (_, i) => c(i)).join(" | ")} |`)
           .join("\n");
       const spec = { steps: Array.from({ length: 10 }, () => ({ title: word(), detail: word() })) };
@@ -183,6 +185,7 @@ describe.skipIf(!BROWSER)("a deck's files (real headless shell)", { timeout: 120
         table(2, (i) => (i ? `✕ ${"가나다라마바사".repeat(20)} ${word()}` : word())),
         table(9, () => `△ ${words(3)}`),
         table(20, word),
+        table(3, word, (i) => (i ? headWord() : `\`${"abcdefghij".repeat(40)}${headWord()}\``)),
         steps,
       ];
       const slides = wide.flatMap((w) => [
@@ -196,6 +199,9 @@ describe.skipIf(!BROWSER)("a deck's files (real headless shell)", { timeout: 120
         (w) => text.split(w).length !== 3,
       );
       expect(lost).toEqual([]);
+      // A heading may be there more often: again on each page its table goes on to.
+      const headings = Array.from({ length: heads }, (_, i) => `h${i + 1}z`);
+      expect(headings.filter((w) => text.split(w).length < 3)).toEqual([]);
       // Chrome makes every page smaller when one is too wide: the first slide stands as in a deck without the others.
       const first = async (file: Buffer) =>
         // By its pieces, as the device's font parts them.
@@ -203,6 +209,36 @@ describe.skipIf(!BROWSER)("a deck's files (real headless shell)", { timeout: 120
           .filter((i) => i.page === 1)
           .map((i) => [i.str, Math.round(i.x), Math.round(i.y)]);
       expect(await first(pdf)).toEqual(await first(await render("pdf", ["## first"], style)));
+    },
+  );
+
+  it.each(["evidence", "bigword"] as const)(
+    "%s: PNG: twenty columns, and a long code in a heading or a body cell, leave the last column whole (#591 C9)",
+    async (style) => {
+      // Solid blocks in the heading and in the body of one column: as much ink in the last as in the second.
+      const table = (columns: number, code: string, solid: number) => {
+        const row = (cell: (i: number) => string) =>
+          `| ${Array.from({ length: columns }, (_, i) => cell(i)).join(" | ")} |`;
+        const mark = (i: number, other: string) => (i === solid ? "██████" : other);
+        const cells = row((i) => mark(i, (i === 2 && code) || "1"));
+        return [cells, row(() => "---"), cells].join("\n");
+      };
+      // Each table in one column and in two, in one picture.
+      const code = `\`${"abcdefghij".repeat(40)}\``;
+      const ink = async (solid: "none" | "second" | "last") => {
+        const slides = [table(20, "", { none: -1, second: 1, last: 19 }[solid])]
+          .concat(table(4, code, { none: -1, second: 1, last: 3 }[solid]))
+          .flatMap((t) => [`## one\n\n${t}`, `## two\n\n### left\n\n- a\n\n### right\n\n${t}`]);
+        const png = await render("png", slides, style);
+        const { width, rows } = darkRows(png, (sum) => (style === "bigword" ? sum > 600 : sum < 400));
+        // The picture is as wide as what is in it, up to twice the slide: there it is cut (`width` in `export.ts`).
+        expect(width).toBeLessThan(3200);
+        return rows.reduce((a, b) => a + b, 0);
+      };
+      const none = await ink("none");
+      const second = (await ink("second")) - none;
+      expect(second).toBeGreaterThan(8000);
+      expect(((await ink("last")) - none) / second).toBeCloseTo(1, 1);
     },
   );
 

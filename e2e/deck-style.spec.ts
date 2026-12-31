@@ -1479,6 +1479,11 @@ const FULL: Record<string, string> = {
   "a long verdict": verdicts(`✓ ${spaced(200)}`),
   "a long verdict of one word": verdicts(`✕ ${solid(200)}`),
   "a long verdict of code": verdicts(`△ \`${latin(200)}\``),
+  "long heading cells": [
+    row([solid(200), `\`${latin(400)}\``, latin(200)]),
+    row(Array<string>(3).fill("---")),
+    row(["1", "2", "✓ 됨"]),
+  ].join("\n"),
   "many verdicts": verdicts("✓ 가능", 9),
   "many columns": table(2, 20),
   "steps in a quote": quoted(steps(10)),

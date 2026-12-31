@@ -293,7 +293,7 @@ const corner = (of: string, side: "left" | "right", up: number) =>
  */
 const within = (of: string) =>
   stepsDown(`${of} :not(.bd,.qa)>.vz-steps`) +
-  `@media print,screen and (max-height:160px){${of} .md :is(th,td){white-space:normal}${of} .md :is(th,td,td code){overflow-wrap:anywhere}${of} .md tr:not(:has(>:nth-child(8)))>*{min-width:4em}${of} .cols:has(.tw:not(.vz *) tr>:nth-child(8))>div{flex-basis:100%}}`;
+  `@media print,screen and (max-height:160px){${of} .md :is(th,td){white-space:normal}${of} .md :is(th,td,th code,td code){overflow-wrap:anywhere}${of} .md tr:not(:has(>:nth-child(8)))>*{min-width:4em}${of} .cols:has(.tw:not(.vz *) tr>:nth-child(8))>div{flex-basis:100%}}`;
 type Layout = { unused: readonly string[]; framed: boolean; like: number; css: string; phone: string };
 /**
  * Each style's layout, without a colour, a font or a size of its own. `unused`: the values it has no place for.
