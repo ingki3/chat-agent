@@ -787,6 +787,18 @@ describe("rows", () => {
     );
   });
 
+  it("an answered message with only newer ones listed is on an older page; an older list, or none, says nothing (#645)", () => {
+    const o = new Outbox();
+    o.add(entry("k-1"));
+    const e = o.get("k-1")!;
+    const rows = (...seqs: number[]) => seqs.map((seq) => msg(`m-${seq}`, { seq }));
+    // Not answered: nothing to compare.
+    expect(replaced(e, rows(6, 7))).toBe(false);
+    o.confirm("k-1", msg("m-5", { seq: 5 }));
+    const past = [[], [3, 4], [4, 6], [6, 7]].map((seqs) => replaced(o.get("k-1")!, rows(...seqs)));
+    expect(past).toEqual([false, false, false, true]);
+  });
+
   it("an answered message replaced in another tab (an edit read first) is not shown again", () => {
     const o = new Outbox();
     o.add(entry("k-1"));

@@ -1,7 +1,13 @@
 import { createElement as h, type ReactNode } from "react";
 import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { defaultScheduler, notifyManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  defaultScheduler,
+  notifyManager,
+  onlineManager,
+  QueryClient,
+  QueryClientProvider,
+} from "@tanstack/react-query";
 import type { DreamingAdmin as AdminView, InstructionDoc, MyDreaming } from "@agentlee/shared";
 import { DreamingAdmin } from "../src/admin/DreamingAdmin.js";
 import { InstructionsAdmin } from "../src/admin/InstructionsAdmin.js";
@@ -1070,6 +1076,117 @@ describe("a sent message being changed (#570)", () => {
       t.reads(true);
       await t.click("다시 시도");
       expect([t.bubbles(), t.text().includes(failed)]).toEqual([["질문1", "다른 창에서 보낸 말"], false]);
+    });
+  });
+
+  describe("a message the server took, the list not read since (#645)", () => {
+    /** 질문2 sent and taken; the read after it is on its way, held. */
+    async function going(o: { cut?: boolean; offline?: boolean } = {}) {
+      const t = await open([...talk]);
+      const all: object[] = [...talk];
+      const first = held<never>();
+      t.list.mockImplementationOnce(() => first.promise);
+      if (o.cut) t.list.mockRejectedValue(lost);
+      const run = { id: "R", conversationId: "C", assistantMessageId: "A2", endedAt: null };
+      vi.spyOn(conversations, "send").mockImplementation(async () => {
+        all.push(sent("Q2", 3, "질문2"), answered("A2", 4, "답변2"));
+        if (o.offline) onlineManager.setOnline(false);
+        return { run, message: { ...sent("Q2", 3, "질문2"), revision: 0, replaces: null } } as never;
+      });
+      const { outbox, qc, tick } = t.t;
+      const files = { attachments: [], fileIds: [] };
+      outbox.add({ key: "k", target: "C", draft: null, text: "질문2", input: "질문2", ...files } as never);
+      const done = sendEntry(qc, outbox, "k");
+      await tick();
+      const reads = (items: object[]) => t.list.mockResolvedValue({ items, nextBefore: null } as never);
+      return { ...t.t, list: t.list, all, first, done, reads };
+    }
+
+    it("its read cut off by the one after the answer's end, which fails: the message stays; read, it is there once", async () => {
+      const t = await going({ cut: true });
+      expect(t.bubbles()).toEqual(["질문1", "질문2"]);
+      expect(t.list.mock.calls.length).toBe(2);
+      await t.read(["active-run", "C"]);
+      expect(t.bubbles()).toEqual(["질문1", "질문2"]);
+      // The answer's own read (and its second try): the send asks for no other.
+      expect(t.list.mock.calls.length).toBe(4);
+      t.reads(t.all);
+      await t.again();
+      expect([t.bubbles(), t.text().includes("답변2"), t.outbox.snapshot()]).toEqual([
+        ["질문1", "질문2"],
+        true,
+        [],
+      ]);
+    });
+
+    it("cut off, and changed in another window meanwhile: only the changed one, once that is read", async () => {
+      const t = await going({ cut: true });
+      await t.read(["active-run", "C"]);
+      expect(t.bubbles()).toEqual(["질문1", "질문2"]);
+      t.reads([...talk, { ...sent("Q3", 5, "고친 질문2"), revision: 1, replaces: "Q2" }]);
+      await t.again();
+      expect([t.bubbles(), t.outbox.snapshot()]).toEqual([["질문1", "고친 질문2"], []]);
+    });
+
+    it("cut off, and an earlier message changed in another window: neither old one comes back", async () => {
+      const t = await going({ cut: true });
+      await t.read(["active-run", "C"]);
+      t.reads([{ ...sent("Q9", 5, "고친 질문1"), revision: 1, replaces: "Q1" }]);
+      await t.again();
+      expect([t.bubbles(), t.outbox.snapshot()]).toEqual([["고친 질문1"], []]);
+    });
+
+    /** What is shown, what waits for the list, and how often the list was asked for. */
+    const now = (t: Awaited<ReturnType<typeof going>>) => [
+      ...[t.bubbles(), t.outbox.snapshot().map((e) => e.key)],
+      t.list.mock.calls.length,
+    ];
+    afterEach(() => onlineManager.setOnline(true));
+
+    it("offline as it is taken: it stays; online again, it is there once, by the read put off — no other", async () => {
+      const t = await going({ offline: true });
+      expect(now(t)).toEqual([["질문1", "질문2"], ["k"], 1]);
+      t.list.mockReset();
+      t.reads(t.all);
+      onlineManager.setOnline(true);
+      await t.tick();
+      expect(now(t)).toEqual([["질문1", "질문2"], [], 1]);
+    });
+
+    it("offline, and so much said elsewhere since that it is on an older page: not under the newest answer; that page read, there once", async () => {
+      const t = await going({ offline: true });
+      t.list.mockReset();
+      const newest = [sent("Q60", 119, "질문60"), answered("A60", 120, "답변60")];
+      t.list.mockImplementation(
+        async (_, before) =>
+          (before ? { items: t.all, nextBefore: null } : { items: newest, nextBefore: 119 }) as never,
+      );
+      onlineManager.setOnline(true);
+      await t.tick();
+      expect(now(t)).toEqual([["질문60"], [], 1]);
+      expect(t.button(again)).toBeDefined();
+      await t.click("이전 메시지 보기");
+      expect(now(t)).toEqual([["질문1", "질문2", "질문60"], [], 2]);
+    });
+
+    it("read as it was before the send: it stays until a list goes on past it", async () => {
+      const t = await going({ offline: true });
+      t.list.mockReset();
+      t.reads(talk);
+      onlineManager.setOnline(true);
+      await t.tick();
+      expect(now(t)).toEqual([["질문1", "질문2"], ["k"], 1]);
+      t.reads(t.all);
+      await t.read(["messages", "C"]);
+      expect(now(t)).toEqual([["질문1", "질문2"], [], 2]);
+    });
+
+    it("read, and it is not there: not shown again", async () => {
+      const t = await going();
+      t.first.yes({ items: talk, nextBefore: null } as never);
+      await t.done;
+      await t.tick();
+      expect([t.bubbles(), t.outbox.snapshot()]).toEqual([["질문1"], []]);
     });
   });
 

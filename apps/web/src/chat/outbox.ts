@@ -158,12 +158,14 @@ export function listed(e: Outgoing, rows: readonly Message[]): boolean {
 /**
  * Whether the list was read after the answered message was replaced (an edit in another tab, of it or of an earlier
  * message): a row that replaces it, or one of a later revision while it is not there. Not shown again then.
+ * Nor once every row is newer than it: it is on an older page (#645). A list read before the send ends before it.
  */
 export function replaced(e: Outgoing, rows: readonly Message[]): boolean {
   // Its send written, then edited (it may be in no answer at all: lost) — the server says so by its tag.
   if (e.tag && rows.some((r) => r.replacedSendTags?.includes(e.tag!))) return true;
   const m = e.confirmed;
   if (!m || rows.some((r) => r.id === m.id)) return false;
+  if (rows.length && rows.every((r) => r.seq > m.seq)) return true;
   return rows.some((r) => r.replaces === m.id || r.revision > m.revision);
 }
 
