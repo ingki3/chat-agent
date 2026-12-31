@@ -21,6 +21,9 @@ export const DICTATION_LIMITS = {
   requestMs: 70_000,
   /** The page waits this long for a stopped recorder's last data. */
   lastDataMs: 3_000,
+  /** In the talking panel (#655): after the first `dictation_busy`, asked again every `busyEveryMs` for this long. */
+  busyMs: 10_000,
+  busyEveryMs: 1_000,
 } as const;
 
 /** Why a recording was not turned into words (`{ error }`, and `dictationCode` in the log, with `dictation_ok`). */

@@ -78,7 +78,9 @@ import { IDLE, enter, free, type Deferred, type Queued } from "../chat/deferred-
 import { DividerView, FileRef, Parts, RUNTIME_LABEL, textOf } from "../chat/Parts.js";
 import { RuntimeChip } from "../chat/RuntimeChip.js";
 import { appendSaid, Dictation, DICTATION_KEY } from "../chat/dictation.js";
-import { GoingButton, VoiceInput, useSendPresses } from "../chat/VoiceInput.js";
+import { GoingButton, VoiceInput, useDictationAccess, useSendPresses } from "../chat/VoiceInput.js";
+import { TalkPanel } from "../chat/TalkPanel.js";
+import { SHOW_MS, Talk, type Turn } from "../chat/talk.js";
 import { ThreadFollow, useStickToBottom } from "../chat/scroll.js";
 import { useFirstDisplay } from "../chat/first-display.js";
 import { useRunStream, type LiveReply } from "../chat/stream.js";
@@ -140,6 +142,8 @@ export const TARGET_READING_TEXT = "이어 쓸 대화를 확인하는 중이에�
 const time = new Intl.DateTimeFormat("ko-KR", { hour: "numeric", minute: "2-digit" });
 const dotClass = (r: string | null) => (r === "codex" ? "codex" : r === "claude-code" ? "claude" : "none");
 
+const TALK_PAUSED = "화면을 떠나서 멈췄어요. 말한 것은 보내지 않았어요.";
+const TALK_KEPT = "지금은 저절로 보낼 수 없어 보내지 않았어요. 확인하고 보내 주세요.";
 const LOCKED_TEXT = "로그인을 확인하는 중이에요. 잠시 뒤에 보내 주세요.";
 const CHECK_FILES_TEXT = "첨부 파일을 확인하지 못했어요. '입력창으로'를 눌러 다시 확인해 주세요.";
 const FULL_TEXT = "보내지 못한 메시지가 너무 많아요. 위의 메시지를 먼저 정리해 주세요.";
@@ -1870,6 +1874,11 @@ function Composer(props: {
   // What the new chat's screen held when it moved here (#308): this conversation's composer starts with it.
   const [text, setText] = useState(() => props.initial?.text ?? "");
   const qc = useQueryClient();
+  /** 말하기 (#655): this composer's own; open already where the new chat's was. */
+  const [talk] = useState(() => new Talk(props.initial?.talk));
+  const panel = useSyncExternalStore(talk.subscribe, talk.snapshot);
+  /** The panel was not opened here yet. */
+  const [focusFirst, setFocusFirst] = useState(true);
   /** 🎤 (#477): this composer's own. While it is busy nothing is sent, and what is typed stays as it is. */
   const [voice] = useState(
     () =>
@@ -1883,21 +1892,33 @@ function Composer(props: {
             }
             throw e;
           }),
-        put: (said) => flushSync(() => setText((cur) => appendSaid(cur, said))),
+        put: (said, capped) =>
+          flushSync(() => {
+            // In the panel (its composer empty): a turn, shown and then sent — one cut at two minutes is not.
+            if (talk.snapshot().open) {
+              if (capped) talk.close();
+              else talk.hear(said);
+            }
+            setText((cur) => appendSaid(cur, said));
+          }),
         locked: () => outbox.locked,
       }),
   );
   const talking = useSyncExternalStore(voice.subscribe, () => voice.busy());
   useSendPresses(talking || !!props.onStop);
+  // The panel gone: a press meant for it sends nothing (고치기 pressed twice) — the mouse's neither.
+  useSendPresses(panel.open, true);
   useEffect(() => {
     const stop = outbox.subscribe(() => {
-      if (outbox.locked) voice.cancel();
+      if (!outbox.locked) return;
+      voice.cancel();
+      talk.close();
     });
     return () => {
       stop();
       voice.cancel();
     };
-  }, [outbox, voice]);
+  }, [outbox, voice, talk]);
   const tookInitial = !!props.initial;
   // …from an artifact's "다른 형식으로" (#478). Speech: what sending it means, said until that text is sent or cleared.
   const asked = props.initial?.ask;
@@ -1992,8 +2013,9 @@ function Composer(props: {
       chips: attach.items.filter((a) => a.status === "done" && !!a.file),
       // What was put back into it goes along: sent from where it lands, it is done with there (#308).
       restored: restoredHere ? restoredHere.split(",") : [],
+      ...(panel.open ? { talk: { sentAt: panel.sentAt } } : {}),
     });
-  }, [text, attach.items, onDraft, restoredHere]);
+  }, [text, attach.items, onDraft, restoredHere, panel.open, panel.sentAt]);
   // Before anything else is drawn: the defaults coming at the same moment never take the screen away (#480).
   useLayoutEffect(() => {
     if (text || attach.items.length || talking) onUsed?.();
@@ -2177,6 +2199,8 @@ function Composer(props: {
   // Locked (the sign-in being checked again, or a write refused for another account): nothing comes back meanwhile.
   // (A conversation's composer only once it is known to be this account's — the new chat's always.)
   const writable = !!out && (out.draft !== null || !props.ownerUnknown);
+  /** A conversation there is already, known to be this account's: only there what is said goes by itself (#655). */
+  const ownChat = writable && out.draft === null;
   const writableNow = useRef(writable);
   useEffect(() => {
     writableNow.current = writable;
@@ -2337,6 +2361,86 @@ function Composer(props: {
     setDeferred(step.next);
     if (step.send) deliver(step.send);
   };
+  /**
+   * The panel's turn to be sent (#655): by hand it is the composer's own send, to the letter; its time over, only what
+   * can go this very moment — never queued (#141), never held for the owner (#308).
+   */
+  const sendTurn = (turn: Turn, auto: boolean) => {
+    // The connection lost, though not told of it yet: by hand from here on.
+    if (auto && !navigator.onLine) talk.byHand();
+    if (!talk.go(turn, auto)) return;
+    if (!auto) return submit();
+    if (document.hidden) return setError(TALK_PAUSED);
+    if (outbox.locked) return setError(LOCKED_TEXT);
+    if (props.readRun) props.readRun();
+    if (props.busy || props.readRun || sending || ownSending() || inFlight.current)
+      return setDeferred({ queued: null, hint: "busy" });
+    if (props.blocked || !ownChat || text !== turn.text || attach.items.length) return setError(TALK_KEPT);
+    deliverNow({ text, fileIds: [] }, props.sendAs?.());
+  };
+  // What became of the panel's turn, whoever sent it — and anything else put into the composer meanwhile (a file, a
+  // message come back): the panel goes, the recording too, and with it the turn, for good.
+  const { open: panelOpen, turn: said, going } = panel;
+  const saidText = said?.text ?? "";
+  const strange = text !== saidText || attach.items.length > 0 || !out;
+  useLayoutEffect(() => {
+    if (!panelOpen) return;
+    // (Only the outbox taking it empties the composer.)
+    if (going && saidText && !text) talk.sent();
+    else if (strange || (going && !checking)) {
+      voice.cancel();
+      talk.close();
+    }
+  }, [panelOpen, going, checking, saidText, text, strange, talk, voice]);
+  const leave = useEffectEvent(() => {
+    const now = talk.snapshot();
+    if (!now.open || now.going) return;
+    if (voice.busy()) {
+      voice.cancel();
+      talk.stopped(TALK_PAUSED);
+    } else if (now.turn?.text) {
+      talk.close();
+      setError(TALK_PAUSED);
+    }
+  });
+  const due = useEffectEvent((turn: Turn) => flushSync(() => sendTurn(turn, true)));
+  const counting = said?.auto && said.text !== null && !going ? said : null;
+  useEffect(() => {
+    if (!counting) return;
+    const from = Date.now();
+    // Much later than its time (the Mac slept, the page was frozen): left meanwhile, whatever was told of it.
+    const t = setTimeout(() => (Date.now() - from > SHOW_MS + 2000 ? leave() : due(counting)), SHOW_MS);
+    return () => clearTimeout(t);
+  }, [counting]);
+  useEffect(() => {
+    const away = () => {
+      if (document.hidden) leave();
+    };
+    const off = () => talk.byHand();
+    document.addEventListener("visibilitychange", away);
+    window.addEventListener("offline", off);
+    return () => {
+      document.removeEventListener("visibilitychange", away);
+      window.removeEventListener("offline", off);
+    };
+  }, [talk]);
+  const canTalk = useDictationAccess();
+  /** 말하기: the panel in the composer's place, its microphone off yet. */
+  const openTalk = () => {
+    if (outbox.locked) return setError(LOCKED_TEXT);
+    setDeferred(IDLE);
+    setError(null);
+    voice.forget();
+    setFocusFirst(false);
+    talk.open();
+  };
+  const replying = sending || props.busy;
+  // Its reply over — for good, not between its message taken and its run read.
+  useEffect(() => {
+    if (replying || panel.sentAt === null) return;
+    const t = setTimeout(() => talk.rest(), 1000);
+    return () => clearTimeout(t);
+  }, [replying, panel.sentAt, talk]);
   // Free again (the run confirmed ended, and the owner known): a queued Enter goes now, as it was — only if the
   // composer still holds it.
   // Not while locked (#308 RY8): the queue stays as it is until the account is known again.
@@ -2382,7 +2486,9 @@ function Composer(props: {
     if (ownSending() || inFlight.current || waitingNow.current || checkingRef.current) return;
     if (restoring.current || outbox.locked || recorder.active()) return;
     setDeferred(IDLE);
-    voice.start(outbox.account);
+    const { open } = talk.snapshot();
+    talk.begin(ownChat && navigator.onLine);
+    voice.start(outbox.account, open);
   };
   const stop = props.onStop
     ? () => {
@@ -2426,6 +2532,44 @@ function Composer(props: {
     title: props.blocked ?? (attach.uploading ? "파일을 다 올린 뒤에 보낼 수 있어요" : undefined),
     children: "보내기",
   };
+  if (panel.open) {
+    const close = () => {
+      voice.cancel();
+      talk.close();
+    };
+    return (
+      <div className="composer">
+        {/* The same box as below (`key`): the focus it took from a button that went stays in it. */}
+        <div
+          key="box"
+          className="box"
+          role="group"
+          aria-label="말로 묻기"
+          tabIndex={-1}
+          data-testid="talk"
+          onKeyDown={(e) => {
+            // 고치기, or 취소.
+            if (e.key !== "Escape" || going) return;
+            if (saidText) close();
+            else voice.cancel();
+          }}
+        >
+          <TalkPanel
+            state={panel}
+            voice={voice}
+            replying={replying}
+            onStop={stop}
+            onSpeak={startVoice}
+            mute={!writable || !canTalk}
+            onSend={(turn) => flushSync(() => sendTurn(turn, false))}
+            onClose={close}
+          />
+        </div>
+      </div>
+    );
+  }
+  const talkHere =
+    canTalk && writable && !props.blocked && !text && !attach.items.length && !replying && !holding;
   return (
     <div className="composer">
       {speechNote && (
@@ -2434,7 +2578,14 @@ function Composer(props: {
         </p>
       )}
       {/* Files dropped on the box, or anywhere else on the screen, come through `useDropTarget` above (#361). */}
-      <div className="box" role="group" aria-label="메시지 쓰기" tabIndex={-1} data-testid="composer">
+      <div
+        key="box"
+        className="box"
+        role="group"
+        aria-label="메시지 쓰기"
+        tabIndex={-1}
+        data-testid="composer"
+      >
         <AttachmentChips items={attach.items} onRemove={removeFile} />
         <ZipNotes notes={attach.notes} onDismiss={attach.dismissNote} />
         <textarea
@@ -2451,7 +2602,8 @@ function Composer(props: {
           }}
           onKeyDown={onKey}
           rows={2}
-          autoFocus={props.autoFocus}
+          // Not as it comes back from the panel: a second Enter on 고치기 would be this one's, and send.
+          autoFocus={props.autoFocus && focusFirst}
           readOnly={holding || talking}
           aria-busy={holding || undefined}
         />
@@ -2565,6 +2717,10 @@ function Composer(props: {
             </GoingButton>
           ) : talking ? (
             <GoingButton key="held" {...sendLook} aria-disabled onClick={() => voice.refuses()} />
+          ) : talkHere ? (
+            <GoingButton key="talk" className="primary talk-open" onClick={openTalk}>
+              말하기
+            </GoingButton>
           ) : (
             <button {...sendLook} type="button" data-sends onClick={submit} />
           )}

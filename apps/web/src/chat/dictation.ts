@@ -19,6 +19,8 @@ export type DictationState = {
   note: DictationNote | null;
   /** A send was asked for meanwhile: said beside the composer. */
   held: boolean;
+  /** Another recording was being worked on: this one is asked for again (`start`'s `again`). */
+  waiting: boolean;
 };
 
 export const DICTATION_TEXT = {
@@ -49,9 +51,11 @@ type Run = {
   timer: ReturnType<typeof setTimeout> | undefined;
   request: AbortController;
   capped: boolean;
+  /** Another recording being worked on: asked again for a while (the talking panel's, #655). */
+  again: boolean;
 };
 
-const IDLE: DictationState = { phase: "idle", startedAt: 0, note: null, held: false };
+const IDLE: DictationState = { phase: "idle", startedAt: 0, note: null, held: false, waiting: false };
 const failure = (text: string): DictationNote => ({ text, error: true });
 
 export class Dictation {
@@ -63,8 +67,8 @@ export class Dictation {
     private readonly o: {
       /** The recording's words ("": nothing was said); `signal`: given up on. */
       send: (sound: Blob, account: string | undefined, signal: AbortSignal) => Promise<string>;
-      /** Puts the words into the composer, rendered when it returns. */
-      put: (said: string) => void;
+      /** Puts the words into the composer, rendered when it returns. `capped`: cut at two minutes. */
+      put: (said: string, capped: boolean) => void;
       /** The account's screens are locked: nothing goes into them. */
       locked: () => boolean;
     },
@@ -97,7 +101,8 @@ export class Dictation {
     if (this.#state.note) this.#set({ note: null });
   }
 
-  start(account: string | undefined): void {
+  /** `again`: while another recording is being worked on, this one is asked for again for a while (#655). */
+  start(account: string | undefined, again = false): void {
     if (this.#run) return;
     const run: Run = {
       account,
@@ -107,6 +112,7 @@ export class Dictation {
       timer: undefined,
       request: new AbortController(),
       capped: false,
+      again,
     };
     this.#run = run;
     this.#set({ ...IDLE, phase: "asking" });
@@ -178,27 +184,43 @@ export class Dictation {
   }
 
   async #write(run: Run): Promise<void> {
-    clearTimeout(run.timer);
-    run.timer = setTimeout(() => this.#end(run, failure(DICTATION_TEXT.failed)), DICTATION_LIMITS.requestMs);
     this.#set({ phase: "writing" });
+    const sound = new Blob(run.parts, { type: "audio/webm" });
     let said: string;
-    try {
-      said = await this.o.send(new Blob(run.parts, { type: "audio/webm" }), run.account, run.request.signal);
-    } catch (e) {
-      const code = errorCode(e);
-      const text =
-        code === "dictation_busy"
-          ? DICTATION_TEXT.busy
-          : code === "dictation_not_allowed"
-            ? DICTATION_TEXT.denied
-            : DICTATION_TEXT.failed;
-      return this.#end(run, failure(text));
+    /** No new request from then on: counted from the first `dictation_busy`. */
+    let until = Infinity;
+    for (;;) {
+      clearTimeout(run.timer);
+      run.timer = setTimeout(
+        () => this.#end(run, failure(DICTATION_TEXT.failed)),
+        DICTATION_LIMITS.requestMs,
+      );
+      try {
+        said = await this.o.send(sound, run.account, run.request.signal);
+        break;
+      } catch (e) {
+        const code = errorCode(e);
+        if (code === "dictation_busy" && run.again && this.#run === run) {
+          until = Math.min(until, Date.now() + DICTATION_LIMITS.busyMs);
+          this.#set({ waiting: true });
+          await new Promise((r) => setTimeout(r, DICTATION_LIMITS.busyEveryMs));
+          if (this.#run !== run) return;
+          if (Date.now() < until) continue;
+        }
+        const text =
+          code === "dictation_busy"
+            ? DICTATION_TEXT.busy
+            : code === "dictation_not_allowed"
+              ? DICTATION_TEXT.denied
+              : DICTATION_TEXT.failed;
+        return this.#end(run, failure(text));
+      }
     }
     if (this.#run !== run) return;
     if (this.o.locked()) return this.#end(run, null);
     if (!said) return this.#end(run, failure(DICTATION_TEXT.silent));
     // The words first, rendered; only then is the composer free: no moment in which its old text could be sent.
-    this.o.put(said);
+    this.o.put(said, run.capped);
     this.#end(run, {
       text: `${run.capped ? `${DICTATION_TEXT.capped} ` : ""}${DICTATION_TEXT.done}`,
       error: false,

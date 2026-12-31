@@ -1,6 +1,7 @@
 import http from "node:http";
 import { expect, test, type Locator, type Page } from "@playwright/test";
 import { ADMIN, SON, csrf, newConversation, newMember, signIn, useAccount } from "./helpers.js";
+import { tracks, voiceMic, type Opened } from "./voice-helpers.js";
 
 // One after another: the server works on one recording at a time.
 test.describe.configure({ mode: "default" });
@@ -11,26 +12,7 @@ test.describe.configure({ mode: "default" });
  * server's own answer (FAKE_RUNTIME: its transcriber's words are scripted, no ffmpeg, no model) — those that need its one
  * place for a recording run on the desktop only — and others make the answer up here (`route.fulfill`).
  */
-async function voiceMic(page: Page) {
-  await page.addInitScript(() => {
-    const opened: MediaStreamTrack[] = [];
-    Object.assign(window, { openedTracks: opened, loadedOnce: Math.random() });
-    navigator.mediaDevices.getUserMedia = async () => {
-      const ctx = new AudioContext();
-      const tone = ctx.createOscillator();
-      const out = ctx.createMediaStreamDestination();
-      tone.connect(out);
-      tone.start();
-      opened.push(...out.stream.getTracks());
-      return out.stream;
-    };
-  });
-}
-type Opened = { openedTracks: MediaStreamTrack[]; loadedOnce: number };
-const tracks = (page: Page) =>
-  page.evaluate(() => (window as unknown as Opened).openedTracks.map((t) => t.readyState));
 const loaded = (page: Page) => page.evaluate(() => (window as unknown as Opened).loadedOnce);
-
 const box = (page: Page) => page.getByLabel("메시지 입력");
 const button = (page: Page, name: string) => page.getByRole("button", { name, exact: true });
 
@@ -151,7 +133,7 @@ test("two at once: the later one is told so; nothing is typed", async ({ page, b
   await expect(box(page)).toHaveValue("");
 });
 
-test("🎤 takes no second row under the text on a phone", async ({ page, baseURL, isMobile }) => {
+test("🎤 and 말하기 take no second row under the text on a phone", async ({ page, baseURL, isMobile }) => {
   test.skip(!isMobile, "the desktop has room");
   await open(page, baseURL!);
   const top = async (name: string) => {
@@ -163,7 +145,7 @@ test("🎤 takes no second row under the text on a phone", async ({ page, baseUR
   for (const width of [412, 390, 375, 360]) {
     await page.setViewportSize({ width, height: 800 });
     for (const name of ["파일 첨부", "음성으로 입력", "깊이 조사"])
-      expect(Math.abs((await top(name)) - (await top("보내기"))), `${name}, ${width} px`).toBeLessThan(10);
+      expect(Math.abs((await top(name)) - (await top("말하기"))), `${name}, ${width} px`).toBeLessThan(10);
   }
 });
 

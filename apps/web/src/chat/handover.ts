@@ -10,6 +10,8 @@ export type Handover = {
   chips: readonly Attachment[];
   restored?: readonly string[];
   ask?: "speech" | "slides";
+  /** Its talking panel was open (#655), and when its question went. */
+  talk?: { sentAt: number | null };
 };
 export type HandoverState = { handover: Handover };
 export const handoverOf = (state: unknown): Handover | undefined => {

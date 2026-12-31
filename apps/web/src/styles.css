@@ -622,6 +622,125 @@ h2 {
 .composer button[aria-disabled="true"] {
   opacity: 0.45;
 }
+/* 말하기 (#655): in 보내기's place, and as high as a finger needs without a higher row. Its words are the panel's colour,
+   not white: seen on the dark screen's light blue too. */
+.composer .talk-open,
+.talk .primary {
+  color: var(--panel);
+}
+.composer .talk-open {
+  position: relative;
+}
+.composer .talk-open::after {
+  content: "";
+  position: absolute;
+  inset: -6px 0;
+}
+/* …and its panel, in the composer's place. */
+.talk {
+  position: relative;
+  display: grid;
+  gap: 8px;
+}
+.talk p {
+  margin: 0;
+  word-break: keep-all;
+  overflow-wrap: anywhere;
+}
+.talk button {
+  min-height: 44px;
+}
+.talk .talk-title {
+  display: flex;
+  align-items: center;
+  min-height: 44px;
+  padding-right: 128px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.talk .talk-heard {
+  margin-bottom: 6px;
+  max-height: 30vh;
+  overflow-y: auto;
+  font-size: 15px;
+  white-space: pre-wrap;
+}
+.talk-hint {
+  font-size: 12.5px;
+}
+.talk .talk-close {
+  position: absolute;
+  top: 0;
+  right: -6px;
+}
+.talk-row {
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
+  align-items: center;
+  gap: 10px;
+}
+.talk .talk-mic {
+  display: grid;
+  justify-items: center;
+  gap: 8px;
+  min-width: 96px;
+  padding: 8px 4px 2px;
+  background: transparent;
+  border-color: transparent;
+  font-size: 12.5px;
+}
+.talk-round {
+  display: grid;
+  place-items: center;
+  width: 64px;
+  height: 64px;
+  border-radius: 50%;
+  background: var(--accent);
+  color: var(--panel);
+  font-size: 26px;
+}
+.talk-mic.on .talk-round {
+  box-shadow:
+    0 0 0 5px var(--accent-weak),
+    0 0 0 6px var(--accent);
+}
+/* Nothing to press now: quiet, its words still to be read. */
+.talk .talk-mic:disabled {
+  opacity: 1;
+  color: var(--muted);
+}
+.talk-mic:disabled .talk-round {
+  background: var(--chip);
+  color: var(--muted);
+}
+.talk-send {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.talk-count {
+  height: 4px;
+  border-radius: 2px;
+  background: var(--chip);
+  overflow: hidden;
+}
+.talk-count i {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+  transform-origin: left;
+  animation: talk-count linear both;
+}
+@keyframes talk-count {
+  to {
+    transform: scaleX(0);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .talk-count {
+    display: none;
+  }
+}
 /* A sent message's notices (#308): a line of their own above the buttons — never squeezed between them. */
 .composer .bar > [data-testid="send-refused"],
 .composer .bar > [data-testid="research-maybe-asked"] {

@@ -488,7 +488,7 @@ test("the version on screen when it is pressed: an older one, or the newest show
 const viaChat = async (page: Page, h: { c: { id: string }; id: string }, messages = 1) => {
   await page.goto(`/c/${h.c.id}`);
   await expect(users(page)).toHaveCount(messages);
-  await expect(page.getByRole("button", { name: "보내기" })).toBeVisible();
+  await expect(page.getByRole("button", { name: /^(보내기|말하기)$/ })).toBeVisible();
   await page.locator(`a[href^="/a/${h.id}"]`).first().click();
   await offered(page);
 };
