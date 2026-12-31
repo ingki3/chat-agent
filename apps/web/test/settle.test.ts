@@ -315,6 +315,52 @@ describe("the read after an end: a real new read, never one that cannot answer (
     unsubscribe();
   });
 
+  it("rereadQuery says whether the list was read: not one failed, cut off by another read or put off offline (#645)", async () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const key = ["messages", "c1"];
+    const asked: { yes: (v: string) => void; no: (e: unknown) => void }[] = [];
+    const unsubscribe = new QueryObserver(qc, {
+      queryKey: key,
+      queryFn: () => new Promise<string>((yes, no) => asked.push({ yes, no })),
+    }).subscribe(() => {});
+    await flush();
+    asked[0]!.yes("old");
+    await flush();
+    const read = async (then: () => unknown) => {
+      const p = rereadQuery(qc, key);
+      await flush();
+      await then();
+      return p;
+    };
+    expect(await read(() => asked.at(-1)!.yes("old"))).toBe(true);
+    expect(await read(() => qc.cancelQueries({ queryKey: key }))).toBe(false);
+    expect(await read(() => asked.at(-1)!.no(new Error("no")))).toBe(false);
+    // One asked for meanwhile, in its place: that one's answer counts.
+    const again = async (answer: string) => {
+      void qc.invalidateQueries({ queryKey: key });
+      await flush();
+      asked.at(-1)!.yes(answer);
+    };
+    expect(await read(() => again("new"))).toBe(true);
+    expect(qc.getQueryData(key)).toBe("new");
+    // Taken over twice: not waited for to the last one — not read, as far as this one knows; the list has it all the same.
+    const twice = async () => {
+      void qc.invalidateQueries({ queryKey: key });
+      await flush();
+      await again("newest");
+    };
+    expect(await read(twice)).toBe(false);
+    await flush();
+    expect(qc.getQueryData(key)).toBe("newest");
+    onlineManager.setOnline(false);
+    try {
+      expect(await read(() => {})).toBe(false);
+    } finally {
+      onlineManager.setOnline(true);
+    }
+    unsubscribe();
+  });
+
   it("a hung page request fails by its own time limit (the shared read does not stay pinned): the next try reads again", async () => {
     const s = screen(pages(["m-r1", "streaming"]), run("r1"), 50);
     await flush();

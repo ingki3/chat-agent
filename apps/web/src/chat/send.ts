@@ -137,13 +137,12 @@ export function sendEntry(qc: QueryClient, o: Outbox, key: string) {
     accepted: async (_r, ref) => {
       const id = ref.target;
       void qc.invalidateQueries({ queryKey: CONVERSATIONS_KEY });
-      await rereadQuery(qc, messagesKey(id));
+      const read = await rereadQuery(qc, messagesKey(id));
       void qc.invalidateQueries({ queryKey: ["files", id] });
       // A list read after the answer, on screen, without it: replaced in another tab meanwhile — not shown again.
-      const q = qc.getQueryCache().find({ queryKey: messagesKey(id) });
-      if (q && q.getObserversCount() > 0 && q.state.status === "success") o.dropConfirmed(ref.key);
+      // Not read: it stays until a list shows it (#645).
       // Nobody shows that conversation: accepted is all there is to know — the list is read when it opens.
-      else if (!watched(qc, id)) o.dropConfirmed(ref.key);
+      if (read || !watched(qc, id)) o.dropConfirmed(ref.key);
     },
     // No answer: the list may show it all the same (written after all) — read it again, and the run. With no screen
     // on it, the list is read here.
