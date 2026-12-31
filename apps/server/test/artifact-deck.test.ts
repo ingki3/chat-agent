@@ -358,6 +358,30 @@ describe("a deck's slides over the real MCP path (#478 C3)", () => {
     expect(Buffer.byteLength(deckHtml("발표", [dumbbell()]))).toBeLessThan(ARTIFACT_LIMITS.contentBytes / 2);
   });
 
+  it("#575: a stored slide has each axis' own unit whole in both widths, however long the names", async () => {
+    const w = await world();
+    const name = "가".repeat(40);
+    const combo = {
+      ...{
+        type: "combo",
+        labels: ["1월", "2월"],
+        yLabel: name,
+        unit: "만 원",
+        y2Label: name,
+        unit2: "천 명",
+      },
+      series: [
+        { name: "가", values: [1, 2], mark: "bar" },
+        { name: "나", values: [3, 4], mark: "line", axis: "right" },
+      ],
+    };
+    const id = await w.make("발표", [`${FENCE}chart\n${JSON.stringify(combo)}\n${FENCE}`]);
+    const drawings = w.store.version(id, 1)!.content.match(/<svg.*?<\/svg>/gs)!;
+    expect(drawings).toHaveLength(2);
+    for (const d of drawings)
+      for (const u of ["만 원", "천 명"]) expect(d.split(`(${u})</text>`), u).toHaveLength(2);
+  });
+
   it("change nothing of another conversation: its artifact is not found", async () => {
     const w = await world();
     const shared = w.f.users.shared.id;
