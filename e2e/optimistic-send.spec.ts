@@ -192,6 +192,47 @@ for (const lose of [false, true])
     await page.unrouteAll({ behavior: "ignoreErrors" });
   });
 
+test("taken, but the list is not answered until after the reply's end: the message stays; answered, it and its reply are there once (#645)", async ({
+  page,
+  baseURL,
+}) => {
+  const c = await openChat(page, baseURL!, "목록이 답하지 않는 동안");
+  const name = `o645-${tag()}`;
+  // From the send on, every read of the list waits.
+  const lists = gate();
+  let sent = false;
+  let asked = 0;
+  await page.route(`**/api/conversations/${c.id}/messages*`, async (route) => {
+    if (route.request().method() === "POST") {
+      sent = true;
+      return route.fallback();
+    }
+    if (!sent) return route.fallback();
+    asked++;
+    await lists.p;
+    // (The page may have given this one up meanwhile.)
+    await route.fallback().catch(() => {});
+  });
+  await box(page).fill(`/gate ${name}`);
+  await box(page).press("Enter");
+  await expect(users(page)).toHaveCount(1);
+  await expect.poll(() => asked).toBe(1);
+  // The reply ends: the list is read again, the read under way cut off.
+  await releaseGate(page, baseURL!, name);
+  await expect.poll(() => asked).toBe(2);
+  // Time enough for the bubble to go, were it to (at once, before #645).
+  await page.waitForTimeout(500);
+  await expect(users(page)).toHaveCount(1);
+  await expect(users(page)).toContainText(`/gate ${name}`);
+
+  lists.open();
+  await expect(reply(page)).toHaveAttribute("data-status", "complete");
+  await expect(reply(page)).toContainText("끝났어요");
+  await expect(pendingRows(page)).toHaveCount(0);
+  expect(await order(page)).toBe("ua");
+  await page.unrouteAll({ behavior: "ignoreErrors" });
+});
+
 test("no answer and nothing written: '전송 여부를 확인하지 못했어요', then 다시 보내기 with the same key — once", async ({
   page,
   baseURL,
