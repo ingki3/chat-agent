@@ -915,8 +915,12 @@ describe("what goes wrong (lock L3, reviews R3, R5)", () => {
       script: { finalBlock: new Promise<void>(() => {}), late: true },
     });
     // Short for the final pass only (#664): on a slow machine a recording step would reach it, and 회의 종료 answer 409.
+    // (`short`: no tail left to transcribe after the end, so no recording step runs under it either.)
     const { limits } = t.app.meetings! as unknown as { limits: { stepTimeoutMs: number } };
-    const m = await recorded(t, [1], { before: () => void (limits.stepTimeoutMs = 40) });
+    const m = await recorded(t, [1], {
+      short: true,
+      before: () => void (limits.stepTimeoutMs = 40),
+    });
     const id = m.conversation.id;
     const end = await t.settle(id);
     expect(end).toMatchObject({ status: "done", finalPass: "kept" });
