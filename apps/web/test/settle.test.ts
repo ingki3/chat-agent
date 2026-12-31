@@ -336,21 +336,22 @@ describe("the read after an end: a real new read, never one that cannot answer (
     expect(await read(() => qc.cancelQueries({ queryKey: key }))).toBe(false);
     expect(await read(() => asked.at(-1)!.no(new Error("no")))).toBe(false);
     // One asked for meanwhile, in its place: that one's answer counts.
-    const again = async () => {
+    const again = async (answer: string) => {
       void qc.invalidateQueries({ queryKey: key });
       await flush();
-      asked.at(-1)!.yes("new");
+      asked.at(-1)!.yes(answer);
     };
-    expect(await read(again)).toBe(true);
+    expect(await read(() => again("new"))).toBe(true);
+    expect(qc.getQueryData(key)).toBe("new");
     // Taken over twice: not waited for to the last one — not read, as far as this one knows; the list has it all the same.
     const twice = async () => {
       void qc.invalidateQueries({ queryKey: key });
       await flush();
-      await again();
+      await again("newest");
     };
     expect(await read(twice)).toBe(false);
     await flush();
-    expect(qc.getQueryData(key)).toBe("new");
+    expect(qc.getQueryData(key)).toBe("newest");
     onlineManager.setOnline(false);
     try {
       expect(await read(() => {})).toBe(false);
