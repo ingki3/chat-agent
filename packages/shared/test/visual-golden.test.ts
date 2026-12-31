@@ -13,7 +13,8 @@ import {
 /**
  * #412 C6: the chart types there were before the dumbbell are drawn as they were, to the letter — the layout with its
  * hover texts, the SVG, the table and the CSV at three widths, pinned by SHA-256: the nine as made at dev `5dbac2e0`,
- * the waterfall at `51a8d15b`, the heatmap at `8f08fa08`. A change to one of them on purpose updates its pin here.
+ * the waterfall at `51a8d15b`, the heatmap at `8f08fa08`. The horizontal bars' was updated for #575: of the twelve months,
+ * "10…", "11…" and "12…" became "10월", "11월" and "12월" at each width, and nothing else changed. A change to one of them on purpose updates its pin here.
  */
 const months = (n: number) => Array.from({ length: n }, (_, i) => `${i + 1}월`);
 const wave = (n: number, k: number) =>
@@ -105,7 +106,7 @@ const SPECS: Record<string, object[]> = {
 
 const PINS: Record<string, string> = {
   bar: "7f96f1d35d19ffa7eff479325379b5cff1d28ce385c37423abd43c252fd7ec48",
-  hbar: "8e78878ede35f0bd98c0ffc319ae3f03574f10ca4af9f2455f6881fe51b6de54",
+  hbar: "f3674a2a8cbd5e821696511bd2dac69c2218a2ae875bcb9406677036a4216698",
   stacked: "72f5e3e7a6ba4e28a3a42c33588a9308783c9dea0c2ae4ad89cd3fd88dcd5fcc",
   line: "b054a683b9b31753e0e68bededf618cf5223379f38c5cf5ec6f23cc89a9e3e2d",
   area: "f7fd48d620023bd8e544a22e9d2086b3c4eb4d28c6e5fb9367c45197fe6d3076",
