@@ -671,7 +671,7 @@ h2 {
 .talk .talk-close {
   position: absolute;
   top: 0;
-  right: -6px;
+  right: 0;
 }
 .talk-row {
   display: grid;
@@ -711,7 +711,7 @@ h2 {
 }
 .talk-mic:disabled .talk-round {
   background: var(--chip);
-  color: var(--muted);
+  color: var(--fg);
 }
 .talk-send {
   display: flex;

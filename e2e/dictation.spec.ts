@@ -1259,7 +1259,8 @@ test.describe("what a finger does in the composer otherwise", () => {
       const f = await finger(page);
       const tap = (on: Locator) => f.tap(on, slip);
       await tap(button(page, "■ 중지"));
-      await expect(button(page, "보내기")).toBeVisible();
+      // (In 보내기's place while the composer is empty, #655.)
+      await expect(button(page, "말하기")).toBeVisible();
     });
 
   test("a finger that slips within one button presses it: 🔬 to its words, the chip's dot to its name", async ({

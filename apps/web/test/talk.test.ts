@@ -718,6 +718,13 @@ describe("the panel (#655)", () => {
       await kept(t, "");
     },
   );
+  it("🎤 as ever: another recording being worked on ends it at once", async () => {
+    const t = await scene();
+    await t.speak();
+    t.written[0]!.no(new ApiError(409, "dictation_busy"));
+    await t.tick();
+    expect([t.said().includes(DICTATION_TEXT.busy), !!t.button("음성으로 입력")]).toEqual([true, true]);
+  });
   it("🎤 as ever: by hand only", async () => {
     const t = await scene();
     await t.speak();

@@ -74,9 +74,11 @@ export function TalkPanel(props: {
     title = note ?? "말할 차례예요";
     hint = meeting
       ? `${DICTATION_TEXT.meeting}.`
-      : note
-        ? "보낸 것은 없어요."
-        : "아래 단추를 누르고 말하세요. 한 번에 2분까지예요.";
+      : state.note
+        ? "다시 눌러 처음부터 말해 주세요."
+        : note
+          ? "보낸 것은 없어요."
+          : "아래 단추를 누르고 말하세요. 한 번에 2분까지예요.";
     mic = (
       <Mic
         key="speak"
