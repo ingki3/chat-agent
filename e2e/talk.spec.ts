@@ -156,6 +156,8 @@ for (const under of ["보내기", "깊이 조사"] as const)
     const seen = await sends(page);
     await say(page);
     await expect(panel(page)).toContainText(WORDS);
+    // Past the half second after the words came: that rule is not what holds the second one.
+    await page.waitForTimeout(700);
     const b = (await button(page, "고치기").boundingBox())!;
     const at = { x: b.x + b.width / 2, y: b.y + b.height / 2 };
     const one = under === "보내기" ? ".primary:not(.talk-open)" : ".research-start";
