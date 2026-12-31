@@ -565,6 +565,29 @@ test("waterfall: no letter on another at the narrowest, in either form; the tota
     expect(await pngColumn(browser, png.bytes, colour), colour).not.toBeNull();
 });
 
+test("a combo's units are whole on a phone however long the names: a line for each axis, on no other letter (#575)", async ({
+  page,
+  baseURL,
+}) => {
+  await page.setViewportSize({ width: 320, height: 800 });
+  const name = "가구원 한 사람이 한 달 동안 먹고 입고 배우는 데 쓴 돈을 더한 값";
+  const { reply } = await answered(
+    page,
+    baseURL!,
+    fence("chart", {
+      ...(CHARTS.combo as object),
+      yLabel: name,
+      unit: "백만 원",
+      y2Label: name,
+      unit2: "천 명",
+    }),
+  );
+  const svg = reply.locator("[data-chart=combo]").getByTestId("chart-svg");
+  await expect(svg.locator("text").filter({ hasText: /^가구원 .*… \(백만 원\)$/ })).toHaveCount(1);
+  await expect(svg.locator("text").filter({ hasText: /^가구원 .*… \(천 명\)$/ })).toHaveCount(1);
+  await expect.poll(() => crossings(svg)).toEqual([]);
+});
+
 test("heatmap: no letter on another at the narrowest; a number in every cell or in none; an empty cell; the table and the files", async ({
   page,
   browser,

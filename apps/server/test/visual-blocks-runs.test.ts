@@ -188,6 +188,48 @@ describe("a visual block is text of the answer (#412 C3, C9)", () => {
     expect(check.json<PublicLinkCheck>()).toMatchObject({ secret: false, externalHosts: [] });
   });
 
+  it("#575: each axis' own unit is whole in a Markdown artifact's original and its public link, in both widths, however long the names", async () => {
+    const w = await world();
+    const name = "가구원 한 사람이 한 달 동안 먹고 입고 배우는 데 쓴 돈을 더한 값";
+    const y = { labels: ["1월", "2월"], yLabel: name, unit: "만 원" };
+    const series = [{ name: "값", values: [1, 2] }];
+    const specs = [
+      ...["bar", "stacked", "hbar", "line", "area"].map((type) => ({ type, ...y, series })),
+      {
+        ...{ type: "combo", ...y, y2Label: name, unit2: "천 명" },
+        series: [
+          { name: "가", values: [1, 2], mark: "bar" },
+          { name: "나", values: [3, 4], mark: "line", axis: "right" },
+        ],
+      },
+      {
+        ...{ type: "scatter", yLabel: name, unit: "만 원", xLabel: name, xUnit: "천 명" },
+        series: [{ name: "점", points: [1, 3].map((x) => ({ x, y: x + 1 })) }],
+      },
+    ];
+    const id = await w.artifact("보고", specs.map(fence).join("\n\n"));
+    const { status, body } = await w.link(id);
+    expect(status).toBe(201);
+    for (const r of [await w.owner.get(`/a/${id}/v/1/raw`), await w.as().get(`${body.path}/raw`)]) {
+      expect(r.statusCode).toBe(200);
+      for (const { type } of specs) {
+        const figure = r.body.split(`data-chart="${type}"`)[1]!.split("</figure>")[0]!;
+        const drawings = figure.match(/<svg.*?<\/svg>/gs)!;
+        expect(drawings).toHaveLength(2);
+        // Each unit once, and at its own axis: the left one starts, the right one ends, one under the plot is centred.
+        const y = type === "hbar" ? "middle 만 원" : "start 만 원";
+        const second = { combo: ["end 천 명"], scatter: ["middle 천 명"] }[type] ?? [];
+        for (const d of drawings)
+          expect(
+            [...d.matchAll(/text-anchor="(\w+)"[^>]*>[^<]*\(([^()<]*)\)<\/text>/g)].map(
+              (m) => `${m[1]} ${m[2]}`,
+            ),
+            type,
+          ).toEqual([y, ...second]);
+      }
+    }
+  });
+
   it("a heatmap in a Markdown artifact's original and its public link: the cells without hover texts, their values in the table", async () => {
     const w = await world();
     const id = await w.artifact("걸음", fence(heatmap));
