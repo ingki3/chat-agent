@@ -4,6 +4,9 @@ import { tracks, voiceMic } from "./voice-helpers.js";
 
 // One after another: the server works on one recording at a time.
 test.describe.configure({ mode: "default" });
+// What the page asks for is answered or counted here (`page.route`): the app's service worker, once it has the page, would
+// ask for it past that.
+test.use({ serviceWorkers: "block" });
 
 /**
  * 말하기 (#655) in a real browser: its real MediaRecorder on a microphone made in the page, the words the server's own
