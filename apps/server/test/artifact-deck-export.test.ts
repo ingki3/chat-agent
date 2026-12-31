@@ -2,11 +2,13 @@
 // Every test here carries the tag `browser` (#377): in CI they run in the tagged shard, which installs the Chrome
 // Headless Shell (the other shards filter the tag out; loading this file needs no browser).
 import zlib from "node:zlib";
-import type { DeckStyle } from "@agentlee/shared";
+import { DeckStyle } from "@agentlee/shared";
 import { afterAll, describe, expect, it } from "vitest";
 import { findBrowser, sandboxedLauncher, unsandboxedLauncher } from "../src/artifacts/browser.js";
 import { deckHtml } from "../src/artifacts/deck.js";
+import { maybeDeck } from "../src/artifacts/deck-fit.js";
 import { exportDocument, RENDER_LIMITS, Renderer } from "../src/artifacts/export.js";
+import { deckBefore } from "./helpers/deck-before.js";
 import { readPdf, readPdfItems } from "./helpers/doc-parse.js";
 
 /**
@@ -18,6 +20,24 @@ const BROWSER = findBrowser();
 if (process.env.CI) it("CI has the headless shell", () => expect(BROWSER).toBeDefined());
 /** Each render's charts as they are laid out when it is captured, CSS px: how high, and how high its smallest letters. */
 const measured: { chart: number; letters: number }[] = [];
+/** Each table of the last render, as wide as its paper: its letters, those of its code, whether it was changed, its rows, and what of it is past the slide or cut inside a word. A chart's own only when changed. */
+const fitted: {
+  px: number;
+  code: number[];
+  touched: boolean;
+  rows: string[][];
+  out: string[];
+  broken: string[];
+}[] = [];
+/** Each slide of the last render: where in it each element that shows stands, how large, and its letters' size. */
+const placed: number[][] = [];
+const PLACES = `JSON.stringify([...document.querySelectorAll("main > section")].map((s) => { const o = s.getBoundingClientRect(); return [...s.querySelectorAll("*")].flatMap((e) => { const r = e.getBoundingClientRect(); return !r.width && !r.height ? [0, 0, 0, 0, 0] : [r.left - o.left, r.top - o.top, r.width, r.height, parseFloat(getComputedStyle(e).fontSize)]; }); }))`;
+const TABLES = `(() => { const main = document.querySelector("main") ?? document.body; if (matchMedia("print").matches) main.style.width = "1280px"; const g = document.createRange();
+  const lines = () => [...g.getClientRects()], r = [...document.querySelectorAll("table")].filter((t) => !t.closest(".vz") || t.style.fontSize).map((t) => { const edge = t.closest("section").getBoundingClientRect().right, out = [], broken = [];
+    for (const c of t.querySelectorAll("th,td")) { g.selectNodeContents(c); if (lines().some((x) => x.right > edge)) out.push(c.textContent);
+      const w = document.createTreeWalker(c, 4); while (w.nextNode()) for (const m of w.currentNode.data.matchAll(/\\S+/g)) { g.setStart(w.currentNode, m.index); g.setEnd(w.currentNode, m.index + m[0].length); if (new Set(lines().map((x) => Math.round(x.top))).size > 1) broken.push(m[0]); } }
+    const size = (e) => parseFloat(getComputedStyle(e).fontSize); return { px: Math.min(...[...t.querySelectorAll("td")].map(size)), code: [...t.querySelectorAll("td code")].map(size), touched: !!t.style.fontSize, rows: [...t.rows].map((x) => [...x.cells].map((c) => c.textContent)), out, broken }; });
+  main.style.width = ""; return JSON.stringify(r); })()`;
 const MEASURE = `JSON.stringify([...document.querySelectorAll(".vz-n svg")].map((s) => ({
   chart: Math.round(s.getBoundingClientRect().height),
   letters: Math.round(Math.min(...[...s.querySelectorAll("text")].map((t) => t.getBoundingClientRect().height))),
@@ -31,6 +51,10 @@ const renderer = new Renderer({
     afterLoad: async (send) => {
       const r = (await send("Runtime.evaluate", { expression: MEASURE })) as { result: { value: string } };
       measured.splice(0, Infinity, ...(JSON.parse(r.result.value) as typeof measured));
+      const t = (await send("Runtime.evaluate", { expression: TABLES })) as { result: { value: string } };
+      fitted.splice(0, Infinity, ...(JSON.parse(t.result.value) as typeof fitted));
+      const p = (await send("Runtime.evaluate", { expression: PLACES })) as { result: { value: string } };
+      placed.splice(0, Infinity, ...(JSON.parse(p.result.value) as typeof placed));
     },
   },
 });
@@ -190,7 +214,8 @@ describe.skipIf(!BROWSER)("a deck's files (real headless shell)", { timeout: 120
       ];
       const slides = wide.flatMap((w) => [
         `## one\n\n${w}`,
-        `## two\n\n### left\n\n- a\n\n### right\n\n${w}`,
+        // Headings of its own: one layout's, there again on a next page, must not stand for the other's.
+        `## two\n\n### left\n\n- a\n\n### right\n\n${w.replace(/h(\d+)z/g, "g$1z")}`,
       ]);
       const pdf = await render("pdf", ["## first", ...slides], style);
       const text = (await readPdf(pdf)).pages.join("").replace(/\s+/g, "");
@@ -200,8 +225,8 @@ describe.skipIf(!BROWSER)("a deck's files (real headless shell)", { timeout: 120
       );
       expect(lost).toEqual([]);
       // A heading may be there more often: again on each page its table goes on to.
-      const headings = Array.from({ length: heads }, (_, i) => `h${i + 1}z`);
-      expect(headings.filter((w) => text.split(w).length < 3)).toEqual([]);
+      const headings = Array.from({ length: heads }, (_, i) => [`h${i + 1}z`, `g${i + 1}z`]).flat();
+      expect(headings.filter((w) => !text.includes(w))).toEqual([]);
       // Chrome makes every page smaller when one is too wide: the first slide stands as in a deck without the others.
       const first = async (file: Buffer) =>
         // By its pieces, as the device's font parts them.
@@ -244,26 +269,236 @@ describe.skipIf(!BROWSER)("a deck's files (real headless shell)", { timeout: 120
 
   it("PNG: a wide table is whole in the report style, in one of two columns too (#591 C3)", async () => {
     // The last cell is solid blocks, by far the darkest rows of the picture: as many of them as in a table that fits.
-    const table = (columns: number) => {
+    const table = (columns: number, end = "██████") => {
       const row = (cell: (i: number) => string, last: string) =>
         `| ${[...Array.from({ length: columns }, (_, i) => cell(i)), last].join(" | ")} |`;
-      return [row((i) => `columnname${i}`, "end"), row(() => "---", "---"), row(() => "1", "██████")].join(
-        "\n",
-      );
+      return [row((i) => `columnname${i}`, "end"), row(() => "---", "---"), row(() => "1", end)].join("\n");
     };
     const two = (columns: number) => `## two\n\n### left\n\n${table(columns)}\n\n### right\n\n- B`;
     const solid = async (slide: string) => {
       const { width, rows } = darkRows(await render("png", [slide], "conclusion"));
       return { width, blocks: rows.filter((dark) => dark > 90).length };
     };
+    // The first style's too (#621), where the last column was cut: its headings are as dark, so against no blocks.
+    const dark = async (end: string) => {
+      const { width, rows } = darkRows(await render("png", [`## one\n\n${table(14, end)}`], "basic"));
+      expect(width).toBe(1600);
+      return rows.filter((n) => n > 90).length;
+    };
+    expect((await dark("██████")) - (await dark("1"))).toBeGreaterThan(12);
     const fits = await solid(two(1));
     expect(fits.width).toBe(1600);
     expect(fits.blocks).toBeGreaterThan(15);
     expect(await solid(two(5))).toEqual(fits);
-    // Wider than the slide itself: the picture is as wide as it (up to twice the slide: `width` in `export.ts`).
+    // Wider than the slide itself: smaller letters or a second table, never a wider picture (#621).
     const wider = await solid(`## one\n\n${table(9)}`);
-    expect(wider.width).toBeGreaterThan(1600);
-    expect(wider.blocks).toBe(fits.blocks);
+    expect(wider.width).toBe(1600);
+    expect(wider.blocks).toBeGreaterThan(12);
+  });
+
+  /** A table's Markdown, and its cells as the page must have them: the first of each row, then the others in their order. */
+  const table = (rows: string[][]) =>
+    [rows[0]!, rows[0]!.map(() => "---"), ...rows.slice(1)].map((r) => `| ${r.join(" | ")} |`).join("\n");
+  const joined = (rows: string[][]) =>
+    rows.map((r, i) => [
+      r[0],
+      ...fitted.flatMap((t) => (expect(t.rows[i]![0]).toBe(r[0]), t.rows[i]!.slice(1))),
+    ]);
+  const wide = (columns: number, rows = 2, word = "") =>
+    ["h", ...Array.from({ length: rows }, (_, i) => `v${i + 1}`)].map((r) => [
+      `${r}row`,
+      ...Array.from({ length: columns - 1 }, (_, i) => `${r}x${i + 1}${word}`),
+    ]);
+
+  // Over 20 s: a real render for each style, format and width.
+  const slow = { tags: ["slow"], timeout: 120_000 };
+  it(
+    "every cell of a wide table is in the picture and on paper, whole and large enough to read (#621)",
+    slow,
+    async () => {
+      for (const style of DeckStyle.options)
+        for (const format of ["png", "pdf"] as const)
+          for (const columns of [5, 11, 40]) {
+            const at = `${style} ${format} ${columns}`;
+            // A row in code, too: on paper its own rule lets it break anywhere.
+            const rows = wide(columns).map((r, i) => (i === 2 ? r.map((c) => `\`${c}\``) : r));
+            const file = await render(format, ["## first", `## wide\n\n${table(rows)}`], style);
+            expect(joined(wide(columns)), at).toEqual(wide(columns));
+            for (const t of fitted) {
+              expect([t.out, t.broken], at).toEqual([[], []]);
+              expect(t.px, at).toBeGreaterThanOrEqual(format === "pdf" ? 14 : 12);
+              // Code is as much smaller as everywhere in a deck.
+              expect(t.code.length, at).toBeGreaterThan(0);
+              for (const px of t.code) expect(px / t.px, at).toBeCloseTo(0.85, 2);
+            }
+            // Eleven fit the paper, not the picture: measured as wide as each is.
+            if (columns === 5 || (columns === 11 && format === "pdf"))
+              expect(fitted, at).toMatchObject([{ touched: false }]);
+            if (columns === 40) expect(fitted.length, at).toBeGreaterThan(1);
+            if (format === "png") expect(file.readUInt32BE(16), at).toBe(1600);
+            else expect((await readPdf(file)).pages.join(" "), at).toContain(`v2x${columns - 1}`);
+          }
+      // Narrow columns among wide ones, in parts of few: a style's least width of a cell there does not count.
+      const mixed = wide(14).map((r) => r.map((c, i) => (i % 2 ? "1" : `${c}${"w".repeat(14)}`)));
+      for (const style of DeckStyle.options) {
+        await render("png", [`## wide\n\n${table(mixed)}`], style);
+        expect(joined(mixed), style).toEqual(mixed);
+        expect(
+          fitted.flatMap((t) => [...t.out, ...t.broken]),
+          style,
+        ).toEqual([]);
+      }
+    },
+  );
+
+  it(
+    "a word longer than the slide: only such words are cut, in a table of one column, two or more; a chart's own table is left (#621)",
+    slow,
+    async () => {
+      const long = ["W".repeat(110), "M".repeat(90), "W".repeat(100)];
+      const tables = [
+        [["name"], ["W".repeat(200)], ["short words"]],
+        [
+          ["name", "a"],
+          [long[0]!, long[1]!],
+          ["`code_name`", "short words"],
+        ],
+        [
+          ["name", "a", "b", "c"],
+          [long[0]!, long[1]!, "short words here", long[2]!],
+          ["`code_name`", "one", "two", "three"],
+        ],
+      ];
+      // Its table is wider than the slide, and closed.
+      const series = Array.from({ length: 6 }, (_, i) => ({
+        name: `averylongseriesname${i}`,
+        values: [1, 2],
+      }));
+      const chart = `\`\`\`chart\n${JSON.stringify({ type: "bar", title: "c", labels: ["a", "b"], series })}\n\`\`\``;
+      for (const style of ["basic", "conclusion"] as const)
+        for (const format of ["png", "pdf"] as const)
+          for (const rows of tables) {
+            await render(format, [`## wide\n\n${table(rows)}`, `## chart\n\n${chart}`], style);
+            const plain = rows.map((r) => r.map((c) => c.replaceAll("`", "")));
+            expect(joined(plain)).toEqual(plain);
+            expect(fitted.flatMap((t) => t.out)).toEqual([]);
+            expect(new Set(fitted.flatMap((t) => t.broken))).toEqual(
+              new Set(rows.flat().filter((c) => c.length > 80)),
+            );
+          }
+    },
+  );
+
+  it("one column too wide in its own letters, not in smaller ones: smaller letters, no word cut (#621)", async () => {
+    for (const style of DeckStyle.options)
+      for (const format of ["png", "pdf"] as const) {
+        const [at, least] = [`${style} ${format}`, format === "pdf" ? 14 : 12];
+        // In code, whose letters are as wide on every device.
+        const rows = (tick: string) => [
+          ["name"],
+          [`${tick}${"a".repeat(least === 14 ? 130 : 102)}${tick}`],
+          ["short words"],
+        ];
+        await render(format, [`## wide\n\n${table(rows("`"))}`], style);
+        expect(fitted, at).toMatchObject([{ touched: true, rows: rows(""), out: [], broken: [] }]);
+        // As large as fits, not the smallest.
+        expect(fitted[0]!.px, at).toBeGreaterThan(least);
+      }
+  });
+
+  it("PNG: the slides before and after a wide table are as beside one that fits (#621)", async () => {
+    const chart = `\`\`\`chart\n${JSON.stringify({ type: "bar", title: "c", labels: ["a", "b"], series: [{ name: "s", values: [1, 2] }] })}\n\`\`\``;
+    for (const style of DeckStyle.options) {
+      const deck = async (columns: number) => {
+        const slides = [
+          "## first",
+          `## t\n\n${table(wide(columns, 6))}`,
+          `## c\n\n${chart}`,
+          "## last\n\n- one",
+        ];
+        return { ink: darkRows(await render("png", slides, style)).rows, places: placed.slice() };
+      };
+      const [fits, split] = [await deck(4), await deck(40)];
+      expect(fitted.filter((t) => t.touched).length, style).toBeGreaterThan(1);
+      expect(split.ink.slice(0, 890), style).toEqual(fits.ink.slice(0, 890));
+      // Further down by a part of a pixel, so by their places in the slide and not by the pixels.
+      for (const n of [0, 2, 3]) {
+        expect(split.places[n]!.length, style).toBe(fits.places[n]!.length);
+        const off = split.places[n]!.map((v, k) => Math.abs(v - fits.places[n]![k]!));
+        expect(Math.max(...off), `${style} ${n}`).toBeLessThan(0.1);
+      }
+      expect(
+        split.ink.slice(-880, -4).some((dark) => dark > 0),
+        style,
+      ).toBe(true);
+    }
+  });
+
+  it("a slide the tables push out of the picture, or a page that cannot be measured: no file (#621)", async () => {
+    const export_ = (format: "png" | "pdf", html: string) =>
+      renderer.render({ format, doc: exportDocument("html", "deck", html)!, scripts: true });
+    const slides = (tables: string[][][]) =>
+      deckHtml(
+        "deck",
+        Array.from({ length: 13 }, (_, i) => `## ${i}\n\n${tables[i] ? table(tables[i]) : ""}`),
+      );
+    // Thirteen slides are 5,863px of the 6,000: the smallest letters where larger ones would push the last out.
+    const big = wide(12, 6, " longerword");
+    await render("png", [`## big\n\n${table(big)}`]);
+    expect(fitted[0]!.px).toBeGreaterThan(12);
+    expect(await export_("png", slides([big]))).toMatchObject({ ok: true });
+    expect(new Set(fitted.map((t) => t.px))).toEqual(new Set([12]));
+    const tall = slides([wide(14, 6, " longerword")]);
+    expect(await export_("png", tall)).toEqual({ ok: false, code: "export_limit" });
+    expect(await export_("pdf", tall)).toMatchObject({ ok: true });
+    // A slide already cut in the picture, the last: the rows that were in it would go.
+    const rows = deckHtml("deck", [
+      ...Array.from({ length: 12 }, (_, i) => `## ${i}`),
+      `## last\n\n${table(wide(14, 20, " longerword"))}`,
+    ]);
+    expect(await export_("png", rows)).toEqual({ ok: false, code: "export_limit" });
+    // Only the step uses it, not this file's own measuring.
+    const broken = deckHtml("deck", [`## a\n\n${table(wide(5))}`]).replace(
+      "</body>",
+      "<script>Object.assign = null</script></body>",
+    );
+    expect(broken).toContain("Object.assign");
+    expect(await export_("png", broken)).toEqual({ ok: false, code: "export_failed" });
+  });
+
+  it("a deck is told by how the server lays it out, now or before the styles; a page that only shows how is not one (#621)", async () => {
+    for (const html of [
+      deckHtml("a", ["# a"]),
+      deckHtml("a", ["# a", "b"], "conclusion"),
+      deckBefore(["# a"]),
+    ])
+      expect(maybeDeck(html)).toBe(true);
+    for (const html of [
+      '<main data-style="basic"><section class="md"><table></table></section></main>',
+      '<main tabindex="0"><section><table></table></section></main>',
+      '<main tabindex="0" class="mine"><section class="md" aria-label="1 / 2"></section></main>',
+    ])
+      expect(maybeDeck(html)).toBe(false);
+    // The start of a deck as an example: in a comment (no `main` at all), in a script, in a template.
+    const start = '<main tabindex="0"><section class="md" aria-label="1 / 2">';
+    const cells = Array.from({ length: 30 }, (_, i) => `<td>value${i}</td>`).join("");
+    const own = `<section class="md"><div class="in"><table><tr>${cells}</tr></table></div></section>`;
+    const picture = async (html: string) => {
+      const doc = exportDocument("html", "page", `<!doctype html><title>t</title>${html}`)!;
+      const r = await renderer.render({ format: "png", doc, scripts: true });
+      return r.ok ? r.body : r.code;
+    };
+    for (const page of [
+      `<!-- ${start} -->${own}`,
+      `<main>${own}</main><script>const example = '${start}';</script>`,
+      `<template>${start}</section></main></template><main tabindex="0">${own}</main>`,
+    ]) {
+      expect(maybeDeck(page)).toBe(true);
+      const now = await picture(page);
+      expect(fitted).toMatchObject([{ touched: false }]);
+      // The same page without that text, for which nothing is run.
+      expect(now).toEqual(await picture(page.replace(start, start.replace("><section", "> <section"))));
+    }
   });
 
   it("PNG: the slides one under the other in their order, up to the height limit", async () => {

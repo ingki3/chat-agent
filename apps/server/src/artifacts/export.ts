@@ -40,6 +40,7 @@ import {
 } from "./browser.js";
 import { CDN_ALLOW_LIST, serveVersion, type Served } from "./serve.js";
 import { scrubKnown } from "../secrets/known.js";
+import { fitTables, maybeDeck } from "./deck-fit.js";
 import { drawDiagrams, KnownText } from "./diagrams.js";
 
 /**
@@ -217,6 +218,8 @@ const Navigated = z.object({ loaderId: LoaderId, errorText: z.undefined().option
 const FrameTree = z.object({
   frameTree: z.object({ frame: z.object({ loaderId: LoaderId, unreachableUrl: z.undefined().optional() }) }),
 });
+/** What `fitTables` says; an error in the page has no such value. */
+const Fitted = z.object({ result: z.object({ value: z.enum(["ok", "tall"]) }) });
 const RequestPaused = z.object({
   requestId: z.string().min(1).max(200),
   request: z.object({ url: z.string().max(1_000_000) }),
@@ -644,6 +647,11 @@ export class Renderer {
         awaitPromise: true,
       });
       if (job.scripts) await new Promise((r) => setTimeout(r, L.settleMs));
+      // A cell that would be cut, or a slide the tables pushed out of the picture: no file, never one that lacks it silently.
+      if (job.scripts && maybeDeck(job.doc.body)) {
+        const r = reply(Fitted, await s.send("Runtime.evaluate", { expression: fitTables(L.maxHeight) }));
+        if (r.result.value === "tall") throw new CdpError("too_large");
+      }
       await t.afterLoad?.((m, p) => s.send(m, p));
       if (job.format === "pdf") {
         const { data } = reply(
