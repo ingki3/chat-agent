@@ -216,9 +216,16 @@ describe("a visual block is text of the answer (#412 C3, C9)", () => {
         const figure = r.body.split(`data-chart="${type}"`)[1]!.split("</figure>")[0]!;
         const drawings = figure.match(/<svg.*?<\/svg>/gs)!;
         expect(drawings).toHaveLength(2);
-        const units = type === "combo" || type === "scatter" ? ["만 원", "천 명"] : ["만 원"];
+        // Each unit once, and at its own axis: the left one starts, the right one ends, one under the plot is centred.
+        const y = type === "hbar" ? "middle 만 원" : "start 만 원";
+        const second = { combo: ["end 천 명"], scatter: ["middle 천 명"] }[type] ?? [];
         for (const d of drawings)
-          for (const u of units) expect(d.split(`(${u})</text>`), `${type} ${u}`).toHaveLength(2);
+          expect(
+            [...d.matchAll(/text-anchor="(\w+)"[^>]*>[^<]*\(([^()<]*)\)<\/text>/g)].map(
+              (m) => `${m[1]} ${m[2]}`,
+            ),
+            type,
+          ).toEqual([y, ...second]);
       }
     }
   });

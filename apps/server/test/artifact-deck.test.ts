@@ -378,8 +378,11 @@ describe("a deck's slides over the real MCP path (#478 C3)", () => {
     const id = await w.make("발표", [`${FENCE}chart\n${JSON.stringify(combo)}\n${FENCE}`]);
     const drawings = w.store.version(id, 1)!.content.match(/<svg.*?<\/svg>/gs)!;
     expect(drawings).toHaveLength(2);
+    // Each unit once, and at its own axis: the left one starts, the right one ends.
     for (const d of drawings)
-      for (const u of ["만 원", "천 명"]) expect(d.split(`(${u})</text>`), u).toHaveLength(2);
+      expect(
+        [...d.matchAll(/text-anchor="(\w+)"[^>]*>[^<]*\(([^()<]*)\)<\/text>/g)].map((m) => `${m[1]} ${m[2]}`),
+      ).toEqual(["start 만 원", "end 천 명"]);
   });
 
   it("change nothing of another conversation: its artifact is not found", async () => {

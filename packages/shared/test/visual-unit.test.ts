@@ -126,9 +126,8 @@ const CASES: Case[] = NAMES.flatMap((name, i) =>
   }),
 );
 /** What is wrong with a drawing: a unit not whole, or in one made anew a caption out of it or on another text. */
-function wrong(c: Case, width: number): string[] {
+function wrong(c: Case, width: number, l = draw(c.spec, width)): string[] {
   const { spec, axes } = c;
-  const l = draw(spec, width);
   // A combo's two share a line, so both are made anew; a scatter's do not.
   const anew = axes.filter((a) => cutBefore(l, c, spec.type === "scatter" ? [a] : axes));
   const lost = axes
@@ -203,10 +202,11 @@ describe("#575: the unit of a value axis is whole, only its name is cut", () => 
     [280, 512, 10329, "9a7ceba3eb9e00aecd820d67f8ec146ff131b0207393915d5568c8e9c14b7629"],
     [520, 760, 14682, "9ca5876dc96b9209b109c6316d8d88fbf9a1bd9b6c222bb5ba7a67d98cc10d0a"],
   ])(
-    "from %i to %i, a drawing whose units were whole, or that has none, is as it was, to the letter and the coordinate (C2)",
+    "from %i to %i, a drawing whose units were whole, or that has none, is as it was, to the letter and the coordinate; any other is right (C2, C3)",
     (from, to, count, pin) => {
-      // Pinned as made at dev `ebe6bb9b`, before the change: every drawing the tests above do not take for made anew.
+      // Pinned as made at dev `ebe6bb9b`, before the change. No drawing is left out: one made anew is looked at instead.
       const hash = crypto.createHash("sha256");
+      const bad: string[] = [];
       let n = 0;
       const kept = [
         ...CASES,
@@ -219,10 +219,14 @@ describe("#575: the unit of a value axis is whole, only its name is cut", () => 
       for (const c of kept)
         for (let w = from; w <= to; w += 8) {
           const l = draw(c.spec, w);
-          if (cutBefore(l, c)) continue;
+          if (cutBefore(l, c)) {
+            bad.push(...wrong(c, w, l));
+            continue;
+          }
           n++;
           hash.update(JSON.stringify(l));
         }
+      expect(bad).toEqual([]);
       expect([n, hash.digest("hex")]).toEqual([count, pin]);
     },
   );
