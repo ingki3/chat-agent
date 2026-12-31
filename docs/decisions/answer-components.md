@@ -169,7 +169,7 @@
 | F5 표면별 표시 | S1 그림. 어긋나면 그 자리에 코드와 까닭 한 줄, 쓰는 중에는 자리 표시. S2·S3 S1과 같다(글이라 그대로 간다). S4 마크다운 아티팩트는 S1과 같고, 발표 자료는 만들 때의 그림이 HTML에 저장된다. S5·S6 서버의 그림(넓은 것과 좁은 것)과 접힌 표. 서버의 히트맵 칸에는 도움말이 없고 값은 표에 있다. S7 폭에 맞춰 다시 그리고, 값은 누르거나 '표로 보기'로 읽는다. S8 모르는 차트 종류면 코드와 까닭 |
 | F6 보안 경계 | 예외 없음. **B1** 해당 없음(키를 쓰는 곳이 없다. 값은 모두 답변 글에 있다). **B2** 바깥 자원을 부르지 않고, 원본의 CSP도 막는다(`artifactCsp` (`apps/server/src/artifacts/serve.ts:133`)). **B3** 해당 없음(바깥 자원을 받지 않는다). **B4** 모델의 스크립트를 돌리지 않는다. JSON을 검사해 정해진 도형으로만 그리고 글은 이스케이프한다(`escapeXml` (`packages/shared/src/visual/render.ts:51`), `esc` (`apps/server/src/artifacts/visual.ts:47`)). **B5** 블록은 글 파트의 글이라 답변과 함께 가려진다(`PART_FREE` (`apps/server/src/secrets/serialized.ts:368-372`)). 아티팩트는 저장하고 읽을 때 가리고(`scrubStored` (`apps/server/src/artifacts/store.ts:184`)), 발표 자료는 그리기 전에 장의 글을 가린다(`pageOf` (`apps/server/src/artifacts/store.ts:195`)). **B6** 마크다운 아티팩트로 공개 링크에 나갈 수 있고, 사전 검사가 그려진 그림의 글까지 읽는다(`parseVisualBlock` (`apps/server/src/public-links/markdown-links.ts:1043`), `checkVersion` (`apps/server/src/public-links/check.ts:441`)). **B7** 해당 없음(블록은 링크를 만들지 않는다. 주소도 글로만 보인다) |
 | F7 정책 | P1 청소년 계정 켬. P2 예약 실행 켬. P3 한 답에 3개까지 — 지침(서버 상한 없음). P4 켜고 끄는 곳 없음(늘 켜짐). #412에서 바꾸지 않고 있던 그대로 적었다 |
-| F8 모델 지침 | `apps/server/instructions/common.md`(`common@21`)의 '시각 요소' 절. 발표 자료의 규칙은 도구 설명 `ARTIFACT_CREATE_TOOL`(`packages/mcp-tools/src/artifacts.ts`) |
+| F8 모델 지침 | `apps/server/instructions/common.md`(`common@22`)의 '시각 요소' 절. 발표 자료의 규칙은 도구 설명 `ARTIFACT_CREATE_TOOL`(`packages/mcp-tools/src/artifacts.ts`) |
 | F9 시험 | 레지스트리 `VISUAL_COMPONENT.tests` |
 | F10 문서 | `docs/ops.md` §60, PRD FR-3.2, `docs/traceability.md` FR-3.2 |
 | F11 외부 형식 대응(참고) | 없음 — #267에서 정함 |
@@ -212,7 +212,7 @@
 | F5 표면별 표시 | S1 그림(원본 보기, 크게 보기, SVG·PNG 저장). 쓰는 중에는 코드. 문법 오류, 너무 긴 원본, 너무 큰 그림, 시간 초과, 도구를 불러오지 못함은 코드와 까닭 한 줄이고, 문법 오류에는 대화에서 '다이어그램 고치기'가 있다. S2·S3 S1과 같다(글이라 그대로 간다. 공유 화면에는 고치기 단추가 없다). S4 마크다운 아티팩트는 S1과 같고 고치기 단추가 없다. S5 대체 표현: 코드. S6 PDF는 그림(공개 링크에서 받아도 같다). 그리지 못한 블록과 한도를 넘긴 뒤의 블록은 코드. S7 폭에 맞춰 줄이고 '크게 보기'로 읽는다. S8 코드 |
 | F6 보안 경계 | 예외 없음. **B1** 해당 없음(키를 쓰는 곳이 없다. 값은 모두 답변 글에 있다). **B2** 그리는 프레임의 정책이 바깥 자원과 연결을 막고(`MERMAID_FRAME_CSP` (`apps/server/src/mermaid-frame.ts:35-53`)) 그리는 묶음은 앱이 우리 출처에서 받아 넣는다(`FRAME_BUNDLE_URL` (`apps/web/src/chat/mermaid.ts:322-325`)). PDF의 그리는 탭은 문서 하나 말고는 모든 요청을 막는다(`DRAW_CSP` (`apps/server/src/artifacts/diagrams.ts:28-31`), `Fetch.failRequest` (`apps/server/src/artifacts/diagrams.ts:191-194`)). **B3** 해당 없음(바깥 자원을 받지 않는다). **B4** 모델의 코드는 자기 출처가 없는 샌드박스 프레임에서만 읽고(`iframeEnv` (`apps/web/src/chat/mermaid.ts:292-296`)) 설정은 먼저 지운다(`prepareSource` (`apps/web/src/chat/mermaid-config.ts:51`), `securityLevel` (`apps/web/src/chat/mermaid-config.ts:216`)). 앱 문서에는 이미지 하나만 들어온다(`DiagramImage` (`apps/web/src/chat/MermaidBlock.tsx:127-141`)). **B5** 블록은 글 파트의 글이라 답변과 함께 가려진다(`PART_FREE` (`apps/server/src/secrets/serialized.ts:368-372`)). 아티팩트는 저장하고 읽을 때 가리고(`scrubStored` (`apps/server/src/artifacts/store.ts:184`)), PDF는 그림의 글자에 알려진 비밀이 보이면 그 블록을 코드로 둔다(`o.known.in` (`apps/server/src/artifacts/diagrams.ts:224`)). **B6** 마크다운 아티팩트로 공개 링크에 나갈 수 있고, 사전 검사가 코드의 글까지 읽는다(`checkVersion` (`apps/server/src/public-links/check.ts:441`)). 비밀이 있으면 링크를 만들지 않는다(`public_link_secret` (`apps/server/src/public-links/routes.ts:328-331`)). **B7** 해당 없음(그림은 이미지라 안에 적힌 링크를 누를 수 없다) |
 | F7 정책 | P1 청소년 계정 켬. P2 예약 실행 켬. P3 정한 개수 없음(레지스트리에서 `null`). 지침은 그림 하나의 크기(노드 15개 이하)만 말하고, 시각 블록의 3개에도 넣지 않는다. P4 켜고 끄는 곳 없음(늘 켜짐). 있던 그대로 적었다 |
-| F8 모델 지침 | `apps/server/instructions/common.md`(`common@21`)의 '다이어그램' 절 |
+| F8 모델 지침 | `apps/server/instructions/common.md`(`common@22`)의 '다이어그램' 절 |
 | F9 시험 | 레지스트리 `MERMAID_COMPONENT.tests` |
 | F10 문서 | `docs/ops.md` §47(다이어그램)·§18.4(PDF), `docs/decisions/isolation.md` 'mermaid 다이어그램 (#182)', PRD FR-3.2, `docs/traceability.md` FR-3.2 |
 | F11 외부 형식 대응(참고) | 없음 — #267에서 정함 |
@@ -256,3 +256,6 @@
 - 2026-12-29 #608 — 카드, 글 표식, 블록을 목록에 있는 이름으로만 넣게 했다('넣는 자리'. 사용자 결정: 자리를 정하고, 자리 밖은 원칙과 리뷰로 본다).
   - 앱과 서버의 배열과 갈래를 이름을 붙여 넣는 자리 다섯으로 옮겼다. 이름은 객체의 열쇠가 아니라 함수의 인자로 받는다(열쇠로 받으면 조건에 따라 이름이 타입에서 사라져 목록에 없는 것이 지나갔다). 목록은 읽기 전용이라 만든 뒤에 끼워 넣지 못한다(사용자 결정: 목록을 잠그기). 순서와 조건은 그대로이고, 시험 자료의 HTML이 앞뒤로 바이트까지 같다(그릴 때마다 바뀌는 id는 빼고 견줌).
   - 구성 요소가 아닌 카드 넷과 글 단계 일곱을 까닭과 함께 `CARDS_AND_MARKS`에 적었다. 저장 형식과 지침은 그대로다.
+- 2027-01-01 #657 — 공통 지침을 `common@22`로 올렸다. 사용자가 형식을 말하지 않은 일반 답변에 차트를 넣는 기준 세 줄을 '시각 요소' 절에 더했다(사용자 결정: 한눈에 보일 때 넣기, 애매하면 글로).
+  - 숫자·금융·인용·개수 규칙, 이번에 말한 형식, 저장해 둔 형식 선호가 이 차례로 먼저다. 있던 줄, 저장 형식, 화면은 그대로다(세 줄을 뺀 절이 `common@21`의 고정값과 같은지 시험이 본다).
+  - 숫자 카드, 단계, 비교, 연혁, 강조 상자, 다이어그램, 답변 그림을 넣는 때는 바꾸지 않았다. 숫자 카드는 사용자가 답의 보기에서 글을 골라 뺐다. 실제 모델이 따르는지는 재지 않았고, 설치하고 두 주 뒤에 센다(`docs/ops.md` 14.5).
