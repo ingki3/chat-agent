@@ -1,4 +1,5 @@
 import {
+  B64_EDGE,
   KNOWN_PLACEHOLDER,
   knownMasks,
   knownSafeEnd,
@@ -119,6 +120,52 @@ export function mayInsert(
     const p = joined.length - texts.slice(i).join("").length;
     return p <= safe && !ranges.some((r) => r.a < p && p < r.b);
   });
+}
+
+/**
+ * Whether what may be masked from `at` on in `text`, once more is said, may take the character before `place` with it:
+ * a value in base64 or hex is masked with up to three characters next to it (`B64_EDGE`; each may be an escape of up
+ * to six).
+ */
+function nextTo(text: string, place: number, at: number): boolean {
+  const between = text.slice(place, at);
+  return B64_EDGE.test(text[place - 1] ?? "") && between.length < (/[%\\]/.test(between) ? 13 : 3);
+}
+
+/**
+ * #653: whether `words` may go in before `texts[i]` with nothing masked today masked less, in this unit or the next:
+ * where they go in (without them, and with them) and where they end, no known range reaches or crosses that place and
+ * nothing before it may still become a value with what comes next (`knownSafeEnd`), or be masked with one (`nextTo`)
+ * — so the unit's own words and the next unit's are judged as they are without them. And every range known without
+ * them is whole with them.
+ */
+export function mayAdd(
+  held: Held | undefined,
+  texts: readonly string[],
+  i: number,
+  words: readonly string[],
+  registry: KnownSecrets = knownSecrets,
+): boolean {
+  const before = [...(held?.parts ?? []).map((p) => p.raw), ...texts.slice(0, i)].join("");
+  const upTo = before + words.join("");
+  const after = texts.slice(i).join("");
+  const more = upTo.length - before.length;
+  const was = rangesOf(before + after, held?.masks ?? [], registry);
+  const now = rangesOf(upTo + after, held?.masks ?? [], registry);
+  const apart = (text: string, ranges: readonly Range[], p: number) => {
+    const safe = knownSafeEnd(text, registry);
+    const near = !!registry.matcher() && nextTo(text, p, safe);
+    return p <= safe && !near && !ranges.some((r) => r.a < p && p <= r.b);
+  };
+  return (
+    apart(before + after, was, before.length) &&
+    apart(upTo + after, now, before.length) &&
+    apart(upTo + after, now, upTo.length) &&
+    was.every((r) => {
+      const by = r.a >= before.length ? more : 0;
+      return now.some((x) => x.a <= r.a + by && x.b >= r.b + by);
+    })
+  );
 }
 
 /** Masked words to append to one segment. */

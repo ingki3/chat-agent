@@ -62,6 +62,7 @@ import {
   maskHeldAndShown,
   maskMeeting,
   maskStream,
+  mayAdd,
   mayInsert,
   renderHeld,
   type Held,
@@ -94,6 +95,9 @@ import {
   missedWords,
   restOf,
   saidAlone,
+  mostlyVoice,
+  plausible,
+  unsaid,
   speechInput,
   withVoices,
   onlyPhrases,
@@ -204,6 +208,12 @@ export type MeetingLimits = {
   tickMs: number;
   /** One step (decode, words, speakers) at most this long; past it the piece fails. */
   stepTimeoutMs: number;
+  /**
+   * #653: the second look at speech with no words is over this long after its piece's step began — whatever it is
+   * doing — and does not begin with less than `unsaidLeastMs` left of that.
+   */
+  unsaidEndMs: number;
+  unsaidLeastMs: number;
   /** Free space a new meeting needs, and an upload. */
   createFreeBytes: number;
   uploadFreeBytes: number;
@@ -228,6 +238,8 @@ const DEFAULT_LIMITS: MeetingLimits = {
   gapWaitMs: 90_000,
   tickMs: 1000,
   stepTimeoutMs: 5 * 60_000,
+  unsaidEndMs: 23_000,
+  unsaidLeastMs: 8_000,
   createFreeBytes: AUDIO_LIMITS.minFreeBytes,
   uploadFreeBytes: 512 * 1024 * 1024,
   liveTickMs: LIVE.tickMs,
@@ -276,6 +288,8 @@ export type MeetingServiceOptions = {
    * `speechInput`). Tests only: a stand-in for the scripted pieces, whose constant runs are no sound to judge.
    */
   speech?: (pcm: Buffer) => Speech;
+  /** #653: where a unit's words are missing — default `unsaid`. Tests only: scripted answers do not fit their sound. */
+  unsaid?: typeof unsaid;
 };
 
 /**
@@ -3586,6 +3600,7 @@ export class MeetingService {
     const meetingId = meeting.conversationId;
     const dir = storagePaths(this.o.dataDir).meetingDir(meetingId);
     const f = workFolders(workdir);
+    const began = performance.now();
     this.o.db
       .update(meetingPieces)
       .set({ status: "transcribing", updatedAt: this.now() })
@@ -3718,13 +3733,38 @@ export class MeetingService {
         return i < 0 ? own.length : i;
       });
       const texts = own.map((s) => s.text);
-      const all =
+      const withShort = () =>
         missed.length && mayInsert(this.held.get(meetingId), texts, at)
           ? [...own, undefined].flatMap((s, i) => [
               ...missed.filter((_, k) => at[k] === i),
               ...(s ? [s] : []),
             ])
           : own;
+      // #653: speech these words leave out, transcribed once more by itself. They are settled first, and settled again
+      // after it (a value may have been registered meanwhile): only when they are the same does it go in between them.
+      let all = withShort();
+      const back = murmur
+        ? undefined
+        : await this.unsaidWords(meeting, sound, all, words.language, env, workdir, signal, began);
+      if (!this.stillOn(meetingId, signal)) return;
+      const had = all.length;
+      all = withShort();
+      if (back && all.length === had) {
+        const i = all.findIndex((s) => s.start >= back.to);
+        const place = i < 0 ? all.length : i;
+        const plain = all.map((s) => s.text);
+        if (
+          mayAdd(
+            this.held.get(meetingId),
+            plain,
+            place,
+            back.words.map((w) => w.text),
+          ) &&
+          // By the clock, not its timer: an answer can come, and be looked at, before a timer that is due has run.
+          performance.now() - began < this.limits.unsaidEndMs
+        )
+          all = [...all.slice(0, place), ...back.words, ...all.slice(place)];
+      }
       segments = all.map((s) => ({
         ...s,
         start: s.start + unitStartMs,
@@ -3775,22 +3815,7 @@ export class MeetingService {
     const rest = restOf(unit, sure);
     let keep = sure;
     let murmur = false;
-    /** The voices in one copy of the unit; undefined: no answer, whatever failed. */
-    const voicesIn = async (copy: Buffer): Promise<Turn[] | undefined> => {
-      try {
-        const wav = path.join(workFolders(workdir).out, "check.wav");
-        fs.writeFileSync(wav, wavOf(copy), { flag: "wx", mode: 0o600 });
-        const d = await untilStopped(
-          this.o.runner.diarize({ env, workdir, wav, language: null, ...RECHECK }, signal),
-          signal,
-        );
-        // Gone before its answer counts; one that cannot be removed goes with the step's folder.
-        fs.rmSync(wav, { force: true });
-        return d.ok ? d.turns : undefined;
-      } catch {
-        return undefined;
-      }
-    };
+    const voicesIn = (copy: Buffer) => this.voicesIn(copy, env, workdir, signal);
     const turns = rest && (await voicesIn(rest));
     if (turns) {
       const clear = withVoices(unit, sure, turns);
@@ -3806,6 +3831,88 @@ export class MeetingService {
     }
     const alone = saidAlone(unit, short, own ?? []);
     return { sound: unit.subarray(0, keep * 2), murmur, alone };
+  }
+
+  /** The voices the speaker model hears in this sound; undefined: no answer, whatever failed. */
+  private async voicesIn(
+    sound: Buffer,
+    env: Extract<AudioState, { state: "available" }>["env"],
+    workdir: string,
+    signal: AbortSignal,
+  ): Promise<Turn[] | undefined> {
+    try {
+      const wav = path.join(workFolders(workdir).out, "check.wav");
+      fs.writeFileSync(wav, wavOf(sound), { flag: "wx", mode: 0o600 });
+      const d = await untilStopped(
+        this.o.runner.diarize({ env, workdir, wav, language: null, ...RECHECK }, signal),
+        signal,
+      );
+      // Gone before its answer counts; one that cannot be removed goes with the step's folder.
+      fs.rmSync(wav, { force: true });
+      return d.ok ? d.turns : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * #653: the words of the first stretch of speech a unit's words (`said`) leave out (`unsaid`), transcribed as a sound
+   * of its own: Whisper's first answer only, and only what it is sure of (`again`). Undefined — the unit's words stand
+   * as they are — when there is none, anything fails, or its own time is up (`unsaidEndMs`): that ends this look alone,
+   * never the step (`signal`: the meeting's stop, the step's limit).
+   */
+  private async unsaidWords(
+    meeting: MeetingRow,
+    sound: Buffer,
+    said: readonly { start: number; end: number; text: string }[],
+    language: string | undefined,
+    env: Extract<AudioState, { state: "available" }>["env"],
+    workdir: string,
+    signal: AbortSignal,
+    began: number,
+  ): Promise<{ to: number; words: { start: number; end: number; text: string }[] } | undefined> {
+    const gap = (this.o.unsaid ?? unsaid)(sound, said);
+    const left = this.limits.unsaidEndMs - (performance.now() - began);
+    if (!gap || left < this.limits.unsaidLeastMs) return undefined;
+    const { from, to } = gap;
+    const part = sound.subarray(msBytes(from), msBytes(to));
+    const wav = path.join(workFolders(workdir).out, "unsaid.wav");
+    const own = new AbortController();
+    const timer = setTimeout(() => own.abort(), left);
+    const both = AbortSignal.any([signal, own.signal]);
+    try {
+      if (!mostlyVoice((await this.voicesIn(part, env, workdir, both)) ?? [], to - from)) return undefined;
+      if (both.aborted || !this.stillOn(meeting.conversationId, signal)) return undefined;
+      fs.writeFileSync(wav, wavOf(part), { flag: "wx", mode: 0o600 });
+      const r = await untilStopped(
+        this.o.runner.transcribe(
+          {
+            env,
+            workdir,
+            wav,
+            language: sttLanguage(meeting) ?? language ?? null,
+            threshold: AUDIO_LIMITS.threshold.default,
+            again: [[0, (to - from) / 1000]],
+          },
+          both,
+        ),
+        both,
+      );
+      if (both.aborted || !r.ok || r.again?.length !== 1) return undefined;
+      const words = placeSegments(r.again[0]!, from, to - from)
+        .filter((w) => /[\p{L}\p{N}]/u.test(w.text))
+        .map((w) => ({ ...w, text: w.text.slice(0, MEETING_LIMITS.segmentChars) }));
+      return plausible(words, to - from) ? { to, words } : undefined;
+    } catch {
+      return undefined;
+    } finally {
+      clearTimeout(timer);
+      try {
+        fs.rmSync(wav, { force: true });
+      } catch {
+        // It goes with the step's folder.
+      }
+    }
   }
 
   /** The tail after a piece's quiet point, transcribed on its own (nothing came after it to carry it). */
