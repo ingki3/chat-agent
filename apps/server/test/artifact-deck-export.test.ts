@@ -394,27 +394,31 @@ describe.skipIf(!BROWSER)("a deck's files (real headless shell)", { timeout: 120
     },
   );
 
-  it("one column too wide in its own letters, not in smaller ones: smaller letters, no word cut (#621)", slow, async () => {
-    for (const style of ["basic", "conclusion"] as const)
-      for (const format of ["png", "pdf"] as const) {
-        const [at, least] = [`${style} ${format}`, format === "pdf" ? 14 : 12];
-        const rows = (letters: number, tick = "") => [
-          ["name"],
-          [`${tick}${"a".repeat(letters)}${tick}`],
-          ["short words"],
-        ];
-        // In code, whose letters are all as wide: as many as are just too many with the device's font.
-        await render(format, [`## fits\n\n${table(rows(40, "`"))}`], style);
-        expect(fitted, at).toMatchObject([{ touched: false }]);
-        const own = fitted[0]!.px;
-        const letters = Math.ceil((40 * fitted[0]!.width) / fitted[0]!.codeWidth);
-        await render(format, [`## wide\n\n${table(rows(letters, "`"))}`], style);
-        expect(fitted, at).toMatchObject([{ touched: true, rows: rows(letters), out: [], broken: [] }]);
-        // As large as fits, not the smallest; but from 14.4px, whose letters may be as wide a pixel smaller (Linux rounds it).
-        if (own > least + 3) expect(fitted[0]!.px, at).toBeGreaterThan(least);
-        else expect(fitted[0]!.px, at).toBeGreaterThanOrEqual(least);
-      }
-  });
+  it(
+    "one column too wide in its own letters, not in smaller ones: smaller letters, no word cut (#621)",
+    slow,
+    async () => {
+      for (const style of ["basic", "conclusion"] as const)
+        for (const format of ["png", "pdf"] as const) {
+          const [at, least] = [`${style} ${format}`, format === "pdf" ? 14 : 12];
+          const rows = (letters: number, tick = "") => [
+            ["name"],
+            [`${tick}${"a".repeat(letters)}${tick}`],
+            ["short words"],
+          ];
+          // In code, whose letters are all as wide: as many as are just too many with the device's font.
+          await render(format, [`## fits\n\n${table(rows(40, "`"))}`], style);
+          expect(fitted, at).toMatchObject([{ touched: false }]);
+          const own = fitted[0]!.px;
+          const letters = Math.ceil((40 * fitted[0]!.width) / fitted[0]!.codeWidth);
+          await render(format, [`## wide\n\n${table(rows(letters, "`"))}`], style);
+          expect(fitted, at).toMatchObject([{ touched: true, rows: rows(letters), out: [], broken: [] }]);
+          // As large as fits, not the smallest; but from 14.4px, whose letters may be as wide a pixel smaller (Linux rounds it).
+          if (own > least + 3) expect(fitted[0]!.px, at).toBeGreaterThan(least);
+          else expect(fitted[0]!.px, at).toBeGreaterThanOrEqual(least);
+        }
+    },
+  );
 
   it("PNG: the slides before and after a wide table are as beside one that fits (#621)", slow, async () => {
     const chart = `\`\`\`chart\n${JSON.stringify({ type: "bar", title: "c", labels: ["a", "b"], series: [{ name: "s", values: [1, 2] }] })}\n\`\`\``;
