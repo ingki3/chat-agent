@@ -1482,6 +1482,7 @@ const FULL: Record<string, string> = {
   "many verdicts": verdicts("✓ 가능", 9),
   "many columns": table(2, 20),
   "steps in a quote": quoted(steps(10)),
+  "steps in a box": `> [!NOTE]\n${quoted(steps(10))}`,
   "steps in a list": `- 항목\n\n${steps(10).replace(/^/gm, "  ")}`,
   "a table in a quote": quoted(verdicts(`✓ ${spaced(200)}`, 9)),
   "a table in a box": `> [!TIP]\n${quoted(verdicts(`✓ ${solid(120)}`, 9))}`,
@@ -1516,7 +1517,9 @@ const outside = (page: Page) =>
           if (screen && x !== s && /auto|scroll/.test(c)) return;
           const b = x.getBoundingClientRect();
           const edge =
-            x === s || c !== "visible" || x.matches(".cols > div, .vz-step-list li, .vz-stat, .vz-col");
+            x === s ||
+            c !== "visible" ||
+            x.matches(".cols > div, .callout, .vz-step-list li, .vz-stat, .vz-col");
           if (edge && (r.left < b.left - 1 || r.right > b.right + 1))
             out.add(`${what} out of ${x.getAttribute("class") || x.tagName}`);
           if (x === s) return;
