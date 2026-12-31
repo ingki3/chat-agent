@@ -406,11 +406,13 @@ describe.skipIf(!BROWSER)("a deck's files (real headless shell)", { timeout: 120
         // In code, whose letters are all as wide: as many as are just too many with the device's font.
         await render(format, [`## fits\n\n${table(rows(40, "`"))}`], style);
         expect(fitted, at).toMatchObject([{ touched: false }]);
+        const own = fitted[0]!.px;
         const letters = Math.ceil((40 * fitted[0]!.width) / fitted[0]!.codeWidth);
         await render(format, [`## wide\n\n${table(rows(letters, "`"))}`], style);
         expect(fitted, at).toMatchObject([{ touched: true, rows: rows(letters), out: [], broken: [] }]);
-        // As large as fits, not the smallest.
-        expect(fitted[0]!.px, at).toBeGreaterThan(least);
+        // As large as fits, not the smallest; but from 14.4px, whose letters may be as wide a pixel smaller (Linux rounds it).
+        if (own > least + 3) expect(fitted[0]!.px, at).toBeGreaterThan(least);
+        else expect(fitted[0]!.px, at).toBeGreaterThanOrEqual(least);
       }
   });
 
