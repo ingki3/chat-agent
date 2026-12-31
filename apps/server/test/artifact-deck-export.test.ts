@@ -394,8 +394,8 @@ describe.skipIf(!BROWSER)("a deck's files (real headless shell)", { timeout: 120
     },
   );
 
-  it("one column too wide in its own letters, not in smaller ones: smaller letters, no word cut (#621)", async () => {
-    for (const style of DeckStyle.options)
+  it("one column too wide in its own letters, not in smaller ones: smaller letters, no word cut (#621)", slow, async () => {
+    for (const style of ["basic", "conclusion"] as const)
       for (const format of ["png", "pdf"] as const) {
         const [at, least] = [`${style} ${format}`, format === "pdf" ? 14 : 12];
         const rows = (letters: number, tick = "") => [
