@@ -543,20 +543,18 @@ describe("templates", () => {
       expect(line).toContain(s);
   });
 
-  // #657 (C1): when a chart or number cards go into an answer without being asked for. The order comes first (the rules,
+  // #657 (C1): when a chart goes into an answer without being asked for. The order comes first (the rules,
   // what the user says now, the kept preference, then these criteria), and it is for answers only: how a written document
   // is made (the '아티팩트' section) is as it was. Whether a real model follows the lines is not tested.
-  it("common@22: a chart or number cards not asked for — the order, the criteria, answers only", () => {
+  it("common@22: a chart not asked for — the order, the criteria, answers only", () => {
     const common = defaultTemplates().common.body;
     const lines = common.split("\n");
-    const first = lines.findIndex((l) =>
-      l.startsWith("- **일반 답변에 말하지 않아도 차트·숫자 카드를 넣는 때.**"),
-    );
+    const first = lines.findIndex((l) => l.startsWith("- **일반 답변에 말하지 않아도 차트를 넣는 때.**"));
     expect(first).toBeGreaterThan(0);
     // Right after the kinds, before the rule on numbers.
     expect(lines[first - 1]).toMatch(/^- 고르는 법: /);
-    expect(lines[first + 4]).toMatch(/^- \*\*숫자는 자료/);
-    const [order, chart, stats, both] = lines.slice(first, first + 4) as [string, string, string, string];
+    expect(lines[first + 3]).toMatch(/^- \*\*숫자는 자료/);
+    const [order, chart, both] = lines.slice(first, first + 3) as [string, string, string];
 
     const steps = [
       "거절·안전과 이 절의 숫자·금융·인용·개수 규칙",
@@ -575,13 +573,8 @@ describe("templates", () => {
     ])
       expect(chart).toContain(s);
 
-    expect(stats).toMatch(/^ {2}- 숫자 카드: /);
-    for (const s of [
-      `핵심 수치가 2~${VISUAL_LIMITS.stats}개로 추려질 때`,
-      "의견이나 제안은 글로 함께 쓴다",
-      "물은 값이 하나면 글로 쓴다",
-    ])
-      expect(stats).toContain(s);
+    // Number cards have no such criteria (the user's choice): they are as they were.
+    for (const l of [order, chart, both]) expect(l).not.toContain("숫자 카드");
 
     for (const s of [
       "한눈에 보이면 짧은 답에도 넣는다",
