@@ -320,7 +320,7 @@ function lineStarting(t: string, start: string): string {
 }
 
 describe("the earlier components' instructions are unchanged (#367 C8, #362 C17)", () => {
-  it("common.md: '다이어그램' and '시각 요소' (mermaid, visual blocks) — the section as at common@21", () => {
+  it("common.md: '다이어그램' and '시각 요소' (mermaid, visual blocks) — the section as at common@21, but for the three lines of common@22", () => {
     const t = read("apps/server/instructions/common.md");
     // common@14 (#383) and common@15 (#386) changed the '출처' and '아티팩트' sections only; common@16 (#391, on dev)
     // added one line to '시각 요소' (a report's notes in a `[!NOTE]` box) — dev's, not this PR's: pinned as dev has it.
@@ -328,10 +328,14 @@ describe("the earlier components' instructions are unchanged (#367 C8, #362 C17)
     // one of '아티팩트'). common@19 (#412) adds the waterfall to '시각 요소': its type and limits, no `null`, an example;
     // common@20 (#412) the heatmap: its type and limits, a `null` as an empty cell, an example; common@21 (#412) the
     // dumbbell: its type and limits, a `null` as a dot less, an example.
-    expect(versionOf(t)).toBe("21");
-    expect(sha(section(t, "## 다이어그램", "## 출처"))).toBe(
-      "6976a2fd7b7af1017e9fe038da81b949b15a0c678a65af7fb84ff78d8d35f42f",
-    );
+    // common@22 (#657) adds three lines to '시각 요소' (a chart not asked for) and changes no other: without
+    // them the section is common@21's, so its pin stays. The lines themselves are checked in instructions.test.ts.
+    expect(versionOf(t)).toBe("22");
+    const lines = section(t, "## 다이어그램", "## 출처").split("\n");
+    const added = lines.findIndex((l) => l.startsWith("- **일반 답변에 말하지 않아도"));
+    expect(added).toBeGreaterThan(-1);
+    lines.splice(added, 3);
+    expect(sha(lines.join("\n"))).toBe("6976a2fd7b7af1017e9fe038da81b949b15a0c678a65af7fb84ff78d8d35f42f");
   });
 
   it("finance.md: the chart lines (the finance chart; #402 added its indicators, adding to the last chart, and what cannot be drawn yet) — as at finance@15", () => {
