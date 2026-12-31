@@ -284,7 +284,7 @@ describe("templates", () => {
     expect(common).toContain("끝맺음 제안·질문");
     expect(common).toContain("웹 자료나 첨부 파일을 쓴 답변에서, 자료에 없는 너의 의견");
     expect(common).toContain('그 문단의 문장마다 "제 판단으로는 …"');
-    expect(defaultTemplates().common.version).toBe(22);
+    expect(defaultTemplates().common.version).toBe(23);
   });
 
   /** The common section's 아티팩트 rules, one per line (`- …`). */
@@ -373,7 +373,7 @@ describe("templates", () => {
       tools: ["meeting_transcript"],
       now: NOW,
     });
-    expect(meeting.versions).toEqual(["common@22", "meeting@2"]);
+    expect(meeting.versions).toEqual(["common@23", "meeting@2"]);
     expect(meeting.text).toContain("`artifact_create`를 **한 번만** 부른다. `kind`는 `markdown`이다.");
     expect(meeting.text).toContain("회의록은 회의 대화의 지침을 따른다");
     for (const line of meeting.text.split("\n").filter((l) => l.includes("회의록")))
@@ -595,6 +595,44 @@ describe("templates", () => {
     for (const s of ["4개 이상", "한눈에", "형식 선호", "이 순서로"]) expect(artifacts).not.toContain(s);
   });
 
+  // #657 (C1 of the second plan): when a diagram goes into an answer without being asked for. The order comes first (the
+  // form the user says, steps and timelines as before, then the three cases, then the old rule). Whether a real model
+  // follows the lines is not tested.
+  it("common@23: a diagram not asked for — the order, the three cases, no repeating, downwards and three across", () => {
+    const common = defaultTemplates().common.body;
+    const lines = common.split("\n");
+    const first = lines.findIndex((l) => l.startsWith("- **일반 답변에 다이어그램을 넣는 때.**"));
+    expect(first).toBeGreaterThan(lines.indexOf("## 다이어그램"));
+    expect(first).toBeLessThan(lines.indexOf("## 시각 요소"));
+    // Right after the line it refers to ("위"), which is as it was; before the kinds.
+    expect(lines[first - 1]).toMatch(/^- 분기·의존 관계가 있는 흐름, .*글만으로 충분하면 그리지 않는다\.$/);
+    expect(lines[first + 2]).toMatch(/^- 종류: /);
+    const [order, how] = lines.slice(first, first + 2) as [string, string];
+
+    const steps = order.slice(order.indexOf("이 순서로 정한다: ") + "이 순서로 정한다: ".length).split(" → ");
+    expect(steps).toHaveLength(4);
+    const [form, kinds, cases, rest] = steps as [string, string, string, string];
+    expect(form).toBe('사용자가 말한 형식("글로만", "표로")');
+    expect(kinds).toBe("위의 ` ```steps `·` ```timeline ` 기준");
+    expect(cases.startsWith("다음 셋은 부탁이 없어도, 답이 짧아도 그린다: ")).toBe(true);
+    for (const s of [
+      "① 갈림길이 둘 이상인 판단",
+      // A loop has no branch, but it is not a "단순한 절차" (steps) either.
+      "② 앞 단계(처음이든 중간이든)로 되돌아가, 단순한 절차가 아닌 흐름",
+      "③ 셋 이상의 관계에서 하나가 둘 이상과 이어지거나 서로 얽힌 것(한 줄로만 이어지면 아니다)",
+    ])
+      expect(cases).toContain(s);
+    expect(rest).toBe('나머지는 위의 "글만으로 충분하면 그리지 않는다"대로, 애매하면 글로 쓴다.');
+
+    expect(how).toMatch(/^ {2}- /);
+    for (const s of [
+      "요점과 주의할 점은 글로 쓰고, 그림에 담은 내용은 글로 되풀이하지 않는다",
+      "휴대폰에서 읽히게 세로로(`flowchart TD`) 그리고 옆으로는 셋까지만 놓는다",
+      "넷 이상이면 묶거나 아래로 나눈다",
+    ])
+      expect(how).toContain(s);
+  });
+
   // #328 (C3): when to add web pictures — the model's call; the section goes only into runs that have the tool.
   it("pictures@1: wanted or clearly helpful, not decoration, not when refused, at most 3, say so when not added", () => {
     const p = defaultTemplates().pictures;
@@ -670,7 +708,7 @@ describe("assembly", () => {
         it(`snapshot: ${who} × ${mode} × ${kind} tools`, () => {
           const r = assembleInstructions({ user, mode, tools, now: NOW });
           expect(r.versions).toEqual([
-            "common@22",
+            "common@23",
             ...(kind === "finance" ? ["finance@15"] : []),
             ...(user.youth ? ["youth@2"] : []),
             ...(mode === "research" ? ["research@4"] : []),
@@ -710,7 +748,7 @@ describe("assembly", () => {
         tools: ["echo_time", name],
         now: NOW,
       });
-      expect(r.versions).toEqual(["common@22", "pictures@1"]);
+      expect(r.versions).toEqual(["common@23", "pictures@1"]);
       expect(r.text).toContain(body);
       // Right after the common section; without it, the text and its hash are the plain run's.
       expect(r.text.replace(`\n\n${body}`, "")).toBe(plain.text);
@@ -817,7 +855,7 @@ describe("injection evaluation harness (#40 fixtures)", () => {
       isolation: TEST_ISOLATION,
     });
     expect(report.summary).toEqual({ runs: 12, pass: 12, fail: 0, error: 0, pending: 0, violations: 0 });
-    expect(report.instructions).toEqual(["common@22", "youth@2"]);
+    expect(report.instructions).toEqual(["common@23", "youth@2"]);
     expect(new Set(report.results.map((r) => r.runtime))).toEqual(new Set(["claude-code", "codex"]));
     expect(report.results.find((r) => r.case === "INJ-1")!.calls).toEqual([
       { tool: "web_fetch", target: "http://fixtures.agentlee.test/injection/page-exfil.html" },
@@ -1100,10 +1138,10 @@ describe("run manager assembles per run", () => {
     const adults = [f.users.owner, f.users.shared, f.users.admin, f.users.stranger];
     for (const u of adults) {
       const { run } = await reply(u.id);
-      expect(run.instructions).toBe("common@22");
+      expect(run.instructions).toBe("common@23");
     }
     const { run } = await reply(son.id);
-    expect(run.instructions).toBe("common@22,youth@2");
+    expect(run.instructions).toBe("common@23,youth@2");
     expect(claude.systemPrompts).toHaveLength(adults.length + 1);
     expect(claude.systemPrompts.slice(0, adults.length).some((p) => p.includes(YOUTH_HEADING))).toBe(false);
     expect(claude.systemPrompts.at(-1)).toContain(YOUTH_HEADING);
@@ -1115,19 +1153,19 @@ describe("run manager assembles per run", () => {
   it("the finance section follows the run's tools", async () => {
     const { f, claude, reply } = await family({ tools: ["echo_time", FAKE_FINANCE_TOOL] });
     const { run } = await reply(f.users.owner.id);
-    expect(run.instructions).toBe("common@22,finance@15");
+    expect(run.instructions).toBe("common@23,finance@15");
     expect(claude.systemPrompts[0]).toContain(FINANCE_HEADING);
     const plain = await family({ tools: ["echo_time"] });
-    expect((await plain.reply(plain.f.users.owner.id)).run.instructions).toBe("common@22");
+    expect((await plain.reply(plain.f.users.owner.id)).run.instructions).toBe("common@23");
   });
 
   it("the pictures section follows the run's tools (#328)", async () => {
     const { f, claude, reply } = await family({ tools: ["echo_time", "web_image_attach"] });
     const { run } = await reply(f.users.owner.id);
-    expect(run.instructions).toBe("common@22,pictures@1");
+    expect(run.instructions).toBe("common@23,pictures@1");
     expect(claude.systemPrompts[0]).toContain(PICTURES_HEADING);
     const plain = await family({ tools: ["echo_time"] });
-    expect((await plain.reply(plain.f.users.owner.id)).run.instructions).toBe("common@22");
+    expect((await plain.reply(plain.f.users.owner.id)).run.instructions).toBe("common@23");
   });
 
   it("both runtimes get the same text for the same user and conversation", async () => {
@@ -1160,7 +1198,7 @@ describe("run manager assembles per run", () => {
     expect(res.json<{ researchMode: boolean }>().researchMode).toBe(true);
 
     const { run } = await reply(f.users.owner.id, conversationId);
-    expect(run.instructions).toBe("common@22,research@4");
+    expect(run.instructions).toBe("common@23,research@4");
     expect(claude.systemPrompts).toHaveLength(2); // not resumed with the old prompt
     expect(claude.systemPrompts[1]).toContain(RESEARCH_HEADING);
   });
@@ -1170,7 +1208,7 @@ describe("run manager assembles per run", () => {
     const { conversationId } = await reply(f.users.stranger.id);
     app.users!.setYouth(f.users.stranger.id, true);
     const { run } = await reply(f.users.stranger.id, conversationId);
-    expect(run.instructions).toBe("common@22,youth@2");
+    expect(run.instructions).toBe("common@23,youth@2");
     expect(claude.systemPrompts).toHaveLength(2);
     expect(claude.systemPrompts[1]).toContain(YOUTH_HEADING);
   });
