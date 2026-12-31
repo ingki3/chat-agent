@@ -20,10 +20,12 @@ const BROWSER = findBrowser();
 if (process.env.CI) it("CI has the headless shell", () => expect(BROWSER).toBeDefined());
 /** Each render's charts as they are laid out when it is captured, CSS px: how high, and how high its smallest letters. */
 const measured: { chart: number; letters: number }[] = [];
-/** Each table of the last render, as wide as its paper: its letters, those of its code, whether it was changed, its rows, and what of it is past the slide or cut inside a word. A chart's own only when changed. */
+/** Each table of the last render, as wide as its paper: its letters and width, those of its code (the first's width), whether it was changed, its rows, and what of it is past the slide or cut inside a word. A chart's own only when changed. */
 const fitted: {
   px: number;
+  width: number;
   code: number[];
+  codeWidth: number;
   touched: boolean;
   rows: string[][];
   out: string[];
@@ -36,7 +38,7 @@ const TABLES = `(() => { const main = document.querySelector("main") ?? document
   const lines = () => [...g.getClientRects()], r = [...document.querySelectorAll("table")].filter((t) => !t.closest(".vz") || t.style.fontSize).map((t) => { const edge = t.closest("section").getBoundingClientRect().right, out = [], broken = [];
     for (const c of t.querySelectorAll("th,td")) { g.selectNodeContents(c); if (lines().some((x) => x.right > edge)) out.push(c.textContent);
       const w = document.createTreeWalker(c, 4); while (w.nextNode()) for (const m of w.currentNode.data.matchAll(/\\S+/g)) { g.setStart(w.currentNode, m.index); g.setEnd(w.currentNode, m.index + m[0].length); if (new Set(lines().map((x) => Math.round(x.top))).size > 1) broken.push(m[0]); } }
-    const size = (e) => parseFloat(getComputedStyle(e).fontSize); return { px: Math.min(...[...t.querySelectorAll("td")].map(size)), code: [...t.querySelectorAll("td code")].map(size), touched: !!t.style.fontSize, rows: [...t.rows].map((x) => [...x.cells].map((c) => c.textContent)), out, broken }; });
+    const size = (e) => parseFloat(getComputedStyle(e).fontSize); return { px: Math.min(...[...t.querySelectorAll("td")].map(size)), width: t.offsetWidth, codeWidth: t.querySelector("td code")?.getBoundingClientRect().width ?? 0, code: [...t.querySelectorAll("td code")].map(size), touched: !!t.style.fontSize, rows: [...t.rows].map((x) => [...x.cells].map((c) => c.textContent)), out, broken }; });
   main.style.width = ""; return JSON.stringify(r); })()`;
 const MEASURE = `JSON.stringify([...document.querySelectorAll(".vz-n svg")].map((s) => ({
   chart: Math.round(s.getBoundingClientRect().height),
@@ -204,26 +206,29 @@ describe.skipIf(!BROWSER)("a deck's files (real headless shell)", { timeout: 120
           .join("\n");
       const spec = { steps: Array.from({ length: 10 }, () => ({ title: word(), detail: word() })) };
       const steps = `\`\`\`steps\n${JSON.stringify(spec)}\n\`\`\``;
+      const first20 = n + 1;
+      const twenty = table(20, word);
       const wide = [
         table(3, (i) => (i < 2 ? word() : `✓ ${words(60)}`)),
         table(2, (i) => (i ? `✕ ${"가나다라마바사".repeat(20)} ${word()}` : word())),
         table(9, () => `△ ${words(3)}`),
-        table(20, word),
+        twenty,
         table(3, word, (i) => (i ? headWord() : `\`${"abcdefghij".repeat(40)}${headWord()}\``)),
         steps,
       ];
       const slides = wide.flatMap((w) => [
         `## one\n\n${w}`,
-        // Headings of its own: one layout's, there again on a next page, must not stand for the other's.
-        `## two\n\n### left\n\n- a\n\n### right\n\n${w.replace(/h(\d+)z/g, "g$1z")}`,
+        // Words of its own: one layout's, there again on a next page, must not stand for the other's.
+        `## two\n\n### left\n\n- a\n\n### right\n\n${w.replace(/h(\d+)z/g, "g$1z").replace(/w(\d+)z/g, "v$1z")}`,
       ]);
       const pdf = await render("pdf", ["## first", ...slides], style);
       const text = (await readPdf(pdf)).pages.join("").replace(/\s+/g, "");
-      // Each is written twice, in one column and in two; what is over the page's edge is not in the file at all.
-      const lost = Array.from({ length: n }, (_, i) => `w${i + 1}z`).filter(
-        (w) => text.split(w).length !== 3,
-      );
-      expect(lost).toEqual([]);
+      // Each is written once; what is over the page's edge is not in the file at all.
+      const bodies = Array.from({ length: n }, (_, i) => [`w${i + 1}z`, `v${i + 1}z`]).flat();
+      const again = [`w${first20}z`, `v${first20}z`];
+      expect(bodies.filter((w) => !again.includes(w) && text.split(w).length !== 2)).toEqual([]);
+      // The first of twenty columns goes with each table they are parted into, where the device's font is wide (#621).
+      expect(again.filter((w) => !text.includes(w))).toEqual([]);
       // A heading may be there more often: again on each page its table goes on to.
       const headings = Array.from({ length: heads }, (_, i) => [`h${i + 1}z`, `g${i + 1}z`]).flat();
       expect(headings.filter((w) => !text.includes(w))).toEqual([]);
@@ -393,20 +398,23 @@ describe.skipIf(!BROWSER)("a deck's files (real headless shell)", { timeout: 120
     for (const style of DeckStyle.options)
       for (const format of ["png", "pdf"] as const) {
         const [at, least] = [`${style} ${format}`, format === "pdf" ? 14 : 12];
-        // In code, whose letters are as wide on every device.
-        const rows = (tick: string) => [
+        const rows = (letters: number, tick = "") => [
           ["name"],
-          [`${tick}${"a".repeat(least === 14 ? 130 : 102)}${tick}`],
+          [`${tick}${"a".repeat(letters)}${tick}`],
           ["short words"],
         ];
-        await render(format, [`## wide\n\n${table(rows("`"))}`], style);
-        expect(fitted, at).toMatchObject([{ touched: true, rows: rows(""), out: [], broken: [] }]);
+        // In code, whose letters are all as wide: as many as are just too many with the device's font.
+        await render(format, [`## fits\n\n${table(rows(40, "`"))}`], style);
+        expect(fitted, at).toMatchObject([{ touched: false }]);
+        const letters = Math.ceil((40 * fitted[0]!.width) / fitted[0]!.codeWidth);
+        await render(format, [`## wide\n\n${table(rows(letters, "`"))}`], style);
+        expect(fitted, at).toMatchObject([{ touched: true, rows: rows(letters), out: [], broken: [] }]);
         // As large as fits, not the smallest.
         expect(fitted[0]!.px, at).toBeGreaterThan(least);
       }
   });
 
-  it("PNG: the slides before and after a wide table are as beside one that fits (#621)", async () => {
+  it("PNG: the slides before and after a wide table are as beside one that fits (#621)", slow, async () => {
     const chart = `\`\`\`chart\n${JSON.stringify({ type: "bar", title: "c", labels: ["a", "b"], series: [{ name: "s", values: [1, 2] }] })}\n\`\`\``;
     for (const style of DeckStyle.options) {
       const deck = async (columns: number) => {
@@ -442,13 +450,17 @@ describe.skipIf(!BROWSER)("a deck's files (real headless shell)", { timeout: 120
         "deck",
         Array.from({ length: 13 }, (_, i) => `## ${i}\n\n${tables[i] ? table(tables[i]) : ""}`),
       );
-    // Thirteen slides are 5,863px of the 6,000: the smallest letters where larger ones would push the last out.
-    const big = wide(12, 6, " longerword");
-    await render("png", [`## big\n\n${table(big)}`]);
+    // Thirteen slides are 5,863px of the 6,000, twelve leave 588 to the one with the table: as many rows as are just too
+    // many for it in the letters it gets alone, with the device's font. The smallest letters keep the last slide in.
+    const alone = async (rows: number) =>
+      (await render("png", [`## big\n\n${table(wide(20, rows))}`])).readUInt32BE(20) / 2;
+    const [six, eight] = [await alone(6), await alone(8)];
     expect(fitted[0]!.px).toBeGreaterThan(12);
+    const big = wide(20, 6 - Math.floor((six - 600) / ((eight - six) / 2)));
     expect(await export_("png", slides([big]))).toMatchObject({ ok: true });
     expect(new Set(fitted.map((t) => t.px))).toEqual(new Set([12]));
-    const tall = slides([wide(14, 6, " longerword")]);
+    // Three tables or more, however small the letters.
+    const tall = slides([wide(40, 8)]);
     expect(await export_("png", tall)).toEqual({ ok: false, code: "export_limit" });
     expect(await export_("pdf", tall)).toMatchObject({ ok: true });
     // A slide already cut in the picture, the last: the rows that were in it would go.
