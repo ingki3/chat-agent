@@ -8,8 +8,10 @@ export const menu = (page: Page) => page.getByTestId("artifact-convert");
 export const dialog = (page: Page) => page.getByTestId("deck-styles");
 export const put = (page: Page) => page.getByTestId("deck-style-put");
 /** Named by its style's name, then the description. */
-export const radio = (page: Page, name: "기본형" | "결론 먼저 보고서형") =>
-  dialog(page).getByRole("radio", { name });
+export const radio = (
+  page: Page,
+  name: "기본형" | "결론 먼저 보고서형" | "주장과 그림 하나형" | "큰 글자 한마디형",
+) => dialog(page).getByRole("radio", { name });
 export const slidesRequest = (id: string, v: number, style: string) =>
   `아티팩트 /a/${id}?v=${v} (버전 ${v})을 화면에서 넘겨 보는 HTML 발표 자료로 만들어 줘. 10장 안팎으로. 스타일: ${style}.\n추가 지시: `;
 
@@ -85,7 +87,7 @@ export async function openDocument(page: Page, baseURL: string) {
 }
 
 /** "다른 형식으로" → "발표 자료": the window, with `styles` in it. */
-export async function openDialog(page: Page, styles = 2) {
+export async function openDialog(page: Page, styles = 4) {
   if ((await menu(page).getAttribute("aria-expanded")) === "false") await menu(page).click();
   await page.getByTestId("artifact-slides").click();
   await expect(dialog(page)).toBeVisible();

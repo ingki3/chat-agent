@@ -272,7 +272,7 @@ describe("a deck's slides over the real MCP path (#478 C3)", () => {
     ],
     ["over 512 KB of dumbbells", { slides: Array(6).fill(dumbbell()) }, "artifact_too_large"],
     // #591 C2: a style is one of the list's, and only of slides.
-    ["an unknown style", { slides: ["# 둘"], style: "evidence" }, "style"],
+    ["an unknown style", { slides: ["# 둘"], style: "poster" }, "style"],
     ["a style with content", { content: "<p>둘</p>", style: "conclusion" }, "artifact_bad_input"],
     [
       "a style with slides and content",
@@ -447,10 +447,11 @@ describe("a deck's style over the real MCP path (#591)", () => {
     expect(content(made.output.artifactId, 1)).toBe(styled("conclusion"));
   });
 
-  /** A deck of the report style, and what a change of it answers. */
-  async function changing() {
+  const BOXED = DeckStyle.options.filter((o) => o !== "basic");
+  /** A deck of the style `own`, and what a change of it answers. */
+  async function changing(own: DeckStyle) {
     const w = await world();
-    const id = await w.make("발표", slides, "conclusion");
+    const id = await w.make("발표", slides, own);
     const content = (v: number) => w.store.version(id, v)!.content;
     const change = async (input: object, version: number, style?: string) => {
       const { output } = await w.call("artifact_update", { artifactId: id, ...input });
@@ -460,31 +461,37 @@ describe("a deck's style over the real MCP path (#591)", () => {
     return { w, id, content, change };
   }
 
-  it("C2: a change goes on in the latest version's style, and takes another when asked", async () => {
-    const { content, change } = await changing();
-    const more = [...slides, "## 넷"];
-    await change({ slides: more }, 2, "conclusion");
-    expect(content(2)).toBe(styled("conclusion", more));
-    await change({ slides: more }, 2, "conclusion"); // the same again: no version more
-    await change({ slides: more, style: "basic" }, 3, "basic");
-    await change({ slides }, 4, "basic");
-    // Another change came between: the same call again is a version more.
-    await change({ slides: more, style: "conclusion" }, 5, "conclusion");
-    await change({ slides }, 6, "conclusion");
-    expect([1, 2].map(content)).toEqual([styled("conclusion"), styled("conclusion", more)]);
-  });
+  it.each(BOXED)(
+    "C2 C9: a change goes on in the latest version's style, and takes another when asked: %s",
+    async (own) => {
+      const { content, change } = await changing(own);
+      const more = [...slides, "## 넷"];
+      await change({ slides: more }, 2, own);
+      expect(content(2)).toBe(styled(own, more));
+      await change({ slides: more }, 2, own); // the same again: no version more
+      await change({ slides: more, style: "basic" }, 3, "basic");
+      await change({ slides }, 4, "basic");
+      // Another change came between: the same call again is a version more.
+      await change({ slides: more, style: own }, 5, own);
+      await change({ slides }, 6, own);
+      expect([1, 2].map(content)).toEqual([styled(own), styled(own, more)]);
+    },
+  );
 
-  it("C2: once restored, the restored version's style goes on; after a page of one's own, basic", async () => {
-    const { w, id, change } = await changing();
-    await change({ slides: ["# 다른"], style: "basic" }, 2, "basic");
-    w.store.revert(id, 1);
-    await change({ slides: ["# 다른"] }, 4, "conclusion");
-    w.store.revert(id, 2);
-    await change({ slides }, 6, "basic");
-    await change({ slides, style: "conclusion" }, 7, "conclusion");
-    await change({ content: "<p>직접</p>" }, 8, undefined);
-    await change({ slides }, 9, "basic");
-  });
+  it.each(BOXED)(
+    "C2 C9: once restored, the restored version's style goes on; after a page of one's own, basic: %s",
+    async (own) => {
+      const { w, id, change } = await changing(own);
+      await change({ slides: ["# 다른"], style: "basic" }, 2, "basic");
+      w.store.revert(id, 1);
+      await change({ slides: ["# 다른"] }, 4, own);
+      w.store.revert(id, 2);
+      await change({ slides }, 6, "basic");
+      await change({ slides, style: own }, 7, own);
+      await change({ content: "<p>직접</p>" }, 8, undefined);
+      await change({ slides }, 9, "basic");
+    },
+  );
 
   it("C4: a deck of before, a copy's, one unreadable", async () => {
     const w = await world();
@@ -538,7 +545,7 @@ describe("a deck's style over the real MCP path (#591)", () => {
       design(style, "## Components\n", "## Components\n- 새 규칙\n");
       expect((await w.call("deck_style", { style })).output.rules).toContain("## Components\n- 새 규칙\n");
     }
-    expect((await w.call("deck_style", { style: "evidence" })).isError).toBe(true);
+    expect((await w.call("deck_style", { style: "poster" })).isError).toBe(true);
     expect((await w.call("deck_style", {})).isError).toBe(true);
   });
 
@@ -560,7 +567,7 @@ describe("a deck's style over the real MCP path (#591)", () => {
       const r = await w.call(name, input);
       expect(r).toMatchObject({ isError: true, output: { error: "artifact_style_unavailable" } });
       expect(r.output.hint).toContain(
-        `DESIGN.md on the server is wrong (unknown: line ${bad === "basic" ? 57 : 68}).`,
+        `DESIGN.md on the server is wrong (unknown: line ${bad === "basic" ? 57 : bad === "conclusion" ? 68 : 62}).`,
       );
     }
     expect(w.rows()).toEqual(before);
@@ -632,6 +639,8 @@ describe.each([
     ["a value in a chart's data", ["# 표지", chart(escapes(secret))]],
     ["every place of the report style", inReport(plain), "conclusion"],
     ["the same, a value the page writes another way", inReport(secret), "conclusion"],
+    ["the same places of the one-drawing style", inReport(secret), "evidence"],
+    ["the same places of the big-word style", inReport(secret), "bigword"],
   ])("masked and saved, kept and sent nowhere — %s", async (_what, slides, style = "basic") => {
     const w = await watched();
     let sent = "";
@@ -703,6 +712,8 @@ describe("registered values and the page of a deck (#478 C7)", () => {
   it.each<[DeckStyle, (v: string) => string[]]>([
     ["basic", (v) => ["# 하나", `## 둘\n\n- 값 ${v} 끝`]],
     ["conclusion", inReport],
+    ["evidence", inReport],
+    ["bigword", inReport],
   ])("registered after a %s deck was made: given out by no way until forgotten", async (style, slides) => {
     const w = await world();
     const secret = synthetic();
@@ -877,6 +888,23 @@ describe("what the model is told of decks (#478 C9)", () => {
     const { rules } = deckStyle("basic");
     for (const text of ["첫 장은 `# 제목`과 한 줄", "짧게 6개까지", "8행 5열까지"])
       expect(rules).toContain(text);
+    // #591 C9: how much a slide of one drawing holds — every kind that is tried whole on one screen (`ADVISED` in
+    // e2e/deck-style.spec.ts), those under a claim of two lines too — and what stands for a chart that cannot be moved.
+    for (const text of [
+      "세로 막대는 12개에 3계열",
+      "꺾은선은 12개에 4계열",
+      "가로 막대·폭포·덤벨은 8줄",
+      "히트맵은 8줄 7칸",
+      "원·도넛은 4조각",
+      "단계와 숫자 카드는 4개",
+      "연혁은 3개",
+      "비교는 두 칸에 항목 3개씩",
+      "주장이 두 줄이어도 세로 막대, 꺾은선, 단계, 숫자 카드, 연혁은 이만큼 들어간다",
+      "6행 5열까지",
+    ])
+      expect(deckStyle("evidence").rules).toContain(text);
+    for (const text of ["두 줄(약 24자)", "금융 차트, 봉 차트(어디서 가져온 자료든), 한도를 넘는 차트"])
+      expect(deckStyle("bigword").rules).toContain(text);
     for (const id of DeckStyle.options)
       expect(d).toContain(`${id} (${/^name: (.*)$/m.exec(designOf(id))![1]}`);
     expect(DECK_STYLE_TOOL.description).toContain("Call it before writing or changing the slides");

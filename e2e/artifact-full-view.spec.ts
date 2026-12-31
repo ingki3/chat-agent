@@ -128,8 +128,9 @@ test("full view ended by the browser itself uses up no later Escape, but a held 
   page,
   baseURL,
 }) => endedByBrowser(page, baseURL!));
-test("the same with a deck of the report style (#591 C5)", async ({ page, baseURL }) =>
-  endedByBrowser(page, baseURL!, deckHtml("크게", ["# 하나", "# 둘", "# 셋"], "conclusion")));
+for (const style of ["conclusion", "evidence", "bigword"] as const)
+  test(`the same with a deck of the style ${style} (#591 C5)`, async ({ page, baseURL }) =>
+    endedByBrowser(page, baseURL!, deckHtml("크게", ["# 하나", "# 둘", "# 셋"], style)));
 
 test("Escape with the focus on the app: in full view it only ends that; held after closing the menu it leads nowhere (T6)", async ({
   page,

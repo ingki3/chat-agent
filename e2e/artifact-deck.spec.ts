@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import { expect, test, type Browser, type FrameLocator, type Page } from "@playwright/test";
+import type { DeckStyle } from "../packages/shared/src/index.js";
 import { deckHtml } from "../apps/server/src/artifacts/deck.js";
 import { MOM, csrf, newConversation, useAccount } from "./helpers.js";
 
@@ -20,7 +21,7 @@ const SLIDES = [
 ];
 
 /** Makes the deck in a conversation of its own; the artifact's id, and the console's errors from here on. */
-async function deck(page: Page, baseURL: string, style?: "conclusion") {
+async function deck(page: Page, baseURL: string, style?: DeckStyle) {
   const errors: string[] = [];
   page.on("console", (m) => m.type() === "error" && errors.push(m.text()));
   page.on("pageerror", (e) => errors.push(e.message));
@@ -74,7 +75,7 @@ async function swipe(page: Page, to: 1 | -1, halfway?: () => Promise<void>) {
   }
 }
 
-async function pagesThrough(page: Page, baseURL: string, style?: "conclusion") {
+async function pagesThrough(page: Page, baseURL: string, style?: DeckStyle) {
   const { id, errors } = await deck(page, baseURL, style);
   await page.goto(`/a/${id}`);
   await expect(page.getByTestId("artifact-frame")).toHaveAttribute("sandbox", "allow-scripts");
@@ -146,8 +147,9 @@ test("pages with its buttons and keys, stops at both ends, keeps its slide when 
   page,
   baseURL,
 }) => pagesThrough(page, baseURL!));
-test("so does one of the report style (#591 C5)", async ({ page, baseURL }) =>
-  pagesThrough(page, baseURL!, "conclusion"));
+for (const style of ["conclusion", "evidence", "bigword"] as const)
+  test(`so does one of the style ${style} (#591 C5)`, async ({ page, baseURL }) =>
+    pagesThrough(page, baseURL!, style));
 
 test("pages with a swipe, one slide each", async ({ page, baseURL, isMobile }) => {
   test.skip(!isMobile, "a touch screen's");
@@ -191,7 +193,7 @@ test("a swipe goes on when only the frame's height changes under it", async ({ p
   await expect.poll(at(f)).toEqual(slide(2));
 });
 
-async function pagesInPublic(page: Page, baseURL: string, browser: Browser, style?: "conclusion") {
+async function pagesInPublic(page: Page, baseURL: string, browser: Browser, style?: DeckStyle) {
   const { id } = await deck(page, baseURL, style);
   const r = await page.request.post(`/api/artifacts/${id}/public-links`, {
     data: { version: 1, expiresInDays: 7 },
@@ -212,5 +214,6 @@ async function pagesInPublic(page: Page, baseURL: string, browser: Browser, styl
 }
 test("pages on a public page too, for a visitor without an account", async ({ page, baseURL, browser }) =>
   pagesInPublic(page, baseURL!, browser));
-test("so does one of the report style on a public page (#591 C5)", async ({ page, baseURL, browser }) =>
-  pagesInPublic(page, baseURL!, browser, "conclusion"));
+for (const style of ["conclusion", "evidence", "bigword"] as const)
+  test(`so does one of the style ${style} on a public page (#591 C5)`, async ({ page, baseURL, browser }) =>
+    pagesInPublic(page, baseURL!, browser, style));
