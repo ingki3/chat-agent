@@ -197,10 +197,11 @@ describe.skipIf(!BROWSER)("a deck's files (real headless shell)", { timeout: 120
       );
       expect(lost).toEqual([]);
       // Chrome makes every page smaller when one is too wide: the first slide stands as in a deck without the others.
-      const first = async (file: Buffer) => {
-        const { x, y } = (await readPdfItems(file)).find((i) => i.str.includes("first"))!;
-        return [Math.round(x), Math.round(y)];
-      };
+      const first = async (file: Buffer) =>
+        // By its pieces, as the device's font parts them.
+        (await readPdfItems(file))
+          .filter((i) => i.page === 1)
+          .map((i) => [i.str, Math.round(i.x), Math.round(i.y)]);
       expect(await first(pdf)).toEqual(await first(await render("pdf", ["## first"], style)));
     },
   );
