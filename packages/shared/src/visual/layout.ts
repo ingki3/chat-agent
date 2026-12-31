@@ -303,6 +303,46 @@ function categoryLabels(
 const axisCaption = (label: string | undefined, unit: string | undefined) =>
   label ? (unit ? `${label} (${unit})` : label) : unit ? `단위: ${unit}` : "";
 
+/** Whether `own` px, the room a caption always had, cut its unit — the one place a drawing says it (#575). */
+const cutsUnit = (label: string | undefined, unit: string | undefined, own: number) =>
+  !!unit && textWidth(axisCaption(label, unit), TICK) > own;
+
+/**
+ * A wide font's width of a caption drawn anew: a few letters `textWidth` takes for narrow are as wide as a digit there.
+ * Not `ampleWidth`: by it a unit of 20 letters and one of the name (256.5px in Hangul) have no room in 256px.
+ */
+const captionWidth = (s: string) => textWidth(s.replace(/[;'|![\]]/g, "0").replaceAll(" ", "i"), TICK, true);
+
+/**
+ * `axisCaption` in `max` px of a line of its own, only its name cut. A unit of 20 letters and a letter of the name have
+ * room in the narrowest drawing (253 of 256px), so the unit is always whole.
+ */
+function wholeUnit(label: string | undefined, unit: string | undefined, max: number): string {
+  let t = axisCaption(label, unit);
+  const name = [...(label ?? "")];
+  while (name.length > 1 && captionWidth(t) > max) {
+    name.pop();
+    t = axisCaption(`${name.join("")}…`, unit);
+  }
+  return t;
+}
+
+/** The caption in the line under a value axis, centred on the plot; one drawn anew is moved into the drawing. */
+function captionUnder(
+  label: string | undefined,
+  unit: string | undefined,
+  mid: number,
+  y: number,
+  own: number,
+  width: number,
+): VzShape {
+  const anew = cutsUnit(label, unit, own);
+  const t = anew ? wholeUnit(label, unit, width - 2 * PAD) : fitText(axisCaption(label, unit), TICK, own);
+  const half = captionWidth(t) / 2;
+  const x = anew ? clamp(mid, PAD + half, width - PAD - half) : mid;
+  return { k: "text", x: n1(x), y: n1(y), t, size: TICK, fill: "muted", anchor: "middle" };
+}
+
 type Cat = {
   name: string;
   values: readonly (number | null)[];
@@ -405,14 +445,21 @@ function cartesian(spec: BarLikeChart | ComboChart, width: number): ChartLayout 
   const band = plotW / n;
 
   const capL = axisCaption(spec.yLabel, spec.unit);
-  const capR = combo ? axisCaption((spec as ComboChart).y2Label, (spec as ComboChart).unit2) : "";
-  const capH = capL || capR ? 18 : 4;
+  const { y2Label, unit2 } = combo ? (spec as ComboChart) : {};
+  const capR = axisCaption(y2Label, unit2);
+  // Two captions share the line; where that cut a unit, each has a line of its own (#575).
+  const full = width - 2 * PAD;
+  const ownL = full / (capR ? 2 : 1) - 8;
+  const ownR = full / 2 - 8;
+  const anew = cutsUnit(spec.yLabel, spec.unit, ownL) || cutsUnit(y2Label, unit2, ownR);
+  const apart = anew && !!capL && !!capR;
+  const capH = capL || capR ? (apart ? 34 : 18) : 4;
   if (capL)
     shapes.push({
       k: "text",
       x: PAD,
       y: top + 11,
-      t: fitText(capL, TICK, (width - 2 * PAD) / (capR ? 2 : 1) - 8),
+      t: anew ? wholeUnit(spec.yLabel, spec.unit, full) : fitText(capL, TICK, ownL),
       size: TICK,
       fill: "muted",
       anchor: "start",
@@ -421,8 +468,8 @@ function cartesian(spec: BarLikeChart | ComboChart, width: number): ChartLayout 
     shapes.push({
       k: "text",
       x: width - PAD,
-      y: top + 11,
-      t: fitText(capR, TICK, (width - 2 * PAD) / 2 - 8),
+      y: top + (apart ? 27 : 11),
+      t: anew ? wholeUnit(y2Label, unit2, full) : fitText(capR, TICK, ownR),
       size: TICK,
       fill: "muted",
       anchor: "end",
@@ -785,21 +832,9 @@ function horizontal(spec: BarLikeChart, width: number): ChartLayout {
     });
   });
   let bottom = plotBottom + 22;
-  const valueCap = axisCaption(spec.yLabel, spec.unit);
-  if (valueCap) {
-    shapes.push({
-      k: "text",
-      x: n1(plotL + plotW / 2),
-      y: n1(bottom + 10),
-      t: fitText(
-        valueCap,
-        TICK,
-        Math.min(plotW, 2 * Math.min(plotL + plotW / 2, width - plotL - plotW / 2) - 4),
-      ),
-      size: TICK,
-      fill: "muted",
-      anchor: "middle",
-    });
+  if (spec.yLabel || spec.unit) {
+    const own = Math.min(plotW, 2 * Math.min(plotL + plotW / 2, width - plotL - plotW / 2) - 4);
+    shapes.push(captionUnder(spec.yLabel, spec.unit, plotL + plotW / 2, bottom + 10, own, width));
     bottom += 16;
   }
   const height = footer(shapes, width, bottom, spec);
@@ -894,7 +929,9 @@ function scatter(spec: ScatterChart, width: number): ChartLayout {
       k: "text",
       x: PAD,
       y: top + 11,
-      t: fitText(cap, TICK, width - 2 * PAD),
+      t: cutsUnit(spec.yLabel, spec.unit, width - 2 * PAD)
+        ? wholeUnit(spec.yLabel, spec.unit, width - 2 * PAD)
+        : fitText(cap, TICK, width - 2 * PAD),
       size: TICK,
       fill: "muted",
       anchor: "start",
@@ -948,17 +985,8 @@ function scatter(spec: ScatterChart, width: number): ChartLayout {
       });
   });
   let bottom = plotBottom + 22;
-  const xcap = axisCaption(spec.xLabel, spec.xUnit);
-  if (xcap) {
-    shapes.push({
-      k: "text",
-      x: n1(plotL + plotW / 2),
-      y: n1(bottom + 10),
-      t: fitText(xcap, TICK, plotW),
-      size: TICK,
-      fill: "muted",
-      anchor: "middle",
-    });
+  if (spec.xLabel || spec.xUnit) {
+    shapes.push(captionUnder(spec.xLabel, spec.xUnit, plotL + plotW / 2, bottom + 10, plotW, width));
     bottom += 16;
   }
   for (const p of pts)
