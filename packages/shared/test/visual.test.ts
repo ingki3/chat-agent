@@ -1095,7 +1095,17 @@ describe("#575: a horizontal bar's name is not cut where it surely has room", ()
     }
     expect(under).toEqual([]);
     // Chromium at 11px, the widest of the four fonts: the letters both estimates hold too narrow, one of each kind.
-    const MEASURED = { "(": 0.5, ":": 0.5, ".": 0.345, "0": 0.68, "~": 0.73, "=": 0.768, "&": 0.815, "%": 1 };
+    const MEASURED = {
+      " ": 0.32003,
+      "(": 0.5,
+      ":": 0.5,
+      ".": 0.345,
+      "0": 0.68,
+      "~": 0.73,
+      "=": 0.768,
+      "&": 0.815,
+      "%": 1,
+    };
     for (const [ch, w] of Object.entries({
       ...MEASURED,
       W: 1.023,
@@ -1127,7 +1137,7 @@ describe("#575: a horizontal bar's name is not cut where it surely has room", ()
             const now = nameOf(chartLayout(hbar([l]), width));
             const old = before([l], width)[0]!;
             expect(now.size).toBe(11);
-            expect([l, old]).toContain(now.t);
+            expect(now.t, `${l} ${width}`).toBe(ampleWidth(l, 11) <= now.x ? l : old);
             if (old !== l && now.t === l) madeWhole++;
             else if (old !== l) asItWas++;
             if (widest(old, 11) <= now.x + 0.1)

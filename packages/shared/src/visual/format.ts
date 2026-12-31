@@ -224,7 +224,7 @@ export function textWidth(s: string, size: number, wide = false): number {
  * at 11px in the drawing's fonts, Apple SD Gothic Neo, AppleGothic and Arial. The first kind a letter is of counts.
  */
 const AMPLE: [RegExp, number][] = [
-  [/ /, 0.32],
+  [/ /, 0.321],
   [/[il.,:()]/, 0.5],
   [/[MWmw%@]/, 1.03],
   [/[A-Z&=~]/, 0.82],
