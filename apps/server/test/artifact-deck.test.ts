@@ -888,8 +888,20 @@ describe("what the model is told of decks (#478 C9)", () => {
     const { rules } = deckStyle("basic");
     for (const text of ["첫 장은 `# 제목`과 한 줄", "짧게 6개까지", "8행 5열까지"])
       expect(rules).toContain(text);
-    // #591 C9: how much a slide of one drawing holds, and what stands for a chart that cannot be moved.
-    for (const text of ["8줄 7칸", "4조각", "연혁은 3개", "6행 5열까지"])
+    // #591 C9: how much a slide of one drawing holds — every kind that is tried whole on one screen (`ADVISED` in
+    // e2e/deck-style.spec.ts), those under a claim of two lines too — and what stands for a chart that cannot be moved.
+    for (const text of [
+      "세로 막대는 12개에 3계열",
+      "꺾은선은 12개에 4계열",
+      "가로 막대·폭포·덤벨은 8줄",
+      "히트맵은 8줄 7칸",
+      "원·도넛은 4조각",
+      "단계와 숫자 카드는 4개",
+      "연혁은 3개",
+      "비교는 두 칸에 항목 3개씩",
+      "주장이 두 줄이어도 세로 막대, 꺾은선, 단계, 숫자 카드, 연혁은 이만큼 들어간다",
+      "6행 5열까지",
+    ])
       expect(deckStyle("evidence").rules).toContain(text);
     for (const text of ["두 줄(약 24자)", "금융 차트, 봉 차트(어디서 가져온 자료든), 한도를 넘는 차트"])
       expect(deckStyle("bigword").rules).toContain(text);

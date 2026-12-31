@@ -263,10 +263,13 @@ const FRAME_CSS =
   ".st .vz-steps{border:0;background:none;overflow:visible}.st .vz-step-list{display:grid;grid-auto-flow:column;grid-auto-columns:1fr;gap:1.6em;padding:.2em 0!important}" +
   ".st .vz-step-list li{display:block;position:relative;border:1.5px solid var(--line);border-radius:var(--r);padding:.6em .7em;margin:0}.st .vz-step-n{width:auto;height:auto;background:none;color:var(--muted);font-size:.8em}.st .vz-step-title{padding:0}" +
   '.st .vz-step-list li+li::before{content:"→";position:absolute;left:-1.35em;top:50%;transform:translateY(-50%);color:var(--muted);font-weight:700}';
+/** Steps from top to bottom, where there is no room for them side by side. */
+const stepsDown = (of: string) =>
+  `${of} .vz-step-list{grid-auto-flow:row}${of} .vz-step-list li+li::before{content:"↓";left:50%;top:-1.45em;transform:translateX(-50%)}`;
 /** The same on a phone: one column, steps from top to bottom. */
 const FRAME_PHONE =
   ".st .cols{grid-template-columns:minmax(0,1fr);gap:1.2em}.st table{font-size:.86em}.st :is(th,td){padding:.5em .35em}" +
-  '.st .vz-step-list{grid-auto-flow:row}.st .vz-step-list li+li::before{content:"↓";left:50%;top:-1.45em;transform:translateX(-50%)}';
+  stepsDown(".st");
 
 const C = ".st-conclusion";
 const V = ".st-evidence";
@@ -283,6 +286,14 @@ const wholePage = (of: string) =>
 const corner = (of: string, side: "left" | "right", up: number) =>
   `@property --edge{syntax:"<length>";inherits:true;initial-value:0px}${of} .in{position:relative;--edge:calc(var(--pad)*var(--pk,1))}${of} header{display:contents}${of} .k{order:1;margin:0;break-before:avoid;position:relative;top:calc(var(--edge) - var(--pad)*${up});align-self:${side === "left" ? "flex-start" : "flex-end"}}` +
   `${of} [data-topic="0"] .k{position:absolute;top:auto;${side}:calc(var(--pad)*var(--kp,1));bottom:calc(var(--pad)*${up})}@media print{${of}{--pk:1.31869}}`;
+/**
+ * Nothing runs out to a side: steps in a place narrower than the slide (one of two columns, a box, a list) go down, and
+ * where a table cannot scroll (paper, the picture) its verdicts take more lines too and a word is cut where a line has no
+ * room for it — not one of four letters in up to seven columns. One of more columns has the slide's whole width.
+ */
+const within = (of: string) =>
+  stepsDown(`${of} :not(.bd,.qa)>.vz-steps`) +
+  `@media print,screen and (max-height:160px){${of} .md :is(th,td){white-space:normal}${of} .md :is(th,td,td code){overflow-wrap:anywhere}${of} .md tr:not(:has(>:nth-child(8)))>*{min-width:4em}${of} .cols:has(.tw:not(.vz *) tr>:nth-child(8))>div{flex-basis:100%}}`;
 type Layout = { unused: readonly string[]; framed: boolean; like: number; css: string; phone: string };
 /**
  * Each style's layout, without a colour, a font or a size of its own. `unused`: the values it has no place for.
@@ -323,9 +334,11 @@ export const LAYOUTS: Record<DeckStyle, Layout> = {
     css:
       `${V} header :is(h1,h2){border-left:.133333em solid var(--primary);padding-left:.484848em}${corner(V, "right", 0.555556)}` +
       `${V} .bd{display:flex;flex-direction:column}${V} .bd:has(>:is(.vz,.tw)){justify-content:center}${V} .bd>.vz{border:0;flex:none}${V} .bd>.tw{margin:0}${V} .bd>p{color:var(--muted);margin:.3em 0 0}` +
+      // On a box's own colour, and in a verdict's, the file's fainter colours and code's grey are too much together.
+      `${V} :is(.callout,td[class^=v-]) code{background:none}${V} .callout :is(h3,td[class^=v-],.vz-steps *){color:inherit}` +
       // The chart fills what the sentence and the line under it leave, down to where its letters are 10px: then the slide scrolls.
       `@media print,screen and (min-width:601px) and (min-height:161px) and (orientation:landscape){${V} .bd>.vz-chart,${V} .bd>.vz-chart>.vz-n{display:flex;flex-direction:column;flex:1 1 auto}` +
-      `${V} .bd>.vz-chart svg{--c:100vh;flex:1 1 max(36vh,min(var(--h)*.9,1800px));min-height:0}}${wholePage(V)}`,
+      `${V} .bd>.vz-chart svg{--c:100vh;flex:1 1 max(36vh,min(var(--h)*.9,1800px));min-height:0}}${wholePage(V)}${within(V)}`,
     phone: `${V}{--kb:calc(1/.85);--kl:calc(.8/.68);--kp:calc(1.2/1.8);--pk:calc(3/1.8)}${V} header :is(h1,h2){font-size:calc(var(--hs)*1.45/1.65);border-left-width:.151724em;padding-left:.551724em}${V} .in{padding-bottom:calc(var(--pad)*3/1.8)}`,
   },
   bigword: {
@@ -337,7 +350,7 @@ export const LAYOUTS: Record<DeckStyle, Layout> = {
       `${B}{--pk:1.3}${corner(B, "left", 0.666667)}${B} .in{justify-content:center;text-align:center;padding-block:var(--edge)}${B} .in:not([data-topic="0"]) h2{margin-top:auto}${B} .in:not([data-topic="0"]) .bd{margin-bottom:auto}${B} header :is(h1,h2){letter-spacing:-.02em}${B} header strong{color:var(--primary)}` +
       `${B} .bd{flex:none;margin-top:1.2em;color:var(--muted)}${B} .bd p{margin:0}` +
       // Its sources, and what its rules do not ask for: a list in the middle, its lines from the left.
-      `${B} .bd>:not(p,h3){text-align:left}${B} .bd>:is(ul,ol){width:fit-content;margin:0 auto}@media screen and (min-height:161px){${B} .bd>.vz svg{--c:42vh}}@media print{${B} .bd>.vz svg{max-height:3.7in}}${wholePage(B)}`,
+      `${B} .bd>:not(p,h3){text-align:left}${B} .bd>:is(ul,ol){width:fit-content;max-width:100%;margin:0 auto}@media screen and (min-height:161px){${B} .bd>.vz svg{--c:42vh}}@media print{${B} .bd>.vz svg{max-height:3.7in}}${wholePage(B)}${within(B)}`,
     phone: `${B}{--kb:calc(1/1.1);--kp:calc(1.2/1.5)}${B} header :is(h1,h2){font-size:calc(var(--hs)*2.5/3.6)}`,
   },
 };

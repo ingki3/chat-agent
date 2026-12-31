@@ -7,7 +7,7 @@ import { afterAll, describe, expect, it } from "vitest";
 import { findBrowser, sandboxedLauncher, unsandboxedLauncher } from "../src/artifacts/browser.js";
 import { deckHtml } from "../src/artifacts/deck.js";
 import { exportDocument, RENDER_LIMITS, Renderer } from "../src/artifacts/export.js";
-import { readPdf } from "./helpers/doc-parse.js";
+import { readPdf, readPdfItems } from "./helpers/doc-parse.js";
 
 /**
  * #478 C5: a deck's PDF and PNG as the product's renderer makes them — a 16:9 page to a slide, its overflow on the next
@@ -163,6 +163,45 @@ describe.skipIf(!BROWSER)("a deck's files (real headless shell)", { timeout: 120
       expect(pages.length).toBeLessThanOrEqual(style === "evidence" ? 24 : 44);
       const { rows } = darkRows(await render("png", [slides[0]!, slides[6]!], style));
       expect(rows).toHaveLength(2 * 900);
+    },
+  );
+
+  it.each(["evidence", "bigword"] as const)(
+    "%s: a table's long verdict, many columns and ten steps in a column are whole on their page, and shrink no other (#591 C9)",
+    async (style) => {
+      let n = 0;
+      const word = () => `w${++n}z`;
+      const words = (k: number) => Array.from({ length: k }, word).join(" ");
+      const table = (columns: number, cell: (i: number) => string) =>
+        [(i: number) => `h${i}`, () => "---", cell]
+          .map((c) => `| ${Array.from({ length: columns }, (_, i) => c(i)).join(" | ")} |`)
+          .join("\n");
+      const spec = { steps: Array.from({ length: 10 }, () => ({ title: word(), detail: word() })) };
+      const steps = `\`\`\`steps\n${JSON.stringify(spec)}\n\`\`\``;
+      const wide = [
+        table(3, (i) => (i < 2 ? word() : `✓ ${words(60)}`)),
+        table(2, (i) => (i ? `✕ ${"가나다라마바사".repeat(20)} ${word()}` : word())),
+        table(9, () => `△ ${words(3)}`),
+        table(20, word),
+        steps,
+      ];
+      const slides = wide.flatMap((w) => [
+        `## one\n\n${w}`,
+        `## two\n\n### left\n\n- a\n\n### right\n\n${w}`,
+      ]);
+      const pdf = await render("pdf", ["## first", ...slides], style);
+      const text = (await readPdf(pdf)).pages.join("").replace(/\s+/g, "");
+      // Each is written twice, in one column and in two; what is over the page's edge is not in the file at all.
+      const lost = Array.from({ length: n }, (_, i) => `w${i + 1}z`).filter(
+        (w) => text.split(w).length !== 3,
+      );
+      expect(lost).toEqual([]);
+      // Chrome makes every page smaller when one is too wide: the first slide stands as in a deck without the others.
+      const first = async (file: Buffer) => {
+        const { x, y } = (await readPdfItems(file)).find((i) => i.str.includes("first"))!;
+        return [Math.round(x), Math.round(y)];
+      };
+      expect(await first(pdf)).toEqual(await first(await render("pdf", ["## first"], style)));
     },
   );
 

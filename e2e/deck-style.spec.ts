@@ -1156,7 +1156,8 @@ const TOPICS = ["", "작은 제목", WORDS.repeat(8), WORDS.repeat(260), "가나
  * The approved samples' two slides (C9), as measured in the sample's own frames, on a wide screen and on a phone. Every
  * length is over its slide's letters; `spacing` over the heading's own. `at`: the heading's box from the top, the stripe
  * from the left, the page number from its side and its line from the bottom — the slide's edges. A line and not its
- * letters, whose height is the device's font's.
+ * letters, whose height is the device's font's: they stand in the middle of their line in any font, which is held too,
+ * so the number's own foot is where the sample's is.
  */
 const LOOKS = {
   evidence: {
@@ -1272,6 +1273,7 @@ test.describe("one claim and one drawing, one word (C9)", () => {
             };
             const [h, strong, n, p] = ["h2", "h2 strong", ".k .n", ".bd>p"].map(of);
             const line = s.querySelector(".k")!.getBoundingClientRect();
+            const letters = s.querySelector(".k .n")!.getBoundingClientRect();
             const stripe = parseFloat(h!.c.borderLeftWidth) / u;
             return {
               frame: [box.width, box.height],
@@ -1305,6 +1307,8 @@ test.describe("one claim and one drawing, one word (C9)", () => {
                 // The slide's own end: with a wider font it goes on a little under so low a screen.
                 bottom: (s.querySelector(".in")!.getBoundingClientRect().bottom - line.bottom) / u,
               },
+              // The page number itself, from the middle of its line.
+              number: (letters.top + letters.bottom - line.top - line.bottom) / 2 / u,
               // How far from the middle: 0 where it stands in the middle of its slide.
               middle: [h!, p!].map((x) => (x.left - x.right) / u),
               under: p!.left / u,
@@ -1323,6 +1327,7 @@ test.describe("one claim and one drawing, one word (C9)", () => {
             const place = got.at[(k === "side" ? side : k) as keyof typeof got.at];
             expect(Math.abs(place - v), `place: ${k}`).toBeLessThan(0.1);
           }
+          expect(Math.abs(got.number), "the number in its line").toBeLessThan(0.05);
           if (id === "bigword")
             for (const off of got.middle) expect(Math.abs(off), "middle").toBeLessThan(0.1);
           // The line under the drawing begins where the stripe does.
@@ -1397,6 +1402,186 @@ test.describe("one claim and one drawing, one word (C9)", () => {
           await expect(s.getByText(`끝의 글 ${i}`)).toBeInViewport({ ratio: 1 });
         }
       }
+    });
+  }
+});
+
+/** Everything a text of a slide may hold: each has a colour, a weight or a ground of its own. */
+const HOLDS =
+  "글 `코드` [주소](https://example.com/) **굵게** **`굵은코드`** [`코드주소`](https://example.com/) *기울임* ~~지움~~";
+const quoted = (s: string) => s.replace(/^/gm, "> ");
+/** A text in every place of a slide's body: a table's cells and an item with each verdict, the headings, a block of code. */
+const EVERYWHERE = [
+  HOLDS,
+  [
+    row([HOLDS, "판정"]),
+    row(["---", "---"]),
+    row([HOLDS, HOLDS]),
+    ...["✓", "△", "✕"].map((m) => row([`${m} ${HOLDS}`, `${m} ${HOLDS}`])),
+  ].join("\n"),
+  ["", "✓ ", "△ ", "✕ "].map((m) => `- ${m}${HOLDS}`).join("\n"),
+  ...["###", "####", "#####", "######"].map((h) => `${h} ${HOLDS}`),
+  `${FENCE}js\nconst a = 1;\n${FENCE}`,
+].join("\n\n");
+/** … and in every place that has a colour or a ground of its own around it. */
+const COLOURED = [
+  ...["", "✓ ", "△ ", "✕ "].flatMap((m) => [`# ${m}${HOLDS}\n\n글`, `## ${m}${HOLDS}\n\n글`]),
+  `${HOLDS}\n\n## 작은 제목이 있는 장\n\n${EVERYWHERE}`,
+  `## 본문 안의 제목\n\n글\n\n# ✓ ${HOLDS}\n\n## ✕ ${HOLDS}`,
+  `## 두 단\n\n### ${HOLDS}\n\n${HOLDS}\n\n### ✓ ${HOLDS}\n\n${EVERYWHERE.replace(/^### .*$/m, "")}`,
+  `## 인용\n\n${quoted(EVERYWHERE)}\n>\n${quoted(quoted(HOLDS))}`,
+  ...["NOTE", "TIP", "WARNING", "CAUTION", "IMPORTANT"].map(
+    (k) => `## 상자\n\n> [!${k}]\n${quoted(`${EVERYWHERE}\n\n${STEPS}\n\n${STATS}`)}`,
+  ),
+];
+
+const solid = (n: number) => "가나다라마바사아자차".repeat(40).slice(0, n);
+const latin = (n: number) => "abcdefghij".repeat(40).slice(0, n);
+const spaced = (n: number) => "띄어 쓴 긴 설명이 이어진다 ".repeat(20).slice(0, n).trim();
+const verdicts = (last: string, columns = 3) =>
+  [
+    many(columns, "열"),
+    Array<string>(columns).fill("---"),
+    [...Array<string>(columns - 1).fill("△ 조건부로 가능"), last],
+  ]
+    .map(row)
+    .join("\n");
+/** Every kind of block, as much of it as its form may hold, and texts that no line can break at a space. */
+const FULL: Record<string, string> = {
+  ...ADVISED,
+  "ten steps": steps(10),
+  "steps of long words": block("steps", {
+    steps: many(4, "").map(() => ({ title: solid(100), detail: latin(200) })),
+  }),
+  "six numbers": stats(6),
+  "numbers of long words": block("stats", {
+    items: many(6, "").map(() => ({
+      label: solid(40),
+      value: latin(24),
+      unit: solid(20),
+      delta: latin(24),
+      note: solid(160),
+    })),
+  }),
+  "twenty dates": timeline(20),
+  "dates of long words": block("timeline", {
+    events: many(4, "").map(() => ({ date: solid(40), title: latin(100), detail: solid(300) })),
+  }),
+  "three sides of long words": block("compare", {
+    columns: many(3, "").map(() => ({
+      title: solid(100),
+      summary: latin(300),
+      pros: [solid(160)],
+      cons: [latin(160)],
+      points: [solid(160)],
+    })),
+  }),
+  "a long verdict": verdicts(`✓ ${spaced(200)}`),
+  "a long verdict of one word": verdicts(`✕ ${solid(200)}`),
+  "a long verdict of code": verdicts(`△ \`${latin(200)}\``),
+  "many verdicts": verdicts("✓ 가능", 9),
+  "many columns": table(2, 20),
+  "steps in a quote": quoted(steps(10)),
+  "steps in a list": `- 항목\n\n${steps(10).replace(/^/gm, "  ")}`,
+  "a table in a quote": quoted(verdicts(`✓ ${spaced(200)}`, 9)),
+  "a table in a box": `> [!TIP]\n${quoted(verdicts(`✓ ${solid(120)}`, 9))}`,
+  "a table in a list": `- 항목\n\n${verdicts(`✓ ${solid(120)}`, 9).replace(/^/gm, "  ")}`,
+  "a list": `- ${spaced(200)}\n- ✓ ${solid(200)}\n  - ✕ ${latin(200)}\n    - △ ${spaced(200)}\n\n1. ${latin(200)}`,
+  "a long word": `${solid(400)} ${latin(400)} \`${latin(300)}\` <https://example.com/${latin(200)}>`,
+  "a block of code": `${FENCE}js\nconst ${latin(300)} = 1;\n${FENCE}`,
+  "a quote": quoted(`${solid(200)}\n\n${latin(200)}\n\n${quoted(solid(200))}`),
+  headings: `# ${solid(120)}\n\n## ✓ ${latin(120)}\n\n#### ${solid(120)}`,
+  "not drawn": `${FENCE}chart\n{"type":"line","${latin(200)}":1}\n${FENCE}`,
+};
+/** Alone on its slide, and in either of two columns. */
+const PLACED = Object.entries(FULL).flatMap(([what, d]) => [
+  [what, `## 장\n\n${d}\n\n끝의 글`] as const,
+  [`${what}, left`, `## 장\n\n### 왼쪽\n\n${d}\n\n### 오른쪽\n\n- 글`] as const,
+  [`${what}, right`, `## 장\n\n### 왼쪽\n\n- 글\n\n### 오른쪽\n\n${d}`] as const,
+]);
+/**
+ * By slide: the texts, drawings and boxes that are out of their slide, their column or a box that cuts what is over its
+ * edge — to a side, by more than a pixel. A box that scrolls on a screen holds what is in it; on paper nothing scrolls.
+ */
+const outside = (page: Page) =>
+  page.locator("section.md").evaluateAll((l) => {
+    const screen = matchMedia("screen").matches;
+    return l.map((s) => {
+      const out = new Set<string>();
+      if (screen && s.scrollWidth > s.clientWidth) out.add("the slide scrolls to the side");
+      const hold = (from: Element, r: DOMRect, what: string) => {
+        if (r.width < 0.5) return;
+        for (let x = from; ; x = x.parentElement!) {
+          const c = getComputedStyle(x).overflowX;
+          if (screen && x !== s && /auto|scroll/.test(c)) return;
+          const b = x.getBoundingClientRect();
+          const edge =
+            x === s || c !== "visible" || x.matches(".cols > div, .vz-step-list li, .vz-stat, .vz-col");
+          if (edge && (r.left < b.left - 1 || r.right > b.right + 1))
+            out.add(`${what} out of ${x.getAttribute("class") || x.tagName}`);
+          if (x === s) return;
+        }
+      };
+      const walk = document.createTreeWalker(s, NodeFilter.SHOW_TEXT);
+      for (let t = walk.nextNode(); t; t = walk.nextNode()) {
+        const e = t.parentElement!;
+        if (!t.nodeValue!.trim() || !e.checkVisibility() || e.closest("svg")) continue;
+        const r = document.createRange();
+        r.selectNodeContents(t);
+        for (const q of r.getClientRects()) hold(e, q, "a text");
+      }
+      for (const e of s.querySelectorAll("svg, .vz, .vz *, .callout, blockquote, pre, .tw"))
+        if (e.checkVisibility() && !e.parentElement!.closest("svg, table"))
+          hold(e.parentElement!, e.getBoundingClientRect(), e.getAttribute("class") || e.tagName);
+      return [...out].slice(0, 3).join("; ");
+    });
+  });
+test.describe("whatever a slide holds, wherever it stands (C9)", () => {
+  for (const id of ["evidence", "bigword"] as const) {
+    for (const view of [...VIEWS, PAPER])
+      test(`${id}: every text stands out from what is behind it, ${name(view)}`, async ({ page }) => {
+        await show(page, deckHtml("발표", COLOURED, id), view);
+        // What is looked at is there: code, a link and a bold word in cells of each verdict, in a box and out of one.
+        for (const v of ["ok", "warn", "no"])
+          for (const e of ["code", "a", "strong"])
+            for (const box of [".callout", ".bd > .tw"])
+              expect(await page.locator(`${box} td.v-${v} ${e}`).count()).toBeGreaterThan(1);
+        expect(await faint(page)).toEqual([]);
+      });
+    for (const view of [
+      ...PLACES.map(([width, height]) => ({ ...VIEWS[0]!, width, height })),
+      { ...VIEWS[0]!, width: 844, height: 390 },
+      PAPER,
+    ])
+      test(`${id}: nothing runs out to the side, in one column or in two, ${view.media === "print" ? "on paper" : `${view.width}x${view.height}`}`, async ({
+        page,
+      }) => {
+        const slides = PLACED.map(([, d]) => d);
+        await show(page, deckHtml("발표", slides, id), view);
+        const got = await outside(page);
+        expect(got).toHaveLength(slides.length);
+        expect(got.flatMap((o, i) => (o ? [`${PLACED[i]![0]}: ${o}`] : []))).toEqual([]);
+      });
+    test(`${id}: a long verdict takes no room from the short words beside it, on paper`, async ({ page }) => {
+      const cells = (last: string) => row(["금·토만", "1,234명", "96명", "조건부", "0명", last]);
+      const slide = [cells("판정"), row(Array<string>(6).fill("---")), cells(`✓ ${spaced(200)}`)].join("\n");
+      await show(page, deckHtml("발표", [`## 표\n\n${slide}`], id), PAPER);
+      const lines = await page.locator("tr:last-child > td").evaluateAll((l) =>
+        l.map((e) => {
+          const r = document.createRange();
+          r.selectNodeContents(e);
+          return new Set([...r.getClientRects()].map((q) => Math.round(q.bottom))).size;
+        }),
+      );
+      expect(lines.slice(0, 5)).toEqual([1, 1, 1, 1, 1]);
+      expect(lines[5]).toBeGreaterThan(1);
+      // One of many columns stands over or under the other half, not beside it.
+      const two = PLACED.filter(([what]) => /^many verdicts, /.test(what)).map(([, d]) => d);
+      await show(page, deckHtml("발표", two, id), PAPER);
+      const wide = await page
+        .locator("table")
+        .evaluateAll((l) => l.map((t) => t.getBoundingClientRect().width / t.closest(".bd")!.clientWidth));
+      expect(wide.map((w) => Math.round(w * 10) / 10)).toEqual([1, 1]);
     });
   }
 });
