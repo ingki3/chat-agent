@@ -79,12 +79,17 @@ it("r18 P2: a long meeting (1,320 translated lines), an adopted result with 1 or
     return many(x, ps);
   });
   const agreed = `자료를 확인합니다.${" 다음입니다.".repeat(5)} 오늘은`;
+  const firsts: number[] = [];
   const agreements: number[] = [];
-  for (let r = 0; r < 3; r++) {
+  // Two rounds: a third would be past the piece's 30 s, its sound not taken — nothing adopted.
+  for (let r = 0; r < 2; r++) {
     // Another source first (no pair with the one before), then the same six sentences twice: they agree.
     at = await t.adopt(m, n + 1, at, [`다른 문장입니다 ${r}`]);
     at = await t.adopt(m, n + 1, at, [agreed]);
+    expect(samples).toHaveLength(6 + 3 * r + 2);
+    firsts.push(samples.at(-1)!.ms);
     at = await t.adopt(m, n + 1, at, [agreed]);
+    expect(samples).toHaveLength(6 + 3 * r + 3);
     // They agreed: the six sentences sent (the spans to send were asked about too — the same six).
     expect(bodyOf(t.translations().at(-1)!.input).lines[0]!.text).toBe(agreed.replace(/ 오늘은$/, ""));
     const last = asked.at(-1)!;
@@ -93,9 +98,7 @@ it("r18 P2: a long meeting (1,320 translated lines), an adopted result with 1 or
     expect(samples.at(-1)!.reads).toBe(1);
     agreements.push(samples.at(-1)!.ms);
   }
-  // The agreeing adoptions' median against that of the three with the same six sentence ends above, in this same run:
-  // about as long (1.0 measured) — a limit in ms failed on a slow machine (#698).
-  const median = (xs: number[]) => xs.sort((a, b) => a - b)[1]!;
-  const sixEnds = samples.slice(0, 6).flatMap((x, i) => (i % 2 === 1 ? [x.ms] : []));
-  expect(median(agreements)).toBeLessThan(3 * median(sixEnds));
+  // To agree takes about as long as to adopt the same six sentences the first time, in this same run (1.0 measured;
+  // the quicker of the two rounds each — a slow moment only adds). A limit in ms failed on a slow machine (#698).
+  expect(Math.min(...agreements)).toBeLessThanOrEqual(3 * Math.min(...firsts));
 });
