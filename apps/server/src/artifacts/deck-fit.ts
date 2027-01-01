@@ -16,7 +16,8 @@ export const maybeDeck = (html: string): boolean => new RegExp(DECK).test(html);
  * whole: no text of its own. When that would push out of the picture (`height`, CSS px) a slide or a row of such a table that was
  * whole in it, all of them get the smallest letters; it says "ok", or "tall" when even so one is pushed out. A page
  * whose own `main`, as the browser read it, is not a deck's is not touched. First, in a PDF of the report style, it
- * sees that no page is left empty.
+ * sees that neither a slide's first block right under the heading nor the space under its last one leaves a page empty
+ * (steps longer than a page in one of two columns still do).
  */
 export const fitTables = (height: number): string => `(() => {
   const main = document.querySelector("main");
@@ -25,9 +26,12 @@ export const fitTables = (height: number): string => `(() => {
   const shown = (e) => print || e.getBoundingClientRect().bottom <= ${height};
   // The report style's page number stands before the heading: what has no room under it took the heading along, and left
   // the number alone on a page. A first block goes on to the next page between its items; a chart (one drawing), or an item,
-  // moves there by itself. Nor does the space under the last block, which shows nothing, take a page.
+  // moves there by itself: list items and rows are kept whole by the deck's styles, here a box's text and code, a card, and
+  // a column's or a block's own text. One longer than a page is cut between its lines. Nor does the space under the last
+  // block, which shows nothing, take a page.
   if (print) {
     for (const e of main.querySelectorAll(".st-conclusion header h2,.st-conclusion .bd>:is(.vz,.callout):first-child")) Object.assign(e.style, { breakInside: "auto", breakAfter: "auto" });
+    for (const e of main.querySelectorAll(".st-conclusion .bd>:is(.vz,.callout):first-child :is(p,pre,h1,h3,h4,h5,h6,.vz-stat,.vz-col-title,.vz-foot>div)")) e.style.breakInside = "avoid";
     for (const e of main.querySelectorAll(".st-conclusion .bd>:last-child")) e.style.marginBottom = "0";
   }
   // Marked, not remembered: a row's copies have it too.

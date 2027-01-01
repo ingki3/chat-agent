@@ -166,6 +166,31 @@ describe.skipIf(!BROWSER)("a deck's files (real headless shell)", { timeout: 120
       labels: ["left", "right"],
       series: [{ name: "n", values: [1, 2] }],
     });
+    // Items of several lines, the first and the last marked, under a heading that leaves them less room than they need.
+    const box = (...paragraphs: string[][]) =>
+      `> [!NOTE]\n${paragraphs.map((lines) => lines.map((l) => `> ${l}`).join("\n")).join("\n>\n")}`;
+    const lines = (k: number, n: number) =>
+      Array.from({ length: n }, (_, i) => (i === 0 ? `d${k}z\\` : i < n - 1 ? "line\\" : `t${k}z`));
+    const long = (k: number, n: number) => `d${k}z ${"word ".repeat(n)}t${k}z`;
+    const low = (words: number, block: string) => `## head ${"word ".repeat(words)}\n\n${block}`;
+    const cards = [1, 2, 3, 4, 5, 6].map((k) => ({
+      label: `d${k}z`,
+      value: "12",
+      delta: "3",
+      note: `${"word ".repeat(28)}t${k}z`,
+    }));
+    const foot = {
+      title: "t",
+      source: `d7z ${"가나다 ".repeat(46)}t7z`,
+      note: `d8z ${"가나다 ".repeat(72)}t8z`,
+    };
+    const columns = [1, 2].map((k) => ({
+      title: `c${k}`,
+      summary: long(k, 56),
+      pros: ["word ".repeat(28), "word ".repeat(28)],
+      note: "n",
+    }));
+    const names = [1, 2, 3].map((k) => ({ title: `d${k}z ${"가나다 ".repeat(22)}t${k}z`, pros: ["p"] }));
     // Each slide, and on how many pages it is. What fits under the heading is on one, as before.
     const slides: [markdown: string, pages: number, items: number][] = [
       [`## head\n\n${timeline(4, true)}`, 1, 4],
@@ -177,6 +202,21 @@ describe.skipIf(!BROWSER)("a deck's files (real headless shell)", { timeout: 120
       [`## head\n\n${note}`, 2, 20],
       // Not right under the heading: it begins on the next page, as before.
       [`## head\n\nunder\n\n${timeline(10, true)}`, 3, 10],
+      [`## head\n\n${box(lines(1, 10), lines(2, 10))}`, 2, 2],
+      [
+        `## head\n\n${box(lines(1, 9), ["```", "d2z", ...Array<string>(8).fill("line"), "t2z", "```"])}`,
+        2,
+        2,
+      ],
+      [`## head\n\n${box(lines(1, 14), [`### ${long(2, 50)}`])}`, 2, 2],
+      [low(60, fence("stats", { title: "t", items: cards, source: long(7, 36), note: long(8, 56) })), 2, 8],
+      [
+        low(85, fence("stats", { items: cards.map(({ label, value }) => ({ label, value })), ...foot })),
+        2,
+        8,
+      ],
+      [low(96, fence("compare", { columns })), 2, 2],
+      [low(122, fence("compare", { columns: names })), 2, 3],
     ];
     const pdf = await render(
       "pdf",
@@ -193,16 +233,23 @@ describe.skipIf(!BROWSER)("a deck's files (real headless shell)", { timeout: 120
       expect(starts[i], `slide ${i}`).toBeGreaterThanOrEqual(0);
       const pages = all.slice(starts[i], starts[i + 1]);
       expect(pages, `slide ${i}`).toHaveLength(count);
-      // Every item once, in its order, and whole on its page.
-      const at = (w: string) => pages.flatMap((p, n) => Array<number>(p.split(w).length - 1).fill(n));
-      const where = Array.from({ length: items }, (_, k) => at(`d${k + 1}z`));
-      expect(where.every((w) => w.length === 1)).toBe(true);
-      expect(where.flat()).toEqual(where.flat().sort((a, b) => a - b));
-      for (let k = 1; k <= items; k++)
-        for (const w of [`t${k}z`, ...(markdown.includes(`m${k}z`) ? [`m${k}z`] : [])])
-          expect(at(w), `slide ${i} ${w}`).toEqual(where[k - 1]);
+      // Everything once and in its order, as it was written; every item whole on its page.
+      const marks = (text: string) => text.match(/[dtm]\d+z/g) ?? [];
+      expect(pages.flatMap(marks), `slide ${i}`).toEqual(marks(markdown));
+      const where = Array.from({ length: items }, (_, k) =>
+        pages.flatMap((p, n) => (marks(p).some((m) => m.slice(1) === `${k + 1}z`) ? [n] : [])),
+      );
+      expect(
+        where.filter((on) => on.length !== 1),
+        `slide ${i}`,
+      ).toEqual([]);
       if (markdown.includes("under")) expect(where[0]).toEqual([1]);
     }
+    // Only an item longer than a page is cut, between its lines: none is lost, and the number is not alone.
+    const tall = Array.from({ length: 40 }, (_, i) => `d${i + 1}z${i < 39 ? "\\" : ""}`);
+    const cut = (await readPdf(await render("pdf", [`## head\n\n${box(tall)}`], "conclusion"))).pages;
+    expect(cut.flatMap((p) => p.match(/d\d+z/g) ?? [])).toEqual(tall.map((l) => l.replace("\\", "")));
+    for (const p of cut) expect(p).not.toMatch(/^\s*\d*\s*$/);
     // No letter over the edge of its page.
     for (const { str, y } of (await readPdfItems(pdf)).filter((t) => t.str.trim()))
       expect(y > 5 && y < 530, str).toBe(true);
