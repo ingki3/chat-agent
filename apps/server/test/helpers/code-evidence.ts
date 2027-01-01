@@ -3,7 +3,9 @@ import ts from "typescript";
 /**
  * #690: evidence in a document names a place in the code by file and name, not by line, so lines added elsewhere do
  * not break it: `name` (`file`) is where the name is defined, `name` (`file` `outer`) is where it is used inside
- * `outer`. Names are looked up in the parsed code: a comment or a sentence with the same word does not count.
+ * `outer`. When `outer` uses the name in other places too, `outer.attribute` is the one object property or JSX
+ * attribute of that name in it, and the use is in its value. Names are looked up in the parsed code: a comment or a
+ * sentence with the same word does not count.
  */
 export interface Evidence {
   name: string;
@@ -11,7 +13,7 @@ export interface Evidence {
   outer?: string | undefined;
 }
 
-const REF = /`([A-Za-z_$][\w.$]*)` \(`([^`:\s]+\.tsx?)`(?: `([\w$]+)`)?\)/g;
+const REF = /`([A-Za-z_$][\w.$]*)` \(`([^`:\s]+\.tsx?)`(?: `([\w$]+(?:\.[\w$]+)?)`)?\)/g;
 
 export const evidenceIn = (text: string): Evidence[] =>
   [...text.matchAll(REF)].map(([, name, file, outer]) => ({ name: name!, file: file!, outer }));
@@ -54,6 +56,12 @@ const definitions = (source: ts.SourceFile, name: string) =>
 const introduces = (parent: ts.Node, n: ts.Node) =>
   (isDefinition(parent) || ts.isParameter(parent) || ts.isBindingElement(parent)) && parent.name === n;
 
+/** The values given to `name` in `outer`, as an object property or a JSX attribute. */
+const values = (outer: ts.Node, name: string) =>
+  find(outer, (n) => (ts.isPropertyAssignment(n) || ts.isJsxAttribute(n)) && n.name.getText() === name).map(
+    (n) => (n as ts.PropertyAssignment | ts.JsxAttribute).initializer,
+  );
+
 /** A use: the identifier, the dotted access (`files.url`, over several lines too) or the whole string. */
 const uses = (outer: ts.Node, name: string) =>
   find(
@@ -69,13 +77,20 @@ const uses = (outer: ts.Node, name: string) =>
 export function evidenceProblem(e: Evidence, code: string | undefined): string | undefined {
   const where = `\`${e.name}\` (\`${e.file}\`${e.outer === undefined ? "" : ` \`${e.outer}\``})`;
   if (code === undefined) return `${where}: 파일이 없다. 옮긴 파일의 경로로 고친다.`;
-  const defined = e.outer ?? e.name;
+  const [defined = e.name, attribute] = e.outer?.split(".") ?? [];
   const at = definitions(parse(e.file, code), defined);
   if (at.length === 0)
     return `${where}: 이 파일에 \`${defined}\`의 정의가 없다. 바뀐 이름이나 옮긴 파일로 고친다.`;
   if (at.length > 1)
     return `${where}: 이 파일에 \`${defined}\`의 정의가 ${at.length}개라 자리를 알 수 없다. 정의가 하나뿐인 바깥 이름으로 적는다.`;
-  if (e.outer !== undefined && uses(at[0]!, e.name).length === 0)
+  let place: ts.Node | undefined = at[0]!;
+  if (attribute !== undefined) {
+    const given = values(place, attribute);
+    if (given.length !== 1)
+      return `${where}: \`${defined}\` 안에 \`${attribute}\` 속성이 ${given.length}개다. 꼭 하나인 속성으로 적는다.`;
+    place = given[0];
+  }
+  if (e.outer !== undefined && (!place || uses(place, e.name).length === 0))
     return `${where}: \`${e.outer}\` 안에서 \`${e.name}\`을(를) 쓰지 않는다. 지금 쓰는 자리의 바깥 이름으로 고친다.`;
   return undefined;
 }

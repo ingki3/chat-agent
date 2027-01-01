@@ -285,6 +285,33 @@ describe("the registry (#367 F9 — C12)", () => {
     },
   );
 
+  // #690 C1: the name has another use in the same function (the download link, the list of locked keys). Only that one
+  // left, the evidence fails: it points at the place the words are about.
+  it.each([
+    [
+      ENTRIES.picture,
+      "apps/web/src/chat/WebFigure.tsx",
+      "files.url(",
+      (code: string) => code.replaceAll("files.url(fig.fileId, true)", "figure.pageUrl"),
+    ],
+    [
+      ENTRIES.mermaid,
+      "apps/web/src/chat/mermaid-config.ts",
+      '"securityLevel"',
+      (code: string) => code.replace('securityLevel: "strict",', ""),
+    ],
+  ])("the evidence of %s in %s fails when only another use (%s) is left", (title, file, left, change) => {
+    const refs = evidenceIn(entryOf(title).find((l) => l.startsWith("| F6 "))!).filter(
+      (e) => e.file === file,
+    );
+    const code = read(file);
+    const changed = change(code);
+    expect(changed).not.toBe(code);
+    expect(changed).toContain(left);
+    expect(refs.map((e) => evidenceProblem(e, code)).filter(Boolean)).toEqual([]);
+    expect(refs.map((e) => evidenceProblem(e, changed)).filter(Boolean)).toHaveLength(1);
+  });
+
   it.each(Object.entries(ENTRIES))(
     "the document has the entry of %s with every field F1–F11 filled",
     (id, title) => {

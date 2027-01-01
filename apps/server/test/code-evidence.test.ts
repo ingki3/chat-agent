@@ -20,6 +20,7 @@ class Store {
 }
 const first = () => { const r = mask("a"); };
 const second = () => { const r = mask("b"); };
+const config = () => ({ level: "strict", look: mask("c"), locked: ["level", "strict"], a: { depth: 1 }, b: { depth: 1 } });
 `;
 const problem = (ref: string, code: string | undefined = CODE) => {
   const [e, ...more] = evidenceIn(ref);
@@ -37,6 +38,8 @@ describe("evidence by name (#690)", () => {
     "`mask` (`a/b.ts` `clean`)",
     "`no_text` (`a/b.ts` `save`)",
     "`files.url` (`a/b.ts` `save`)",
+    "`strict` (`a/b.ts` `config.level`)",
+    "`mask` (`a/b.ts` `config.look`)",
   ])("%s holds, wherever its line is", (ref) => {
     expect(problem(ref)).toBeUndefined();
     expect(
@@ -60,6 +63,19 @@ describe("evidence by name (#690)", () => {
     ],
     ["only a comment, a sentence and a parameter have it", "`mask` (`a/b.ts` `read`)", CODE, "쓰지 않는다"],
     ["two definitions", "`mask` (`a/b.ts` `r`)", CODE, "`r`의 정의가 2개"],
+    [
+      "the attribute has another value, which is still used elsewhere",
+      "`strict` (`a/b.ts` `config.level`)",
+      CODE.replace('level: "strict"', 'level: "loose"'),
+      "`config.level` 안에서 `strict`을(를) 쓰지 않는다",
+    ],
+    [
+      "the attribute is gone, its name still used elsewhere",
+      "`strict` (`a/b.ts` `config.level`)",
+      CODE.replace('level: "strict", ', ""),
+      "`config` 안에 `level` 속성이 0개",
+    ],
+    ["two attributes", "`x` (`a/b.ts` `config.depth`)", CODE, "`depth` 속성이 2개"],
     ["an import is not a definition", "`mask` (`a/b.ts`)", CODE, "`mask`의 정의가 없다"],
   ])("fails when %s", (_why, ref, code, says) => {
     const found = problem(ref, code);
