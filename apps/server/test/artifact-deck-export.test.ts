@@ -416,6 +416,32 @@ describe.skipIf(!BROWSER)("a deck's files (real headless shell)", { timeout: 120
     },
   );
 
+  it("PDF: six steps or more in one of the report style's two columns are all there, beside a table too; no page is without a text of the slide (#661)", async () => {
+    const more = "the visitors of both days are counted and the hours of the month after are set";
+    const steps = (n: number) =>
+      `\`\`\`steps\n${JSON.stringify({ steps: Array.from({ length: n }, (_, i) => ({ title: `s${i + 1}z`, detail: `${more} e${i + 1}z` })) })}\n\`\`\``;
+    const beside = ["- o1z", "| a | b |\n|---|---|\n| o1z | o2z |"];
+    const cases = [7, 10].flatMap((n) =>
+      beside.flatMap((o) => [
+        [steps(n), o],
+        [o, steps(n)],
+      ]),
+    );
+    const slides = cases.map(([a, b]) => `## head\n\n### left\n\n${a}\n\n### right\n\n${b}`);
+    const all = (await readPdf(await render("pdf", slides, "conclusion"))).pages.map((p) =>
+      p.replace(/\s+/g, ""),
+    );
+    const marks = (text: string) => (text.match(/[soe]\d+z/g) ?? []).sort();
+    for (const p of all) expect(marks(p)).not.toEqual([]);
+    const starts = slides.map((_, i) => all.findIndex((p) => p.startsWith(`${i + 1}head`)));
+    for (const [i, slide] of slides.entries()) {
+      expect(starts[i], `slide ${i}`).toBeGreaterThanOrEqual(0);
+      const pages = all.slice(starts[i], starts[i + 1]);
+      expect(pages.length, `slide ${i}`).toBeLessThan(3);
+      expect(marks(pages.join("")), `slide ${i}`).toEqual(marks(slide));
+    }
+  });
+
   it("PNG: a wide table is whole in the report style, in one of two columns too (#591 C3)", async () => {
     // The last cell is solid blocks, by far the darkest rows of the picture: as many of them as in a table that fits.
     const table = (columns: number, end = "██████") => {
@@ -489,14 +515,21 @@ describe.skipIf(!BROWSER)("a deck's files (real headless shell)", { timeout: 120
           }
       // Narrow columns among wide ones, in parts of few: a style's least width of a cell there does not count.
       const mixed = wide(14).map((r) => r.map((c, i) => (i % 2 ? "1" : `${c}${"w".repeat(14)}`)));
-      for (const style of DeckStyle.options) {
-        await render("png", [`## wide\n\n${table(mixed)}`], style);
-        expect(joined(mixed), style).toEqual(mixed);
-        expect(
-          fitted.flatMap((t) => [...t.out, ...t.broken]),
-          style,
-        ).toEqual([]);
-      }
+      // Twenty columns, a long verdict in the last (#661).
+      const verdict = wide(20).map((r, i) =>
+        i ? [...r.slice(0, -1), `✓ ${"so it is ".repeat(20)}v${i}end`] : r,
+      );
+      for (const style of DeckStyle.options)
+        for (const rows of [mixed, verdict]) {
+          const at = `${style} ${rows[0]!.length}`;
+          const png = await render("png", [`## wide\n\n${table(rows)}`], style);
+          expect(joined(rows), at).toEqual(rows);
+          expect(
+            fitted.flatMap((t) => [...t.out, ...t.broken]),
+            at,
+          ).toEqual([]);
+          expect(png.readUInt32BE(16), at).toBe(1600);
+        }
     },
   );
 
