@@ -64,6 +64,16 @@ export function firstReplyOf(own: Message, rows: readonly Message[]): Message | 
 }
 
 /**
+ * When the question was written that this reply answers (#655: the time it has been waited for). Undefined while the
+ * list does not show the two together, and for one made again.
+ */
+export function askedAt(replyId: string, rows: readonly Message[]): number | undefined {
+  const at = rows.findIndex((m) => m.id === replyId);
+  const own = rows.slice(0, Math.max(at, 0)).findLast((m) => m.role === "user");
+  return own && firstReplyOf(own, rows)?.id === replyId ? own.createdAt : undefined;
+}
+
+/**
  * The list of a conversation as read now: the entries it shows (or shows replaced) are done. Their files count as
  * sent in the cached file list; a run started by one shown before its answer is read again (never taken from a late
  * answer).

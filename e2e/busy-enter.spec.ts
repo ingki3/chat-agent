@@ -290,7 +290,8 @@ test("one end-of-run check at a time, and a stale `null` never wipes the next ru
   expect(h.held).toHaveLength(1);
   await expect(page.getByRole("button", { name: "■ 중지" })).toBeVisible();
   await h.release();
-  await expect(page.getByRole("button", { name: "보내기" })).toBeVisible();
+  // (말하기 stands there while the composer is empty, #655.)
+  await expect(page.getByRole("button", { name: /^(보내기|말하기)$/ })).toBeVisible();
 
   // The next run keeps going (it waits at a gate) and its stream is held.
   const gate = crypto.randomUUID();
@@ -308,12 +309,14 @@ test("one end-of-run check at a time, and a stale `null` never wipes the next ru
   await page.route(`**/api/conversations/*/active-run`, (route) =>
     stale++ === 0 ? route.fulfill({ json: { run: null } }) : route.fallback(),
   );
-  // Never freed, not even for a moment (a let-go and a later pick-up would flash 보내기).
+  // Never freed, not even for a moment (a let-go and a later pick-up would flash 보내기, or 말하기 in its place).
   await page.evaluate(() => {
     const w = window as unknown as { freed?: boolean };
     w.freed = false;
     const check = () => {
-      if ([...document.querySelectorAll("button")].some((b) => b.textContent?.trim() === "보내기"))
+      if (
+        [...document.querySelectorAll("button")].some((b) => /^(보내기|말하기)$/.test(b.textContent!.trim()))
+      )
         w.freed = true;
     };
     new MutationObserver(check).observe(document.body, {
@@ -330,7 +333,7 @@ test("one end-of-run check at a time, and a stale `null` never wipes the next ru
   await expect.poll(() => stale, { timeout: 10_000 }).toBeGreaterThan(1); // the stale one, then the settle's own read
   await page.evaluate(() => new Promise((r) => setTimeout(r, 300))); // its handling has run
   await expect(page.getByRole("button", { name: "■ 중지" })).toBeVisible();
-  await expect(page.getByRole("button", { name: "보내기" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: /^(보내기|말하기)$/ })).toHaveCount(0);
   expect(await page.evaluate(() => (window as unknown as { freed?: boolean }).freed)).toBe(false);
   await expect(reply(page)).not.toHaveAttribute("data-status", "complete");
 

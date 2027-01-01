@@ -16,8 +16,8 @@ const elapsed = (ms: number) => {
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
 };
 
-function Elapsed({ since }: { since: number }) {
-  const [now, setNow] = useState(since);
+export function Elapsed({ since }: { since: number }) {
+  const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
     const t = setInterval(() => setNow(Date.now()), 500);
     return () => clearInterval(t);
@@ -57,9 +57,9 @@ const SEEN_MS = 500;
  * button went meanwhile (■ 중지, the reply over). When it came down is the event's own time, and which one it was its
  * `pointerId`: a busy page hears of both later, and of two taps' clicks after the second came down. Every other button is
  * pressed as ever, and so are these by the mouse, a key and a screen reader. (A tap's click calls itself the mouse's in
- * Safari: not asked.)
+ * Safari: not asked.) `mouse`: the mouse's press is one of these too — a double click on the talking panel's 고치기 (#655).
  */
-export function useSendPresses(held: boolean) {
+export function useSendPresses(held: boolean, mouse = false) {
   const over = useRef(-Infinity);
   // Over as the buttons that send are put there.
   useLayoutEffect(() => {
@@ -68,7 +68,7 @@ export function useSendPresses(held: boolean) {
   useEffect(() => {
     const fingers = new Map<number, PointerEvent>();
     const down = (e: PointerEvent) => {
-      if (e.pointerType !== "mouse") fingers.set(e.pointerId, e);
+      if (mouse || e.pointerType !== "mouse") fingers.set(e.pointerId, e);
     };
     const gone = (e: PointerEvent) => void fingers.delete(e.pointerId);
     const click = (e: MouseEvent) => {
@@ -88,8 +88,18 @@ export function useSendPresses(held: boolean) {
       window.removeEventListener("pointercancel", gone, true);
       window.removeEventListener("click", click, true);
     };
-  }, []);
+  }, [mouse]);
 }
+
+/** Whether this account can dictate here, in this browser. */
+export const useDictationAccess = () =>
+  useQuery({
+    queryKey: DICTATION_KEY,
+    queryFn: dictationApi.available,
+    enabled: unsupportedReason() === null,
+    retry: false,
+    staleTime: 60_000,
+  }).data === true;
 
 /**
  * 🎤 음성으로 입력 (#477), beside 📎: the button, what it is doing in its place, and what became of it. Not there at all
@@ -99,13 +109,7 @@ export function VoiceInput(props: { voice: Dictation; start: () => void; disable
   const { voice } = props;
   const s = useSyncExternalStore(voice.subscribe, voice.snapshot);
   const meeting = useSyncExternalStore(recorder.subscribe, () => recorder.active());
-  const access = useQuery({
-    queryKey: DICTATION_KEY,
-    queryFn: dictationApi.available,
-    enabled: unsupportedReason() === null,
-    retry: false,
-    staleTime: 60_000,
-  });
+  const access = useDictationAccess();
   const cancel = (
     <GoingButton className="small" onClick={() => voice.cancel()}>
       취소
@@ -114,7 +118,7 @@ export function VoiceInput(props: { voice: Dictation; start: () => void; disable
   if (s.phase === "idle")
     return (
       <>
-        {access.data && (
+        {access && (
           <button
             type="button"
             className="ghost"
