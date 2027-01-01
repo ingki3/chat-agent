@@ -6,6 +6,7 @@ import {
   useState,
   useSyncExternalStore,
   type RefObject,
+  type ReactNode,
 } from "react";
 import {
   notifyManager,
@@ -283,7 +284,16 @@ function ConvItem({ c, onShare }: { c: Conversation; onShare: OpenShare }) {
 const showWhole = (menu: HTMLElement | null) => menu?.scrollIntoView({ block: "nearest" });
 
 /** ⋯ menu: rename, pin, share (in the screen's own window), delete (with a confirmation that says what goes). */
-export function ConvMenu({ c, onShare }: { c: Conversation; onShare: OpenShare }) {
+export function ConvMenu({
+  c,
+  onShare,
+  children,
+}: {
+  c: Conversation;
+  onShare: OpenShare;
+  /** Its screen's own first items, closing the menu by `close`. */
+  children?: (close: () => void) => ReactNode;
+}) {
   const [open, setOpen] = useState(false);
   const dots = useRef<HTMLButtonElement>(null);
   const qc = useQueryClient();
@@ -333,6 +343,7 @@ export function ConvMenu({ c, onShare }: { c: Conversation; onShare: OpenShare }
       </button>
       {open && (
         <div className="menu" role="menu" ref={showWhole}>
+          {children?.(() => setOpen(false))}
           <button type="button" role="menuitem" onClick={() => act.mutate("rename")}>
             이름 변경
           </button>

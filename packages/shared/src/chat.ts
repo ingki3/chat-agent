@@ -253,6 +253,8 @@ export const Conversation = z.object({
   newResult: z.boolean().optional(),
   /** The message that result is (the page clears "새 결과" only once this message is shown); null: not known. */
   newResultMessageId: z.string().nullable().optional(),
+  /** The message its meeting's card stands at (#724). Left out: no meeting, or one without a card (its own panel). */
+  meetingCardId: z.string().optional(),
   /**
    * The caller owns it (#52): false for a family member reading it through a share — their screens then show no
    * menu, no share dialog, nothing to manage. Optional for older fixtures; the server always sends it.

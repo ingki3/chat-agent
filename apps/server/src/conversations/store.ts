@@ -84,8 +84,9 @@ export type AnsweredWith = {
 };
 
 /** `owned`: whether the caller owns it — every route but the shared read (`GET …/:id`) is the owner's own. */
-export function toConversation(c: ConversationRow, owned = true): Conversation {
+export function toConversation(c: ConversationRow, owned = true, meetingCardId?: string): Conversation {
   return {
+    ...(meetingCardId ? { meetingCardId } : {}),
     owned,
     id: c.id,
     // Known secrets never leave in an API response (review round 23) — also ones registered after this was stored.
@@ -179,6 +180,18 @@ const likeEscape = (s: string) => s.replace(/[\\%_]/g, (c) => `\\${c}`);
 
 /** "다시 생성" of an answer something was said after (#600): nothing was changed. */
 export class LaterMessageError extends Error {}
+/** #724: a change that would take the meeting's card out of the history: nothing was changed. */
+export class MeetingCardError extends Error {}
+/**
+ * #724: the id of a conversation's meeting card, made from the conversation's own: one card at most (the messages'
+ * primary key), and its place is known whatever becomes of its words.
+ */
+export const meetingCardId = (conversationId: string): string =>
+  crypto
+    .createHash("sha256")
+    .update(`meeting-card:${conversationId}`)
+    .digest("hex")
+    .replace(/^(.{8})(.{4})(.{4})(.{4})(.{12}).*$/, "$1-$2-$3-$4-$5");
 /** A message to change has something after it that the asking screen does not show (#606): nothing was changed. */
 export class UnseenMessageError extends Error {}
 
@@ -542,6 +555,28 @@ export class ConversationStore {
     );
   }
 
+  /** #724: an ordinary conversation becomes a meeting's — its owner's only from now on. False: not an ordinary one. */
+  becomeMeeting(id: string): boolean {
+    return (
+      this.db
+        .update(conversations)
+        .set({ kind: "meeting" })
+        .where(and(eq(conversations.id, id), eq(conversations.kind, "normal")))
+        .run().changes === 1
+    );
+  }
+
+  /** #724: the message its meeting's card stands at; none: no card in the history (a meeting from before the card). */
+  meetingCard(conversationId: string): MessageRow | undefined {
+    const m = this.message(conversationId, meetingCardId(conversationId));
+    return m?.active ? m : undefined;
+  }
+
+  /** The conversation as its owner's own requests answer it, with its meeting's card. */
+  own(id: string): Conversation {
+    return toConversation(this.get(id)!, true, this.meetingCard(id)?.id);
+  }
+
   setPinned(id: string, pinned: boolean): void {
     // Pinning is not activity: updatedAt (the "recent" order) stays.
     this.db.update(conversations).set({ pinned }).where(eq(conversations.id, id)).run();
@@ -573,6 +608,8 @@ export class ConversationStore {
       connectionId?: string | null;
       status?: MessageRow["status"];
       replaces?: string | null;
+      /** An id of its own (the meeting's card, #724). */
+      id?: string;
     },
   ): MessageRow {
     return this.db.$client.transaction(() => {
@@ -580,7 +617,7 @@ export class ConversationStore {
       if (!conv) throw new Error("conversation not found");
       const t = this.now();
       const draft = {
-        id: crypto.randomUUID(),
+        id: m.id ?? crypto.randomUUID(),
         conversationId,
         seq: conv.nextSeq,
         role: m.role,
@@ -750,6 +787,8 @@ export class ConversationStore {
    * Returns the new revision.
    */
   private truncateFrom(conv: ConversationRow, target: MessageRow): number {
+    // #724: the meeting's card stays (its transcript, its end and its minutes are on it).
+    if ((this.meetingCard(conv.id)?.seq ?? -1) >= target.seq) throw new MeetingCardError();
     const revision = conv.revision + 1;
     // A schedule's result that leaves the history now (regenerated, or an earlier message edited — the owner is at
     // it, so it has been seen): its "새 결과" goes with it. Only that result's: a newer one stays (review #116).

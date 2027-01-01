@@ -111,9 +111,11 @@ test.describe("the sidebar", () => {
     await page.waitForTimeout(5_500);
     await refocus(page);
     await expect.poll(() => sideTitles(page)).toEqual(TEN.map((i) => `대화 ${i}`));
-    // By keyboard, still in the window.
-    for (let i = 0; i < 3; i++) await page.keyboard.press("Tab");
-    await expect(page.getByTestId("share-dialog").locator(":focus")).toHaveCount(1);
+    // By keyboard, still in the window: on to its last button, seen to have the focus — however many accounts it lists.
+    const last = page.getByTestId("share-dialog").locator("button:enabled").last();
+    const there = () => last.evaluate((el) => el === document.activeElement);
+    for (let i = 0; i < 100 && !(await there()); i++) await page.keyboard.press("Tab");
+    await expect(last).toBeFocused();
     await sendsIt(page, it);
     // Its row is gone: on from there, still in the sidebar (on a phone: the open drawer).
     await page.keyboard.press("Tab");

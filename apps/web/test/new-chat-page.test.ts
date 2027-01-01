@@ -25,6 +25,11 @@ vi.mock("../src/chat/RuntimeChip.js", () => ({
   RuntimeChip: (props: unknown) => ((chipShown.props = props), null),
 }));
 vi.mock("../src/meeting/Meeting.js", () => ({ MeetingStart: () => null, MeetingPanel: () => null }));
+vi.mock("../src/meeting/MeetingCard.js", () => ({
+  MeetingMenuItem: () => null,
+  MeetingOpen: () => null,
+  useStartHere: () => false,
+}));
 // The conversation page's thread machinery (only `ChatPage` uses it): no stream (but where a test follows runs), no
 // scrolling, the list shown at once.
 const follows = vi.hoisted(() => ({ runs: false }));

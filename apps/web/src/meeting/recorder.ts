@@ -1,6 +1,8 @@
 import { MEETING_LIMITS, MEETING_MIME } from "@agentlee/shared";
 import { ApiError, meetingsApi } from "../api.js";
 import {
+  CaptureError,
+  closeSource,
   hasMic,
   isCapture,
   isSystem,
@@ -100,8 +102,58 @@ async function sha256Hex(b: Blob): Promise<string> {
   return [...new Uint8Array(d)].map((x) => x.toString(16).padStart(2, "0")).join("");
 }
 
-type Opts = { conversationId: string; session: string; pieceSeconds: number; maxSeconds: number };
+type Opts = {
+  conversationId: string;
+  session: string;
+  pieceSeconds: number;
+  maxSeconds: number;
+  /** Whose it is (#724): it closes when this account leaves the page. */
+  account?: string | undefined;
+};
 type Meter = { ctx: AudioContext; analyser: AnalyserNode; buf: Float32Array<ArrayBuffer> };
+
+/** Why a start failed (#724): its code, and the words for it. */
+export type StartFailure = { code: string; text: string };
+/** A start as the page shows it: under way, or failed (until that is put away). */
+export type StartState = { conversationId: string | null; failed: StartFailure | null };
+
+/**
+ * #724: one start, from its press on. The sound it opens is its own until a recording takes it: closed when the start
+ * ends any other way — at once when its account leaves, whatever it still waits for.
+ */
+export class Start {
+  private source: Source | null = null;
+  private readonly left = new AbortController();
+  constructor(
+    readonly account?: string,
+    readonly conversationId: string | null = null,
+  ) {}
+
+  get signal(): AbortSignal {
+    return this.left.signal;
+  }
+
+  hold(source: Source): void {
+    this.source = source;
+    if (!this.signal.aborted) return;
+    this.close();
+    throw new CaptureError("cancelled");
+  }
+
+  /** To the recording — unless it was left. A handover that throws leaves the sound here, to be closed. */
+  give(hand: (source: Source) => void): void {
+    if (!this.source) throw new CaptureError("cancelled");
+    hand(this.source);
+    this.source = null;
+  }
+
+  close(): void {
+    this.left.abort();
+    const source = this.source;
+    this.source = null;
+    if (source) closeSource(source);
+  }
+}
 
 /** One meeting's recording: everything it sends, it sends under its own meeting and session. */
 class Recording {
@@ -133,7 +185,7 @@ class Recording {
 
   constructor(
     source: Source,
-    private readonly o: Opts,
+    readonly o: Opts,
     private readonly changed: (r: Recording) => void,
   ) {
     const capture = isCapture(source) ? source : null;
@@ -483,9 +535,65 @@ function openMeter(stream: MediaStream): Meter | null {
 
 class MeetingRecorder {
   private current: Recording | null = null;
+  /** #724: the start under way, or the failed one still told of; apart from the recording (another's may go on). */
+  private start: Start | null = null;
+  private startState: StartState | null = null;
+  /** The meeting whose bar — with its 회의 종료 — is in view now. */
+  private inView: string | null = null;
   private readonly listeners = new Set<() => void>();
 
   snapshot = (): RecorderState | null => this.current?.s ?? null;
+  starting = (): StartState | null => this.startState;
+  viewed = (): string | null => this.inView;
+
+  private readonly tell = (): void => {
+    for (const l of this.listeners) l();
+  };
+
+  view(conversationId: string, on: boolean): void {
+    if (!on && this.inView !== conversationId) return;
+    this.inView = on ? conversationId : null;
+    this.tell();
+  }
+
+  /** `녹음 시작` pressed (#724); null while another start is under way. */
+  press(account: string | undefined, conversationId: string | null): Start | null {
+    if (this.startState && !this.startState.failed) return null;
+    this.start = new Start(account, conversationId);
+    this.startState = { conversationId, failed: null };
+    this.tell();
+    return this.start;
+  }
+
+  /** That start is over: its recording began, or why not. False: it was left — nothing of it is anyone's any more. */
+  end(start: Start, failed: StartFailure | null): boolean {
+    start.close();
+    if (start !== this.start) return false;
+    this.startState = failed && { conversationId: start.conversationId, failed };
+    if (!failed) this.start = null;
+    this.tell();
+    return true;
+  }
+
+  /** A failed start's words put away. */
+  forget = (): void => {
+    if (!this.startState?.failed) return;
+    this.start = this.startState = null;
+    this.tell();
+  };
+
+  /** #724: signed out, or another account: its start and its recording are closed here, whatever they wait for. */
+  leave(account: string): void {
+    if (this.start?.account === account) {
+      this.start.close();
+      this.start = this.startState = null;
+    }
+    if (this.current?.o.account === account) {
+      this.current.abandon();
+      this.current = null;
+    }
+    this.tell();
+  }
 
   subscribe = (fn: () => void): (() => void) => {
     this.listeners.add(fn);
@@ -494,8 +602,7 @@ class MeetingRecorder {
 
   /** Only the current recording's changes reach the page. */
   private readonly notify = (r: Recording): void => {
-    if (r !== this.current) return;
-    for (const l of this.listeners) l();
+    if (r === this.current) this.tell();
   };
 
   /** The input level of this tab's recording of that meeting (null: none to show). */
@@ -510,16 +617,16 @@ class MeetingRecorder {
     return r && r.s.conversationId === conversationId && r.s.phase === "recording" ? r.levels() : null;
   }
 
-  /** Recording now (or finishing) in this tab. */
+  /** Recording now (or finishing) in this tab — or about to (#724). */
   active(): boolean {
-    return !!this.current?.active();
+    return !!this.current?.active() || (!!this.startState && !this.startState.failed);
   }
 
   /** A new recording of the microphone's raw stream or of a tab capture, which it owns from now on (review R3, R4). */
   begin(source: Source, o: Opts): void {
     this.current?.abandon();
     this.current = new Recording(source, o, this.notify);
-    for (const l of this.listeners) l();
+    this.tell();
   }
 
   /** 회의 종료 of this tab's recording. */

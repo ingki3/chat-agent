@@ -2831,6 +2831,106 @@ fieldset.plain {
 .meeting-side .meeting-lines {
   max-height: calc(100vh - 220px);
 }
+/* #724: the meeting's card in its conversation: red while it records. */
+.meeting-card {
+  border-left-color: var(--line);
+}
+.meeting-card:has(.meeting-dot.live) {
+  border-left-color: var(--error);
+}
+.meeting-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 2px 8px;
+  margin-bottom: 6px;
+}
+.meeting-card .meeting-lines {
+  max-height: 230px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 8px 10px;
+}
+/* …the panel that starts it, in the composer's place: its choices in rows, at the left. */
+.meeting-start.here {
+  margin: 0;
+  align-items: stretch;
+  gap: 8px;
+  max-height: 70dvh;
+  overflow-y: auto;
+  word-break: keep-all;
+  overflow-wrap: anywhere;
+}
+.meeting-start.here h3 {
+  margin: 0;
+  font-size: 16px;
+}
+.meeting-start.here .meeting-langs {
+  justify-content: flex-start;
+}
+.meeting-start.here .meeting-langs legend,
+.meeting-start.here .meeting-source {
+  display: none;
+}
+.meeting-start.here .meeting-langs p {
+  text-align: left;
+}
+.meeting-here-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+/* …and, over every screen, that it records. */
+.recording-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 14px;
+  font-size: 13px;
+  background: color-mix(in srgb, var(--error) 9%, var(--bg));
+  border-bottom: 1px solid var(--line);
+}
+.recording-bar b,
+.recording-bar button {
+  white-space: nowrap;
+}
+.recording-bar .danger {
+  border-color: currentColor;
+}
+.recording-bar-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.recording-bar-text {
+  flex: 1;
+  min-width: 0;
+  word-break: keep-all;
+  overflow-wrap: anywhere;
+}
+@media (min-width: 641px) {
+  .menu .meeting-menu {
+    display: none;
+  }
+}
+@media (max-width: 640px) {
+  .meeting-open {
+    display: none;
+  }
+  .recording-bar {
+    padding: 6px 10px;
+  }
+  .recording-bar.failed {
+    flex-wrap: wrap;
+  }
+  .recording-bar.failed .recording-bar-text {
+    flex-basis: 100%;
+  }
+}
 .meeting-composer-notice {
   max-width: 760px;
   margin: 6px auto 0;

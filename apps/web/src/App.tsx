@@ -36,6 +36,7 @@ import { SharedViewPage, SharesPage } from "./pages/SharesPage.js";
 import { SettingsPage } from "./pages/SettingsPage.js";
 import { InstructionsPage } from "./pages/InstructionsPage.js";
 import { ScheduleDetailPage, SchedulesPage } from "./pages/SchedulesPage.js";
+import { recorder } from "./meeting/recorder.js";
 import { Shell } from "./Shell.js";
 import { FileViewerPage } from "./files/FileViewer.js";
 import { legacyPanelTarget, type ArtifactFrom } from "./artifacts/ArtifactCard.js";
@@ -308,13 +309,15 @@ function AccountData({
   useEffect(() => {
     outbox.open();
     return () => {
+      // Its microphone first (#724): a meeting recorded here, or about to be, is this account's alone.
+      recorder.leave(account);
       client.clear();
       // Notices kept for the chat screens of this account (#172 review) go with it too.
       clearAfter();
       outbox.close();
       setAccountLocked(false);
     };
-  }, [client, outbox]);
+  }, [account, client, outbox]);
   // A message not known to be stored would go with the page (#499).
   useEffect(() => holdReload(() => outbox.snapshot().some((e) => !e.confirmed)), [outbox]);
   useEffect(() => {

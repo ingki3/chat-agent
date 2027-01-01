@@ -559,7 +559,8 @@ describe("the minutes run (locks L4–L6, reviews R1, R2, R9, R13)", () => {
     expect(msgs.filter((x) => x.role === "user").map((x) => x.parts[0]?.text)).toEqual([
       MEETING_MINUTES_PROMPT,
     ]);
-    expect(msgs.filter((x) => x.role === "assistant")).toHaveLength(1);
+    // The meeting's card (#724), and the minutes.
+    expect(msgs.filter((x) => x.role === "assistant")).toHaveLength(2);
     expect(t.log.join("")).toContain('"msg":"meeting.step_failed"');
   });
 

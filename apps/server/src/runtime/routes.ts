@@ -1,6 +1,11 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { watchAccess } from "../authz/resources.js";
-import { LaterMessageError, UnseenMessageError, type ConversationStore } from "../conversations/store.js";
+import {
+  LaterMessageError,
+  MeetingCardError,
+  UnseenMessageError,
+  type ConversationStore,
+} from "../conversations/store.js";
 import { RunAccessDenied } from "../connections/access.js";
 import { AttachmentError } from "../files/store.js";
 import { openSse } from "../sse.js";
@@ -59,6 +64,7 @@ export function startRun(
     if (e instanceof ShuttingDownError) return reply.code(503).send({ error: "shutting_down" });
     if (e instanceof IdempotencyConflictError) return reply.code(409).send({ error: "idempotency_conflict" });
     if (e instanceof LaterMessageError) return reply.code(409).send({ error: "later_message" });
+    if (e instanceof MeetingCardError) return reply.code(409).send({ error: "meeting_card" });
     if (e instanceof UnseenMessageError) return reply.code(409).send({ error: "unseen_message" });
     if (e instanceof StaleScreenError) return reply.code(409).send({ error: "stale_build" });
     if (e instanceof MessageNotFoundError) return reply.code(404).send({ error: "not_found" });

@@ -373,7 +373,7 @@ describe("templates", () => {
       tools: ["meeting_transcript"],
       now: NOW,
     });
-    expect(meeting.versions).toEqual(["common@24", "meeting@4"]);
+    expect(meeting.versions).toEqual(["common@24", "meeting@5"]);
     expect(meeting.text).toContain("`artifact_create`를 **한 번만** 부른다. `kind`는 `markdown`이다.");
     expect(meeting.text).toContain("회의록은 회의 대화의 지침을 따른다");
     // #660 (C7): an answer names only who the transcript names now; the minutes name whom the tool's answer names.

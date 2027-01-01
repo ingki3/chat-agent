@@ -154,20 +154,33 @@ const rms = (a: AnalyserNode, buf: Float32Array<ArrayBuffer>): number | null => 
 /**
  * The chosen sources, opened: the microphone mode's raw stream (as today), or a share's capture. The first thing
  * awaited in the modes with a share is the share itself (review R8: the click's user activation). Fails with a
- * `CaptureError`, having closed whatever it opened.
+ * `CaptureError`, having closed whatever it opened. `signal` (#724): the start was left — what is open closes then,
+ * and what comes later as it comes.
  */
-export async function openSource(mode: SourceMode, env: Env = browserEnv()): Promise<Source> {
+export async function openSource(
+  mode: SourceMode,
+  env: Env = browserEnv(),
+  signal?: AbortSignal,
+): Promise<Source> {
   if (mode === "mic") {
+    let mic: MediaStream;
     try {
-      return await env.media.getUserMedia(MIC_CONSTRAINTS);
+      mic = await env.media.getUserMedia(MIC_CONSTRAINTS);
     } catch {
       throw new CaptureError("mic_denied");
     }
+    if (!signal?.aborted) return mic;
+    closeSource(mic);
+    throw new CaptureError("cancelled");
   }
-  return openCapture(mode, env);
+  return openCapture(mode, env, signal);
 }
 
-export async function openCapture(mode: ShareMode, env: Env = browserEnv()): Promise<Capture> {
+export async function openCapture(
+  mode: ShareMode,
+  env: Env = browserEnv(),
+  signal?: AbortSignal,
+): Promise<Capture> {
   let display: MediaStream;
   try {
     const asked = isSystem(mode) ? SYSTEM_CONSTRAINTS : DISPLAY_CONSTRAINTS;
@@ -209,6 +222,8 @@ export async function openCapture(mode: ShareMode, env: Env = browserEnv()): Pro
     close();
     throw new CaptureError(kind);
   };
+  if (signal?.aborted) return fail("cancelled");
+  signal?.addEventListener("abort", close);
   // Lock L4: a browser tab with its sound only — #301: for the system's sound, a whole screen with it. Any other
   // surface, a share without sound — or without video, so no surface to tell — is refused; this attempt's tracks are
   // stopped and another choice may follow (review R8).
@@ -230,6 +245,11 @@ export async function openCapture(mode: ShareMode, env: Env = browserEnv()): Pro
       mic = await env.media.getUserMedia(MIC_CONSTRAINTS);
     } catch {
       return fail("mic_denied");
+    }
+    // Left meanwhile: the rest is closed already, this microphone now.
+    if (shut) {
+      for (const t of mic.getTracks()) stop(t);
+      return fail("cancelled");
     }
   }
   try {
@@ -255,7 +275,8 @@ export async function openCapture(mode: ShareMode, env: Env = browserEnv()): Pro
       new Promise<void>((r) => (wait = setTimeout(r, env.resumeMs ?? RESUME_MS))),
     ]);
     clearTimeout(wait);
-    if (c.state !== "running") return fail("capture_failed");
+    if (shut || c.state !== "running") return fail("capture_failed");
+    signal?.removeEventListener("abort", close);
     return {
       mode,
       stream: out.stream,
