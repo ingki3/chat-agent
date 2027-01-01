@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { expect, test, type APIRequestContext, type JSHandle, type Page } from "@playwright/test";
-import { SON, csrf, newConversation, useAccount } from "./helpers.js";
+import { SON, csrf, newConversation, ownAccount, useAccount } from "./helpers.js";
 import { dropLog, dropOn, fileCount, lastAt, pageNow, runCommand, tag } from "./file-drop-helpers.js";
 
 /**
@@ -410,7 +410,7 @@ test.describe("zip — heavy", { tag: "@heavy" }, () => {
   }) => {
     test.skip(isMobile, "desktop once (spec C7 (c))");
     test.setTimeout(240_000);
-    await useAccount(page, SON);
+    await ownAccount(page, baseURL!, "zip-side");
     const other = await newConversation(page.request, baseURL!, `zip 다른 대화 ${tag()}`);
     const c = await newConversation(page.request, baseURL!, `zip 옮기기 ${tag()}`);
     await openConversation(page, c);

@@ -718,18 +718,25 @@ export const settings = {
 };
 
 export const conversations = {
-  /** One page of the list; pass the returned cursor for the next one. */
+  /** One page of the list; pass the returned cursor for the next one. Says the page's account, as a write does. */
   list: async (q = "", cursor?: string) => {
     const a = await ask(
       "GET",
       `/api/conversations?limit=50${q ? `&q=${enc(q)}` : ""}${cursor ? `&cursor=${enc(cursor)}` : ""}`,
+      undefined,
+      accountHeader(pageAccount),
     );
     return readWith(a, (body) => ({
       items: Conversation.array().parse(field(body, "items")),
       nextCursor: field(body, "nextCursor") as string | null,
     }));
   },
-  get: async (id: string) => read(Conversation, await ask("GET", `/api/conversations/${enc(id)}`)),
+  /** Says the page's account too. */
+  get: async (id: string) =>
+    read(
+      Conversation,
+      await ask("GET", `/api/conversations/${enc(id)}`, undefined, accountHeader(pageAccount)),
+    ),
   /** Starts on the defaults (FR-12.6 fallback by the server); `settings` = a chip choice made before sending. */
   /** `account`: the account the page makes it for (#308) — another session's is refused, nothing made. */
   create: async (settings?: ChangeSettingsRequest, account?: string) =>
@@ -1645,7 +1652,15 @@ export const shares = {
     read(Share, await ask("PATCH", `/api/shares/${enc(id)}`, { target })),
   revoke: async (id: string) => read(Share, await ask("DELETE", `/api/shares/${enc(id)}`)),
   incoming: async (q = "") =>
-    read(IncomingSharesResponse, await ask("GET", `/api/shared-with-me${q ? `?q=${enc(q)}` : ""}`)).items,
+    read(
+      IncomingSharesResponse,
+      await ask(
+        "GET",
+        `/api/shared-with-me${q ? `?q=${enc(q)}` : ""}`,
+        undefined,
+        accountHeader(pageAccount),
+      ),
+    ).items,
   view: async (id: string) => read(SharedView, await ask("GET", `/api/shares/${enc(id)}/view`)),
   /** SSE that stays open while the share reaches me; a `revoked` event (or a refused reconnect) means it is gone. */
   eventsUrl: (id: string) => `/api/shares/${enc(id)}/events`,

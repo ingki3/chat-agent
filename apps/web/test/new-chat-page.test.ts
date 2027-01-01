@@ -1,10 +1,11 @@
 import { createElement as h, Fragment, useLayoutEffect } from "react";
 import { MemoryRouter, Route, Routes, useLocation, useNavigate } from "react-router";
-import { afterEach, describe, expect, it, vi } from "vitest";
-import { QueryClient, QueryClientProvider, QueryObserver } from "@tanstack/react-query";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { environmentManager, QueryClient, QueryClientProvider, QueryObserver } from "@tanstack/react-query";
 import type { UploadedFile } from "@agentlee/shared";
 import { ChatPage, NewChatPage, TARGET_EDITED_TEXT } from "../src/pages/ChatPage.js";
 import { Outbox, OutboxContext } from "../src/chat/outbox.js";
+import { SendTray } from "../src/chat/SendTray.js";
 import { BigUploads, BigUploadsContext } from "../src/chat/big-upload.js";
 import { ChipChoice } from "../src/chat/chip.js";
 import { SPEECH_NOTE } from "../src/chat/handover.js";
@@ -24,11 +25,18 @@ vi.mock("../src/chat/RuntimeChip.js", () => ({
   RuntimeChip: (props: unknown) => ((chipShown.props = props), null),
 }));
 vi.mock("../src/meeting/Meeting.js", () => ({ MeetingStart: () => null, MeetingPanel: () => null }));
-// The conversation page's thread machinery (only `ChatPage` uses it): no stream, no scrolling, the list shown at once.
-vi.mock("../src/chat/stream.js", async (orig) => ({
-  ...(await orig<object>()),
-  useRunStream: () => ({ live: null, reconnect: () => {} }),
-}));
+// The conversation page's thread machinery (only `ChatPage` uses it): no stream (but where a test follows runs), no
+// scrolling, the list shown at once.
+const follows = vi.hoisted(() => ({ runs: false }));
+vi.mock("../src/chat/stream.js", async (orig) => {
+  const real = await orig<typeof import("../src/chat/stream.js")>();
+  const none = { live: null, reconnect: () => {} };
+  return {
+    ...real,
+    useRunStream: (...a: Parameters<typeof real.useRunStream>) =>
+      follows.runs ? real.useRunStream(...a) : none,
+  };
+});
 vi.mock("../src/chat/scroll.js", async (orig) => ({
   ...(await orig<object>()),
   useStickToBottom: () => ({
@@ -71,6 +79,12 @@ const bigFile = (name = "more.m4a") => {
 
 type Node = FakeElement & { kids: Node[]; attrs: Map<string, string>; nodeValue?: string };
 let page: ReturnType<typeof stage> | undefined;
+/** The stage's document makes text nodes too. */
+function withTexts({ win }: ReturnType<typeof stage>) {
+  const doc = win.document as unknown as { createTextNode: (s: string) => unknown };
+  doc.createTextNode = (s: string) =>
+    Object.assign(new FakeElement("span", win.document as never), { nodeType: 3, nodeValue: s });
+}
 const opened: BigUploads[] = [];
 afterEach(() => {
   page?.unmount();
@@ -169,9 +183,7 @@ async function scene(
           ),
     o.strict ?? false,
   );
-  const doc = page.win.document as unknown as { createTextNode: (s: string) => unknown };
-  doc.createTextNode = (s: string) =>
-    Object.assign(new FakeElement("span", page!.win.document as never), { nodeType: 3, nodeValue: s });
+  withTexts(page);
   Object.assign(page.win, { location: { pathname: "/other" } });
   const tick = async () => {
     for (let i = 0; i < 3; i++) {
@@ -2220,5 +2232,111 @@ describe("#688: the first 깊이 조사 stopped as the first send is", () => {
     expect(t.text()).toContain(OFFLINE);
     expect([t.list.mock.calls.length, start.mock.calls.length, t.chips().length]).toEqual([0, 0, 1]);
     expect(t.props("TEXTAREA").value).toBe("조사해 줘");
+  });
+});
+
+describe("#717: 실시간 연결 기능이 아예 없는 환경의 대화 화면", () => {
+  it("깊이 조사가 도는 동안 일반 답변을 받아도 화면이 남고, 카드는 3초마다 다시 읽는다", async () => {
+    // (Node is a server to the query library: it would set no timer. It has no `EventSource` either.)
+    environmentManager.setIsServer(() => false);
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    follows.runs = true;
+    onTestFinished(() => {
+      follows.runs = false;
+      vi.useRealTimers();
+      environmentManager.setIsServer(() => true);
+    });
+    expect(typeof EventSource).toBe("undefined");
+    const message = (id: string, seq: number, role: string, parts: object[], status = "complete") => ({
+      ...{ id, seq, role, parts, status, conversationId: "CA", createdAt: 1 },
+      ...{ runtime: null, model: null, effort: null },
+    });
+    const asked = [
+      message("M1", 1, "user", [{ type: "text", text: "조사해 줘" }]),
+      message("M2", 2, "assistant", [{ type: "research", jobId: "J" }]),
+    ];
+    const read = vi.spyOn(research, "get").mockImplementation(
+      async () =>
+        ({
+          ...{ kind: "research", id: "J", conversationId: "CA", messageId: "M2", status: "researching" },
+          ...{ question: "조사해 줘", clarify: null, stage: "research", round: 0, sources: 0, elapsedMs: 0 },
+          plan: { title: "조사 계획", subQuestions: [], estimateMinutes: 5, backend: "claude" },
+          questions: [
+            {
+              ...{ id: "q1", question: `${read.mock.calls.length}번째로 읽은 줄`, scope: "web", round: 0 },
+              ...{ status: "running", sources: 0, notes: 0, dropped: 0 },
+            },
+          ],
+          ...{
+            files: 0,
+            result: null,
+            errorCode: null,
+            createdAt: 0,
+            approvedAt: 1000,
+            deadlineAt: 1_801_000,
+          },
+          ...{ endedAt: null, version: 3 + read.mock.calls.length, owned: true },
+        }) as never,
+    );
+    const t = await scene({ chat: "CA", own: true });
+    t.messages.mockResolvedValue({ items: asked, nextBefore: null } as never);
+    await t.qc.invalidateQueries({ queryKey: ["messages", "CA"] });
+    await t.tick();
+    expect(t.text()).toContain("1번째로 읽은 줄");
+
+    const run = { id: "R", conversationId: "CA", assistantMessageId: "M4", status: "running", endedAt: null };
+    const said = message("M3", 3, "user", [{ type: "text", text: "안녕" }]);
+    const reply = message("M4", 4, "assistant", [], "pending");
+    vi.mocked(conversations.activeRun).mockResolvedValue(run as never);
+    t.messages.mockResolvedValue({ items: [...asked, said, reply], nextBefore: null } as never);
+    t.sent.mockResolvedValue({ message: said, revision: 0, assistant: reply, run } as never);
+    await t.edit("안녕");
+    await t.enter();
+    expect(t.text()).toContain("연결이 끊겨 응답을 더 받아오지 못했어요.");
+    for (const n of [2, 3]) {
+      vi.advanceTimersByTime(3000);
+      await t.tick();
+      expect(t.text()).toContain(`${n}번째로 읽은 줄`);
+    }
+    expect(t.text()).toContain("연결이 끊겨 응답을 더 받아오지 못했어요.");
+  });
+});
+
+describe("#712: a conversation read as the page's account, and refused (409 account_mismatch)", () => {
+  const refused = () => new ApiError(409, "account_mismatch");
+
+  it("the new chat's look at its conversation: nothing is sent, the text stays", async () => {
+    const t = await scene();
+    const get = vi.spyOn(conversations, "get").mockRejectedValue(refused());
+    await t.edit("hello");
+    await t.enter();
+    expect(get.mock.calls).toEqual([["CA"]]);
+    expect(t.sent).not.toHaveBeenCalled();
+    expect(t.props("TEXTAREA").value).toBe("hello");
+  });
+
+  it.each([true, false])("the tray's look for a held message (refused: %s)", async (no) => {
+    const outbox = new Outbox("account");
+    const entry = { key: "k1", target: "c1", draft: null, text: "글", input: "글", fileIds: [] };
+    outbox.add({ ...entry, attachments: [] }, true);
+    const get = vi.spyOn(conversations, "get").mockImplementation(async () => {
+      if (no) throw refused();
+      return { id: "c1", owned: true } as never;
+    });
+    const sent = vi.spyOn(conversations, "send").mockImplementation(() => new Promise(() => {}));
+    page = stage(
+      () =>
+        h(
+          QueryClientProvider,
+          { client: new QueryClient() },
+          h(OutboxContext.Provider, { value: outbox }, h(SendTray)),
+        ),
+      false,
+    );
+    withTexts(page);
+    for (let i = 0; i < 3; i++) await wait().then(() => page!.caughtUp());
+    expect(get).toHaveBeenCalledWith("c1");
+    expect(sent).toHaveBeenCalledTimes(no ? 0 : 1);
+    expect(outbox.get("k1")?.state).toBe(no ? "held" : "sending");
   });
 });

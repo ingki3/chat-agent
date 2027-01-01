@@ -413,14 +413,61 @@ describe("the card as it is used", () => {
 
   const RESEARCH = {
     ...job(),
+    id: "j2",
     kind: "research",
-    status: "planning",
-    scope: "web",
-    questions: [],
-  } as unknown as ResearchJob;
-  it("토론 카드는 화면에 돌아올 때마다 서버를 다시 읽는다", async () => {
+    plan: {
+      title: "조사 계획",
+      subQuestions: ["가", "나"].map((question) => ({ id: question, question, scope: "web" })),
+      estimateMinutes: 5,
+      backend: "claude",
+    },
+    stage: "research",
+    round: 0,
+    sources: 0,
+    elapsedMs: 0,
+    files: 0,
+    result: null,
+  };
+  /** Both cards; `said`: its job with one line to read. */
+  const CARDS = [
+    {
+      name: "토론",
+      its: "토론을",
+      id: "j1",
+      card: DiscussionCard,
+      going: "토론하는 중이에요",
+      said: (line: string, over: object = {}): object =>
+        job({ turns: [turn("p1", 1, { line, body: line })], ...over }),
+    },
+    {
+      name: "깊이 조사",
+      its: "깊이 조사를",
+      id: "j2",
+      card: ResearchCard,
+      going: "조사하는 중이에요",
+      said: (line: string, over: object = {}): object => ({
+        ...RESEARCH,
+        questions: [
+          {
+            id: "q1",
+            question: line,
+            scope: "web",
+            round: 0,
+            status: "done",
+            sources: 0,
+            notes: 0,
+            dropped: 0,
+          },
+        ],
+        ...over,
+      }),
+    },
+  ];
+  const [, { said: researched }] = CARDS as [unknown, (typeof CARDS)[number]];
+
+  it("두 카드는 대화로 돌아올 때마다 서버를 다시 읽는다", async () => {
     const get = vi.spyOn(discussion, "get").mockResolvedValue(job());
-    const other = vi.spyOn(research, "get").mockResolvedValue({ ...RESEARCH, id: "j2" });
+    const other = vi.spyOn(research, "get").mockResolvedValue(researched("처음 읽은 질문") as ResearchJob);
     const t = await show([
       createElement(DiscussionCard, { key: 1, jobId: "j1" }),
       createElement(ResearchCard, { key: 2, jobId: "j2" }),
@@ -428,18 +475,21 @@ describe("the card as it is used", () => {
     await t.press("모두 펼치기");
     await t.go(false);
     get.mockResolvedValue(job({ turns: [turn("p1", 1, { line: "새로 읽은 줄" })] }));
+    other.mockResolvedValue(researched("새로 읽은 질문") as ResearchJob);
     await t.go(true);
-    expect([get.mock.calls.length, other.mock.calls.length]).toEqual([2, 1]);
+    expect([get.mock.calls.length, other.mock.calls.length]).toEqual([2, 2]);
     expect(t.text()).toContain("새로 읽은 줄");
+    expect(t.text()).toContain("새로 읽은 질문");
     expect(t.open()).toEqual([]);
     await t.go(false);
-    get.mockRejectedValue(new ApiError(403, "forbidden"));
+    for (const read of [get, other]) read.mockRejectedValue(new ApiError(403, "forbidden"));
     await t.go(true);
-    expect(t.text()).toContain("토론을 불러오지 못했어요.");
-    expect(t.text()).not.toContain("새로 읽은 줄");
+    for (const { its } of CARDS) expect(t.text()).toContain(`${its} 불러오지 못했어요.`);
+    expect(t.text()).not.toContain("새로 읽은");
   });
-  describe("토론 카드는 화면에 돌아올 때마다 서버를 다시 읽는다: 요청", () => {
-    const said = (line: string) => job({ turns: [turn("p1", 1, { line })] });
+  describe.each(CARDS)("$name 카드는 대화로 돌아올 때마다 서버를 다시 읽는다: 요청", (kind) => {
+    const { its, id, said } = kind;
+    const card = (key = "a") => createElement(kind.card, { key, jobId: id });
     /** Every request the cards send, answered by hand. */
     function requests() {
       const sent: {
@@ -459,23 +509,10 @@ describe("the card as it is used", () => {
       onTestFinished(() => void vi.unstubAllGlobals());
       return sent;
     }
-    const planning = (question: string) => ({
-      ...RESEARCH,
-      id: "j2",
-      question,
-      plan: null,
-      stage: "plan",
-      round: 0,
-      sources: 0,
-      elapsedMs: 0,
-      files: 0,
-      result: null,
-    });
-    const cards = (...ids: string[]) => ids.map((key) => createElement(DiscussionCard, { key, jobId: "j1" }));
 
     it("돌아온 뒤에 보낸 것의 답을 쓴다", async () => {
       const sent = requests();
-      const t = await show();
+      const t = await show(card());
       sent[0]!.answer(said("처음 읽은 줄"));
       await t.tick();
       await t.go(false);
@@ -494,37 +531,39 @@ describe("the card as it is used", () => {
       expect(t.text()).toContain("새로 읽은 줄");
       expect(sent).toHaveLength(3);
     });
-    it("… 거절이면 카드의 글이 보이지 않는다", async () => {
+    it.each([
+      [403, "forbidden", "권한이 없어요."],
+      [404, "not_found", "찾을 수 없어요."],
+    ])("… 거절(%i)이면 카드의 글이 보이지 않고 까닭이 보인다", async (status, error, why) => {
       const sent = requests();
-      const t = await show();
+      const t = await show(card());
       sent[0]!.answer(said("처음 읽은 줄"));
       await t.tick();
       await t.go(false);
       await t.go(true);
       await t.go(false);
       await t.go(true);
-      sent[2]!.answer({ error: "forbidden" }, 403);
+      sent[2]!.answer({ error }, status);
       await t.tick();
       sent[1]!.answer(said("늦게 온 줄"));
       await t.tick();
-      expect(t.text()).toContain("토론을 불러오지 못했어요.");
-      expect(t.text()).not.toMatch(/ 줄/);
+      expect(t.text()).toBe(`${its} 불러오지 못했어요. ${why}`);
       expect(sent).toHaveLength(3);
     });
     it("… 처음 읽기에서도", async () => {
       const sent = requests();
-      const t = await show();
+      const t = await show(card());
       await t.go(false);
       await t.go(true);
       expect(sent.map((s) => s.signal?.aborted)).toEqual([true, false]);
-      expect(t.text()).toBe("토론을 불러오는 중…");
+      expect(t.text()).toBe(`${its} 불러오는 중…`);
       sent[1]!.answer(said("새로 읽은 줄"));
       await t.tick();
       expect(t.text()).toContain("새로 읽은 줄");
     });
-    it("같은 토론의 카드 둘 가운데 하나만 떠나면 남은 카드의 읽기는 이어진다", async () => {
+    it("같은 것의 카드 둘 가운데 하나만 떠나면 남은 카드의 읽기는 이어진다", async () => {
       const sent = requests();
-      const t = await show(cards("a", "b"), { away: cards("a") });
+      const t = await show([card("a"), card("b")], { away: [card("a")] });
       await t.go(false);
       expect(sent.map((s) => s.signal?.aborted)).toEqual([false]);
       sent[0]!.answer(said("처음 읽은 줄"));
@@ -533,102 +572,135 @@ describe("the card as it is used", () => {
     });
     it("StrictMode: 오류 없이 읽힌다", async () => {
       const sent = requests();
-      const t = await show(undefined, { strict: true });
+      const t = await show(card(), { strict: true });
       expect(sent.map((s) => s.signal?.aborted)).toEqual([true, false]);
-      expect(t.text()).toBe("토론을 불러오는 중…");
+      expect(t.text()).toBe(`${its} 불러오는 중…`);
       sent[1]!.answer(said("새로 읽은 줄"));
       await t.tick();
       expect(t.text()).toContain("새로 읽은 줄");
     });
-    it("깊이 조사는 그대로다: 하나를 보내고 그 답을 쓴다", async () => {
-      const sent = requests();
-      const t = await show(createElement(ResearchCard, { jobId: "j2" }));
-      await t.go(false);
-      await t.go(true);
-      expect(sent.map((s) => [s.id, s.signal])).toEqual([["j2", undefined]]);
-      expect(t.text()).toBe("깊이 조사를 불러오는 중…");
-      sent[0]!.answer(planning("보낸 것의 답"));
-      await t.tick();
-      expect(t.text()).toContain("「보낸 것의 답」");
-      expect(sent).toHaveLength(1);
-    });
 
-    describe("누른 일의 답은 이미 읽어 둔 카드에만 쓴다", () => {
-      it("토론", async () => {
+    const going = (line: string, version = 3) =>
+      said(line, { status: "researching", endedAt: null, version });
+    describe("누른 일의 답과 실시간으로 온 내용은 이미 읽어 둔 카드에만 쓴다", () => {
+      it("누른 일의 답", async () => {
         const sent = requests();
-        const t = await show();
-        sent[0]!.answer(going(2));
+        const t = await show(card());
+        sent[0]!.answer(going("처음 읽은 줄"));
         await t.tick();
         await t.press("■ 중지");
         await t.go(false);
         await t.go(true);
-        expect(sent.map((s) => s.id)).toEqual(["j1", "stop", "j1"]);
+        expect(sent.map((s) => s.id)).toEqual([id, "stop", id]);
         sent[2]!.answer({ error: "forbidden" }, 403);
         await t.tick();
-        const closed = t.text();
-        expect(closed).toContain("토론을 불러오지 못했어요.");
-        sent[1]!.answer(going(2, { status: "stopped", version: 9 }));
+        const closed = `${its} 불러오지 못했어요. 권한이 없어요.`;
+        expect(t.text()).toBe(closed);
+        sent[1]!.answer(said("누른 일의 줄", { status: "stopped", version: 9 }));
         await t.tick();
         expect(t.text()).toBe(closed);
         expect(sent).toHaveLength(3);
+        await t.reread();
+        sent[3]!.answer(said("새로 읽은 줄", { version: 9 }));
+        await t.tick();
+        expect(t.text()).toContain("새로 읽은 줄");
+      });
+      it("실시간으로 온 내용: 읽어 둔 카드에는 바로 쓴다", async () => {
+        const streams: Stream[] = [];
+        class Stream {
+          closed = false;
+          heard: ((e: { data: string }) => void)[] = [];
+          constructor() {
+            streams.push(this);
+          }
+          addEventListener(type: string, fn: (e: { data: string }) => void) {
+            if (type === "job") this.heard.push(fn);
+          }
+          close() {
+            this.closed = true;
+          }
+        }
+        const sent = requests();
+        vi.stubGlobal("EventSource", Stream);
+        const t = await show(card());
+        /** A connection brings `j` — a closed one too, late. */
+        const told = async (by: Stream, j: object) => {
+          expect(by.heard).toHaveLength(1);
+          by.heard[0]!({ data: JSON.stringify(j) });
+          await t.tick();
+        };
+        expect(streams).toHaveLength(0);
+        sent[0]!.answer(going("처음 읽은 줄"));
+        await t.tick();
+        expect(streams.map((s) => s.closed)).toEqual([false]);
+        await told(streams[0]!, going("실시간으로 온 줄", 4));
+        expect(t.text()).toContain("실시간으로 온 줄");
+        await t.reread();
+        sent[1]!.answer({ error: "forbidden" }, 403);
+        await t.tick();
+        const closed = `${its} 불러오지 못했어요. 권한이 없어요.`;
+        expect(t.text()).toBe(closed);
+        expect(streams.map((s) => s.closed)).toEqual([true]);
+        await told(streams[0]!, going("실시간으로 온 줄", 9));
+        expect(t.text()).toBe(closed);
+        await t.reread();
+        sent[2]!.answer(going("새로 읽은 줄", 9));
+        await t.tick();
+        expect(t.text()).toContain("새로 읽은 줄");
+        // Followed again, on a new connection: what that one alone brings shows at once.
+        expect(streams.map((s) => s.closed)).toEqual([true, false]);
+        await told(streams[1]!, going("실시간으로 온 줄", 10));
+        expect(t.text()).toContain("실시간으로 온 줄");
       });
       it.each([
-        ["승인", waiting, "approve", "토론하는 중이에요"],
-        ["답하기", { ...waiting, ...ASKING }, "clarify", "계획을 세우는 중이에요"],
-        ["■ 중지", { status: "researching", endedAt: null }, "stop", "중지했어요"],
-      ] as const)("읽어 둔 카드에는 바로 쓴다: %s", async (name, from, id, said) => {
+        ["승인", "awaiting_approval", "approve", "researching", kind.going],
+        ["답하기", "clarifying", "clarify", "planning", "계획을 세우는 중이에요"],
+        ["취소", "awaiting_approval", "cancel", "cancelled", "취소했어요"],
+        ["■ 중지", "researching", "stop", "stopped", "중지했어요"],
+      ])("읽어 둔 카드에는 바로 쓴다: %s", async (name, from, action, to, now) => {
         const sent = requests();
-        const t = await show();
-        sent[0]!.answer(job(from));
+        const t = await show(card());
+        sent[0]!.answer(said("줄", { status: from, clarify: ASKING.clarify, endedAt: null }));
         await t.tick();
         if (name === "답하기") {
           await t.type(0, "네 사람");
           await t.submit();
         } else await t.press(name);
-        expect(sent.map((s) => s.id)).toEqual(["j1", id]);
-        expect(t.text()).not.toContain(said);
-        // What the server answers each with: an answered question goes back to the plan.
-        const next =
-          id === "clarify"
-            ? job({ ...waiting, status: "planning", plan: null, version: 9 })
-            : going(2, id === "stop" ? { status: "stopped" } : {});
-        sent[1]!.answer(next);
+        expect(sent.map((s) => s.id)).toEqual([id, action]);
+        expect(t.text()).not.toContain(now);
+        sent[1]!.answer(said("줄", { status: to, version: 9 }));
         await t.tick();
-        expect(t.text()).toContain(said);
-      });
-      it("깊이 조사는 그대로다", async () => {
-        const sent = requests();
-        const t = await show(createElement(ResearchCard, { jobId: "j2" }));
-        sent[0]!.answer(planning("처음 읽은 것"));
-        await t.tick();
-        await t.press("취소");
-        await t.reread();
-        expect(sent.map((s) => s.id)).toEqual(["j2", "cancel", "j2"]);
-        sent[2]!.answer({ error: "forbidden" }, 403);
-        await t.tick();
-        expect(t.text()).toContain("깊이 조사를 불러오지 못했어요.");
-        sent[1]!.answer({ ...planning("처음 읽은 것"), status: "cancelled", version: 9 });
-        await t.tick();
-        expect(t.text()).toContain("취소했어요");
+        expect(t.text()).toContain(now);
+        expect(sent).toHaveLength(2);
       });
     });
-  });
-  it("where the page has no live stream at all: read again by itself (C12); 깊이 조사 as it was", async () => {
-    // (Node is a server to the query library: it would set no timer. It has no `EventSource` either.)
-    environmentManager.setIsServer(() => false);
-    onTestFinished(() => environmentManager.setIsServer(() => true));
-    expect(typeof EventSource).toBe("undefined");
-    const get = vi
-      .spyOn(discussion, "get")
-      .mockResolvedValueOnce(going(1))
-      .mockResolvedValue(job({ version: 20 }));
-    const other = vi.spyOn(research, "get").mockResolvedValue({ ...RESEARCH, id: "j2" });
-    const t = await show([
-      createElement(DiscussionCard, { key: 1, jobId: "j1" }),
-      createElement(ResearchCard, { key: 2, jobId: "j2" }),
-    ]);
-    expect(t.open()).toEqual(["p1-1"]);
-    await vi.waitFor(() => expect(t.open()).toHaveLength(9), { timeout: 4000 });
-    expect([get.mock.calls.length, other.mock.calls.length]).toEqual([2, 1]);
+    it("실시간 연결이 아예 없으면 도는 동안 3초마다 다시 읽고, 끝나면 멈춘다", async () => {
+      // (Node is a server to the query library: it would set no timer. It has no `EventSource` either.)
+      environmentManager.setIsServer(() => false);
+      vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+      onTestFinished(() => {
+        vi.useRealTimers();
+        environmentManager.setIsServer(() => true);
+      });
+      expect(typeof EventSource).toBe("undefined");
+      const sent = requests();
+      const t = await show(card());
+      const after = async (ms: number) => {
+        vi.advanceTimersByTime(ms);
+        await t.tick();
+        return sent.length;
+      };
+      sent[0]!.answer(going("처음 읽은 줄"));
+      await t.tick();
+      expect([await after(2999), await after(1)]).toEqual([1, 2]);
+      sent[1]!.answer(going("두 번째 줄", 4));
+      await t.tick();
+      expect(t.text()).toContain("두 번째 줄");
+      expect([await after(2999), await after(1)]).toEqual([2, 3]);
+      sent[2]!.answer(said("끝난 줄", { version: 5 }));
+      await t.tick();
+      expect(t.text()).toContain("끝난 줄");
+      expect(await after(30_000)).toBe(3);
+    });
   });
 });

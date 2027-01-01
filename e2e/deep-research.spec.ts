@@ -1,5 +1,5 @@
 import fs from "node:fs";
-import { expect, test, type Frame, type Page } from "@playwright/test";
+import { expect, test, type Frame, type Page, type Request } from "@playwright/test";
 import { serveVersion } from "../apps/server/src/artifacts/serve.js";
 import { renderReport } from "../apps/server/src/research/report.js";
 import { FIXTURE_PAGES } from "../apps/server/src/runtime/fake-citations.js";
@@ -183,6 +183,56 @@ test("a new chat can start with 깊이 조사: the conversation is made, the pla
   await expect(card.getByTestId("research-plan-item")).toHaveCount(2);
   await card.getByTestId("research-cancel").click();
   await expect(card).toHaveAttribute("data-status", "cancelled");
+});
+
+test("깊이 조사 카드는 대화로 돌아올 때마다 서버를 다시 읽는다", async ({ page, baseURL, isMobile }) => {
+  const card = await openResearch(page, baseURL!, "research-back", "10월 반도체 수출을 깊이 조사해 줘");
+  const conv = new URL(page.url()).pathname;
+  await card.getByTestId("research-cancel").click();
+  const ended = card.getByTestId("research-ended");
+  await expect(ended).toHaveText("취소했어요");
+  let reads = 0;
+  let last: Request | undefined;
+  let status = 200;
+  let held: Promise<void> | undefined;
+  await page.route(/\/api\/research\/[^/]+$/, async (r) => {
+    reads++;
+    last = r.request();
+    const refused = status !== 200;
+    await held;
+    // (The page may be gone by now.)
+    await (refused ? r.fulfill({ status, json: { error: "forbidden" } }) : r.continue()).catch(() => {});
+  });
+  const menu = async () => {
+    if (isMobile) await page.getByRole("button", { name: "메뉴 열기" }).click();
+  };
+  const awayAndBack = async () => {
+    await menu();
+    await page.getByRole("link", { name: "✏️ 새 대화" }).click();
+    await expect(card).toHaveCount(0);
+    await menu();
+    await page.locator(`[data-testid="conv"][href="${conv}"]`).click();
+  };
+  await awayAndBack();
+  await expect(ended).toHaveText("취소했어요");
+  await expect.poll(() => reads).toBe(1);
+  let answer = () => {};
+  held = new Promise<void>((r) => (answer = r));
+  await awayAndBack();
+  await expect.poll(() => reads).toBe(2);
+  const left = last!;
+  // What was read before shows meanwhile.
+  await expect(ended).toHaveText("취소했어요");
+  held = undefined;
+  status = 403;
+  await awayAndBack();
+  await expect(card).toHaveText("깊이 조사를 불러오지 못했어요. 권한이 없어요.");
+  // The read left behind was given up by the page: let go now, its answer never comes.
+  answer();
+  await expect.poll(() => left.failure()).not.toBeNull();
+  await expect(card).toHaveText("깊이 조사를 불러오지 못했어요. 권한이 없어요.");
+  await expect(ended).toHaveCount(0);
+  expect(reads).toBe(3);
 });
 
 test("Codex conversations: the button says why it cannot be used", async ({ page, baseURL }) => {

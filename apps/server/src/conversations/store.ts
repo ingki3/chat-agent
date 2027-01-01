@@ -464,10 +464,11 @@ export class ConversationStore {
     return { items, nextCursor: rows.length > opts.limit ? encodeCursor(items.at(-1)!) : null };
   }
 
+  /** Not activity (#712): "recent" is by when something was last said. */
   rename(id: string, title: string): void {
     this.db
       .update(conversations)
-      .set({ title: scrubKnown(title), titleSource: "user", updatedAt: this.now() })
+      .set({ title: scrubKnown(title), titleSource: "user" })
       .where(eq(conversations.id, id))
       .run();
   }

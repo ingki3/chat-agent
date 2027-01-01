@@ -1,7 +1,17 @@
 import crypto from "node:crypto";
 import path from "node:path";
 import { expect, test, type Browser, type Page, type Route } from "@playwright/test";
-import { ADMIN, MOM, SON, csrf, newConversation, newMember, signIn, useAccount } from "./helpers.js";
+import {
+  ADMIN,
+  MOM,
+  SON,
+  csrf,
+  newConversation,
+  newMember,
+  ownAccount,
+  signIn,
+  useAccount,
+} from "./helpers.js";
 
 /**
  * Optimistic send (#308): Enter empties the composer at once and the message shows as "보내는 중" until the server has
@@ -47,9 +57,12 @@ async function readsOf(page: Page, id: string) {
   await Promise.all([read("messages"), read("active-run")]);
 }
 
-/** A new conversation on screen, its first reads over (`readsOf`): what a test does next is never in their answers. */
-async function openChat(page: Page, baseURL: string, title: string) {
-  await useAccount(page, SON);
+/**
+ * A new conversation on screen, its first reads over (`readsOf`): what a test does next is never in their answers.
+ * `signedIn`: as the account the page has already (`ownAccount`).
+ */
+async function openChat(page: Page, baseURL: string, title: string, signedIn = false) {
+  if (!signedIn) await useAccount(page, SON);
   const c = await newConversation(page.request, baseURL, `${title} ${tag()}`);
   const reads = readsOf(page, c.id);
   await page.goto(`/c/${c.id}`);
@@ -366,7 +379,7 @@ test("new chat: a late answer after moving to another conversation moves nothing
   baseURL,
   isMobile,
 }) => {
-  await useAccount(page, SON);
+  await ownAccount(page, baseURL!, "o308-side");
   const other = await newConversation(page.request, baseURL!, `다른 대화 ${tag()}`);
   await page.goto("/");
   const answer = gate();
@@ -403,9 +416,9 @@ test("a file added while a message goes stays in the composer; only the sent one
   baseURL,
   isMobile,
 }) => {
-  await useAccount(page, SON);
+  await ownAccount(page, baseURL!, "o308-side");
   const other = await newConversation(page.request, baseURL!, `잠깐 들른 대화 ${tag()}`);
-  const c = await openChat(page, baseURL!, "보내는 중 첨부");
+  const c = await openChat(page, baseURL!, "보내는 중 첨부", true);
   const visit = async (title: string) => {
     if (isMobile) await page.getByRole("button", { name: "메뉴 열기" }).click();
     await page.getByTestId("conv").filter({ hasText: title }).click();
@@ -788,7 +801,7 @@ test("new chat: a later new-chat screen never takes over or moves for an earlier
   baseURL,
   isMobile,
 }) => {
-  await useAccount(page, SON);
+  await ownAccount(page, baseURL!, "o308-side");
   const other = await newConversation(page.request, baseURL!, `거쳐 간 대화 ${tag()}`);
   await page.goto("/");
   const seen = gate();
@@ -828,7 +841,7 @@ for (const stay of [false, true])
     baseURL,
     isMobile,
   }) => {
-    await useAccount(page, SON);
+    await ownAccount(page, baseURL!, "o308-side");
     const other = await newConversation(page.request, baseURL!, `피한 대화 ${tag()}`);
     await page.goto("/");
     await page
@@ -906,9 +919,9 @@ test("a file list read sent before the send was confirmed lands late: the sent f
   baseURL,
   isMobile,
 }) => {
-  await useAccount(page, SON);
+  await ownAccount(page, baseURL!, "o308-side");
   const other = await newConversation(page.request, baseURL!, `들렀다 올 곳 ${tag()}`);
-  const c = await openChat(page, baseURL!, "늦은 파일 목록");
+  const c = await openChat(page, baseURL!, "늦은 파일 목록", true);
   await page
     .getByTestId("file-input")
     .setInputFiles([{ name: "늦게목록.txt", mimeType: "text/plain", buffer: Buffer.from("l") }]);
@@ -998,9 +1011,9 @@ test("shown by the list before its answer: a file it took is never offered again
   baseURL,
   isMobile,
 }) => {
-  await useAccount(page, SON);
+  await ownAccount(page, baseURL!, "o308-side");
   const other = await newConversation(page.request, baseURL!, `잠시 들른 곳 ${tag()}`);
-  const c = await openChat(page, baseURL!, "목록 먼저 첨부");
+  const c = await openChat(page, baseURL!, "목록 먼저 첨부", true);
   await page
     .getByTestId("file-input")
     .setInputFiles([{ name: "보낸첨부.txt", mimeType: "text/plain", buffer: Buffer.from("s") }]);
@@ -1043,7 +1056,7 @@ test("new chat: a first message that failed before its conversation was made, af
   baseURL,
   isMobile,
 }) => {
-  await useAccount(page, SON);
+  await ownAccount(page, baseURL!, "o308-side");
   const other = await newConversation(page.request, baseURL!, `잠깐 간 대화 ${tag()}`);
   await page.goto("/");
   const seen = gate();
@@ -1345,7 +1358,7 @@ test("new chat: its settings refused after its conversation was made (screen lef
   baseURL,
   isMobile,
 }) => {
-  await useAccount(page, SON);
+  await ownAccount(page, baseURL!, "o308-side");
   const other = await newConversation(page.request, baseURL!, `피신한 대화 ${tag()}`);
   await page.goto("/");
   await page
@@ -1612,7 +1625,7 @@ test("new chat: the chip's preview refused after a file made the conversation (s
   baseURL,
   isMobile,
 }) => {
-  await useAccount(page, SON);
+  await ownAccount(page, baseURL!, "o308-side");
   const other = await newConversation(page.request, baseURL!, `미리보기 피신 ${tag()}`);
   await page.goto("/");
   const upload = page.waitForResponse(
@@ -1658,7 +1671,8 @@ test("a proxy's 404 page for the conversation is not a deletion: the refused mes
   baseURL,
   isMobile,
 }) => {
-  const c = await openChat(page, baseURL!, "프록시 404");
+  await ownAccount(page, baseURL!, "o308-side");
+  const c = await openChat(page, baseURL!, "프록시 404", true);
   const name = `o308-${tag()}`;
   const seen = gate();
   const go = gate();
@@ -1793,9 +1807,9 @@ test("refused off screen, then its conversation deleted in another tab: the new-
   baseURL,
   isMobile,
 }) => {
-  await useAccount(page, SON);
+  await ownAccount(page, baseURL!, "o308-side");
   const other = await newConversation(page.request, baseURL!, `떠나 있을 곳 ${tag()}`);
-  const c = await openChat(page, baseURL!, "화면 밖 거절");
+  const c = await openChat(page, baseURL!, "화면 밖 거절", true);
   const name = `o308-${tag()}`;
   const seen = gate();
   const go = gate();
@@ -1836,7 +1850,7 @@ test("new chat: a link clicked while its conversation is made wins — the late 
   baseURL,
   isMobile,
 }) => {
-  await useAccount(page, SON);
+  await ownAccount(page, baseURL!, "o308-side");
   const other = await newConversation(page.request, baseURL!, `먼저 간 곳 ${tag()}`);
   await page.goto("/");
   const seen = gate();
@@ -1889,7 +1903,7 @@ test("unknown off screen, then its conversation deleted: the tray finds out — 
   baseURL,
   isMobile,
 }) => {
-  await useAccount(page, SON);
+  await ownAccount(page, baseURL!, "o308-side");
   const other = await newConversation(page.request, baseURL!, `미확인 뒤 피신 ${tag()}`);
   await page.goto("/");
   let lose = true;
@@ -2013,7 +2027,7 @@ test("held, then the screen left before the owner was known, and the conversatio
   baseURL,
   isMobile,
 }) => {
-  await useAccount(page, SON);
+  await ownAccount(page, baseURL!, "o308-side");
   const other = await newConversation(page.request, baseURL!, `보류 중 떠난 곳 ${tag()}`);
   const c = await newConversation(page.request, baseURL!, `보류 중 지워질 ${tag()}`);
   // Every read of that conversation waits until it is deleted (whoever asks: its page, the tray).
@@ -2048,9 +2062,9 @@ test("refused off screen, then deleted, then back on that conversation's address
   baseURL,
   isMobile,
 }) => {
-  await useAccount(page, SON);
+  await ownAccount(page, baseURL!, "o308-side");
   const other = await newConversation(page.request, baseURL!, `잠깐 들른 ${tag()}`);
-  const c = await openChat(page, baseURL!, "돌아올 지운 대화");
+  const c = await openChat(page, baseURL!, "돌아올 지운 대화", true);
   const name = `o308-${tag()}`;
   const seen = gate();
   const go = gate();
@@ -2094,9 +2108,9 @@ test("put back into a composer that then goes (its conversation found deleted): 
   baseURL,
   isMobile,
 }) => {
-  await useAccount(page, SON);
+  await ownAccount(page, baseURL!, "o308-side");
   const other = await newConversation(page.request, baseURL!, `들렀다 갈 곳 ${tag()}`);
-  const c = await openChat(page, baseURL!, "회수 뒤 지워질 대화");
+  const c = await openChat(page, baseURL!, "회수 뒤 지워질 대화", true);
   const name = `o308-${tag()}`;
   const seen = gate();
   const go = gate();
@@ -2396,9 +2410,9 @@ test("r11: written but its answer lost, seen from another conversation: never pu
   baseURL,
   isMobile,
 }) => {
-  await useAccount(page, SON);
+  await ownAccount(page, baseURL!, "o308-side");
   const other = await newConversation(page.request, baseURL!, `다른 대화 ${tag()}`);
-  const c = await openChat(page, baseURL!, "같은 키로만 갈 곳");
+  const c = await openChat(page, baseURL!, "같은 키로만 갈 곳", true);
   const keys: string[] = [];
   const statuses: number[] = [];
   let lose = true;
@@ -2455,7 +2469,7 @@ test("r10: a held message taken into another composer is not sent by itself when
   baseURL,
   isMobile,
 }) => {
-  await useAccount(page, SON);
+  await ownAccount(page, baseURL!, "o308-side");
   const b = await newConversation(page.request, baseURL!, `옮겨 받을 곳 ${tag()}`);
   const a = await newConversation(page.request, baseURL!, `소유 확인 기다릴 곳 ${tag()}`);
   const go = gate();
@@ -2801,9 +2815,9 @@ test("r11: a conversation's composer takes nothing from the tray until it is kno
   baseURL,
   isMobile,
 }) => {
-  await useAccount(page, SON);
+  await ownAccount(page, baseURL!, "o308-side");
   const b = await newConversation(page.request, baseURL!, `확인 전 회수 금지 ${tag()}`);
-  const c = await openChat(page, baseURL!, "거절 남길 곳");
+  const c = await openChat(page, baseURL!, "거절 남길 곳", true);
   const name = `o308-${tag()}`;
   const sent = gate();
   const answer = gate();
@@ -3064,9 +3078,10 @@ test("r13: a shared reader's Enter (the owner known): nothing optimistic — the
 
 test("r13: new chat — its settings answered late while its conversation is deleted here: never moved there; nothing sent — refused, into the composer again", async ({
   page,
+  baseURL,
   isMobile,
 }) => {
-  await useAccount(page, SON);
+  await ownAccount(page, baseURL!, "o308-side");
   await page.goto("/");
   await page
     .getByTestId("file-input")
@@ -3207,9 +3222,10 @@ test("r13: a held Enter cancelled, the screen left, then the conversation found 
 
 test("r14: new chat — the conversation a file made, its chip removed and that conversation deleted here: the next send makes a new one, stored once there; nothing goes to the deleted one", async ({
   page,
+  baseURL,
   isMobile,
 }) => {
-  await useAccount(page, SON);
+  await ownAccount(page, baseURL!, "o308-side");
   await page.goto("/");
   const made = page.waitForResponse(
     (r) => r.request().method() === "POST" && new URL(r.url()).pathname === "/api/conversations",
