@@ -2671,6 +2671,65 @@ fieldset.plain {
   border-radius: 999px;
   padding: 1px 7px;
 }
+/* #660: the speakers' names, above the lines. */
+.meeting-names {
+  margin: 0 0 8px;
+}
+.meeting-names p {
+  margin: 0 0 4px;
+}
+.meeting-names ul {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  margin: 0 0 4px;
+  padding: 0;
+  list-style: none;
+}
+.meeting-names li {
+  min-width: 0;
+  max-width: 100%;
+}
+.meeting-names ul.editing li {
+  flex: 1 0 100%;
+}
+.meeting-names ul.editing li,
+.meeting-names form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+}
+.meeting-names form,
+.meeting-names form label {
+  flex: 1 1 100%;
+}
+.meeting-names form label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+/* 16 px: a phone does not zoom in on it. */
+.meeting-names input {
+  flex: 1;
+  min-width: 0;
+  font-size: 16px;
+}
+/* Each row's own button at its end, whatever stands before it. */
+.meeting-names ul.editing li > button {
+  margin-left: auto;
+}
+/* A number without a name: the first words it said, on one line. */
+.meeting-first {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.meeting-speaker {
+  overflow-wrap: anywhere;
+}
 /* #287: a line's translation, muted under the original. */
 /* #286 stage 2: the provisional lines — dimmed, after the confirmed transcript. */
 .meeting-provisional {

@@ -10,6 +10,7 @@ import {
 import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "react-router";
 import {
+  MEETING_CLOSED,
   MEETING_CODE_TEXT,
   MEETING_FAILED_TEXT,
   MEETING_LANG_TEXT,
@@ -57,6 +58,7 @@ import {
   type Source,
   type SourceMode,
 } from "./capture.js";
+import { SpeakerNames, type Naming } from "./SpeakerNames.js";
 import { MeetingFollow, viewCheck, type MeetingFollowState } from "./stream.js";
 
 /**
@@ -484,8 +486,25 @@ export function followMinutes(qc: QueryClient, conversationId: string): void {
 }
 
 /**
- * 회의록 다시 만들기 (stage ④, review R10): the failed attempt this page saw is sent; the answer replaces the view and
- * the live stream (ended with the failure) is opened again.
+ * The one way an answer about a meeting under way becomes the state shown (#660): dropped when another state came after
+ * it was asked for — the stream's are newer, or bring this one's change next. (The stream's own: `useMeetingFollow`.)
+ */
+export async function takeAnswer(
+  qc: QueryClient,
+  conversationId: string,
+  ask: () => Promise<MeetingView>,
+): Promise<void> {
+  const key = meetingKey(conversationId);
+  const taken = () => qc.getQueryState(key)?.dataUpdateCount ?? 0;
+  const before = taken();
+  const view = await ask();
+  if (taken() === before) qc.setQueryData(key, view);
+}
+
+/**
+ * 회의록 다시 만들기 (stage ④, review R10): the failed attempt this page saw is sent. The answer is taken as any other
+ * (`takeAnswer`: dropped when another state came meanwhile), and the live stream (ended with the failure) is opened
+ * again: its first state tells of the next attempt either way.
  */
 export async function retryMinutes(
   qc: QueryClient,
@@ -493,9 +512,13 @@ export async function retryMinutes(
   attempt: number,
   reopen: () => void,
 ): Promise<void> {
-  qc.setQueryData(meetingKey(conversationId), await meetingsApi.retryMinutes(conversationId, attempt));
+  await takeAnswer(qc, conversationId, () => meetingsApi.retryMinutes(conversationId, attempt));
   reopen();
 }
+
+/** #660: 회의록 다시 만들기, pressed on attempt `pressed` (null: not), is under way until a later attempt is shown. */
+export const retryPending = (pressed: number | null, v: Pick<MeetingView, "minutes"> | undefined): boolean =>
+  pressed !== null && (v?.minutes?.attempt ?? 0) <= pressed;
 
 /** Ticks every second while `on` (the elapsed time). */
 function useNow(on: boolean): number {
@@ -809,7 +832,10 @@ export function MeetingPanel({
   const [stopping, setStopping] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [folded, setFolded] = useState(startsFolded);
-  const [retrying, setRetrying] = useState(false);
+  const [retried, setRetried] = useState<number | null>(null);
+  const retrying = retryPending(retried, v);
+  /** #660: the speakers' names being corrected. */
+  const [naming, setNaming] = useState<Naming>("closed");
   // #287: the translation's target while it records, and this browser's '번역 숨기기'.
   const [hideTranslation, toggleTranslation] = useHideTranslation();
   const [changing, setChanging] = useState(false);
@@ -856,6 +882,7 @@ export function MeetingPanel({
   const onFold = () => {
     if (folded) reveal();
     setFolded((f) => !f);
+    setNaming("closed");
   };
   // The minutes followed as any reply (PR #278 replan RP2): whenever their state differs from the one last applied —
   // the first state seen too — the conversation is read again.
@@ -884,20 +911,22 @@ export function MeetingPanel({
   const codeText = endText(mine, v);
   const retry = async () => {
     if (!v || retrying) return;
-    setRetrying(true);
+    const attempt = v.minutes?.attempt ?? 0;
+    setRetried(attempt);
     setError(null);
     try {
-      await retryMinutes(qc, conversationId, v.minutes?.attempt ?? 0, live.reopen);
+      await retryMinutes(qc, conversationId, attempt, live.reopen);
     } catch (e) {
+      setRetried(null);
       setError(errorText(e));
-    } finally {
-      setRetrying(false);
+      // Its answer may be lost only: the state as it is now.
+      live.reopen();
     }
   };
   const stop = async () => {
     setStopping(true);
     try {
-      qc.setQueryData(meetingKey(conversationId), await meetingsApi.stop(conversationId, "user"));
+      await takeAnswer(qc, conversationId, () => meetingsApi.stop(conversationId, "user"));
       void qc.invalidateQueries({ queryKey: MEETINGS_KEY });
     } catch (e) {
       setError(errorText(e));
@@ -914,10 +943,7 @@ export function MeetingPanel({
     setChanging(true);
     setError(null);
     try {
-      qc.setQueryData(
-        meetingKey(conversationId),
-        await meetingsApi.setTranslation(conversationId, targetLang),
-      );
+      await takeAnswer(qc, conversationId, () => meetingsApi.setTranslation(conversationId, targetLang));
     } catch (e) {
       setError(errorText(e));
     } finally {
@@ -926,7 +952,27 @@ export function MeetingPanel({
   };
   // What the transcript list shows: the words from the shared cache, each translation from this panel's source only.
   const shown = shownTranscript(transcript.data, tr.source, withTranslations);
-  const shownLines = shown ? meetingLines(shown) : [];
+  // #660: a written name is a number's in the transcript of its own state only: a newer state beside older words (a
+  // stop answered by a meeting already over) waits for the stream's next snapshot — no names, nothing to write.
+  const sameVersion = !!v && shown?.version === v.version;
+  const shownLines = shown ? meetingLines(shown, sameVersion ? v.names : undefined) : [];
+  const canName = sameVersion && MEETING_CLOSED.has(v.status);
+  // One of the two at a time: the minutes made again would read a name half corrected, and close what is being written.
+  const namingLocks = naming === "saving" || (naming === "open" && canName);
+  const nameSpeaker = async (speaker: number, name: string) => {
+    setNaming("saving");
+    try {
+      await meetingsApi.setName(conversationId, { speaker, name, version: shown!.version });
+      // The answer is never shown: the stream opened again brings the state and its transcript together — whatever an
+      // earlier connection still sends is dropped, and an ended one is opened anew.
+      live.reopen();
+    } catch (e) {
+      if (e instanceof ApiError && e.code === "meeting_names_stale") live.reopen();
+      throw e;
+    } finally {
+      setNaming("open");
+    }
+  };
   // Whether there is a translation to hide: of what the list shows (r13).
   const shownTranslated = shownLines.some((l) => l.kind === "speech" && l.translation);
   // #286 stage 2: after the confirmed lines, dimmed — never translated, never from the translation's source.
@@ -1009,7 +1055,7 @@ export function MeetingPanel({
             <button
               type="button"
               className="primary"
-              disabled={retrying}
+              disabled={retrying || namingLocks}
               onClick={() => void retry()}
               data-testid="meeting-retry"
             >
@@ -1017,6 +1063,11 @@ export function MeetingPanel({
             </button>
           )}
         </span>
+        {v?.status === "failed" && namingLocks && (
+          <span className="muted small" data-testid="meeting-retry-locked">
+            이름 고치기를 닫으면 다시 만들 수 있어요.
+          </span>
+        )}
       </div>
       {v?.status === "recording" && !recordingHere && (
         <p className="notice warn small" data-testid="meeting-elsewhere">
@@ -1122,6 +1173,10 @@ export function MeetingPanel({
         folded={folded}
         onFold={onFold}
         hideTranslation={translationHidden}
+        onName={canName ? nameSpeaker : undefined}
+        naming={naming}
+        onNaming={setNaming}
+        namingLocked={retrying}
       />
     </section>
   );
@@ -1183,6 +1238,10 @@ export function Transcript({
   folded,
   onFold,
   hideTranslation,
+  onName,
+  naming = "closed",
+  onNaming,
+  namingLocked,
 }: {
   lines: readonly MeetingLine[];
   /** The server's provisional text, drawn exactly as it is (replan 3, RT8). */
@@ -1195,6 +1254,13 @@ export function Transcript({
   folded: boolean;
   onFold: () => void;
   hideTranslation: boolean;
+  /** #660: writes a speaker's name — only while names can be written. */
+  onName?: ((speaker: number, name: string) => Promise<void>) | undefined;
+  /** #660: whether names are being corrected; while one is saved the list is not folded (its words and error live there). */
+  naming?: Naming;
+  onNaming?: ((n: Naming) => void) | undefined;
+  /** #660: the minutes are asked for again: names wait for the next attempt. */
+  namingLocked?: boolean;
 }) {
   const box = useRef<HTMLDivElement>(null);
   const follow = useRef(true);
@@ -1213,12 +1279,22 @@ export function Transcript({
           type="button"
           className="ghost small"
           aria-expanded={!folded}
+          disabled={naming === "saving"}
           onClick={onFold}
           data-testid="meeting-fold"
         >
           {folded ? "받아쓰기 펼치기" : "받아쓰기 접기"}
         </button>
       </div>
+      {!folded && (
+        <SpeakerNames
+          lines={lines}
+          onName={onName}
+          naming={naming}
+          onNaming={onNaming}
+          locked={namingLocked}
+        />
+      )}
       {!folded && (
         <div
           className="meeting-lines"
@@ -1236,7 +1312,9 @@ export function Transcript({
             l.kind === "speech" ? (
               <p key={l.id} className="meeting-line" data-testid="meeting-line">
                 <span className="meeting-time">[{meetingStamp(l.startMs)}]</span>{" "}
-                {l.speaker !== null && <span className="meeting-speaker">{meetingSpeaker(l.speaker)}</span>}{" "}
+                {l.speaker !== null && (
+                  <span className="meeting-speaker">{l.name ?? meetingSpeaker(l.speaker)}</span>
+                )}{" "}
                 <span data-testid="meeting-line-text">{l.text}</span>
                 {/* #287: the translation under the original (which stays as it is) — muted; hidden by choice. */}
                 {l.translation && !hideTranslation && (

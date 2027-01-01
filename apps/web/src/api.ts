@@ -1403,6 +1403,16 @@ export const meetingsApi = {
   /** 회의록 다시 만들기 (#273 stage ④): the failed attempt this page saw. */
   retryMinutes: async (id: string, attempt: number) =>
     read(MeetingView, await ask("POST", `/api/meetings/${enc(id)}/minutes`, { attempt })),
+  /** #660: one speaker's name ("": none) in the transcript shown (`version`). Given up on after 15 s: folding waits for it. */
+  setName: async (id: string, input: { speaker: number; name: string; version: number }): Promise<void> => {
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), 15_000);
+    try {
+      await ask("PUT", `/api/meetings/${enc(id)}/names`, input, {}, ctl.signal);
+    } finally {
+      clearTimeout(timer);
+    }
+  },
   /** 실시간 번역 (#287, PR #289 r2): whether a meeting started with this choice of the chip could be translated. */
   translationAccess: async (s: ChatSettings | null | undefined) => {
     const q = new URLSearchParams();
