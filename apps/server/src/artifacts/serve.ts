@@ -1050,6 +1050,10 @@ export function attachment(title: string, ext: string, cut = false): string {
   );
 }
 
+/** Percent-encoded as RFC 5987 takes it: `encodeURIComponent` leaves `'`, `(`, `)` and `*` as they are. */
+const encoded = (name: string) =>
+  encodeURIComponent(name).replace(/['()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+
 /** The header; undefined when a name in it — whole, ASCII, percent-encoded; not the header's own words — holds a known secret. */
 function namedAttachment(title: string, ext: string): string | undefined {
   const clean = title
@@ -1061,7 +1065,7 @@ function namedAttachment(title: string, ext: string): string | undefined {
   const base = Array.from(clean).slice(0, 100).join("") || "artifact";
   const ascii = base.replace(/[^\x20-\x7e]/g, "_").replace(/[%;]/g, "_");
   const full = `${base}.${ext}`;
-  const names = [full, `${ascii}.${ext}`, encodeURIComponent(full)];
+  const names = [full, `${ascii}.${ext}`, encoded(full)];
   if (names.some((n) => scrubKnown(n, { tail: false }) !== n)) return undefined;
   return `attachment; filename="${names[1]}"; filename*=UTF-8''${names[2]}`;
 }

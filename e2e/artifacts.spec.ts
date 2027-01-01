@@ -474,7 +474,7 @@ test("an expired gate or session never turns into a saved PNG/PDF (login page, r
 const exported = (format: "png" | "pdf", title: string, cut = false) => ({
   contentType: format === "png" ? "image/png" : "application/pdf",
   headers: {
-    "content-disposition": `attachment; filename="artifact.${format}"; filename*=UTF-8''${encodeURIComponent(`${cut ? "(일부) " : ""}${title}.${format}`)}`,
+    "content-disposition": `attachment; filename="artifact.${format}"; filename*=UTF-8''${cut ? "%28%EC%9D%BC%EB%B6%80%29%20" : ""}${encodeURIComponent(`${title}.${format}`)}`,
     ...(cut ? { "x-artifact-cut": "1" } : {}),
   },
   body: cut ? Buffer.concat([PNG_MAGIC, Buffer.from("cut")]) : PNG_MAGIC,

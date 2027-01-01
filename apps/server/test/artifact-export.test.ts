@@ -900,7 +900,10 @@ describe("export routes (#51)", { timeout: 30_000 }, () => {
       expect(r.statusCode, r.body).toBe(201);
       return r;
     };
-    const named = (name: string) => `filename*=UTF-8''${encodeURIComponent(name)}`;
+    /** `name` as it is sent, percent-encoded: written out here, not made the way the server makes it. */
+    const named = (name: string) => `filename*=UTF-8''${name}`;
+    const mark = "%28%EC%9D%BC%EB%B6%80%29%20"; // "(일부) "
+    const title = "%EA%B8%B4%20%EB%AC%B8%EC%84%9C"; // "긴 문서"
     /** One file as the owner, a family member and a visitor of the public link get it. */
     const everyone = async (kind: ArtifactKind, body: Record<string, unknown>) => {
       const id = mk(kind, body);
@@ -928,17 +931,17 @@ describe("export routes (#51)", { timeout: 30_000 }, () => {
     for (const none of [{ cut: false }, {}]) {
       extra = none;
       for (const r of await html("png"))
-        expect(r).toMatchObject({ name: named("긴 문서.png"), header: undefined });
+        expect(r).toMatchObject({ name: named(`${title}.png`), header: undefined });
     }
     for (const r of await html("pdf"))
-      expect(r).toMatchObject({ name: named("긴 문서.pdf"), header: undefined });
+      expect(r).toMatchObject({ name: named(`${title}.pdf`), header: undefined });
     const drawn = await everyone("chart", { title: "매출", chart: JSON.parse(chart) });
     for (const r of await drawn("png"))
-      expect(r).toMatchObject({ name: named("매출.png"), header: undefined });
+      expect(r).toMatchObject({ name: named("%EB%A7%A4%EC%B6%9C.png"), header: undefined });
 
     extra = { cut: true };
     const now = await html("png");
-    expect(now.map((r) => r.name)).toEqual(Array(3).fill(named("(일부) 긴 문서.png")));
+    expect(now.map((r) => r.name)).toEqual(Array(3).fill(named(`${mark}${title}.png`)));
     // The public page runs no script that could read one: its answer has no header for it.
     expect(now.map((r) => r.header)).toEqual(["1", "1", undefined]);
     expect(now.map((r) => r.headers.filter((h) => h !== "x-artifact-cut"))).toEqual(
@@ -950,13 +953,13 @@ describe("export routes (#51)", { timeout: 30_000 }, () => {
       title: "가".repeat(130),
       content: "<svg xmlns='http://www.w3.org/2000/svg'></svg>",
     });
-    for (const r of await long("png")) expect(r.name).toBe(named(`(일부) ${"가".repeat(95)}.png`));
+    for (const r of await long("png")) expect(r.name).toBe(named(`${mark}${"%EA%B0%80".repeat(95)}.png`));
 
     // The name is checked once it is complete (#292; a colon is replaced in it only). One that holds a registered value,
     // in the title or reaching from the mark into it, goes as the fixed name, without the mark.
     const id = crypto.randomUUID();
     const secret = await everyone("html", { title: `synthetic:${id}`, content: "<p>x</p>" });
-    const marked = `(일부) synthetic_${id}.png`;
+    const marked = `${mark}synthetic_${id}.png`;
     for (const r of await secret("png")) expect(r.name).toBe(named(marked));
     for (const value of [`synthetic_${id}`, `부) synthetic_${id}`]) {
       knownSecrets.add(value);
