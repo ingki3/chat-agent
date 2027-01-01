@@ -1583,8 +1583,8 @@ test.describe("whatever a slide holds, wherever it stands (C9)", () => {
       );
       const got = cases.map(({ n, i }, k) => `${n} ${i} ${under[k]}`);
       // Five beside a wide table, where nothing scrolls: the table's own rule, as before.
-      const own = (i: number) => i === 2 && view !== VIEWS[0];
-      for (const [k, { n, i }] of cases.entries()) if (!own(i)) expect(got[k]).toBe(`${n} ${i} ${n > 5}`);
+      const own = (n: number, i: number) => n === 5 && i === 2 && view !== VIEWS[0];
+      for (const [k, { n, i }] of cases.entries()) if (!own(n, i)) expect(got[k]).toBe(`${n} ${i} ${n > 5}`);
       expect((await outside(page)).flatMap((o, k) => (o ? [`${got[k]}: ${o}`] : []))).toEqual([]);
     });
   for (const id of STYLES)
@@ -1616,11 +1616,17 @@ test.describe("whatever a slide holds, wherever it stands (C9)", () => {
       }) => {
         const slides = PLACED.map(([, d]) => d);
         await show(page, deckHtml("발표", slides, id), view);
-        // What the export does to a wide table first (#621).
-        if (view.media === "print") expect(await page.evaluate(fitTables(1e9))).toBe("ok");
-        const got = await outside(page);
-        expect(got).toHaveLength(slides.length);
-        expect(got.flatMap((o, i) => (o ? [`${PLACED[i]![0]}: ${o}`] : []))).toEqual([]);
+        const inside = async () => {
+          const got = await outside(page);
+          expect(got).toHaveLength(slides.length);
+          expect(got.flatMap((o, i) => (o ? [`${PLACED[i]![0]}: ${o}`] : []))).toEqual([]);
+        };
+        if (view.media === "print") {
+          // These two keep inside on a browser's own paper too; every style does once the export has fitted it (#621).
+          if (id === "evidence" || id === "bigword") await inside();
+          expect(await page.evaluate(fitTables(1e9))).toBe("ok");
+        }
+        await inside();
       });
   for (const id of ["evidence", "bigword"] as const) {
     test(`${id}: a long verdict takes no room from the short words beside it, on paper`, async ({ page }) => {
