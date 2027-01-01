@@ -4,6 +4,7 @@ import path from "node:path";
 import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
 import {
   AUDIO_LIMITS,
+  MEETING_CLOSED,
   MEETING_FAILED_SHORT,
   MEETING_LIMITS,
   MEETING_MINUTES_PROMPT,
@@ -11,6 +12,7 @@ import {
   MEETING_OPEN,
   MEETING_STREAMS_PER_MEETING,
   MEETING_LIVE,
+  meetingNameOf,
   meetingProvisionalText,
   MEETING_PROVISIONAL_JOIN,
   MEETING_LIVE_LOG_CODES,
@@ -28,7 +30,13 @@ import {
   type MeetingView,
 } from "@agentlee/shared";
 import type { Db } from "../db/client.js";
-import { artifacts, meetingPieces, meetings, meetingTranslationTargets } from "../db/schema.js";
+import {
+  artifacts,
+  meetingPieces,
+  meetings,
+  meetingSpeakerNames,
+  meetingTranslationTargets,
+} from "../db/schema.js";
 import type { SettingsStore } from "../db/settings-store.js";
 import type { ConversationRow, ConversationStore } from "../conversations/store.js";
 import type { AudioState } from "../audio/packages.js";
@@ -47,7 +55,13 @@ import {
   type RunManager,
   type RunRow,
 } from "../runtime/runs.js";
-import { KNOWN_PLACEHOLDER, knownMasks, knownSecrets, type KnownSecrets } from "../secrets/known.js";
+import {
+  KNOWN_PLACEHOLDER,
+  knownMasks,
+  knownSecrets,
+  scrubKnown,
+  type KnownSecrets,
+} from "../secrets/known.js";
 import {
   jsonHolds,
   SECRET_BLOCKED,
@@ -1236,7 +1250,52 @@ export class MeetingService {
         }),
         active: this.translator?.isActive(conversationId) ?? false,
       },
+      names: this.names(conversationId),
     };
+  }
+
+  /** #660: the names its owner wrote, masked at this read too. */
+  private names(conversationId: string): { speaker: number; name: string }[] {
+    const t = meetingSpeakerNames;
+    return this.o.db
+      .select({ speaker: t.speaker, name: t.name })
+      .from(t)
+      .where(eq(t.meetingId, conversationId))
+      .orderBy(asc(t.speaker))
+      .all()
+      .map((r) => ({ speaker: r.speaker, name: this.scrubbed(r.name) }));
+  }
+
+  private scrubbed(text: string): string {
+    return scrubKnown(text, { registry: this.o.registry ?? knownSecrets });
+  }
+
+  /**
+   * #660: one speaker's name as its owner writes it ("": none) — only once the meeting is over: its numbers no longer
+   * change (a stopped, failed or finished meeting never gets another final pass) and no minutes are being written —
+   * and only for the transcript its page shows: a number seen before the final pass may be another person's now.
+   */
+  setName(conversationId: string, input: { speaker: number; name: string; version: number }): void {
+    const { speaker } = input;
+    const name = meetingNameOf(input.name);
+    if (name === null) throw new MeetingRefusal("meeting_name_invalid", 400);
+    this.o.db.$client
+      .transaction(() => {
+        const m = this.get(conversationId);
+        if (!m) throw new MeetingRefusal("not_found", 404);
+        if (!MEETING_CLOSED.has(m.status)) throw new MeetingRefusal("meeting_names_closed", 409);
+        if (m.transcriptVersion !== input.version) throw new MeetingRefusal("meeting_names_stale", 409);
+        if (!this.pieces(conversationId).some((p) => p.segments?.some((s) => s.speaker === speaker)))
+          throw new MeetingRefusal("meeting_name_invalid", 400);
+        const set = { name: this.scrubbed(name), updatedAt: this.now() };
+        this.o.db
+          .insert(meetingSpeakerNames)
+          .values({ meetingId: conversationId, speaker, ...set })
+          .onConflictDoUpdate({ target: [meetingSpeakerNames.meetingId, meetingSpeakerNames.speaker], set })
+          .run();
+      })
+      .immediate();
+    this.changed(conversationId);
   }
 
   /**

@@ -16,6 +16,7 @@ import {
   MEETING_SHA_HEADER,
   RetryMinutesRequest,
   SetMeetingAdminRequest,
+  SetMeetingNameRequest,
   SetMeetingTranslationRequest,
   MeetingTranslationAccessQuery,
   StopMeetingRequest,
@@ -120,6 +121,7 @@ export function readCapped(
  * - `POST /api/meetings/:id/stop` — the owner stops it (a failure the page saw, or 녹음 중단)
  * - `POST /api/meetings/:id/minutes` — 회의록 다시 만들기 after failed minutes (stage ④, the owner only)
  * - `PUT /api/meetings/:id/translation` — 실시간 번역's target from the next line on, or off (#287, the owner only)
+ * - `PUT /api/meetings/:id/names` — one speaker's name, once the meeting is over (#660, the owner only)
  * - `GET`/`PUT /api/admin/meetings` — the admin's 회의록 모드 switch (off by default)
  */
 export function registerMeetingRoutes(
@@ -143,9 +145,9 @@ export function registerMeetingRoutes(
     meetings.enabled() ? undefined : refuse(reply, new MeetingRefusal("meeting_disabled", 403), close);
   /**
    * The start's judgement of the last process's meetings still to come (PR #278 replan RP1): every route that changes
-   * a meeting — making one, a piece, 회의 종료, stop, 회의록 다시 만들기 — answers 503 `meeting_unavailable` before it
-   * touches anything. Reads stay open. The five ask it first, then the switch (`writable`): one answer whatever
-   * the route (review r4 P3).
+   * a meeting — from making one to writing a speaker's name — answers 503 `meeting_unavailable` before it touches
+   * anything. Reads stay open. Each asks it first, then the switch (`writable`): one answer whatever the route
+   * (review r4 P3).
    */
   const ready = (reply: FastifyReply, close = false) =>
     meetings.bootPending() ? refuse(reply, new MeetingRefusal("meeting_unavailable", 503), close) : undefined;
@@ -367,6 +369,26 @@ export function registerMeetingRoutes(
       if (!body.success) return send(reply, 400, { error: "invalid_request" });
       try {
         return send(reply, 200, meetings.setTranslation(req.params.id, body.data.targetLang));
+      } catch (e) {
+        return refuse(reply, e);
+      }
+    },
+  );
+
+  /**
+   * #660: one speaker's name (empty: none) — the same gates as every write; 409 `meeting_names_closed` until it is over.
+   * Says only that it is stored: the page reads the state and the transcript together, from a new stream.
+   */
+  app.put<{ Params: { id: string } }>(
+    "/api/meetings/:id/names",
+    { config: own("write") },
+    async (req, reply) => {
+      if (writable(reply)) return reply;
+      const body = SetMeetingNameRequest.safeParse(req.body ?? {});
+      if (!body.success) return send(reply, 400, { error: "invalid_request" });
+      try {
+        meetings.setName(req.params.id, body.data);
+        return send(reply, 204, undefined);
       } catch (e) {
         return refuse(reply, e);
       }

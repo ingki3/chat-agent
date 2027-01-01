@@ -373,9 +373,19 @@ describe("templates", () => {
       tools: ["meeting_transcript"],
       now: NOW,
     });
-    expect(meeting.versions).toEqual(["common@23", "meeting@2"]);
+    expect(meeting.versions).toEqual(["common@23", "meeting@3"]);
     expect(meeting.text).toContain("`artifact_create`를 **한 번만** 부른다. `kind`는 `markdown`이다.");
     expect(meeting.text).toContain("회의록은 회의 대화의 지침을 따른다");
+    // #660: a name in the parentheses is the user's — written as it is; a guessed name is only for a speaker without one.
+    expect(meeting.text).toContain(
+      '- 대본에서 "화자 n" 바로 뒤 괄호 안의 이름(`화자 1(홍길동)`)은 사용자가 적은 것이다. 답변과 회의록에 그대로 쓰고 "(추정)"을 붙이지 않는다.\n',
+    );
+    expect(meeting.text).toContain(
+      '괄호 안에 이름이 없는 화자의 이름은 대본에 소개하는 말이 있을 때만 쓰고 "(추정)"을 붙인다.',
+    );
+    expect(meeting.text).toContain(
+      '`## 참석자`: 화자마다 한 줄. 괄호 안에 이름이 있는 화자는 그 이름을 그대로 쓴다. 괄호 안에 이름이 없는 화자만 소개·호명·자기소개 같은 근거가 대본에 있을 때 이름을 쓰고 "(추정)"을 붙인다. 근거가 없으면 "화자 n"으로 둔다.',
+    );
     for (const line of meeting.text.split("\n").filter((l) => l.includes("회의록")))
       expect(line).not.toMatch(/`html`/);
   });

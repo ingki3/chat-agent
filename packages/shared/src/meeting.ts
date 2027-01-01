@@ -1,3 +1,4 @@
+import type { SetName } from "./meeting-names.js";
 import { z } from "zod";
 import { ChangeSettingsRequest, Conversation } from "./chat.js";
 
@@ -124,6 +125,10 @@ export const MEETING_CODES = [
   "meeting_minutes_missing",
   /** 회의록 다시 만들기 for a meeting whose minutes are done, or that was stopped or is still recording. */
   "meeting_minutes_conflict",
+  /** #660: a speaker's name while the numbers may still change, for a transcript since changed, or not a name. */
+  "meeting_names_closed",
+  "meeting_names_stale",
+  "meeting_name_invalid",
   /**
    * 실시간 번역 (#287): why translation cannot be turned on — the meeting's runtime is not Claude, Haiku 5.5 is not
    * allowed for this user on that connection, there is no usable Claude connection — or (`…_unavailable`) any of them
@@ -311,6 +316,8 @@ export const MeetingView = z.object({
     .optional(),
   /** 실시간 번역 (#287): the languages, whether it can be turned on now, whether lines are still translated. */
   translation: MeetingTranslationView.optional(),
+  /** #660: the names its owner wrote ("": this number stays a number). */
+  names: z.array(z.object({ speaker: z.number().int(), name: z.string() })).optional(),
 });
 export type MeetingView = z.infer<typeof MeetingView>;
 
@@ -408,6 +415,9 @@ export const MEETING_ERRORS: Record<string, string> = {
   meeting_too_long: "회의가 2시간을 넘었어요.",
   meeting_private: "회의 대화는 본인만 볼 수 있어요. 완성된 회의록만 공유할 수 있어요.",
   meeting_minutes_conflict: "지금은 회의록을 다시 만들 수 없어요. 화면을 새로 고쳐 보세요.",
+  meeting_names_closed: "회의록을 다시 만드는 중이라 저장하지 못했어요.",
+  meeting_names_stale: "그사이 대본이 바뀌었어요. 누가 한 말인지 다시 보고 저장해 주세요.",
+  meeting_name_invalid: "이름은 30자까지, 글자와 숫자, 띄어쓰기, . - ' · 만 쓸 수 있어요.",
   ...MEETING_TRANSLATION_TEXT,
 };
 
@@ -454,6 +464,14 @@ export const MEETING_MINUTES_PROMPT = "회의가 끝났어요. 회의록을 작�
 
 /** `POST /api/meetings/:id/minutes` (회의록 다시 만들기): the failed attempt the page saw (review R10). */
 export const RetryMinutesRequest = z.object({ attempt: z.number().int().min(0) }).strict();
+
+/**
+ * `PUT /api/meetings/:id/names` (#660): one speaker's name — empty: none. Its letters and length, once tidied:
+ * `meetingNameOf`. `version`: of the transcript the page shows — the number is that transcript's.
+ */
+export const SetMeetingNameRequest = z
+  .object({ speaker: z.number().int().min(0), name: z.string(), version: z.number().int() })
+  .strict();
 
 /** The one line shown before recording (확정 사항 6). */
 export const MEETING_PRIVACY_NOTICE = "음성은 이 Mac에서만 받아쓰고, 받아쓴 글은 선택한 런타임에 전달돼요";
@@ -531,6 +549,8 @@ export type MeetingLine =
       index: number;
       startMs: number;
       speaker: number | null;
+      /** #660: the name its owner wrote for that number. */
+      name?: string | undefined;
       text: string;
       /** 실시간 번역 (#287): the page's display field (`meetingLineText` never reads it). */
       translation?: MeetingLineTranslation | undefined;
@@ -542,8 +562,13 @@ export type MeetingLine =
  * and the turn's note. A segment's held words (`liveTail`) follow its stored ones; a segment with no words yet is
  * left out.
  */
-export function meetingLines(t: Pick<MeetingTranscript, "pieces" | "liveTail">): MeetingLine[] {
+export function meetingLines(
+  t: Pick<MeetingTranscript, "pieces" | "liveTail">,
+  /** #660: the names its owner wrote (`MeetingView.names`). */
+  set: readonly SetName[] = [],
+): MeetingLine[] {
   const live = new Map((t.liveTail ?? []).map((l) => [`${l.seq}.${l.index}`, l.text]));
+  const names = new Map(set.map((n) => [n.speaker, n.name]));
   return t.pieces.flatMap((p): MeetingLine[] => {
     if (p.status === "failed" || p.status === "missing")
       return [{ kind: "gap", id: `${p.seq}.0`, seq: p.seq, index: 0, code: p.errorCode }];
@@ -551,6 +576,7 @@ export function meetingLines(t: Pick<MeetingTranscript, "pieces" | "liveTail">):
     const out: MeetingLine[] = p.segments.flatMap((s, index): MeetingLine[] => {
       const id = `${p.seq}.${index}`;
       const text = s.text + (live.get(id) ?? "");
+      const name = s.speaker === null ? undefined : names.get(s.speaker);
       return text
         ? [
             {
@@ -560,6 +586,7 @@ export function meetingLines(t: Pick<MeetingTranscript, "pieces" | "liveTail">):
               index,
               startMs: s.startMs,
               speaker: s.speaker,
+              ...(name ? { name } : {}),
               text,
               ...(s.translation ? { translation: s.translation } : {}),
             },
@@ -586,11 +613,11 @@ export const meetingGapText = (code: string | null): string =>
 export const meetingSpeaker = (speaker: number | null): string | null =>
   speaker === null ? null : `화자 ${speaker + 1}`;
 
-/** A line as the model reads it: `[mm:ss] 화자 n: 글` (no speaker: `[mm:ss] 글`), a gap `[--:--] (…)`. */
+/** A line as the model reads it: `[mm:ss] 화자 n: 글` (named, #660: `화자 n(이름)`; no speaker: `[mm:ss] 글`), a gap `[--:--] (…)`. */
 export function meetingLineText(l: MeetingLine): string {
   if (l.kind === "speech") {
     const who = meetingSpeaker(l.speaker);
-    return `[${meetingStamp(l.startMs)}] ${who ? `${who}: ` : ""}${l.text}`;
+    return `[${meetingStamp(l.startMs)}] ${who ? `${who}${l.name ? `(${l.name})` : ""}: ` : ""}${l.text}`;
   }
   const what = l.kind === "gap" ? "받아쓰기 없음" : "끝부분 받아쓰기 없음";
   return `[--:--] (조각 ${l.seq} ${what}: ${meetingGapText(l.code)})`;

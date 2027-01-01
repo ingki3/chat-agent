@@ -3,7 +3,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { MemoryRouter } from "react-router";
 import { InfiniteQueryObserver, QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import type { MeetingView } from "@agentlee/shared";
+import type { MeetingTranscript, MeetingView } from "@agentlee/shared";
 import {
   followMinutes,
   MeetingPanel,
@@ -11,6 +11,8 @@ import {
   minutesChanged,
   minutesKeyOf,
   retryMinutes,
+  retryPending,
+  takeAnswer,
   transcriptHead,
 } from "../src/meeting/Meeting.js";
 
@@ -48,9 +50,10 @@ const view = (o: Partial<MeetingView>): MeetingView => ({
   ...o,
 });
 
-function render(v: MeetingView) {
+function render(v: MeetingView, transcript?: MeetingTranscript) {
   const client = new QueryClient();
   client.setQueryData(["meeting", v.conversationId], v);
+  if (transcript) client.setQueryData(["meeting-transcript", v.conversationId], transcript);
   return renderToStaticMarkup(
     createElement(
       MemoryRouter,
@@ -232,4 +235,82 @@ it("회의록 다시 만들기: the failed attempt seen is sent, the answer show
   call.mockRejectedValueOnce(new Error("409"));
   await expect(retryMinutes(qc, "m", 1, reopen)).rejects.toThrow("409");
   expect(reopen).toHaveBeenCalledTimes(1);
+});
+
+it("#660: 회의록 다시 만들기 is under way until the state shown is a later attempt's, whatever was answered before", async () => {
+  const { meetingsApi } = await import("../src/api.js");
+  const at = (attempt: number, status: MeetingView["status"]) =>
+    view({ status, minutes: { runId: null, artifactId: null, attempt } });
+  const qc = new QueryClient();
+  const key = ["meeting", "m"];
+  const pending = () => retryPending(1, qc.getQueryData<MeetingView>(key));
+  qc.setQueryData(key, at(1, "failed"));
+  vi.spyOn(meetingsApi, "retryMinutes").mockImplementation(async () => {
+    // The stream's late state of the attempt that failed comes before the answer.
+    qc.setQueryData(key, at(1, "failed"));
+    return at(2, "finalizing");
+  });
+  const reopen = vi.fn();
+  await retryMinutes(qc, "m", 1, reopen);
+  expect(reopen).toHaveBeenCalledTimes(1);
+  expect(pending()).toBe(true);
+  // The new connection's first state.
+  qc.setQueryData(key, at(2, "finalizing"));
+  expect(pending()).toBe(false);
+  // That attempt failed too; nothing pressed.
+  expect(retryPending(1, at(2, "failed"))).toBe(false);
+  expect(retryPending(null, at(1, "failed"))).toBe(false);
+});
+
+it("#660: an answer that comes after another state is dropped — even one the same as before; else it is shown", async () => {
+  const qc = new QueryClient();
+  const key = ["meeting", "m"];
+  const [old, now] = [
+    view({ status: "stopped" }),
+    view({ status: "stopped", names: [{ speaker: 1, name: "김서연" }] }),
+  ];
+  let answer!: (v: MeetingView) => void;
+  const ask = () => new Promise<MeetingView>((ok) => (answer = ok));
+  for (const state of [now, { ...now }]) {
+    const late = takeAnswer(qc, "m", ask);
+    qc.setQueryData(key, state);
+    answer(old);
+    await late;
+    expect(qc.getQueryData(key)).toEqual(now);
+  }
+  const alone = takeAnswer(qc, "m", ask);
+  answer(old);
+  await alone;
+  expect(qc.getQueryData(key)).toEqual(old);
+  // Two asked at once: the first answer is the state; the other, asked before it came, is dropped.
+  const first = takeAnswer(qc, "m", ask);
+  const one = answer;
+  const second = takeAnswer(qc, "m", ask);
+  answer(now);
+  await second;
+  one(old);
+  await first;
+  expect(qc.getQueryData(key)).toEqual(now);
+});
+
+it("#660 P1-1: a state newer than the words shown: no written name on them, nothing to write; the same version: both", () => {
+  const words: MeetingTranscript = {
+    version: 3,
+    pieces: [
+      {
+        seq: 1,
+        status: "done",
+        errorCode: null,
+        segments: [{ startMs: 0, endMs: 1000, speaker: 0, text: "시작하죠." }],
+      },
+    ],
+  };
+  const at = (version: number) =>
+    render(
+      view({ status: "done", finalPass: "final", version, names: [{ speaker: 0, name: "홍길동" }] }),
+      words,
+    );
+  expect(at(5)).toContain("시작하죠.");
+  expect(at(5)).not.toMatch(/홍길동|이름 고치기/);
+  expect(at(3)).toMatch(/이름 고치기[^]*홍길동|홍길동[^]*이름 고치기/);
 });

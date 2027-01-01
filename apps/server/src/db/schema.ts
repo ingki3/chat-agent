@@ -2150,6 +2150,23 @@ export const meetingPieces = sqliteTable(
 );
 
 /**
+ * #660: the names a meeting's owner wrote for its speaker numbers, once the numbers no longer change ("": this number
+ * stays a number).
+ */
+export const meetingSpeakerNames = sqliteTable(
+  "meeting_speaker_names",
+  {
+    meetingId: text("meeting_id")
+      .notNull()
+      .references(() => meetings.conversationId, { onDelete: "cascade" }),
+    speaker: integer("speaker").notNull(),
+    name: text("name").notNull(),
+    updatedAt: integer("updated_at").notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.meetingId, t.speaker] })],
+);
+
+/**
  * 실시간 번역 (#287, T5): where a meeting's translation target changed — the server's line boundary `(from_seq,
  * from_index)` (the first line that did not exist yet when it changed) and the target from there on (null: off). A
  * line's target is the last boundary at or before it (in `seq`, then segment order), so a retry keeps the target its

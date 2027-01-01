@@ -105,6 +105,7 @@ describe("database", () => {
       "fork_items",
       "forks",
       "meeting_pieces",
+      "meeting_speaker_names",
       "meeting_translation_targets",
       "meeting_translations",
       "meetings",

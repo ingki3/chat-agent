@@ -37,6 +37,7 @@ export * from "./media.js";
 export * from "./video.js";
 export * from "./compose.js";
 export * from "./meeting.js";
+export * from "./meeting-names.js";
 export * from "./meeting-live.js";
 export * from "./build.js";
 export * from "./visual/index.js";
