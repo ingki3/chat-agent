@@ -181,6 +181,8 @@ export default defineConfig({
       FAKE_RUNTIME_IN_PRODUCTION: "e2e",
       // Public artifact links (#204, e2e/public-links.spec.ts).
       PUBLIC_LINKS_ENABLED: "1",
+      // 토론 (#665, e2e/discussion.spec.ts): off unless 1.
+      DISCUSSION_ENABLED: "1",
     },
     reuseExistingServer: false,
     timeout: 30_000,

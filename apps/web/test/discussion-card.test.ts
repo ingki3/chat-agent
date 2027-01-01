@@ -1,0 +1,634 @@
+import { createElement, type ReactNode } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { environmentManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import {
+  DISCUSSION_FAILURE_TEXT,
+  ResearchErrorCode,
+  type DiscussionJob,
+  type DiscussionTurn,
+  type ResearchJob,
+  type RuntimeOption,
+} from "@agentlee/shared";
+import { ApiError, discussion, DISCUSSION_OFF_TEXT, research } from "../src/api.js";
+import { DiscussionCard } from "../src/chat/DiscussionCard.js";
+import {
+  askErrorText,
+  discussionOff,
+  FILES_TEXT,
+  LONG_TEXT,
+  NOT_CLAUDE_TEXT,
+  topicOff,
+  UNKNOWN_TEXT,
+} from "../src/chat/discussion.js";
+import { ResearchCard } from "../src/chat/ResearchCard.js";
+import { FakeElement, stage } from "./helpers/fake-page.js";
+
+/** 토론 (#665): whether one may be started (C1, C21), and the card of a job as it stands (C2, C10, C13–C15, C17). */
+const PEOPLE = [
+  { id: "p1", name: "가람", care: "값", against: false },
+  { id: "p2", name: "나루", care: "시간", against: false },
+  { id: "p3", name: "다온", care: "자리", against: true },
+];
+const turn = (person: string, round: 1 | 2 | 3, over: Partial<DiscussionTurn> = {}): DiscussionTurn => ({
+  person,
+  round,
+  status: "done",
+  line: `${person}-${round} 줄임`,
+  body: `${person}-${round} 본문`,
+  changed: "",
+  objection: "",
+  ...over,
+});
+const job = (over: Partial<DiscussionJob> = {}): DiscussionJob => ({
+  kind: "discussion",
+  id: "j1",
+  conversationId: "c1",
+  messageId: "m1",
+  status: "done",
+  question: "주제",
+  clarify: null,
+  plan: { title: "작은 부엌", mode: "analyze", people: PEOPLE, estimateMinutes: 4 },
+  turns: ([1, 2, 3] as const).flatMap((r) => PEOPLE.map((p) => turn(p.id, r))),
+  closing: true,
+  document: true,
+  errorCode: null,
+  createdAt: 0,
+  approvedAt: 1000,
+  deadlineAt: 901_000,
+  endedAt: 126_000,
+  version: 3,
+  owned: true,
+  open: true,
+  ...over,
+});
+const render = (j: DiscussionJob) => {
+  const client = new QueryClient();
+  client.setQueryData(["research", j.id], j);
+  return renderToStaticMarkup(
+    createElement(QueryClientProvider, { client }, createElement(DiscussionCard, { jobId: j.id })),
+  );
+};
+const BUTTONS = /discussion-(approve|edit|cancel|stop)|답하기<|aria-label="종류"/;
+
+describe("discussionOff: on only once the server said so (C21)", () => {
+  const claude = (discussion?: boolean) =>
+    [
+      { runtime: "claude-code", models: [], needsConnection: false, connections: [], discussion },
+    ] as RuntimeOption[];
+  const codex = [
+    { runtime: "codex", models: [], needsConnection: false, connections: [] },
+  ] as unknown as RuntimeOption[];
+  it.each([
+    ["said on", { data: claude(true), isError: false }, undefined, null],
+    ["… in a Codex conversation", { data: claude(true), isError: false }, "codex", NOT_CLAUDE_TEXT],
+    ["said off", { data: claude(false), isError: false }, "claude-code", DISCUSSION_OFF_TEXT],
+    ["not said", { data: claude(), isError: false }, "claude-code", DISCUSSION_OFF_TEXT],
+    ["no Claude to use", { data: codex, isError: false }, "claude-code", DISCUSSION_OFF_TEXT],
+    ["not read yet", { data: undefined, isError: false }, "claude-code", UNKNOWN_TEXT],
+    ["the read failed", { data: undefined, isError: true }, "claude-code", UNKNOWN_TEXT],
+    ["… after one that said on", { data: claude(true), isError: true }, "claude-code", UNKNOWN_TEXT],
+  ])("%s", (_, usable, runtime, why) => expect(discussionOff(usable, runtime)).toBe(why));
+  it("its topic: no file, 2,000 characters at most", () => {
+    expect(topicOff("가".repeat(2000) + " ", false)).toBeNull();
+    expect(topicOff("가".repeat(2001), false)).toBe(LONG_TEXT);
+    expect(topicOff("글", true)).toBe(FILES_TEXT);
+  });
+  it("a refusal says 토론 of a 토론, and 깊이 조사's own words of a 깊이 조사", () => {
+    const e = (code: string) => new ApiError(409, code);
+    expect(askErrorText("discussion", e("discussion_off"))).toBe(DISCUSSION_OFF_TEXT);
+    expect(askErrorText("discussion", e("research_busy"))).toContain("진행 중인 토론이나 깊이 조사가");
+    expect(askErrorText("research", e("research_busy"))).toBe(
+      "진행 중인 깊이 조사가 있어요. 끝나거나 멈춘 뒤에 시작하세요.",
+    );
+    expect(askErrorText("discussion", e("not_found"))).toBe("찾을 수 없어요.");
+  });
+});
+
+describe("the card", () => {
+  it("first seen over: ①② in one line, ③ what changed and what stays, each to be opened (C13)", () => {
+    const html = render(
+      job({
+        turns: [
+          ...job().turns.slice(0, 6),
+          turn("p1", 3, { changed: "값을 낮췄다", objection: "그래도 비싸다" }),
+        ],
+      }),
+    );
+    expect(html).toContain("p1-1 줄임");
+    expect(html).toContain("p2-2 줄임");
+    expect(html).not.toContain("본문");
+    expect(html).toContain("값을 낮췄다");
+    expect(html).toContain("그래도 비싸다");
+    expect(html).toContain("세 사람 · 글 7개 · 2분 05초");
+    expect(html).toContain("모두 펼치기");
+    expect(html).not.toContain("토론 기록 문서를 만들지 못했어요");
+  });
+  it("what was not written is said so, never left out (C10)", () => {
+    const html = render(job());
+    expect(html.match(/적지 않았어요/g)).toHaveLength(6);
+  });
+  it("still going: each text whole, who is writing and who waits, 중지 (C12)", () => {
+    const html = render(
+      job({
+        status: "researching",
+        endedAt: null,
+        turns: [
+          ...job().turns.slice(0, 3),
+          turn("p1", 2),
+          turn("p2", 2, { status: "running" }),
+          turn("p3", 2, { status: "waiting" }),
+          ...PEOPLE.map((p) => turn(p.id, 3, { status: "waiting" })),
+        ],
+      }),
+    );
+    expect(html).toContain("p1-1 본문");
+    expect(html).toContain("p1-2 본문");
+    expect(html).toContain("쓰는 중…");
+    expect(html).toContain("차례를 기다리는 중");
+    expect(html).toContain("② 서로 따져 보기 (1/3)");
+    expect(html).not.toContain("③ 고쳐 쓰기 (");
+    expect(html).toContain("discussion-stop");
+  });
+  it("without a first thought: by name, and out of the later rounds (C15)", () => {
+    const html = render(
+      job({ turns: job().turns.map((t) => (t.person === "p2" ? { ...t, status: "missing" as const } : t)) }),
+    );
+    expect(html.match(/<strong>나루<\/strong>/g)).toHaveLength(3);
+    expect(html.match(/첫 생각을 쓰지 못해 빠졌어요/g)).toHaveLength(2);
+    expect(html.match(/>쓰지 못했어요</g)).toHaveLength(1);
+  });
+  it.each(["stopped", "failed"] as const)("%s: why, and what was written stays (C17)", (status) => {
+    const turns = job().turns.map((t, i) => (i < 2 ? t : { ...t, status: "missing" as const }));
+    const html = render(job({ status, errorCode: status === "failed" ? "no_findings" : null, turns }));
+    expect(html).toContain(`${DISCUSSION_FAILURE_TEXT[status === "failed" ? "no_findings" : "stopped"]}.`);
+    expect(html).toContain("p1-1 줄임");
+    expect(html).not.toContain("② 서로 따져 보기 (");
+    expect(html).not.toMatch(BUTTONS);
+  });
+  it("failed with no first thought finished: whose they were, each not written; not of one never approved (C15)", () => {
+    const none = {
+      errorCode: "usage_limit" as const,
+      turns: job().turns.map((t) => ({ ...t, status: "missing" as const })),
+    };
+    const html = render(job({ ...none, status: "failed" }));
+    expect(html).toContain("① 따로 쓰기 (0/3)");
+    for (const p of PEOPLE) expect(html).toContain(`<strong>${p.name}</strong>`);
+    expect(html.match(/>쓰지 못했어요</g)).toHaveLength(3);
+    expect(html).not.toContain("② 서로 따져 보기 (");
+    for (const status of ["failed", "cancelled"] as const) {
+      const before = render(job({ ...none, status, approvedAt: null }));
+      expect(before).not.toContain("쓰지 못했어요");
+      expect(before).not.toContain("가람");
+    }
+  });
+  it("each failure has its words", () => {
+    for (const code of ResearchErrorCode.options)
+      expect(render(job({ status: "failed", errorCode: code, turns: [] }))).toContain(
+        DISCUSSION_FAILURE_TEXT[code],
+      );
+  });
+  it("done without the record document: the card says so (C14)", () => {
+    expect(render(job({ document: false }))).toContain(
+      "토론 기록 문서를 만들지 못했어요. 글은 여기서 모두 읽을 수 있어요.",
+    );
+  });
+
+  const waiting: Partial<DiscussionJob> = {
+    status: "awaiting_approval",
+    turns: [],
+    approvedAt: null,
+    endedAt: null,
+  };
+  it("the plan: who, what each cares about, the one who objects, the time, and what it does not promise (C2)", () => {
+    const html = render(job(waiting));
+    for (const p of PEOPLE) expect(html).toContain(`중요하게 보는 것: ${p.care}`);
+    expect(html.match(/반대 맡음/g)).toHaveLength(1);
+    expect(html).toContain("예상 4분 · 최대 15분");
+    expect(html).toContain(
+      "세 사람이 따로 쓰고, 서로 따지고, 고쳐 쓰는 과정을 보여 드려요. 더 나은 답 하나를 약속하지는 않아요. 주제에 적은 글과 모델이 아는 것만으로 쓰고, 웹이나 파일은 찾지 않아요.",
+    );
+    expect(html).toContain("discussion-approve");
+  });
+  const asking: Partial<DiscussionJob> = {
+    ...waiting,
+    status: "clarifying",
+    plan: null,
+    clarify: { question: "몇 명?", answer: null },
+  };
+  it("turned off while it waits: what it holds, why, and 취소 alone (C21)", () => {
+    for (const w of [waiting, asking]) {
+      const html = render(job({ ...w, open: false }));
+      expect(html).toContain(DISCUSSION_OFF_TEXT);
+      expect(html).toContain("discussion-cancel");
+      expect(html).not.toMatch(/discussion-(approve|edit)|답하기<|<input/);
+    }
+    expect(render(job({ ...waiting, open: false }))).toContain("중요하게 보는 것: 값");
+    expect(render(job({ ...asking, open: false }))).toContain("몇 명?");
+  });
+  it("shared with someone: read, no button, nothing of being off (C17)", () => {
+    for (const w of [waiting, asking, { status: "researching" } as const, {}]) {
+      const html = render(job({ ...w, owned: false, open: undefined }));
+      expect(html).not.toMatch(BUTTONS);
+      expect(html).not.toContain(DISCUSSION_OFF_TEXT);
+    }
+  });
+  it("texts are words, never markup", () => {
+    const html = render(job({ turns: [turn("p1", 1, { line: "<img src=x onerror=1> **값**" })] }));
+    expect(html).toContain("&lt;img src=x onerror=1&gt; **값**");
+  });
+});
+
+/** The card on a page that lives: pressed, typed into, told of newer states, left and come back to. */
+describe("the card as it is used", () => {
+  type Node = FakeElement & { kids: Node[]; nodeValue?: string };
+  let page: ReturnType<typeof stage> | undefined;
+  afterEach(() => {
+    page?.unmount();
+    page = undefined;
+    vi.restoreAllMocks();
+  });
+  /** `away`: what is there while the card is left. */
+  async function show(
+    card: ReactNode = createElement(DiscussionCard, { jobId: "j1" }),
+    { away = null, strict = false }: { away?: ReactNode; strict?: boolean } = {},
+  ) {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: 1, retryDelay: 1, staleTime: 5000 } } });
+    let here = true;
+    page = stage(() => createElement(QueryClientProvider, { client: qc }, here ? card : away), strict);
+    const doc = page.win.document as unknown as { createTextNode: (s: string) => unknown };
+    doc.createTextNode = (s: string) =>
+      Object.assign(new FakeElement("span", page!.win.document as never), { nodeType: 3, nodeValue: s });
+    const tick = async () => {
+      for (let i = 0; i < 4; i++) {
+        await page!.caughtUp();
+        await new Promise((r) => setTimeout(r, 2));
+      }
+    };
+    const all = (n: Node): Node[] => [n, ...n.kids.flatMap(all)];
+    const nodes = (of: Node = page!.box as unknown as Node) => all(of);
+    const text = (of?: Node) =>
+      nodes(of)
+        .map((n) => n.nodeValue ?? n.textContent)
+        .join("");
+    type Props = {
+      value: string;
+      onChange: (e: object) => void;
+      onClick: () => void;
+      onSubmit: (e: object) => void;
+    };
+    const props = (n: Node | undefined) =>
+      (n as unknown as Record<string, Props>)[Object.keys(n!).find((k) => k.startsWith("__reactProps"))!]!;
+    const buttons = () => nodes().filter((n) => n.nodeName === "BUTTON");
+    await tick();
+    return {
+      text,
+      tick,
+      buttons: () => buttons().map((b) => b.attrs.get("aria-label") ?? text(b)),
+      inputs: () =>
+        nodes()
+          .filter((n) => n.nodeName === "INPUT")
+          .map((n) => props(n).value),
+      type: async (i: number, value: string) => {
+        props(nodes().filter((n) => n.nodeName === "INPUT")[i]).onChange({ target: { value } });
+        await tick();
+      },
+      press: async (name: string) => {
+        props(buttons().find((b) => (b.attrs.get("aria-label") ?? text(b)) === name)).onClick();
+        await tick();
+      },
+      submit: async () => {
+        props(nodes().find((n) => n.nodeName === "FORM")).onSubmit({ preventDefault: () => {} });
+        await tick();
+      },
+      /** Which texts are open, as `person-round`. */
+      open: () => [...text().matchAll(/(p\d-\d) 본문/g)].map((m) => m[1]),
+      /** The live stream brings `j`. */
+      told: async (j: DiscussionJob) => {
+        qc.setQueryData(["research", j.id], j);
+        await tick();
+      },
+      /** Everything shown is read again. */
+      reread: async () => {
+        void qc.invalidateQueries();
+        await tick();
+      },
+      /** Another screen, or back to this one. */
+      go: async (to: boolean) => {
+        here = to;
+        await tick();
+      },
+    };
+  }
+  /** Of the texts, in the order they are written, the first `n` are. */
+  const going = (n: number, over: Partial<DiscussionJob> = {}) =>
+    job({
+      status: "researching",
+      endedAt: null,
+      version: 3 + n,
+      turns: job().turns.map((t, i) => (i < n ? t : { ...t, status: "waiting" as const })),
+      ...over,
+    });
+
+  it("모두 접기 while it goes on folds what is there: what comes later is open, and its end changes neither (C12)", async () => {
+    vi.spyOn(discussion, "get").mockResolvedValue(going(2));
+    const t = await show();
+    expect(t.open()).toEqual(["p1-1", "p2-1"]);
+    await t.press("모두 접기");
+    expect(t.open()).toEqual([]);
+    await t.told(going(4));
+    expect(t.open()).toEqual(["p3-1", "p1-2"]);
+    await t.press("가람 ① 따로 쓰기펼치기");
+    expect(t.open()).toEqual(["p1-1", "p3-1", "p1-2"]);
+    await t.told(job({ version: 20 }));
+    expect(t.open()).toEqual(["p1-1", "p3-1", "p1-2", "p2-2", "p3-2", "p1-3", "p2-3", "p3-3"]);
+    await t.press("모두 펼치기");
+    expect(t.open()).toHaveLength(9);
+    await t.press("모두 접기");
+    expect(t.open()).toEqual([]);
+  });
+
+  const waiting: Partial<DiscussionJob> = {
+    status: "awaiting_approval",
+    turns: [],
+    approvedAt: null,
+    endedAt: null,
+  };
+  const ASKING = {
+    status: "clarifying",
+    plan: null,
+    clarify: { question: "몇 명?", answer: null },
+  } as const;
+  it("known to be off: the plan being edited is shown, 취소 alone; known to be on again, edited on from there (C21)", async () => {
+    const get = vi.spyOn(discussion, "get").mockResolvedValue(job(waiting));
+    const t = await show();
+    await t.press("고치기");
+    await t.type(0, "고친 이름");
+    await t.press("창작");
+    await t.press("+ 사람 추가");
+    const inputs = t.inputs();
+    expect(inputs.slice(0, 2)).toEqual(["고친 이름", "값"]);
+    expect(inputs).toHaveLength(8);
+    // Pressed once more as it is off: the refusal, then the read after it.
+    await t.type(6, "새 사람");
+    await t.type(7, "빛");
+    vi.spyOn(discussion, "approve").mockRejectedValue(new ApiError(409, "discussion_off"));
+    get.mockResolvedValue(job({ ...waiting, open: false }));
+    await t.press("고친 계획으로 승인");
+    expect([t.inputs(), t.buttons()]).toEqual([[], ["취소"]]);
+    for (const s of ["고친 이름", "새 사람", "중요하게 보는 것: 빛", "종류: 창작", DISCUSSION_OFF_TEXT])
+      expect(t.text()).toContain(s);
+    await t.told(job(waiting));
+    expect(t.inputs()).toEqual([...inputs.slice(0, 6), "새 사람", "빛"]);
+    expect(t.buttons()).toContain("되돌리기");
+    expect(t.text()).not.toContain(DISCUSSION_OFF_TEXT);
+  });
+  it("… asked to write the people again (400), then off and on: still to be written (C2, C21)", async () => {
+    vi.spyOn(discussion, "get").mockResolvedValue(job(waiting));
+    vi.spyOn(discussion, "approve").mockRejectedValue(new ApiError(400, "invalid_request"));
+    const t = await show();
+    await t.press("승인");
+    expect(t.inputs()).toHaveLength(6);
+    await t.type(0, "");
+    await t.told(job({ ...waiting, open: false }));
+    expect([t.inputs(), t.buttons()]).toEqual([[], ["취소"]]);
+    expect(t.text()).not.toContain("적어 주세요");
+    await t.told(job(waiting));
+    expect(t.inputs().slice(0, 2)).toEqual(["", "값"]);
+  });
+  it("… an answer being typed: shown, not to be changed, then gone on with (C21)", async () => {
+    const asking = { ...waiting, ...ASKING };
+    const get = vi.spyOn(discussion, "get").mockResolvedValue(job(asking));
+    vi.spyOn(discussion, "clarify").mockRejectedValue(new ApiError(409, "discussion_off"));
+    const t = await show();
+    await t.type(0, "네 사람");
+    get.mockResolvedValue(job({ ...asking, open: false }));
+    await t.submit();
+    expect([t.inputs(), t.buttons()]).toEqual([[], ["취소"]]);
+    expect(t.text()).toContain("네 사람");
+    await t.told(job(asking));
+    expect(t.inputs()).toEqual(["네 사람"]);
+    expect(t.text()).not.toContain(DISCUSSION_OFF_TEXT);
+  });
+
+  const RESEARCH = {
+    ...job(),
+    kind: "research",
+    status: "planning",
+    scope: "web",
+    questions: [],
+  } as unknown as ResearchJob;
+  it("토론 카드는 화면에 돌아올 때마다 서버를 다시 읽는다", async () => {
+    const get = vi.spyOn(discussion, "get").mockResolvedValue(job());
+    const other = vi.spyOn(research, "get").mockResolvedValue({ ...RESEARCH, id: "j2" });
+    const t = await show([
+      createElement(DiscussionCard, { key: 1, jobId: "j1" }),
+      createElement(ResearchCard, { key: 2, jobId: "j2" }),
+    ]);
+    await t.press("모두 펼치기");
+    await t.go(false);
+    get.mockResolvedValue(job({ turns: [turn("p1", 1, { line: "새로 읽은 줄" })] }));
+    await t.go(true);
+    expect([get.mock.calls.length, other.mock.calls.length]).toEqual([2, 1]);
+    expect(t.text()).toContain("새로 읽은 줄");
+    expect(t.open()).toEqual([]);
+    await t.go(false);
+    get.mockRejectedValue(new ApiError(403, "forbidden"));
+    await t.go(true);
+    expect(t.text()).toContain("토론을 불러오지 못했어요.");
+    expect(t.text()).not.toContain("새로 읽은 줄");
+  });
+  describe("토론 카드는 화면에 돌아올 때마다 서버를 다시 읽는다: 요청", () => {
+    const said = (line: string) => job({ turns: [turn("p1", 1, { line })] });
+    /** Every request the cards send, answered by hand. */
+    function requests() {
+      const sent: {
+        id: string;
+        signal: AbortSignal | null | undefined;
+        answer: (body: object, status?: number) => void;
+      }[] = [];
+      vi.stubGlobal("fetch", (url: string, init: RequestInit) => {
+        return new Promise<Response>((resolve) =>
+          sent.push({
+            id: url.split("/").pop()!,
+            signal: init.signal,
+            answer: (body, status = 200) => resolve(Response.json(body, { status })),
+          }),
+        );
+      });
+      onTestFinished(() => void vi.unstubAllGlobals());
+      return sent;
+    }
+    const planning = (question: string) => ({
+      ...RESEARCH,
+      id: "j2",
+      question,
+      plan: null,
+      stage: "plan",
+      round: 0,
+      sources: 0,
+      elapsedMs: 0,
+      files: 0,
+      result: null,
+    });
+    const cards = (...ids: string[]) => ids.map((key) => createElement(DiscussionCard, { key, jobId: "j1" }));
+
+    it("돌아온 뒤에 보낸 것의 답을 쓴다", async () => {
+      const sent = requests();
+      const t = await show();
+      sent[0]!.answer(said("처음 읽은 줄"));
+      await t.tick();
+      await t.go(false);
+      await t.go(true);
+      await t.go(false);
+      expect([sent.length, sent[1]!.signal?.aborted]).toEqual([2, true]);
+      await t.go(true);
+      expect(sent).toHaveLength(3);
+      expect(t.text()).toContain("처음 읽은 줄");
+      expect(t.text()).not.toMatch(/못했어요/);
+      sent[1]!.answer(said("늦게 온 줄"));
+      await t.tick();
+      expect(t.text()).not.toContain("늦게 온 줄");
+      sent[2]!.answer(said("새로 읽은 줄"));
+      await t.tick();
+      expect(t.text()).toContain("새로 읽은 줄");
+      expect(sent).toHaveLength(3);
+    });
+    it("… 거절이면 카드의 글이 보이지 않는다", async () => {
+      const sent = requests();
+      const t = await show();
+      sent[0]!.answer(said("처음 읽은 줄"));
+      await t.tick();
+      await t.go(false);
+      await t.go(true);
+      await t.go(false);
+      await t.go(true);
+      sent[2]!.answer({ error: "forbidden" }, 403);
+      await t.tick();
+      sent[1]!.answer(said("늦게 온 줄"));
+      await t.tick();
+      expect(t.text()).toContain("토론을 불러오지 못했어요.");
+      expect(t.text()).not.toMatch(/ 줄/);
+      expect(sent).toHaveLength(3);
+    });
+    it("… 처음 읽기에서도", async () => {
+      const sent = requests();
+      const t = await show();
+      await t.go(false);
+      await t.go(true);
+      expect(sent.map((s) => s.signal?.aborted)).toEqual([true, false]);
+      expect(t.text()).toBe("토론을 불러오는 중…");
+      sent[1]!.answer(said("새로 읽은 줄"));
+      await t.tick();
+      expect(t.text()).toContain("새로 읽은 줄");
+    });
+    it("같은 토론의 카드 둘 가운데 하나만 떠나면 남은 카드의 읽기는 이어진다", async () => {
+      const sent = requests();
+      const t = await show(cards("a", "b"), { away: cards("a") });
+      await t.go(false);
+      expect(sent.map((s) => s.signal?.aborted)).toEqual([false]);
+      sent[0]!.answer(said("처음 읽은 줄"));
+      await t.tick();
+      expect(t.text()).toContain("처음 읽은 줄");
+    });
+    it("StrictMode: 오류 없이 읽힌다", async () => {
+      const sent = requests();
+      const t = await show(undefined, { strict: true });
+      expect(sent.map((s) => s.signal?.aborted)).toEqual([true, false]);
+      expect(t.text()).toBe("토론을 불러오는 중…");
+      sent[1]!.answer(said("새로 읽은 줄"));
+      await t.tick();
+      expect(t.text()).toContain("새로 읽은 줄");
+    });
+    it("깊이 조사는 그대로다: 하나를 보내고 그 답을 쓴다", async () => {
+      const sent = requests();
+      const t = await show(createElement(ResearchCard, { jobId: "j2" }));
+      await t.go(false);
+      await t.go(true);
+      expect(sent.map((s) => [s.id, s.signal])).toEqual([["j2", undefined]]);
+      expect(t.text()).toBe("깊이 조사를 불러오는 중…");
+      sent[0]!.answer(planning("보낸 것의 답"));
+      await t.tick();
+      expect(t.text()).toContain("「보낸 것의 답」");
+      expect(sent).toHaveLength(1);
+    });
+
+    describe("누른 일의 답은 이미 읽어 둔 카드에만 쓴다", () => {
+      it("토론", async () => {
+        const sent = requests();
+        const t = await show();
+        sent[0]!.answer(going(2));
+        await t.tick();
+        await t.press("■ 중지");
+        await t.go(false);
+        await t.go(true);
+        expect(sent.map((s) => s.id)).toEqual(["j1", "stop", "j1"]);
+        sent[2]!.answer({ error: "forbidden" }, 403);
+        await t.tick();
+        const closed = t.text();
+        expect(closed).toContain("토론을 불러오지 못했어요.");
+        sent[1]!.answer(going(2, { status: "stopped", version: 9 }));
+        await t.tick();
+        expect(t.text()).toBe(closed);
+        expect(sent).toHaveLength(3);
+      });
+      it.each([
+        ["승인", waiting, "approve", "토론하는 중이에요"],
+        ["답하기", { ...waiting, ...ASKING }, "clarify", "계획을 세우는 중이에요"],
+        ["■ 중지", { status: "researching", endedAt: null }, "stop", "중지했어요"],
+      ] as const)("읽어 둔 카드에는 바로 쓴다: %s", async (name, from, id, said) => {
+        const sent = requests();
+        const t = await show();
+        sent[0]!.answer(job(from));
+        await t.tick();
+        if (name === "답하기") {
+          await t.type(0, "네 사람");
+          await t.submit();
+        } else await t.press(name);
+        expect(sent.map((s) => s.id)).toEqual(["j1", id]);
+        expect(t.text()).not.toContain(said);
+        // What the server answers each with: an answered question goes back to the plan.
+        const next =
+          id === "clarify"
+            ? job({ ...waiting, status: "planning", plan: null, version: 9 })
+            : going(2, id === "stop" ? { status: "stopped" } : {});
+        sent[1]!.answer(next);
+        await t.tick();
+        expect(t.text()).toContain(said);
+      });
+      it("깊이 조사는 그대로다", async () => {
+        const sent = requests();
+        const t = await show(createElement(ResearchCard, { jobId: "j2" }));
+        sent[0]!.answer(planning("처음 읽은 것"));
+        await t.tick();
+        await t.press("취소");
+        await t.reread();
+        expect(sent.map((s) => s.id)).toEqual(["j2", "cancel", "j2"]);
+        sent[2]!.answer({ error: "forbidden" }, 403);
+        await t.tick();
+        expect(t.text()).toContain("깊이 조사를 불러오지 못했어요.");
+        sent[1]!.answer({ ...planning("처음 읽은 것"), status: "cancelled", version: 9 });
+        await t.tick();
+        expect(t.text()).toContain("취소했어요");
+      });
+    });
+  });
+  it("where the page has no live stream at all: read again by itself (C12); 깊이 조사 as it was", async () => {
+    // (Node is a server to the query library: it would set no timer. It has no `EventSource` either.)
+    environmentManager.setIsServer(() => false);
+    onTestFinished(() => environmentManager.setIsServer(() => true));
+    expect(typeof EventSource).toBe("undefined");
+    const get = vi
+      .spyOn(discussion, "get")
+      .mockResolvedValueOnce(going(1))
+      .mockResolvedValue(job({ version: 20 }));
+    const other = vi.spyOn(research, "get").mockResolvedValue({ ...RESEARCH, id: "j2" });
+    const t = await show([
+      createElement(DiscussionCard, { key: 1, jobId: "j1" }),
+      createElement(ResearchCard, { key: 2, jobId: "j2" }),
+    ]);
+    expect(t.open()).toEqual(["p1-1"]);
+    await vi.waitFor(() => expect(t.open()).toHaveLength(9), { timeout: 4000 });
+    expect([get.mock.calls.length, other.mock.calls.length]).toEqual([2, 1]);
+  });
+});

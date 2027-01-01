@@ -1069,9 +1069,13 @@ a.chip.fileref:hover {
   .composer {
     padding: 6px 8px 8px;
   }
-  /* 📎 and 🎤 (#477) beside the rest: still one row on a phone 360 px wide. */
+  /* 📎 and 🎤 (#477), 🔬 and 🗣️ (#665) beside the rest: still one row on a phone 360 px wide. */
   .composer .bar {
-    gap: 4px;
+    gap: 2px;
+    margin-inline: -4px;
+  }
+  .composer .bar > .grow {
+    margin-left: -4px;
   }
   .composer .bar > .ghost {
     padding-inline: 5px;
@@ -2003,7 +2007,9 @@ label.inline {
 }
 @media (max-width: 600px) {
   .rtchip .rt-name {
-    max-width: min(120px, 100vw - 270px); /* below 390 px it gives way to the buttons beside it (#477) */
+    /* It gives way to the buttons beside it (#477, #665). "불러오지 못함" is whole from 340 px on, in CI's wider letters
+       too (#515). */
+    max-width: min(120px, max(min(76px, 100vw - 264px), 100vw - 290px));
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -2026,11 +2032,10 @@ label.inline {
     width: 120px;
   }
 }
-/* 6 px more of what the row has left: "불러오지 못함" is whole from 340 px on, in CI's wider letters too (#515). At
-   360 px and up that room is kept for the fonts that differ (#477). */
-@media (max-width: 359px) {
-  .rtchip .rt-name {
-    max-width: calc(100vw - 264px);
+/* …and the room kept for the fonts that differ (#477) is there at 360 px too. */
+@media (max-width: 374px) {
+  .composer .bar > .ghost {
+    padding-inline: 3px;
   }
 }
 .md.plain {

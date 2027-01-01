@@ -3,6 +3,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { conversations, errorText, ApiError } from "../api.js";
 import { isClosed } from "../closed.js";
 import { CONVERSATIONS_KEY } from "../Sidebar.js";
+import { ASKED_AS } from "./discussion.js";
 import { isGone, restorable, trayOf, useOutbox, type Outgoing } from "./outbox.js";
 import { sendEntry } from "./send.js";
 
@@ -148,10 +149,11 @@ export function SendTray() {
         head: "대화 확인을 기다리는 중이에요.",
         detail: e.target && unchecked.has(e.target) ? "대화를 확인하지 못했어요." : null,
       };
-    if (e.research === "pending") return { head: "깊이 조사 질문으로 보내는 중…", detail: null };
+    if (e.research === "pending")
+      return { head: `${ASKED_AS[e.asked ?? "research"]} 보내는 중…`, detail: null };
     if (e.research === "unknown")
       return {
-        head: "깊이 조사 질문으로 보냈는지 확인하지 못했어요.",
+        head: `${ASKED_AS[e.asked ?? "research"]} 보냈는지 확인하지 못했어요.`,
         detail: "복사해서 확인한 뒤 다시 써 주세요.",
       };
     if (e.state === "unknown") return { head: "전송 여부를 확인하지 못했어요.", detail: e.error };

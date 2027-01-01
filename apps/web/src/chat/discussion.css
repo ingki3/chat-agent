@@ -1,0 +1,94 @@
+/* 토론 card (#665): the frame, the head and the actions are the 깊이 조사 card's (research.css). */
+.discussion-mode {
+  display: inline-flex;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  overflow: hidden;
+}
+.discussion-mode button {
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  padding-inline: 14px;
+}
+.discussion-mode button[aria-pressed="true"] {
+  background: var(--accent);
+  color: var(--panel);
+}
+.discussion-people,
+.discussion-turns {
+  list-style: none;
+  margin: 8px 0;
+  padding: 0;
+  display: grid;
+  gap: 8px;
+}
+.discussion-people li {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  align-items: center;
+  min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg);
+  padding: 8px 10px;
+}
+.discussion-people input {
+  flex: 1 1 120px;
+  min-width: 0;
+}
+.discussion-people .discussion-care {
+  flex: 1 1 100%;
+}
+.discussion-against {
+  background: var(--warn-weak);
+  color: var(--warn);
+}
+.discussion-steps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px;
+  margin: 4px 0 8px -6px;
+}
+.discussion-steps button {
+  padding: 4px 6px;
+}
+.discussion-steps .past {
+  color: var(--ok);
+}
+.discussion-steps [aria-current] {
+  font-weight: 700;
+}
+.research-card h4 {
+  margin: 12px 0 6px;
+}
+.discussion-turns li {
+  min-width: 0;
+  border-left: 2px solid var(--line);
+  padding-left: 10px;
+}
+/* The whole line opens and folds it; a long name takes the lines it needs. */
+.discussion-turns button {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  padding: 2px 0;
+  text-align: left;
+  white-space: normal;
+}
+.discussion-fold {
+  flex: none;
+  color: var(--accent);
+}
+.discussion-turns p,
+.discussion-turns dl,
+.discussion-turns dd {
+  margin: 2px 0;
+}
+.discussion-turns dt {
+  margin-top: 6px;
+  color: var(--warn);
+  font-weight: 700;
+}
