@@ -65,6 +65,16 @@ it.each([
   expect(accounts()).toEqual([null]);
 });
 
+it.each([
+  ["the list of conversations", () => conversations.list()],
+  ["its next page", () => conversations.list("글", "cursor")],
+  ["one conversation", () => conversations.get("c1")],
+])("%s says the page's account (#712)", async (_name, request) => {
+  setPageAccount("user-a");
+  await expect(request()).rejects.toThrow();
+  expect(accounts()).toEqual(["user-a"]);
+});
+
 const settings = { runtime: "codex" } as never;
 it.each<[string, (account: string) => Promise<unknown>]>([
   ["a new conversation", (a) => conversations.create(undefined, a)],

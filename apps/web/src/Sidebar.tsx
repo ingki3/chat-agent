@@ -1,5 +1,18 @@
-import { useDeferredValue, useState, type RefObject } from "react";
-import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  useCallback,
+  useDeferredValue,
+  useEffect,
+  useState,
+  useSyncExternalStore,
+  type RefObject,
+} from "react";
+import {
+  notifyManager,
+  useInfiniteQuery,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 import { Link, NavLink, useMatch, useNavigate } from "react-router";
 import type { AuthState, AuthUser, Conversation, IncomingShare } from "@agentlee/shared";
 import {
@@ -20,10 +33,12 @@ import { unsubscribeOnSignOut } from "./push.js";
 import { usageLine } from "./usage-format.js";
 import { takeAfter } from "./chat/after-run.js";
 import { useOutbox } from "./chat/outbox.js";
+import { onceEach, RECENT_SHOWN, sidebarLists } from "./conversation-list.js";
+import { MoreButton } from "./ItemList.js";
 
 export const CONVERSATIONS_KEY = ["conversations"] as const;
 
-const RUNTIME_LABEL: Record<string, string> = { "claude-code": "Claude Code", codex: "Codex" };
+export const RUNTIME_LABEL: Record<string, string> = { "claude-code": "Claude Code", codex: "Codex" };
 
 export function Sidebar({
   ref,
@@ -38,7 +53,7 @@ export function Sidebar({
 }) {
   const [q, setQ] = useState("");
   const query = useDeferredValue(q.trim());
-  // Pages of 50, pinned first then most recent (server order); "더 보기" loads the next page.
+  // Pages of 50, pinned first then most recent (server order); in a search "더 보기" loads the next page.
   const list = useInfiniteQuery({
     queryKey: [...CONVERSATIONS_KEY, query],
     queryFn: ({ pageParam }) => conversations.list(query, pageParam),
@@ -48,9 +63,20 @@ export function Sidebar({
     // every minute while the page is visible, and again when it is shown or focused (the client's default).
     refetchInterval: 60_000,
   });
-  const items = list.data?.pages.flatMap((p) => p.items);
-  const pinned = items?.filter((c) => c.pinned) ?? [];
-  const recent = items?.filter((c) => !c.pinned) ?? [];
+  const items = list.data && onceEach(list.data.pages.flatMap((p) => p.items));
+  const onScreen = useOnScreen();
+  const found = items?.filter((c) => !c.pinned) ?? [];
+  // Only what is shown is cut short (#712): a search finds them all, and /conversations has them all.
+  const { pinned, recent } =
+    query || !items
+      ? { pinned: items?.filter((c) => c.pinned) ?? [], recent: found }
+      : sidebarLists(items, onScreen);
+  // Many pinned ones come first: read on until the recent ones are here too — after a failure, with the next read.
+  const { hasNextPage, isFetching, isError, fetchNextPage } = list;
+  const short = !query && hasNextPage && found.length < RECENT_SHOWN;
+  useEffect(() => {
+    if (short && !isFetching && !isError) void fetchNextPage();
+  }, [short, isFetching, isError, fetchNextPage]);
   // Unread badge (FR-13.3): refreshed on focus, every minute, and at once when a push arrives (Shell).
   const unread = useQuery({
     queryKey: [...NOTIFICATIONS_KEY, "unread"],
@@ -113,29 +139,25 @@ export function Sidebar({
         value={q}
         onChange={(e) => setQ(e.target.value)}
       />
-      {list.isError && <p className="error small">{errorText(list.error)}</p>}
-      {pinned.length > 0 && <div className="grp">고정</div>}
-      {pinned.map((c) => (
-        <ConvItem key={c.id} c={c} />
-      ))}
-      <div className="grp">{query ? "검색 결과" : "최근"}</div>
-      {recent.map((c) => (
-        <ConvItem key={c.id} c={c} />
-      ))}
-      {list.hasNextPage && (
-        <button
-          type="button"
-          className="ghost small more"
-          disabled={list.isFetchingNextPage}
-          onClick={() => void list.fetchNextPage()}
-        >
-          {list.isFetchingNextPage ? "불러오는 중…" : "더 보기"}
-        </button>
-      )}
-      {items?.length === 0 && (
-        <p className="muted small pad">{query ? "찾는 대화가 없어요." : "아직 대화가 없어요."}</p>
-      )}
-      <SharedWithMe />
+      <div className="side-list">
+        {list.isError && <p className="error small">{errorText(list.error)}</p>}
+        {pinned.length > 0 && <div className="grp">고정</div>}
+        {pinned.map((c) => (
+          <ConvItem key={c.id} c={c} />
+        ))}
+        <div className="grp row">
+          <span className="grow">{query ? "검색 결과" : "최근"}</span>
+          {!query && <Link to="/conversations">모든 대화 보기</Link>}
+        </div>
+        {recent.map((c) => (
+          <ConvItem key={c.id} c={c} />
+        ))}
+        {query && <MoreButton {...list} />}
+        {items?.length === 0 && (
+          <p className="muted small pad">{query ? "찾는 대화가 없어요." : "아직 대화가 없어요."}</p>
+        )}
+        <SharedWithMe />
+      </div>
       <div className="grp">바로가기</div>
       <NavLink className="item" to="/schedules">
         ⏰ 예약
@@ -165,6 +187,20 @@ export function Sidebar({
       </div>
     </aside>
   );
+}
+
+/**
+ * The conversation on screen as its page read it: shown though it is not a recent one. Only looked at in the cache — a
+ * `useQuery` of its own, which cannot read it, would stand in the way of that page's reads (its options are the query's).
+ */
+function useOnScreen(): Conversation | undefined {
+  const id = useMatch("/c/:id")?.params.id;
+  const qc = useQueryClient();
+  const subscribe = useCallback(
+    (changed: () => void) => qc.getQueryCache().subscribe(notifyManager.batchCalls(changed)),
+    [qc],
+  );
+  return useSyncExternalStore(subscribe, () => qc.getQueryData<Conversation>(["conversation", id]));
 }
 
 /**
@@ -238,6 +274,9 @@ function ConvItem({ c }: { c: Conversation }) {
   );
 }
 
+/** Inside a list that scrolls, an opened menu is brought wholly into view. */
+const showWhole = (menu: HTMLElement | null) => menu?.scrollIntoView({ block: "nearest" });
+
 /** ⋯ menu: rename, pin, delete (with a confirmation that says what goes). */
 export function ConvMenu({ c }: { c: Conversation }) {
   const [open, setOpen] = useState(false);
@@ -287,7 +326,7 @@ export function ConvMenu({ c }: { c: Conversation }) {
         ⋯
       </button>
       {open && (
-        <div className="menu" role="menu">
+        <div className="menu" role="menu" ref={showWhole}>
           <button type="button" role="menuitem" onClick={() => act.mutate("rename")}>
             이름 변경
           </button>

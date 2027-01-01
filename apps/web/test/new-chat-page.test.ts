@@ -5,6 +5,7 @@ import { environmentManager, QueryClient, QueryClientProvider, QueryObserver } f
 import type { UploadedFile } from "@agentlee/shared";
 import { ChatPage, NewChatPage, TARGET_EDITED_TEXT } from "../src/pages/ChatPage.js";
 import { Outbox, OutboxContext } from "../src/chat/outbox.js";
+import { SendTray } from "../src/chat/SendTray.js";
 import { BigUploads, BigUploadsContext } from "../src/chat/big-upload.js";
 import { ChipChoice } from "../src/chat/chip.js";
 import { SPEECH_NOTE } from "../src/chat/handover.js";
@@ -78,6 +79,12 @@ const bigFile = (name = "more.m4a") => {
 
 type Node = FakeElement & { kids: Node[]; attrs: Map<string, string>; nodeValue?: string };
 let page: ReturnType<typeof stage> | undefined;
+/** The stage's document makes text nodes too. */
+function withTexts({ win }: ReturnType<typeof stage>) {
+  const doc = win.document as unknown as { createTextNode: (s: string) => unknown };
+  doc.createTextNode = (s: string) =>
+    Object.assign(new FakeElement("span", win.document as never), { nodeType: 3, nodeValue: s });
+}
 const opened: BigUploads[] = [];
 afterEach(() => {
   page?.unmount();
@@ -176,9 +183,7 @@ async function scene(
           ),
     o.strict ?? false,
   );
-  const doc = page.win.document as unknown as { createTextNode: (s: string) => unknown };
-  doc.createTextNode = (s: string) =>
-    Object.assign(new FakeElement("span", page!.win.document as never), { nodeType: 3, nodeValue: s });
+  withTexts(page);
   Object.assign(page.win, { location: { pathname: "/other" } });
   const tick = async () => {
     for (let i = 0; i < 3; i++) {
@@ -2294,5 +2299,44 @@ describe("#717: 실시간 연결 기능이 아예 없는 환경의 대화 화면
       expect(t.text()).toContain(`${n}번째로 읽은 줄`);
     }
     expect(t.text()).toContain("연결이 끊겨 응답을 더 받아오지 못했어요.");
+  });
+});
+
+describe("#712: a conversation read as the page's account, and refused (409 account_mismatch)", () => {
+  const refused = () => new ApiError(409, "account_mismatch");
+
+  it("the new chat's look at its conversation: nothing is sent, the text stays", async () => {
+    const t = await scene();
+    const get = vi.spyOn(conversations, "get").mockRejectedValue(refused());
+    await t.edit("hello");
+    await t.enter();
+    expect(get.mock.calls).toEqual([["CA"]]);
+    expect(t.sent).not.toHaveBeenCalled();
+    expect(t.props("TEXTAREA").value).toBe("hello");
+  });
+
+  it.each([true, false])("the tray's look for a held message (refused: %s)", async (no) => {
+    const outbox = new Outbox("account");
+    const entry = { key: "k1", target: "c1", draft: null, text: "글", input: "글", fileIds: [] };
+    outbox.add({ ...entry, attachments: [] }, true);
+    const get = vi.spyOn(conversations, "get").mockImplementation(async () => {
+      if (no) throw refused();
+      return { id: "c1", owned: true } as never;
+    });
+    const sent = vi.spyOn(conversations, "send").mockImplementation(() => new Promise(() => {}));
+    page = stage(
+      () =>
+        h(
+          QueryClientProvider,
+          { client: new QueryClient() },
+          h(OutboxContext.Provider, { value: outbox }, h(SendTray)),
+        ),
+      false,
+    );
+    withTexts(page);
+    for (let i = 0; i < 3; i++) await wait().then(() => page!.caughtUp());
+    expect(get).toHaveBeenCalledWith("c1");
+    expect(sent).toHaveBeenCalledTimes(no ? 0 : 1);
+    expect(outbox.get("k1")?.state).toBe(no ? "held" : "sending");
   });
 });

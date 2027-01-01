@@ -29,6 +29,7 @@ import { AdminPage } from "./pages/AdminPage.js";
 import { ArtifactPage } from "./pages/ArtifactPage.js";
 import { ArtifactsPage } from "./pages/ArtifactsPage.js";
 import { ChatPage, NewChatPage } from "./pages/ChatPage.js";
+import { ConversationsPage } from "./pages/ConversationsPage.js";
 import { NotificationsPage } from "./pages/NotificationsPage.js";
 import { PlaceholderPage } from "./pages/PlaceholderPage.js";
 import { SharedViewPage, SharesPage } from "./pages/SharesPage.js";
@@ -232,6 +233,7 @@ function AuthGate() {
           <Route path="schedules" element={<SchedulesPage />} />
           <Route path="schedules/new" element={<SchedulesPage creating />} />
           <Route path="schedules/:id" element={<ScheduleRoute />} />
+          <Route path="conversations" element={<ConversationsPage />} />
           <Route path="artifacts" element={<ArtifactsPage />} />
           {/* 관심 종목 was removed (#187): its old address goes home. */}
           <Route path="watchlist" element={<Navigate to="/" replace />} />
