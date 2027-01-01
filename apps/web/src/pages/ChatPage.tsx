@@ -2665,7 +2665,7 @@ function Composer(props: {
   };
   const noTopic = noDiscussion(asIs);
   const discussionLook = props.research && {
-    className: "small research-start",
+    className: "small discussion-start",
     "data-testid": "discussion-start",
     // Why not, if it is its own reason: said at a press too — a finger finds no title.
     disabled: !noTopic && !!whyNot(factsOf("discussion", asIs), true),
