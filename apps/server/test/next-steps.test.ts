@@ -248,7 +248,7 @@ describe("what may be shown (C8, C9)", () => {
     },
   );
 
-  it("between two words, of every character from U+0000 to U+1FFFF but a line feed and surrogates, only - ~ · fit", () => {
+  it("between two words, of every character from U+0000 to U+1FFFF but the plain ones (한글, A-Z, a-z, 0-9, a space), a line feed and surrogates, only - ~ · fit", () => {
     const plain = /[가-힣A-Za-z0-9 ]/;
     const kept: string[] = [];
     for (let c = 0; c <= 0x1ffff; c++) {
