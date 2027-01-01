@@ -8,7 +8,6 @@ import {
   frameExternal,
   RESEARCH_LIMITS,
   sentenceSpans,
-  type DiscussionPerson,
   type DiscussionPlan,
   type DiscussionTurn,
 } from "@agentlee/shared";
@@ -16,6 +15,7 @@ import { INSTRUCTIONS_DIR } from "../instructions/assemble.js";
 import { scrubKnown } from "../secrets/known.js";
 import { firstJson, PROMPT_HEADER } from "./prompts.js";
 import { codeSpan, oneLine, previewOf } from "./report.js";
+import { quoted } from "./verbatim.js";
 
 /**
  * 토론 (#665): its texts — the five step prompts (`instructions/discussion/`) and turns, what the server reads of the
@@ -91,9 +91,10 @@ function said(plan: DiscussionPlan, turns: readonly DiscussionTurn[], keep: (t: 
  */
 export function personTurn(
   input: Topic & { plan: DiscussionPlan; turns: readonly DiscussionTurn[] },
-  me: DiscussionPerson,
+  person: string,
   round: DiscussionTurn["round"],
 ): string {
+  const me = input.plan.people.find((p) => p.id === person)!;
   return [
     DISCUSSION_MARK[ROUND_PROMPT[round]],
     ...topicLines(input),
@@ -124,11 +125,11 @@ export const closingTurn = (input: Topic & { plan: DiscussionPlan; turns: readon
 const clip = (s: string, n: number) => Array.from(s.trim()).slice(0, n).join("").trim();
 /** One line, without control characters (a document's title takes none). */
 // eslint-disable-next-line no-control-regex -- taking control characters out is the point
-const plain = (s: string) => scrubKnown(s).replace(/[\0-\x1f\x7f]+/g, " ");
+const plain = (s: string) => s.replace(/[\0-\x1f\x7f]+/g, " ");
 
 /**
- * The plan answer: a plan (three to five people, other names, one who objects — the rule the card's edits are held to),
- * one clarifying question, or nothing usable.
+ * The plan answer: a plan, one clarifying question, or nothing usable. Its people are held to the card's own rule
+ * (`DiscussionPeople`) as the model wrote them — nothing cut, filled in or turned into what fits — and again as lines.
  */
 export function parseDiscussionPlan(
   text: string,
@@ -139,19 +140,12 @@ export function parseDiscussionPlan(
   if (typeof v.clarify === "string" && v.clarify.trim() && opts.mayClarify && !Array.isArray(v.people))
     return { kind: "clarify", question: clip(scrubKnown(v.clarify), RESEARCH_LIMITS.clarifyChars) };
   const mode = DiscussionMode.safeParse(v.mode);
+  const written = DiscussionPeople.safeParse(v.people);
   const people = DiscussionPeople.safeParse(
-    (Array.isArray(v.people) ? v.people : []).map((x: unknown) => {
-      const p = x && typeof x === "object" ? (x as Record<string, unknown>) : {};
-      const field = (k: string, n: number) => (typeof p[k] === "string" ? clip(plain(p[k]), n) : "");
-      return {
-        name: field("name", DISCUSSION_LIMITS.nameChars),
-        care: field("care", DISCUSSION_LIMITS.careChars),
-        against: p.against === true,
-      };
-    }),
+    written.data?.map((p) => ({ ...p, name: plain(p.name), care: plain(p.care) })),
   );
   if (!mode.success || !people.success) return undefined;
-  const title = typeof v.title === "string" ? clip(plain(v.title), 120) : "";
+  const title = typeof v.title === "string" ? clip(plain(scrubKnown(v.title)), 120) : "";
   return { kind: "plan", plan: planWith(title || "토론", mode.data, people.data) };
 }
 
@@ -173,15 +167,17 @@ export function cutText(text: string, limit: number): string {
   return whole || Array.from(t).slice(0, limit).join("");
 }
 
-/** A line of the asked form: its label (bold or a list mark tolerated) and what follows. */
+/** A line of the asked form: its label (bold or a list mark tolerated) and what follows, if anything. */
 const LABELLED =
-  /^\s*(?:[-*]\s+)?(\*\*|__)?(한 줄|바꾼 것|(?:끝까지 )?남는 반대)\s*(?:\1)?\s*[:：]\s*(?:\1)?\s*(\S.*)$/u;
+  /^\s*(?:[-*]\s+)?(\*\*|__)?(한 줄|바꾼 것|(?:끝까지 )?남는 반대)\s*(?:\1)?\s*[:：]\s*(?:\1)?\s*(.*)$/u;
+/** A line with nothing on it but marks (a rule, a fence). */
+const BARE = /^[\s`~*_=#>-]*$/;
 
 /**
  * A finished answer as it is kept: known secrets masked first, then the labelled lines read wherever they stand (also
- * past where the body is cut), then the body — the rest — cut. An answer of labelled lines only is its own body, whole.
- * `바꾼 것` and `남는 반대` are read of round 3 only (before, such a line is the writer's own words). Undefined: nothing
- * was written.
+ * past where the body is cut), then the body — the rest — cut. What it gives is what is saved. An answer of labelled
+ * lines only, however often each, is its own body, whole. `바꾼 것` and `남는 반대` are read of round 3 only (before,
+ * such a line is the writer's own words). Undefined: nothing was written.
  */
 export function readTurn(
   text: string,
@@ -189,26 +185,30 @@ export function readTurn(
 ): Pick<DiscussionTurn, "line" | "body" | "changed" | "objection"> | undefined {
   const masked = scrubKnown(text).trim();
   if (!masked) return undefined;
-  const found = { line: [] as string[], changed: [] as string[], objection: [] as string[] };
-  const rest = masked.split(/\r\n?|\n/).filter((l) => {
+  const lines = masked.split(/\r\n?|\n/).map((l) => {
     const m = LABELLED.exec(l);
-    if (!m) return true;
-    const key = m[2] === "한 줄" ? "line" : m[2] === "바꾼 것" ? "changed" : "objection";
-    // A second `한 줄` stays in the body: nothing written goes missing.
-    if (key === "line" ? found.line.length : round !== 3) return true;
-    found[key].push(m[3]!.trim());
-    return false;
+    const key = m?.[2] === "한 줄" ? "line" : m?.[2] === "바꾼 것" ? "changed" : "objection";
+    return m && (key === "line" || round === 3) ? { l, key, says: m[3]!.trim() } : { l };
   });
-  const all = rest.join("\n").trim() || masked;
-  const first = sentenceSpans(all)[0];
+  const said = (key: string) => lines.flatMap((x) => (x.key === key && x.says ? [x.says] : []));
+  const [line] = said("line");
+  // A label with nothing after it, and a second `한 줄`, stay in the body: nothing written goes missing.
+  const taken = (x: (typeof lines)[number]) =>
+    !!x.says && (x.key !== "line" || x === lines.find((y) => y.key === "line" && y.says));
+  const body = lines.every((x) => x.key || BARE.test(x.l))
+    ? masked
+    : lines
+        .filter((x) => !taken(x))
+        .map((x) => x.l)
+        .join("\n")
+        .trim();
+  const first = sentenceSpans(body)[0];
+  const kept = (t: string, limit: number) => scrubKnown(cutText(t, limit));
   return {
-    line: cutText(
-      found.line[0] ?? (first ? all.slice(first.start, first.end) : all),
-      DISCUSSION_LIMITS.lineChars,
-    ),
-    body: cutText(all, DISCUSSION_LIMITS.bodyChars),
-    changed: cutText(found.changed.join("\n"), DISCUSSION_LIMITS.noteChars),
-    objection: cutText(found.objection.join("\n"), DISCUSSION_LIMITS.noteChars),
+    line: kept(line ?? (first ? body.slice(first.start, first.end) : body), DISCUSSION_LIMITS.lineChars),
+    body: kept(body, DISCUSSION_LIMITS.bodyChars),
+    changed: kept(said("changed").join("\n"), DISCUSSION_LIMITS.noteChars),
+    objection: kept(said("objection").join("\n"), DISCUSSION_LIMITS.noteChars),
   };
 }
 
@@ -216,27 +216,10 @@ export function readTurn(
 export function readClosing(text: string): string | undefined {
   // Masked again once the numbers are out: taking one out can make a known value whole.
   const t = scrubKnown(scrubKnown(text).replace(/ ?\[\d+\]/g, ""));
-  return cutText(t, DISCUSSION_LIMITS.closingChars) || undefined;
+  return scrubKnown(cutText(t, DISCUSSION_LIMITS.closingChars)) || undefined;
 }
 
 // ---- the record document ----
-
-/** Where a line's own text starts: past spaces, quote marks and list marks. */
-const LINE_HEAD = /^((?:[ \t]|>|[-*+][ \t]|\d{1,9}[.)][ \t])*)(\[|`{3,}|~{3,})/;
-
-/**
- * Someone's words as a quote, every line of them shown: what Markdown would take away is escaped — a callout's marker
- * or a link's definition at a line's start, a fence's mark, a link's address, a `$` that would open a formula —
- * and each line stays one (a hard break). Nothing else is changed: a value that turns out to be a secret later is found
- * in it as it was written.
- */
-export const quoted = (text: string) =>
-  text
-    .split(/\r\n?|\n/)
-    .map((l) => l.trimEnd())
-    .map((l) => l.replace(LINE_HEAD, (_, head: string, mark: string) => head + mark.replace(/./g, "\\$&")))
-    .map((l) => (l ? `> ${l.replaceAll("](", "]\\(").replaceAll("$", "\\$")}  ` : ">"))
-    .join("\n");
 
 export const CLOSING_MISSING = "정리를 쓰지 못했어요.";
 

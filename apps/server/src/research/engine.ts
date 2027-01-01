@@ -1021,6 +1021,8 @@ export class ResearchEngine {
     if (live.abort.signal.aborted) return;
     const activeMs = row.activeMs + (this.clock.now() - t0);
     if (r.ended === "failed") return void this.fail(row.id, r.error ?? "runtime_error", live);
+    // A 토론 reads only an answer its model finished (#665 C15), as of its texts.
+    if (talk && r.ended !== "done") return void this.fail(row.id, "plan_failed", live);
     const mayClarify = !row.clarifyQuestion;
     const parsed = talk
       ? parseDiscussionPlan(r.text, { mayClarify })

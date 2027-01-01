@@ -12,7 +12,7 @@ import { ArtifactError, type ArtifactStore } from "../artifacts/store.js";
 import type { ConversationStore } from "../conversations/store.js";
 import type { Db } from "../db/client.js";
 import { seoulDate } from "../instructions/assemble.js";
-import { scrubForJson, SecretBlocked } from "../secrets/serialized.js";
+import { SecretBlocked, storedJson } from "../secrets/serialized.js";
 import type { Clock } from "./clock.js";
 import { anySignal, pool } from "./concurrency.js";
 import {
@@ -96,20 +96,24 @@ export const firstState = (plan: DiscussionPlan): DiscussionState => ({
   document: false,
 });
 
-/** Everything a step's turn and the document are made of, through the secrets known now. */
-function material(row: ResearchJobRow, plan: DiscussionPlan, state: DiscussionState) {
-  const all = {
+/**
+ * Everything a step's turn and the document are made of: the job as it is saved, never as it is held here, and masked
+ * as it is saved (`storedJson`) — so a step is given the same before a restart and after it.
+ */
+function material(row: ResearchJobRow | undefined) {
+  const plan = row && discussionPlanOf(row);
+  if (!plan) throw new Error("the discussion is gone");
+  const masked = storedJson({
     question: row.question,
     clarify:
       row.clarifyQuestion && row.clarifyAnswer
         ? { question: row.clarifyQuestion, answer: row.clarifyAnswer }
         : null,
     plan,
-    turns: state.turns,
-  };
-  // What cannot be masked field by field is refused where it goes out: the step's own check, the artifact's.
-  const masked = scrubForJson(all);
-  return masked.ok ? masked.value : all;
+    turns: discussionStateOf(row).turns,
+  });
+  if (!masked.ok) throw new SecretBlocked();
+  return masked.value;
 }
 
 export class Discussion {
@@ -143,13 +147,13 @@ export class Discussion {
         const ctx = this.h.stepCtx(row);
         if (typeof ctx === "string") return stop(ctx);
         t.status = "running";
-        save();
-        const me = plan.people.find((p) => p.id === t.person)!;
+        // Not saved as begun, it is not begun.
+        if (!save()) return stop("runtime_error");
         r = await this.h.step(row, ctx, {
           // Its start in the name: written again after a restart, it is another run — its usage is added, not replaced.
           name: `${t.round}:${t.person}:${clock.now()}`,
           prompt: ROUND_PROMPT[t.round],
-          text: () => personTurn(material(row, plan, state), me, t.round),
+          text: () => personTurn(material(this.h.store.get(row.id)), t.person, t.round),
           ms: Math.min(DISCUSSION_LIMITS.turnMs, left),
           signal,
         });
@@ -178,20 +182,24 @@ export class Discussion {
     this.h.save(row.id, { status: "writing", state }, ["researching"], live);
   }
 
-  /** The closing, and the end. Without a closing (no time, an error) the discussion ends as it was talked. */
+  /**
+   * The closing, and the end. Without a closing (no time, the model's error) the discussion ends as it was talked; one
+   * that may not be run any more (the conversation switched, the connection gone) fails the job, as a 깊이 조사's report.
+   */
   async close(row: ResearchJobRow, live: Live): Promise<void> {
     const plan = discussionPlanOf(row);
     if (!plan || row.deadlineAt === null) return this.h.fail(row.id, "runtime_error", live);
     const state = discussionStateOf(row);
-    const ctx = this.h.stepCtx(row);
     const now = this.h.clock.now();
     const left = row.deadlineAt - DISCUSSION_LIMITS.wrapUpMs - now;
     let closing: string | undefined;
-    if (typeof ctx !== "string" && left > 0) {
+    if (left > 0) {
+      const ctx = this.h.stepCtx(row);
+      if (typeof ctx === "string") return this.h.fail(row.id, ctx, live);
       const r = await this.h.step(row, ctx, {
         name: `close:${now}`,
         prompt: "close",
-        text: () => closingTurn(material(row, plan, state)),
+        text: () => closingTurn(material(this.h.store.get(row.id))),
         ms: Math.min(DISCUSSION_LIMITS.closingMs, left),
         signal: anySignal(live.abort.signal, live.cap!.signal),
       });
@@ -222,7 +230,8 @@ export class Discussion {
     const { artifacts, conversations, store, clock } = this.h;
     return this.h.db.$client
       .transaction(() => {
-        if (store.get(row.id)?.status !== "writing" || !this.h.current(row.id, live)) return false;
+        const saved = store.get(row.id);
+        if (saved?.status !== "writing" || !this.h.current(row.id, live)) return false;
         const parts: MessagePart[] = [
           { type: "research", jobId: row.id, kind: "discussion" },
           {
@@ -239,7 +248,7 @@ export class Discussion {
               kind: "markdown",
               title: `토론 기록 — ${plan.title}`,
               content: renderDiscussion({
-                ...material(row, plan, state),
+                ...material(saved),
                 date: seoulDate(new Date(clock.now())),
                 closing,
               }),
