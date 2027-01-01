@@ -200,23 +200,28 @@ describe("#653 a unit whose words leave some speech out", () => {
 
   it("C3: the requests before it, and all of a unit with nothing left out, are today's", async () => {
     const req = (r: Awaited<ReturnType<typeof run>>) =>
-      r.jobs.map(({ name, job, pcm }) => {
-        const rest = {
-          language: job.language,
-          threshold: job.threshold,
-          again: job.again,
-          keys: Object.keys(job).sort(),
-        };
-        return [name, rest, pcm.toString("base64").length, pcm.equals(r.jobs[0]!.pcm)];
-      });
+      r.jobs.map(({ name, job }) => ({
+        name,
+        language: job.language,
+        threshold: job.threshold,
+        again: job.again,
+        keys: Object.keys(job).sort(),
+      }));
+    /** The same requests and questions, in the same order, with the same sound (every byte). */
+    const same = (x: Awaited<ReturnType<typeof run>>, y: Awaited<ReturnType<typeof run>>) => {
+      expect(req(x)).toEqual(req(y));
+      expect(x.asked.map((q) => q.name)).toEqual(y.asked.map((q) => q.name));
+      for (const k of ["jobs", "asked"] as const)
+        expect(x[k].map((q, i) => q.pcm.equals(y[k][i]!.pcm))).toEqual(y[k].map(() => true));
+    };
     const off = await run({ off: true });
     const on = await run();
     expect(off.texts).toEqual(TODAY);
-    expect(req(on).slice(0, 1)).toEqual(req(off));
+    const before = off.asked.length;
+    same({ ...on, jobs: on.jobs.slice(0, 1), asked: on.asked.slice(0, before) }, off);
     const whole = [seg(0, 12, "앞의 말"), seg(12, 23.5, "뒤의 말")];
     const [a, b] = [await run({ own: whole, off: true }), await run({ own: whole })];
-    expect(req(b)).toEqual(req(a));
-    expect(b.asked.map((x) => x.name)).toEqual(a.asked.map((x) => x.name));
+    same(b, a);
     expect(b.segments).toEqual(a.segments);
   });
 
@@ -409,7 +414,7 @@ describe("#653 the known secrets", () => {
     expect(free.segments.at(-1)).toEqual(off.segments.at(-1));
   });
 
-  it("C3, C4: words beside a value in hex or base64 stay out: both units are as without them", async () => {
+  it("C3, C4: words that may bear on how the next unit is masked stay out: both units are as without them", async () => {
     const value = "SYNTHbeside653";
     knownSecrets.add(value);
     for (const form of ["hex", "base64"] as const) {
@@ -432,6 +437,31 @@ describe("#653 the known secrets", () => {
       }
     }
   });
+
+  const SPOKEN = "SYNTHbeside653";
+  const hexOf = (v: string) => Buffer.from(v).toString("hex");
+  for (const [n, first, rest, then] of [
+    [1, hexOf(SPOKEN).slice(0, 2), [`${hexOf(SPOKEN).slice(2, 6)}\\\\`], `n${hexOf(SPOKEN).slice(6)}`],
+    [2, "앞%4", [`6%31${hexOf(VALUE).slice(2, 20)}`, `${hexOf(VALUE).slice(20)} 끝`], "다음 말입니다."],
+  ] as const)
+    it(`C3, C4: words that may bear on how either unit is masked stay out: both are stored as today (${n})`, async () => {
+      knownSecrets.add(SPOKEN);
+      const o = {
+        ...two(first, "끝.", { own: [seg(5.7, 9.6, then)], short: [[]] }),
+        own: [{ ...FIRST, text: first }, ...rest.map((text, k) => seg(18 + 2 * k, 20 + 2 * k, text))],
+      };
+      const off = await run({ ...o, off: true });
+      const on = await run(o);
+      expect(on.stretches()).toHaveLength(1);
+      // As the rows hold them: an answer of the API is masked once more on its way out.
+      const [was, now] = [off, on].map((r) =>
+        r.t.app.meetings!.pieces(r.id).flatMap((p) => p.segments ?? []),
+      );
+      expect(was!.map((x) => x.text).join("")).not.toBe("");
+      // Those there today first, one by one; then that there are no others.
+      expect(now!.filter((x) => was!.some((y) => y.start === x.start))).toEqual(was);
+      expect(now).toEqual(was);
+    });
 
   it("mayAdd: no value reaches or may cross either end of the words", () => {
     const reg = new KnownSecrets();
@@ -459,7 +489,7 @@ describe("#653 the known secrets", () => {
       expect(mayAdd(undefined, [t], 1, ["새 말 Z"], new KnownSecrets())).toBe(true);
   });
 
-  it("mayAdd: up to three characters beside a value in hex or base64 are masked with it: not the ones at either end", () => {
+  it("mayAdd: not where what comes next may bear on either end of the words", () => {
     const reg = new KnownSecrets();
     reg.add("abcdefgh12345678");
     const hex = Buffer.from("abcdefgh12345678").toString("hex");
@@ -474,14 +504,42 @@ describe("#653 the known secrets", () => {
       expect(may([`앞 ${c}`, "xY"], "새 말.")).toBe(false);
     }
     expect(may(["앞."], "새 말.")).toBe(true);
-    // An escape is one character.
-    for (const two of ["%58%59", "\\u0058\\u0059", "x\\x59"]) {
-      expect(may(["앞 Z", two], "새 말.")).toBe(false);
-      expect(may(["앞 Z", `${two} 다음에 오는 말.`], "새 말.")).toBe(true);
-    }
     // Up to where a value the unit ends inside begins.
     expect(may(["앞 Z", `xY${hex.slice(0, 9)}`], "새 말.")).toBe(false);
     expect(may(["앞 Z", `xYZ${hex.slice(0, 9)}`], "새 말.")).toBe(true);
+  });
+
+  it("mayAdd: one judgement of the held words, the unit's own and those that came back: coded text in any of them is no", () => {
+    const reg = new KnownSecrets();
+    reg.add("abcdefgh12345678");
+    const may = (held: string, t: string[], ...w: string[]) =>
+      mayAdd({ parts: [{ rowId: "p", index: 0, raw: held }], masks: [] }, t, 1, w, reg);
+    for (const x of [
+      "\\n",
+      "\\\\",
+      "\\u0041",
+      "\\u{41}",
+      "\\U00000041",
+      "\\x41",
+      "\\101",
+      "\\",
+      "%41",
+      "%4",
+      "%eD",
+    ]) {
+      expect(may(`말 ${x} 말.`, ["앞.", "뒤의 말."], "새 말.")).toBe(false);
+      expect(may("말.", [`말 ${x} 말.`, "뒤의 말."], "새 말.")).toBe(false);
+      expect(may("말.", ["앞.", `뒤의 ${x} 말.`], "새 말.")).toBe(false);
+      expect(may("말.", ["앞.", "뒤의 말."], `새 ${x} 말.`)).toBe(false);
+    }
+    // Made where two of them meet: with the words, or without them.
+    expect(may("말.", ["앞 30%", "41명입니다."], "새 말.")).toBe(false);
+    expect(may("말.", ["앞 30%", "뒤의 말."], "41명입니다.")).toBe(false);
+    expect(may("말.", ["앞.", "41명입니다."], "새 말 30%")).toBe(false);
+    // What people say is none.
+    for (const x of ["30%입니다.", "30% 올라", "2%p 올라", "30%.", "30%,", "R&D", "C++", "A/B"])
+      expect(may(`말 ${x} 말.`, [`앞 ${x} 말.`, `뒤의 ${x} 말.`], `새 ${x} 말.`)).toBe(true);
+    expect(may("말.", ["앞 30%", "뒤의 말 30%"], "새 말 30%")).toBe(true);
   });
 
   for (const form of ["as they are", "in base64 and hex"])
@@ -502,28 +560,29 @@ describe("#653 the known secrets", () => {
           Array.from({ length: 8 + rnd(4) }, () => pick(al)).join(""),
         );
         values.forEach((v) => reg.add(v));
-        const coded = (v: string) =>
-          pick([
-            v,
-            Buffer.from(v).toString("base64"),
-            Buffer.from(v).toString("hex"),
-            v.replace(/a/g, "%61"),
-          ]);
+        const coded = (v: string, again: boolean) => {
+          const form = pick([v, Buffer.from(v).toString("base64"), Buffer.from(v).toString("hex")]);
+          const as = pick(["%", "\\x", "\\u00"]);
+          return again && rnd(2)
+            ? form.replace(/[A-Za-z0-9]/g, (c) => (rnd(3) ? c : as + c.charCodeAt(0).toString(16)))
+            : form;
+        };
         /** Beginnings, ends and middles of the values, side by side or not. */
-        const text = () => {
+        const text = (again: boolean) => {
           let t = "";
           for (let i = 1 + rnd(3); i > 0; i--) {
-            const v = form === "as they are" ? pick(values) : coded(pick(values));
+            const v = form === "as they are" ? pick(values) : coded(pick(values), again);
             const a = rnd(v.length);
             t +=
               pick(["", "", "", " ", "말 ", "."]) + pick([v.slice(a), v.slice(0, a + 1), v.slice(a, a + 3)]);
           }
           return t + pick(["", "", "", "", ".", " 끝"]);
         };
-        const texts = (n: number) => Array.from({ length: n }, text);
-        const units = [1, 2].map(() => {
-          const own = texts(rnd(3));
-          return { own, short: texts(rnd(2)), at: rnd(own.length + 1) };
+        const texts = (n: number, again = !rnd(20)) => Array.from({ length: n }, () => text(again));
+        const units = [1, 2].map((n) => {
+          const again = n === 2 || !rnd(20);
+          const own = texts(rnd(3), again);
+          return { own, short: texts(rnd(2), again), at: rnd(own.length + 1) };
         });
         const [before, words, where] = [texts(rnd(3)), texts(1 + rnd(2)), rnd(4)];
         const stored = (rule?: typeof mayAdd | typeof mayInsert) => {

@@ -3726,7 +3726,7 @@ export class MeetingService {
         }));
       const own = placed(heard(words.segments, murmur));
       // #465: the short words it left out go in where they were said; its own stay as they are, in their order. None
-      // of them when one could part a known value from itself (`mayInsert`; nothing registers before `store` below).
+      // of them when one could part a known value from itself (`mayInsert`, by the values registered when it is asked).
       const missed = missedWords(own, alone, (words.again ?? []).map(placed));
       const at = missed.map((x) => {
         const i = own.findIndex((s) => s.start > x.start);
@@ -3741,7 +3741,9 @@ export class MeetingService {
             ])
           : own;
       // #653: speech these words leave out, transcribed once more by itself. They are settled first, and settled again
-      // after it (a value may have been registered meanwhile): only when they are the same does it go in between them.
+      // after it (a value may have been registered meanwhile): only when they are the same may it go in between them, and
+      // not when it may bear on how the next unit is masked (`mayAdd`, by the values registered then). Nothing is awaited
+      // from there until `store` is done.
       let all = withShort();
       const back = murmur
         ? undefined

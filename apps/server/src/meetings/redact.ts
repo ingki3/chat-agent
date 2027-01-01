@@ -122,22 +122,16 @@ export function mayInsert(
   });
 }
 
-/**
- * Whether what may be masked from `at` on in `text`, once more is said, may take the character before `place` with it:
- * a value in base64 or hex is masked with up to three characters next to it (`B64_EDGE`; each may be an escape of up
- * to six).
- */
-function nextTo(text: string, place: number, at: number): boolean {
-  const between = text.slice(place, at);
-  return B64_EDGE.test(text[place - 1] ?? "") && between.length < (/[%\\]/.test(between) ? 13 : 3);
-}
+/** What every coded form `secrets/known.ts` reads begins with. What people say ("30%입니다", "2%p") is none. */
+const CODED = /\\|%[0-9A-Fa-f]/;
 
 /**
- * #653: whether `words` may go in before `texts[i]` with nothing masked today masked less, in this unit or the next:
- * where they go in (without them, and with them) and where they end, no known range reaches or crosses that place and
- * nothing before it may still become a value with what comes next (`knownSafeEnd`), or be masked with one (`nextTo`)
- * — so the unit's own words and the next unit's are judged as they are without them. And every range known without
- * them is whole with them.
+ * #653: whether `words` may go in before `texts[i]`: not when they may bear on how this unit or the next is masked —
+ * the unit is then stored as it is today. What cannot be told is no:
+ * - none of the held words, the unit's own and `words` is coded text (`CODED`), nor is any made where two of them meet;
+ * - where they go in (without them, and with them) and where they end, the known ranges and what comes next
+ *   (`knownSafeEnd`, `B64_EDGE`) stay clear of that place;
+ * - the ranges known in the words there today are the same with them: none less, none more.
  */
 export function mayAdd(
   held: Held | undefined,
@@ -149,22 +143,24 @@ export function mayAdd(
   const before = [...(held?.parts ?? []).map((p) => p.raw), ...texts.slice(0, i)].join("");
   const upTo = before + words.join("");
   const after = texts.slice(i).join("");
-  const more = upTo.length - before.length;
+  if (CODED.test(before + after) || CODED.test(upTo + after)) return false;
   const was = rangesOf(before + after, held?.masks ?? [], registry);
   const now = rangesOf(upTo + after, held?.masks ?? [], registry);
   const apart = (text: string, ranges: readonly Range[], p: number) => {
     const safe = knownSafeEnd(text, registry);
-    const near = !!registry.matcher() && nextTo(text, p, safe);
-    return p <= safe && !near && !ranges.some((r) => r.a < p && p <= r.b);
+    const beside = !!registry.matcher() && B64_EDGE.test(text[p - 1] ?? "") && safe - p < 3;
+    return p <= safe && !beside && !ranges.some((r) => r.a < p && p <= r.b);
   };
+  const more = upTo.length - before.length;
+  const today = now
+    .filter((r) => r.a < before.length || r.a >= upTo.length)
+    .map((r) => (r.a < before.length ? r : { ...r, a: r.a - more, b: r.b - more }));
   return (
     apart(before + after, was, before.length) &&
     apart(upTo + after, now, before.length) &&
     apart(upTo + after, now, upTo.length) &&
-    was.every((r) => {
-      const by = r.a >= before.length ? more : 0;
-      return now.some((x) => x.a <= r.a + by && x.b >= r.b + by);
-    })
+    was.length === today.length &&
+    was.every((r, k) => r.a === today[k]!.a && r.b === today[k]!.b && r.marker === today[k]!.marker)
   );
 }
 
