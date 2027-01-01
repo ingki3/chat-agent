@@ -606,38 +606,50 @@ describe("the card as it is used", () => {
         expect(t.text()).toContain("새로 읽은 줄");
       });
       it("실시간으로 온 내용: 읽어 둔 카드에는 바로 쓴다", async () => {
-        const heard: ((e: { data: string }) => void)[] = [];
+        const streams: Stream[] = [];
         class Stream {
-          addEventListener(type: string, fn: (e: { data: string }) => void) {
-            if (type === "job") heard.push(fn);
+          closed = false;
+          heard: ((e: { data: string }) => void)[] = [];
+          constructor() {
+            streams.push(this);
           }
-          close() {}
+          addEventListener(type: string, fn: (e: { data: string }) => void) {
+            if (type === "job") this.heard.push(fn);
+          }
+          close() {
+            this.closed = true;
+          }
         }
         const sent = requests();
         vi.stubGlobal("EventSource", Stream);
         const t = await show(card());
-        const told = async (j: object) => {
-          for (const fn of heard) fn({ data: JSON.stringify(j) });
+        /** A connection brings `j` — a closed one too, late. */
+        const told = async (by: Stream, j: object) => {
+          expect(by.heard).toHaveLength(1);
+          by.heard[0]!({ data: JSON.stringify(j) });
           await t.tick();
         };
-        expect(heard).toHaveLength(0);
+        expect(streams).toHaveLength(0);
         sent[0]!.answer(going("처음 읽은 줄"));
         await t.tick();
-        expect(heard).toHaveLength(1);
-        await told(going("실시간으로 온 줄", 4));
+        expect(streams.map((s) => s.closed)).toEqual([false]);
+        await told(streams[0]!, going("실시간으로 온 줄", 4));
         expect(t.text()).toContain("실시간으로 온 줄");
         await t.reread();
         sent[1]!.answer({ error: "forbidden" }, 403);
         await t.tick();
         const closed = `${its} 불러오지 못했어요. 권한이 없어요.`;
         expect(t.text()).toBe(closed);
-        await told(going("실시간으로 온 줄", 9));
+        expect(streams.map((s) => s.closed)).toEqual([true]);
+        await told(streams[0]!, going("실시간으로 온 줄", 9));
         expect(t.text()).toBe(closed);
         await t.reread();
         sent[2]!.answer(going("새로 읽은 줄", 9));
         await t.tick();
         expect(t.text()).toContain("새로 읽은 줄");
-        await told(going("실시간으로 온 줄", 10));
+        // Followed again, on a new connection: what that one alone brings shows at once.
+        expect(streams.map((s) => s.closed)).toEqual([true, false]);
+        await told(streams[1]!, going("실시간으로 온 줄", 10));
         expect(t.text()).toContain("실시간으로 온 줄");
       });
       it.each([
