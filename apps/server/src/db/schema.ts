@@ -573,6 +573,7 @@ export const usageRecords = sqliteTable(
         "connection_test",
         "dreaming",
         "research",
+        "discussion",
         "media",
         "meeting_translation",
         "next",
@@ -891,6 +892,7 @@ export const files = sqliteTable(
         "jpg",
         "webp",
         "m4a",
+        "aac",
         "mp3",
         "wav",
         "mp4",
@@ -1859,14 +1861,18 @@ export const researchJobs = sqliteTable(
       ],
     }).notNull(),
     backend: text("backend").notNull().default("claude"),
+    /** What the job is (#665): a 깊이 조사 (every row from before), or a 토론 — its plan and checkpoint are its own. */
+    kind: text("kind", { enum: ["research", "discussion"] })
+      .notNull()
+      .default("research"),
     question: text("question").notNull(),
     /** The ids of the files sent with the question (the job's attachments). JSON array. */
     fileIds: text("file_ids").notNull().default("[]"),
     clarifyQuestion: text("clarify_question"),
     clarifyAnswer: text("clarify_answer"),
-    /** JSON `ResearchPlan`, once written. */
+    /** JSON `ResearchPlan` (a 토론's: `DiscussionPlan`), once written. */
     plan: text("plan"),
-    /** JSON checkpoint (research/store.ts `JobState`). */
+    /** JSON checkpoint (research/store.ts `JobState`; a 토론's: `DiscussionState`). */
     state: text("state").notNull().default("{}"),
     /** JSON `ResearchResult`, once done. */
     result: text("result"),

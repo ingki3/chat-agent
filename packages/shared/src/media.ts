@@ -362,7 +362,7 @@ export const MEDIA_TOOL_HINTS: Partial<Record<MediaToolCode, string>> = {
   compose_input_missing:
     "이 대화에 없는 파일이에요. file_list의 fileId(이 대화에서 보낸 파일·만든 파일)만 쓸 수 있어요.",
   compose_input_kind:
-    "그 자리에 쓸 수 없는 파일 종류예요. 클립은 png·jpg·webp 이미지나 mp4·mov 영상, 나레이션·음악은 mp3·m4a·wav(또는 소리 있는 영상)만 돼요.",
+    "그 자리에 쓸 수 없는 파일 종류예요. 클립은 png·jpg·webp 이미지나 mp4·mov 영상, 나레이션·음악은 mp3·m4a·aac·wav(또는 소리 있는 영상)만 돼요.",
   compose_input_unreadable:
     "입력 파일을 읽지 못했어요(손상됐거나 지원하지 않는 형식). 다른 파일로 해 보세요.",
   compose_input_animated:

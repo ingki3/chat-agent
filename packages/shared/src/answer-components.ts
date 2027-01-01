@@ -484,6 +484,7 @@ export const NOT_COMPONENTS: Readonly<Record<string, string>> = {
   "citation_note.unbacked": "출처 없는 번호라는 표시",
   "citation_note.units": "문단을 센 방법의 판",
   research: "깊이 조사 카드. 규약은 #267에서 정한다",
+  "research.kind": "작업 카드가 깊이 조사인지 토론인지. 답변 구성 요소가 아님",
   reasoning: "밖으로 나가지 않는 파트",
 };
 

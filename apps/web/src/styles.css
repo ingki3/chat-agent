@@ -1655,6 +1655,16 @@ label.inline {
     Menlo,
     monospace;
 }
+/* Someone's words in a 토론 기록 (#665, the box marked `글`): not code — the page's own letters, its lines folded. */
+.codeblk:has(> pre > code.language-글) .ch {
+  display: none;
+}
+.codeblk pre:has(> code.language-글),
+.codeblk pre > code.language-글 {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: inherit;
+}
 /*
  * Mermaid diagrams (#182): the SVG is shown as an image, centred on the panel colour (the diagram's own theme
  * background, #200) and fitted to the column — the large view shows it bigger. The tools wrap onto more lines in a

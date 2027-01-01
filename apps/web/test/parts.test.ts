@@ -13,13 +13,27 @@ import {
 import { citationNote } from "../../server/src/citations/checker.js";
 import { CITATION_SCENARIOS } from "../../server/src/runtime/fake-citations.js";
 import { guideAnswer } from "../../server/src/runtime/fake-guides.js";
-import { Parts, segments, summarize, textOf } from "../src/chat/Parts.js";
+import { FileRef, Parts, segments, summarize, textOf } from "../src/chat/Parts.js";
 import { loadRenderer } from "../src/chat/RichText.js";
 import { applyEvent, emptyLive } from "../src/chat/stream.js";
 import { sourceNoteOf } from "../src/citations/source-note.js";
 
 const render = (parts: PublicPart[], streaming = false) =>
   renderToStaticMarkup(createElement(Parts, { parts, streaming }));
+
+describe("#702 C3 — an uploaded recording on screen: an .aac as an .m4a", () => {
+  for (const name of ["회의.m4a", "회의.aac"])
+    it(`${name}: a download chip in the chat's own message, a player with it where a shared conversation is read`, () => {
+      const part = { type: "file_ref" as const, fileId: "f1", name };
+      // The chat draws a user's files without `preview`; the shared view draws every message with `Parts`.
+      const chat = renderToStaticMarkup(createElement(FileRef, { part }));
+      expect(chat).toContain('href="/api/files/f1/content"');
+      expect(chat).not.toContain("<audio");
+      const shared = render([part]);
+      expect(shared).toContain('href="/api/files/f1/content"');
+      expect(shared).toMatch(/<audio[^>]* src="\/api\/files\/f1\/content\?inline=1"/);
+    });
+});
 
 describe("applyEvent", () => {
   const ev = (e: Omit<StreamEvent & { messageId?: string }, "messageId">) =>

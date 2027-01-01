@@ -1,5 +1,6 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import {
+  ApproveDiscussionRequest,
   ApproveResearchRequest,
   ClarifyResearchRequest,
   RESEARCH_ENDED,
@@ -14,6 +15,7 @@ import { AttachmentError } from "../files/store.js";
 import { sharedWith } from "../shares/projection.js";
 import { openSse } from "../sse.js";
 import { blockedBody, SecretBlocked } from "../secrets/serialized.js";
+import { toDiscussionJob } from "./discussion.js";
 import { ResearchError, type ResearchEngine } from "./engine.js";
 import { toResearchJob, type ResearchJobRow } from "./store.js";
 
@@ -55,15 +57,18 @@ export function registerResearchRoutes(
       : undefined;
   });
 
-  const view = (req: FastifyRequest, row: ResearchJobRow) =>
-    toResearchJob(row, {
-      owned: row.ownerId === req.ctx.user!.id,
+  const view = (req: FastifyRequest, row: ResearchJobRow) => {
+    const owned = row.ownerId === req.ctx.user!.id;
+    if (row.kind === "discussion") return toDiscussionJob(row, { owned, open: engine.discussionOpen });
+    return toResearchJob(row, {
+      owned,
       now: now(),
       contentKey: (sourceId) => engine.contentKeyFor(row.conversationId, sourceId),
       live: engine.progressOf(row.id),
       boot: engine.boot,
       fileCount: engine.eligibleFileIds(row).length,
     });
+  };
   const refused = (reply: FastifyReply, e: unknown) => {
     if (e instanceof ResearchError)
       return reply.code(e.status).header("Cache-Control", "no-store").send({ error: e.code });
@@ -94,6 +99,7 @@ export function registerResearchRoutes(
           text: body.text,
           fileIds: body.fileIds,
           backend: body.backend,
+          kind: body.kind,
         });
         return reply.code(201).send({
           job: view(req, row),
@@ -153,6 +159,12 @@ export function registerResearchRoutes(
     return action((r) => engine.clarify(r.params.id, r.ctx.user!.id, body.answer))(req, reply);
   });
   app.post<{ Params: IdParams }>("/api/research/:id/approve", write, async (req, reply) => {
+    // Each kind of job has its own request (#665): a 토론's is the kind and the people, or nothing.
+    if (engine.get(req.params.id)?.kind === "discussion") {
+      const edits = parse(ApproveDiscussionRequest, req.body, reply);
+      if (!edits) return reply;
+      return action((r) => engine.approveDiscussion(r.params.id, r.ctx.user!.id, edits))(req, reply);
+    }
     const body = parse(ApproveResearchRequest, req.body, reply);
     if (!body) return reply;
     return action((r) => engine.approve(r.params.id, r.ctx.user!.id, body.subQuestions))(req, reply);

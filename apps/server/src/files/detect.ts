@@ -47,6 +47,33 @@ const isMpegFrame = (b: Buffer) =>
   (b[1]! & 0xe0) === 0xe0 &&
   (b[1]! & 0x18) !== 0x08 &&
   (b[1]! & 0x06) !== 0;
+/**
+ * An ADTS frame header (#702, `.aac`): 12 sync bits, layer 0 (an MPEG audio frame's is never 0 — the two never match the
+ * same bytes), a sample rate that exists, and a frame at least as long as its header. Returns the frame's length.
+ */
+const adtsFrame = (b: Buffer): number | undefined => {
+  if (b.length < 7 || b[0] !== 0xff || (b[1]! & 0xf6) !== 0xf0 || ((b[2]! >> 2) & 0x0f) > 12)
+    return undefined;
+  const len = ((b[3]! & 0x03) << 11) | (b[4]! << 3) | (b[5]! >> 5);
+  return len >= (b[1]! & 1 ? 7 : 9) ? len : undefined;
+};
+/** ADTS from the start, or right after one ID3v2 tag: a frame, and — unless the file ends there — another after it. */
+function isAdts(fd: number, size: number, head: Buffer): boolean {
+  // Up to 7 bytes at `p`, none past the file's end (`adtsFrame` refuses fewer than 7).
+  const at = (p: number) => {
+    const b = Buffer.alloc(Math.max(0, Math.min(7, size - p)));
+    if (b.length) fs.readSync(fd, b, 0, b.length, p);
+    return b;
+  };
+  let p = 0;
+  if (startsWith(head, ID3)) {
+    if (head.length < 10 || head.subarray(6, 10).some((x) => x > 0x7f)) return false;
+    p = 10 + ((head[6]! << 21) | (head[7]! << 14) | (head[8]! << 7) | head[9]!) + (head[5]! & 0x10 ? 10 : 0);
+  }
+  const len = adtsFrame(at(p));
+  if (len === undefined) return false;
+  return p + len === size || adtsFrame(at(p + len)) !== undefined;
+}
 /** Signatures a text file must not start with: every binary format above, and common archives and programs. */
 const BINARY = [
   PNG,
@@ -256,6 +283,8 @@ export function contentMatches(file: string, claimed: FileKind): boolean {
         return startsWith(head, FTYP, 4) || QT_BOXES.some((b) => startsWith(head, b, 4));
       case "wav":
         return startsWith(head, RIFF) && startsWith(head, WAVE, 8);
+      case "aac":
+        return isAdts(fd, size, head);
       case "mp3":
         return startsWith(head, ID3) || isMpegFrame(head);
     }

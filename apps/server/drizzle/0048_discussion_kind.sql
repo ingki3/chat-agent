@@ -1,0 +1,1 @@
+ALTER TABLE `research_jobs` ADD `kind` text DEFAULT 'research' NOT NULL;

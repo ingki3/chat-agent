@@ -85,6 +85,7 @@ export const NO_PLACE_KIND: Readonly<Record<FileKind, LocatorKind>> = {
   jpg: "ocr_box",
   webp: "ocr_box",
   m4a: "line",
+  aac: "line",
   mp3: "line",
   wav: "line",
   mp4: "line",

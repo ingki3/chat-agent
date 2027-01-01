@@ -7,6 +7,9 @@ import {
   type ResearchErrorCode,
   type ResearchJob,
   ResearchQuestionState,
+  type DiscussionPlan,
+  type DiscussionTurn,
+  type ResearchKind,
   type ResearchPhase,
   type ResearchStatus,
   type SourceType,
@@ -141,6 +144,9 @@ export type JobState = {
    */
   outline?: StoredOutline | null | undefined;
 };
+
+/** A 토론's checkpoint (#665): every person's text of every round, and once done what came of its end. */
+export type DiscussionState = { turns: DiscussionTurn[]; closing: boolean; document: boolean };
 
 export const emptyState = (): JobState => ({
   stage: "plan",
@@ -328,8 +334,8 @@ export type JobPatch = Partial<{
   status: ResearchStatus;
   clarifyQuestion: string | null;
   clarifyAnswer: string | null;
-  plan: ResearchPlan | null;
-  state: JobState;
+  plan: ResearchPlan | DiscussionPlan | null;
+  state: JobState | DiscussionState;
   result: ResearchResult | null;
   errorCode: ResearchErrorCode | null;
   activeMs: number;
@@ -355,6 +361,7 @@ export class ResearchStore {
     question: string;
     fileIds: string[];
     backend: string;
+    kind?: ResearchKind;
     id?: string;
   }): ResearchJobRow {
     const at = this.now();
@@ -367,6 +374,7 @@ export class ResearchStore {
         messageId: input.messageId,
         status: "planning",
         backend: input.backend,
+        kind: input.kind ?? "research",
         question: scrubKnown(input.question),
         fileIds: JSON.stringify(input.fileIds),
         // #297: checked as stored (the first write too).

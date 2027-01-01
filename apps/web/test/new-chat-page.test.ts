@@ -2188,3 +2188,37 @@ describe("#687: the first 🔬 question goes the way of a first send", () => {
     },
   );
 });
+
+describe("#688: the first 깊이 조사 stopped as the first send is", () => {
+  const LOCKED = "로그인을 확인하는 중이에요. 잠시 뒤에 보내 주세요.";
+  const OFFLINE = "오프라인이에요. 연결되면 다시 보내 주세요.";
+  it.each(["offline", "locked"] as const)("%s at the press: nothing is made nor asked", async (why) => {
+    const t = await scene({ own: true });
+    const start = vi.spyOn(research, "start").mockImplementation(() => new Promise(() => {}));
+    await t.edit("조사해 줘");
+    if (why === "offline") {
+      Object.defineProperty(navigator, "onLine", { value: false, configurable: true });
+      vi.mocked(conversations.create).mockRejectedValue(new TypeError("Failed to fetch"));
+    } else t.outbox.setLocked(true);
+    await t.ask();
+    expect([vi.mocked(conversations.create).mock.calls.length, start.mock.calls.length]).toEqual([0, 0]);
+    expect(t.text()).toContain(why === "offline" ? OFFLINE : LOCKED);
+    t.outbox.setLocked(false);
+    await t.tick();
+    expect(start).not.toHaveBeenCalled();
+    expect(t.props("TEXTAREA").value).toBe("조사해 줘");
+  });
+
+  it("offline at the press, going on with a big upload's conversation: said at once, its files not read", async () => {
+    const t = await scene();
+    const start = vi.spyOn(research, "start").mockImplementation(() => new Promise(() => {}));
+    await t.edit("조사해 줘");
+    Object.defineProperty(navigator, "onLine", { value: false, configurable: true });
+    t.list.mockClear();
+    t.list.mockRejectedValue(new TypeError("Failed to fetch"));
+    await t.ask();
+    expect(t.text()).toContain(OFFLINE);
+    expect([t.list.mock.calls.length, start.mock.calls.length, t.chips().length]).toEqual([0, 0, 1]);
+    expect(t.props("TEXTAREA").value).toBe("조사해 줘");
+  });
+});

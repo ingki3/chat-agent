@@ -29,6 +29,7 @@ import { FakeRuntime } from "../src/runtime/fake.js";
 import { TEXT_COLUMNS } from "../src/secrets/columns.js";
 import { RESCRUB_TABLES } from "../src/secrets/rescrub.js";
 import { KNOWN_PLACEHOLDER, knownSecrets, TAIL_MIN } from "../src/secrets/known.js";
+import { adts, adtsFrame, id3 } from "./helpers/adts.js";
 import { createFamily } from "./helpers/permission-matrix.js";
 import {
   acrossTheCut,
@@ -264,6 +265,7 @@ const SAMPLES: Record<FileKind, { name: string; body: Buffer }> = {
     ]),
   },
   m4a: { name: "회의.m4a", body: isoBmff("M4A ") },
+  aac: { name: "회의.aac", body: adts() },
   mp3: { name: "회의.mp3", body: MP3 },
   wav: { name: "회의.wav", body: WAV },
   mp4: { name: "회의.mp4", body: isoBmff("isom") },
@@ -286,6 +288,7 @@ describe("supported formats (FR-4.2) and type detection — extension and conten
         "xlsx",
         // #173: audio and video for audio_transcribe (no text extraction).
         "m4a",
+        "aac",
         "mp3",
         "wav",
         "mp4",
@@ -301,7 +304,7 @@ describe("supported formats (FR-4.2) and type detection — extension and conten
     expect(FILE_ACCEPT.split(",")).toContain(".hwpx");
     expect(FILE_ACCEPT).not.toMatch(/svg|html/);
     // Only raster images and audio (the chat's player, #238) may be shown inline.
-    expect([...INLINE_KINDS].sort()).toEqual(["jpg", "m4a", "mp3", "png", "wav", "webp"]);
+    expect([...INLINE_KINDS].sort()).toEqual(["aac", "jpg", "m4a", "mp3", "png", "wav", "webp"]);
   });
 
   it("every sample is accepted as its own kind and refused as any other (a disguised extension)", () => {
@@ -320,6 +323,66 @@ describe("supported formats (FR-4.2) and type detection — extension and conten
       }
     }
     expect(failures).toEqual([]);
+  });
+
+  it("#702 C4 — what an .aac may hold: ADTS frames, alone or right after one ID3v2 tag; nothing else", () => {
+    const dir = tmp();
+    const check = (body: Buffer, claimed: FileKind = "aac") => {
+      const file = path.join(dir, crypto.randomUUID());
+      fs.writeFileSync(file, body);
+      return contentMatches(file, claimed);
+    };
+    const f = adtsFrame;
+    const all = (...b: (Buffer | string)[]) => Buffer.concat(b.map((x) => Buffer.from(x as Buffer)));
+    const mpeg = all(Buffer.from([0xff, 0xfb, 0x90, 0x00]), Buffer.alloc(413));
+    const taken: Record<string, Buffer> = {
+      "two frames": all(f(), f()),
+      "a second header, its frame cut short": all(f(), f().subarray(0, 7)),
+      "frames with a checksum, MPEG-2": all(f(100, { crc: true, mpeg2: true }), f(100, { crc: true })),
+      "one frame, the file ending there": f(),
+      "the smallest frame (a header), then another": all(f(7), f()),
+      "the longest frame a header can say": all(f(8191), f()),
+      "a small tag": all(id3(30), adts()),
+      "a tag of 20,000 bytes (past the 8 KB head)": all(id3(20_000), adts()),
+      "a tag with a footer": all(id3(300, { footer: true }), adts()),
+      "a tag, then one frame to the end": all(id3(30), f()),
+    };
+    const refused: Record<string, Buffer> = {
+      "the second frame's header wrong": all(f(), Buffer.alloc(100, 0x21)),
+      "the second frame's header cut": all(f(), f().subarray(0, 6)),
+      "one frame said longer than the file": f(100, { declared: 101 }),
+      "one frame, then a byte": all(f(), "x"),
+      "a frame of length 0": all(f(100, { declared: 0 }), f()),
+      "a frame shorter than its header": all(f(100, { declared: 6 }), f()),
+      "a frame shorter than its header and checksum": all(f(8, { crc: true }), f()),
+      "a sample rate that does not exist": all(f(100, { rate: 13 }), f(100, { rate: 13 })),
+      "fewer bytes than a header": f().subarray(0, 6),
+      "a fragment from the middle of a frame": adts().subarray(50),
+      "an MP4 container (really an m4a)": isoBmff("M4A "),
+      "an mp3": all(mpeg, mpeg),
+      "an mp3 with a tag": all(id3(30), mpeg, mpeg),
+      "an mp3 with a tag of 20,000 bytes": all(id3(20_000), mpeg, mpeg),
+      "a tag alone": id3(300),
+      "a tag said longer than the file": all(id3(20_000).subarray(0, 200), adts()),
+      "a tag whose size is not written as one": all(
+        Buffer.from([0x49, 0x44, 0x33, 4, 0, 0, 0, 0, 0, 0x9e]),
+        Buffer.alloc(0x9e),
+        adts(),
+      ),
+      "a tag cut in its header": Buffer.from("ID3\x04\x00"),
+      LATM: all(Buffer.from([0x56, 0xe0, 0x61]), Buffer.alloc(200)),
+      ADIF: all("ADIF", Buffer.alloc(200)),
+      "a Windows program": all("MZ", Buffer.alloc(200)),
+      "a Mac program": all(Buffer.from([0xcf, 0xfa, 0xed, 0xfe]), Buffer.alloc(200)),
+    };
+    const wrong = [
+      ...Object.entries(taken).filter(([, b]) => !check(b)),
+      ...Object.entries(refused).filter(([, b]) => check(b)),
+    ];
+    expect(wrong.map(([what]) => what)).toEqual([]);
+    // C5: what the other names take is as it was — an .mp3 by its tag alone, an .m4a by its container.
+    expect([check(adts(), "mp3"), check(adts(), "m4a")]).toEqual([false, false]);
+    expect(check(all(id3(30), adts()), "mp3")).toBe(true);
   });
 
   it("refuses active content and binaries disguised as text, and look-alike containers", () => {
@@ -699,7 +762,7 @@ describe("serving the original (#22 범위: 권한, attachment, nosniff, 활성 
     expect(decodeURIComponent(cd.split("filename*=UTF-8''")[1]!)).toBe("보고서 _최종_;.pdf");
   });
 
-  it("?inline=1 shows PNG/JPG in the page; anything else stays a download (no active content inline)", async () => {
+  it("?inline=1 shows a picture in the page; a document stays a download (no active content inline)", async () => {
     const { app, f, up } = await withFiles();
     const png = await up("사진.png", PNG);
     const r = await get(app, f.cookies.owner, `/api/files/${png.id}/content?inline=1`);
@@ -716,6 +779,50 @@ describe("serving the original (#22 범위: 권한, attachment, nosniff, 활성 
       expect(String(res.headers["content-disposition"]), name).toMatch(/^attachment; /);
       expect(res.headers["x-content-type-options"]).toBe("nosniff");
     }
+  });
+
+  it("#702 C3·C5 — an .aac goes out as it came in: its bytes, audio/aac, inline for a player, a part of it — as an .m4a does", async () => {
+    const { app, f, up } = await withFiles();
+    const body = Buffer.concat([id3(30), adts()]);
+    for (const [name, sent, type] of [
+      ["회의.aac", body, "audio/aac"],
+      ["회의.m4a", SAMPLES.m4a.body, "audio/mp4"],
+    ] as const) {
+      const file = await up(name, sent);
+      expect(file, name).toMatchObject({ kind: name.slice(-3), bytes: sent.length });
+      const url = `/api/files/${file.id}/content`;
+      const whole = await get(app, f.cookies.owner, url);
+      expect([whole.statusCode, whole.headers["content-type"]], name).toEqual([200, type]);
+      expect(String(whole.headers["content-disposition"]), name).toMatch(/^attachment; /);
+      expect(whole.rawPayload.equals(sent), name).toBe(true);
+      const inline = await get(app, f.cookies.owner, `${url}?inline=1`);
+      expect(String(inline.headers["content-disposition"]), name).toMatch(/^inline; /);
+      expect(inline.headers["x-content-type-options"], name).toBe("nosniff");
+      const part = await app.inject({
+        url: `${url}?inline=1`,
+        headers: { ...LOCAL, cookie: f.cookies.owner, range: "bytes=5-24" },
+      });
+      expect([part.statusCode, part.headers["content-type"]], name).toEqual([206, type]);
+      expect(part.headers["content-range"], name).toBe(`bytes 5-24/${sent.length}`);
+      expect(part.rawPayload.equals(sent.subarray(5, 25)), name).toBe(true);
+    }
+  });
+
+  it("#702 C4·C5 — content that is not its name's is refused (415), nothing stored; a tagged ADTS named .mp3 is still taken", async () => {
+    const { app, f } = await newApp();
+    const conv = app.conversations!.create(f.users.owner.id);
+    for (const [name, body] of [
+      ["사실은 m4a.aac", SAMPLES.m4a.body],
+      ["사실은 mp3.aac", MP3],
+      ["사실은 aac.mp3", adts()],
+      ["사실은 aac.m4a", adts()],
+    ] as const) {
+      const r = await upload(app, f.cookies.owner, conv.id, name, body);
+      expect([r.statusCode, r.json()], name).toEqual([415, { error: "file_type_mismatch" }]);
+    }
+    expect(app.files!.list(conv.id)).toEqual([]);
+    const tagged = await upload(app, f.cookies.owner, conv.id, "태그.mp3", Buffer.concat([id3(30), adts()]));
+    expect(tagged.statusCode, tagged.body).toBe(201);
   });
 
   it("a file replaced by a link (or changed size) behind the store's back is not served", async () => {

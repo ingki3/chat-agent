@@ -1,0 +1,359 @@
+import {
+  DISCUSSION_LIMITS,
+  DiscussionPlan,
+  DiscussionTurn,
+  RESEARCH_ENDED,
+  type DiscussionJob,
+  type MessagePart,
+  type ResearchErrorCode,
+  type ResearchStatus,
+} from "@agentlee/shared";
+import { ArtifactError, type ArtifactStore } from "../artifacts/store.js";
+import type { ConversationStore } from "../conversations/store.js";
+import type { Db } from "../db/client.js";
+import { seoulDate } from "../instructions/assemble.js";
+import { SecretBlocked, storedJson } from "../secrets/serialized.js";
+import type { Clock } from "./clock.js";
+import { anySignal, pool } from "./concurrency.js";
+import {
+  CLOSING_MISSING,
+  closingTurn,
+  discussionPlanTurn,
+  parseDiscussionPlan,
+  personTurn,
+  readClosing,
+  readTurn,
+  renderDiscussion,
+  ROUND_PROMPT,
+  type DiscussionPromptId,
+} from "./discussion-text.js";
+import type { Live, RunCtx } from "./engine.js";
+import type { StepResult } from "./step.js";
+import type { DiscussionState, JobPatch, ResearchJobRow, ResearchStore } from "./store.js";
+
+/**
+ * 토론 (#665, docs/decisions/discussion.md): the stages of a job of `kind: "discussion"`, run by the 깊이 조사 engine (its
+ * deadline, its stop, its restart, its saves). `planning`: the plan, or one question back. `researching`: three rounds,
+ * each person once per round, a round only once the one before it is over. `writing`: the closing, then the record
+ * document, the card's message and `done` in one transaction. No step has a tool. Only a text whose step ended by itself
+ * is one: what a limit, an error or a stop cut off is not written (`missing`). A page is told of nothing that is not
+ * saved.
+ */
+export type DiscussionHost = {
+  db: Db;
+  clock: Clock;
+  store: ResearchStore;
+  conversations: ConversationStore;
+  artifacts: ArtifactStore;
+  /** The planning stage's time, all of it. */
+  planMs: number;
+  stepCtx(row: ResearchJobRow): RunCtx | ResearchErrorCode;
+  step(
+    row: ResearchJobRow,
+    ctx: RunCtx,
+    s: { name: string; prompt: DiscussionPromptId; text: () => string; ms: number; signal: AbortSignal },
+  ): Promise<StepResult>;
+  save(id: string, patch: JobPatch, from: readonly ResearchStatus[], live: Live): boolean;
+  fail(id: string, code: ResearchErrorCode, live: Live): void;
+  /** Whether `live` is still the job's own execution, not stopped. */
+  current(id: string, live: Live): boolean;
+  cardHolds(messageId: string, jobId: string): boolean;
+  /** Saved as done: the card, the log and the owner's notice. */
+  finished(row: ResearchJobRow, title: string): void;
+};
+
+/** The plan and checkpoint of a 토론's row; anything that cannot be read is no plan, and no texts. */
+export function discussionPlanOf(row: Pick<ResearchJobRow, "plan">): DiscussionPlan | null {
+  const p = DiscussionPlan.safeParse(json(row.plan));
+  return p.success ? p.data : null;
+}
+export function discussionStateOf(row: Pick<ResearchJobRow, "state">): DiscussionState {
+  const s = json(row.state) as Partial<DiscussionState> | null;
+  const turns = DiscussionTurn.array().safeParse(s?.turns);
+  return {
+    turns: turns.success ? turns.data : [],
+    closing: s?.closing === true,
+    document: s?.document === true,
+  };
+}
+const json = (text: string | null): unknown => {
+  try {
+    return JSON.parse(text ?? "null");
+  } catch {
+    return null;
+  }
+};
+
+/** Everyone's three texts, in the order they are read, none written yet. */
+export const firstState = (plan: DiscussionPlan): DiscussionState => ({
+  turns: ([1, 2, 3] as const).flatMap((round) =>
+    plan.people.map((p): DiscussionTurn => ({
+      person: p.id,
+      round,
+      status: "waiting",
+      line: "",
+      body: "",
+      changed: "",
+      objection: "",
+    })),
+  ),
+  closing: false,
+  document: false,
+});
+
+/**
+ * Everything a step's turn and the document are made of: the job as it is saved, never as it is held here, and masked
+ * as it is saved (`storedJson`) — so a step is given the same before a restart and after it.
+ */
+function material(row: ResearchJobRow | undefined) {
+  const plan = row && discussionPlanOf(row);
+  if (!plan) throw new Error("the discussion is gone");
+  const masked = storedJson({
+    question: row.question,
+    clarify:
+      row.clarifyQuestion && row.clarifyAnswer
+        ? { question: row.clarifyQuestion, answer: row.clarifyAnswer }
+        : null,
+    plan,
+    turns: discussionStateOf(row).turns,
+  });
+  if (!masked.ok) throw new SecretBlocked();
+  return masked.value;
+}
+
+export class Discussion {
+  constructor(private readonly h: DiscussionHost) {}
+
+  /**
+   * The plan, or one question back — which only the first answer may be. A finished answer that is neither is asked for
+   * once more, in what is left of the same time: that one is a plan, or the job fails (C3).
+   */
+  async plan(row: ResearchJobRow, live: Live): Promise<void> {
+    const { clock } = this.h;
+    const t0 = clock.now();
+    const end = clock.monotonic() + this.h.planMs;
+    const clarify =
+      row.clarifyQuestion && row.clarifyAnswer
+        ? { question: row.clarifyQuestion, answer: row.clarifyAnswer }
+        : null;
+    for (const again of [false, true]) {
+      const ctx = this.h.stepCtx(row);
+      if (typeof ctx === "string") return this.h.fail(row.id, ctx, live);
+      const ms = end - clock.monotonic();
+      if (ms <= 0) break;
+      let late = false;
+      const r = await this.h.step(row, ctx, {
+        name: `${again ? "replan" : "plan"}:${t0}`,
+        prompt: "plan",
+        // Called when all is ready, right before the model is asked: not once the time is gone.
+        text: () => {
+          late = clock.monotonic() >= end;
+          if (late) throw new Error("no time left for the plan");
+          return discussionPlanTurn({ question: row.question, clarify }, again);
+        },
+        ms,
+        signal: live.abort.signal,
+      });
+      if (live.abort.signal.aborted) return;
+      if (late) break;
+      if (r.ended === "failed") return this.h.fail(row.id, r.error ?? "runtime_error", live);
+      // Only an answer its model finished is read (C15), as of its texts.
+      if (r.ended !== "done") break;
+      const made = parseDiscussionPlan(r.text, { mayClarify: !again && !row.clarifyQuestion });
+      if (!made) continue;
+      const activeMs = row.activeMs + (clock.now() - t0);
+      const patch: JobPatch =
+        made.kind === "clarify"
+          ? { status: "clarifying", clarifyQuestion: made.question, activeMs }
+          : { status: "awaiting_approval", plan: made.plan, activeMs };
+      return void this.h.save(row.id, patch, ["planning"], live);
+    }
+    this.h.fail(row.id, "plan_failed", live);
+  }
+
+  /** The three rounds. */
+  async talk(row: ResearchJobRow, live: Live): Promise<void> {
+    const { clock } = this.h;
+    const plan = discussionPlanOf(row);
+    if (!plan || row.deadlineAt === null) return this.h.fail(row.id, "runtime_error", live);
+    const state = discussionStateOf(row);
+    // A restart: what was being written is written again from its start; what is saved stays as it is.
+    for (const t of state.turns) if (t.status === "running") t.status = "waiting";
+    const end = row.deadlineAt - DISCUSSION_LIMITS.closingMs;
+    const halt = new AbortController();
+    const signal = anySignal(live.abort.signal, halt.signal, live.cap!.signal);
+    const save = () => this.h.save(row.id, { state }, ["researching"], live);
+    /** Why the job cannot go on (its connection gone, the conversation switched, a text that could not be saved). */
+    let broken: ResearchErrorCode | undefined;
+    const stop = (code: ResearchErrorCode) => {
+      broken ??= code;
+      halt.abort();
+    };
+    let firstError: ResearchErrorCode | undefined;
+    const write = async (t: DiscussionTurn): Promise<void> => {
+      if (live.abort.signal.aborted || broken) return;
+      let r: StepResult | undefined;
+      const left = end - clock.now();
+      if (left > 0) {
+        // Every new step looks again (as a 깊이 조사's): still Claude, the connection still there.
+        const ctx = this.h.stepCtx(row);
+        if (typeof ctx === "string") return stop(ctx);
+        t.status = "running";
+        // Not saved as begun, it is not begun.
+        if (!save()) return stop("runtime_error");
+        r = await this.h.step(row, ctx, {
+          // Its start in the name: written again after a restart, it is another run — its usage is added, not replaced.
+          name: `${t.round}:${t.person}:${clock.now()}`,
+          prompt: ROUND_PROMPT[t.round],
+          text: () => personTurn(material(this.h.store.get(row.id)), t.person, t.round),
+          ms: Math.min(DISCUSSION_LIMITS.turnMs, left),
+          signal,
+        });
+        // Stopped, or the server is going: nothing is kept of it.
+        if (live.abort.signal.aborted || (broken && r.ended !== "done")) return;
+      }
+      const kept = r?.ended === "done" ? readTurn(r.text, t.round) : undefined;
+      Object.assign(t, kept ?? {}, { status: kept ? "done" : "missing" });
+      if (t.round === 1) firstError ??= r?.error;
+      if (!save()) stop("runtime_error");
+    };
+    for (const round of [1, 2, 3] as const) {
+      const waiting = state.turns.filter((t) => t.round === round && t.status === "waiting");
+      await pool(waiting, DISCUSSION_LIMITS.concurrency, write);
+      if (live.abort.signal.aborted) return;
+      if (broken) return this.h.fail(row.id, broken, live);
+      if (round !== 1) continue;
+      const has = new Set(
+        state.turns.filter((t) => t.round === 1 && t.status === "done").map((t) => t.person),
+      );
+      if (has.size < DISCUSSION_LIMITS.minFirst)
+        return this.h.fail(row.id, firstError ?? "no_findings", live);
+      // Who has no first thought writes nothing later either.
+      for (const t of state.turns) if (!has.has(t.person)) t.status = "missing";
+    }
+    this.h.save(row.id, { status: "writing", state }, ["researching"], live);
+  }
+
+  /**
+   * The closing, and the end. Without a closing (no time, the model's error) the discussion ends as it was talked; one
+   * that may not be run any more (the conversation switched, the connection gone) fails the job, as a 깊이 조사's report.
+   */
+  async close(row: ResearchJobRow, live: Live): Promise<void> {
+    const plan = discussionPlanOf(row);
+    if (!plan || row.deadlineAt === null) return this.h.fail(row.id, "runtime_error", live);
+    const state = discussionStateOf(row);
+    const now = this.h.clock.now();
+    const left = row.deadlineAt - DISCUSSION_LIMITS.wrapUpMs - now;
+    let closing: string | undefined;
+    if (left > 0) {
+      const ctx = this.h.stepCtx(row);
+      if (typeof ctx === "string") return this.h.fail(row.id, ctx, live);
+      const r = await this.h.step(row, ctx, {
+        name: `close:${now}`,
+        prompt: "close",
+        text: () => closingTurn(material(this.h.store.get(row.id))),
+        ms: Math.min(DISCUSSION_LIMITS.closingMs, left),
+        signal: anySignal(live.abort.signal, live.cap!.signal),
+      });
+      if (live.abort.signal.aborted) return;
+      if (r.ended === "done") closing = readClosing(r.text);
+    }
+    let ok: boolean;
+    try {
+      ok = this.finish(row, plan, state, closing, live, true);
+    } catch (e) {
+      // Only the document cannot be made (the conversation's 200, a text that cannot be stored): done without it. Any
+      // other failure has rolled all of it back, and the job fails (the engine).
+      if (!(e instanceof ArtifactError)) throw e;
+      ok = this.finish(row, plan, state, closing, live, false);
+    }
+    if (ok) this.h.finished(row, plan.title);
+  }
+
+  /** The document, the card's message and `done`: all of it, or none. False: the job was ended meanwhile. */
+  private finish(
+    row: ResearchJobRow,
+    plan: DiscussionPlan,
+    state: DiscussionState,
+    closing: string | undefined,
+    live: Live,
+    withDocument: boolean,
+  ): boolean {
+    const { artifacts, conversations, store, clock } = this.h;
+    return this.h.db.$client
+      .transaction(() => {
+        const saved = store.get(row.id);
+        if (saved?.status !== "writing" || !this.h.current(row.id, live)) return false;
+        const parts: MessagePart[] = [
+          { type: "research", jobId: row.id, kind: "discussion" },
+          {
+            type: "text",
+            text:
+              closing ??
+              `${CLOSING_MISSING} 오간 글은 ${withDocument ? "카드와 토론 기록" : "카드"}에서 읽을 수 있어요.`,
+          },
+        ];
+        if (withDocument) {
+          const made = artifacts.create(
+            { userId: row.ownerId, conversationId: row.conversationId, runId: `discussion:${row.id}` },
+            {
+              kind: "markdown",
+              title: `토론 기록 — ${plan.title}`,
+              content: renderDiscussion({
+                ...material(saved),
+                date: seoulDate(new Date(clock.now())),
+                closing,
+              }),
+            },
+          );
+          artifacts.linkMessage(made.artifact.id, row.messageId);
+          parts.push({ type: "artifact_ref", artifactId: made.artifact.id, version: made.version.version });
+        }
+        // As a 깊이 조사's end: a message that is refused, or stored without its card, is no end.
+        if (
+          conversations.messageById(row.messageId) &&
+          (!conversations.updateMessage(row.messageId, { parts }) || !this.h.cardHolds(row.messageId, row.id))
+        )
+          throw new SecretBlocked();
+        const done: DiscussionState = { ...state, closing: closing !== undefined, document: withDocument };
+        if (!store.update(row.id, { status: "done", state: done, endedAt: clock.now() }, ["writing"]))
+          throw new Error("the discussion changed while it was being finished");
+        return true;
+      })
+      .immediate();
+  }
+}
+
+/**
+ * A 토론 as the API shows it — reading it, its live stream and every action's answer alike. Only what is named here
+ * goes out; a text still being written when the job ended is one that was not written.
+ */
+export function toDiscussionJob(row: ResearchJobRow, opts: { owned: boolean; open: boolean }): DiscussionJob {
+  const plan = discussionPlanOf(row);
+  const state = discussionStateOf(row);
+  const ended = RESEARCH_ENDED.has(row.status);
+  return {
+    kind: "discussion",
+    id: row.id,
+    conversationId: row.conversationId,
+    messageId: row.messageId,
+    status: row.status,
+    question: row.question,
+    clarify: row.clarifyQuestion ? { question: row.clarifyQuestion, answer: row.clarifyAnswer } : null,
+    plan,
+    turns: state.turns.map((t) => ({
+      ...t,
+      status: ended && t.status !== "done" ? "missing" : t.status,
+    })),
+    closing: state.closing,
+    document: state.document,
+    errorCode: (row.errorCode as ResearchErrorCode | null) ?? null,
+    createdAt: row.createdAt,
+    approvedAt: row.approvedAt,
+    deadlineAt: row.deadlineAt,
+    endedAt: row.endedAt,
+    version: row.version,
+    owned: opts.owned,
+    ...(opts.owned ? { open: opts.open } : {}),
+  };
+}

@@ -33,6 +33,7 @@ export * from "./dreaming.js";
 export * from "./access.js";
 export * from "./public-links.js";
 export * from "./research.js";
+export * from "./discussion.js";
 export * from "./media.js";
 export * from "./video.js";
 export * from "./compose.js";

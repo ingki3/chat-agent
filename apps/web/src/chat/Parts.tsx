@@ -364,7 +364,7 @@ export function FileRef({
   const media =
     kind === "png" || kind === "jpg" || kind === "webp"
       ? "image"
-      : kind === "mp3" || kind === "m4a" || kind === "wav"
+      : kind === "mp3" || kind === "m4a" || kind === "aac" || kind === "wav"
         ? "audio"
         : undefined;
   const chip = <FileChip part={shown} view={view} />;

@@ -967,3 +967,45 @@ describe("#480: the new chat's defaults come with nothing to start on", () => {
     },
   );
 });
+
+describe("#688: 깊이 조사 stopped as 보내기 is", () => {
+  const LOCKED = "로그인을 확인하는 중이에요. 잠시 뒤에 보내 주세요.";
+  const OFFLINE = "오프라인이에요. 연결되면 다시 보내 주세요.";
+  it.each([
+    ["깊이 조사", "offline", OFFLINE],
+    ["보내기", "offline", OFFLINE],
+    ["깊이 조사", "locked", LOCKED],
+    ["보내기", "locked", LOCKED],
+  ] as const)(
+    "%s, %s: nothing is asked, said, its text and file stay; then it goes",
+    async (how, why, says) => {
+      const t = await scene();
+      const file = { id: "F", conversationId: "CA", messageId: null, name: "a.txt", kind: "txt", size: 1 };
+      vi.spyOn(files, "upload").mockResolvedValue(file as never);
+      (t.input().onChange as (e: object) => void)({ target: { files: [new File(["x"], "a.txt")] } });
+      await t.type("알아볼 질문");
+      t.asked.mockRejectedValueOnce(new TypeError("Failed to fetch"));
+      if (why === "offline") Object.defineProperty(navigator, "onLine", { value: false, configurable: true });
+      else t.outbox.setLocked(true);
+      await t.tick();
+      expect(t.propsOf(t.button(how)!).disabled).toBe(false);
+      t.press(how);
+      await t.tick();
+      expect([t.asked.mock.calls.length, t.sent.mock.calls.length]).toEqual([0, 0]);
+      expect(t.said()).toContain(says);
+      expect(t.said()).toContain("a.txt");
+      expect(t.area()!.value).toBe("알아볼 질문");
+      Object.defineProperty(navigator, "onLine", { value: true, configurable: true });
+      t.outbox.setLocked(false);
+      await t.tick();
+      expect([t.asked.mock.calls.length, t.sent.mock.calls.length]).toEqual([0, 0]);
+      t.asked.mockReset().mockImplementation(() => new Promise(() => {}));
+      t.press(how);
+      await t.tick();
+      const calls = (how === "보내기" ? t.sent : t.asked).mock.calls as unknown[][];
+      expect(calls.map((c) => [c[0], c[1], c[how === "보내기" ? 3 : 2]])).toEqual([
+        ["CA", "알아볼 질문", ["F"]],
+      ]);
+    },
+  );
+});

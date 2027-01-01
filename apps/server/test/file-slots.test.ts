@@ -23,6 +23,7 @@ import type { PythonReport, PythonRunner } from "../src/python/runner.js";
 import { RuntimeRegistry } from "../src/runtime/adapter.js";
 import { FakeRuntime, type FakeScript } from "../src/runtime/fake.js";
 import { DOC_FIXTURE } from "../src/runtime/fake-docs.js";
+import { adts } from "./helpers/adts.js";
 import { createFamily } from "./helpers/permission-matrix.js";
 
 vi.setConfig({ testTimeout: 60_000 });
@@ -355,7 +356,7 @@ describe("C4 a made file's text is read like an upload's — no file tool, no re
 });
 
 describe("C5 every other made kind ends in a final state — kinds without text never start the extractor", () => {
-  it("md, png and jpg go to the extractor; webp, m4a, mp3, wav and mp4 end as extract_unsupported without it", async () => {
+  it("md, png and jpg go to the extractor; webp, m4a, aac, mp3, wav and mp4 end as extract_unsupported without it", async () => {
     const seen = counting(STANDARD());
     const t = await withFamily({ extract: seen.runner });
     const at = reply(t.app, t.f.users.owner.id);
@@ -366,6 +367,7 @@ describe("C5 every other made kind ends in a final state — kinds without text 
       // Synthetic bytes: the kind decides (no maker stores WAV — #340 계획 승인: tested through addGenerated).
       webp: Buffer.from("RIFF\x24\x00\x00\x00WEBPVP8 synthetic", "latin1"),
       m4a: Buffer.from("\x00\x00\x00\x18ftypM4A \x00\x00\x00\x00synthetic", "latin1"),
+      aac: adts(200),
       mp3: Buffer.from("ID3\x04\x00\x00\x00\x00\x00\x00synthetic", "latin1"),
       wav: Buffer.from("RIFF\x24\x00\x00\x00WAVEfmt synthetic", "latin1"),
       mp4: Buffer.from("\x00\x00\x00\x18ftypisom\x00\x00\x00\x00synthetic", "latin1"),

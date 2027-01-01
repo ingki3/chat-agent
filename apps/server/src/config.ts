@@ -193,6 +193,11 @@ const ConfigSchema = z.object({
    * unless explicitly "1" — and the Cloudflare Access Bypass application for `/artifact/` must exist too.
    */
   PUBLIC_LINKS_ENABLED: z.enum(["0", "1"]).default("0"),
+  /**
+   * 토론 (#665, docs/decisions/discussion.md): whether a new one may be started — off unless explicitly "1". Off, what
+   * is stored is still read and an approved one goes on to its end.
+   */
+  DISCUSSION_ENABLED: z.enum(["0", "1"]).default("0"),
   /** Temporary access code for the /gate page until Cloudflare Access is configured. Unset = no gate. */
   TEMP_GATE_CODE: optional(
     z.string().regex(/^\S{8,64}$/, { message: "TEMP_GATE_CODE must be 8–64 characters without spaces" }),
@@ -228,6 +233,8 @@ export type Config = {
   publicHost: string;
   /** `PUBLIC_LINKS_ENABLED=1` (#204): public artifact links are offered and served. */
   publicLinks: boolean;
+  /** `DISCUSSION_ENABLED=1` (#665): a 토론 may be started, answered and approved. */
+  discussion: boolean;
   /** Present when Cloudflare Access is configured. */
   access?: { teamDomain: string; aud: string } | undefined;
   adminEmail: string;
@@ -368,6 +375,7 @@ export function loadConfig(
     tempGateCode: c.TEMP_GATE_CODE,
     publicHost: c.PUBLIC_HOST,
     publicLinks: c.PUBLIC_LINKS_ENABLED === "1",
+    discussion: c.DISCUSSION_ENABLED === "1",
     access:
       c.CF_ACCESS_TEAM_DOMAIN && c.CF_ACCESS_AUD
         ? { teamDomain: c.CF_ACCESS_TEAM_DOMAIN, aud: c.CF_ACCESS_AUD }
