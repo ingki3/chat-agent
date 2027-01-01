@@ -300,13 +300,20 @@ export function readTurn(
 export const readWords = (text: string): string | undefined =>
   scrubKnown(cutText(scrubKnown(text), DISCUSSION_LIMITS.bodyChars)) || undefined;
 
-/** An `@` with a list mark, a number or bold before it: no question, nor a part of the one above — nobody's. */
-const MARKED = /^\s*(?:(?:[-*+•]|\d+[.)])\s+|[*_]+)+@/u;
-/** A line that asks: begun with `@` — its names, as far as its first colon or its end, and what follows that. */
+/** An `@`, its wide and small forms too; and an end of a line that is not `\n` (a text is told apart at those alone). */
+const AT = /[@＠﹫]/;
+const LINE_END = /[\v\f\r\x85\u2028\u2029]/;
+/**
+ * A line with an `@` in it. Begun with one, it asks: its names, as far as its first colon or its end, and what follows
+ * that. With one anywhere else, or of more than one line, it names nobody: no question, nor a part of the one above.
+ */
 function askingLine(line: string): { names: string[]; rest: string } | null {
-  if (MARKED.test(line)) return { names: [], rest: "" };
-  const m = /^\s*@([^:：]*)[:：]?(.*)$/su.exec(line);
-  return m && { names: m[1]!.split("@"), rest: m[2]! };
+  if (!AT.test(line)) return null;
+  const l = line.trim();
+  if (!l.startsWith("@") || LINE_END.test(l)) return { names: [], rest: "" };
+  const colon = l.search(/[:：]/);
+  const end = colon < 0 ? l.length : colon;
+  return { names: l.slice(1, end).split("@"), rest: l.slice(end + 1) };
 }
 /** A line that answers, `답 N:` — N, and what follows the colon. */
 const answerLine = (line: string) => /^\s*(?:[-*]\s+)?(?:\*\*)?답\s*(\d+)(?:\*\*)?\s*[:：](.*)$/su.exec(line);
@@ -372,10 +379,16 @@ export function splitAnswer(text: string, ids: readonly string[]): DiscussionAns
   }));
 }
 
-/** Whether a text has the same parts as it is kept. */
-const sameParts = (text: string, head: (line: string) => unknown) => {
-  const of = (t: string) => JSON.stringify(t.split("\n").flatMap((l) => head(l) ?? []));
-  return of(text) === of(scrubKnown(text));
+/** Whether a text has the same parts as it is kept: what `head` reads in each line that begins one. */
+const sameParts = (text: string, head: (line: string) => string[] | undefined) => {
+  const of = (t: string, as = (s: string) => s) =>
+    JSON.stringify(
+      t
+        .split("\n")
+        .map((l) => head(l)?.map(as))
+        .filter((h) => h),
+    );
+  return of(text, scrubKnown) === of(scrubKnown(text));
 };
 /** What one asked, and answered, as it is kept; one that would not have the same parts is the writer's own word, whole. */
 export function readAsk(
@@ -384,14 +397,14 @@ export function readAsk(
 ) {
   const kept = readWords(text);
   if (!kept) return undefined;
-  return sameParts(text, (l) => askingLine(l)?.names.length)
-    ? splitAsk(kept, ...by)
-    : [{ to: [], text: kept }];
+  return sameParts(text, (l) => askingLine(l)?.names) ? splitAsk(kept, ...by) : [{ to: [], text: kept }];
 }
 export function readAnswer(text: string, ids: readonly string[]) {
   const kept = readWords(text);
   if (!kept) return undefined;
-  return sameParts(text, (l) => answerLine(l)?.[1]) ? splitAnswer(kept, ids) : [{ q: null, text: kept }];
+  return sameParts(text, (l) => answerLine(l)?.slice(1, 2))
+    ? splitAnswer(kept, ids)
+    : [{ q: null, text: kept }];
 }
 
 /** The closing as it is kept: no `[1]` (it cites nothing — the screen would draw one as a source), cut; or none. */

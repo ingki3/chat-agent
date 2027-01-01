@@ -1336,6 +1336,29 @@ describe("토론: asking and answering (#721)", () => {
       expect(holds(x)).toEqual(SAID);
   });
 
+  it.each(["①", "·", "1)", "가.", "**", "- ", "> ", "저는 ", "＠"])(
+    "a line with an `@` after %j: who was asked above it is not given it, nor what follows (C2, C3)",
+    async (before) => {
+      const line = `${before}@${AGAINST}: 두 번째 물음`;
+      const t = await start({
+        script: talk((who, n) =>
+          n === "ask"
+            ? [{ text: who === COST ? `@${TIME}: 첫 물음\n${line}\n세 번째 줄` : "물을 것이 없어요." }]
+            : undefined,
+        ),
+      });
+      const { c, id } = await approved(t);
+      await statusIs(t.app, id, "done");
+      expect(t.sent("answer")).toHaveLength(1);
+      const given = answering(t.sent("answer"), TIME);
+      expect(given).toContain("첫 물음");
+      for (const s of ["두 번째 물음", "세 번째 줄"]) expect(given).not.toContain(s);
+      // … and it stands as it was written, for everyone.
+      expect((await t.view(id)).asks![0]!.parts[1]).toEqual({ to: [], text: `${line}\n세 번째 줄` });
+      expect(docText(t, c)).toContain(`${line}\n세 번째 줄`);
+    },
+  );
+
   it("nobody asks: nobody answers, and it goes on (C3, C4)", async () => {
     const t = await start({
       script: talk((_, n) => (n === "ask" ? [{ text: "물을 것이 없어요." }] : undefined)),
@@ -1375,6 +1398,42 @@ describe("토론: asking and answering (#721)", () => {
     await statusIs(t.app, id, "done");
     expect((await t.view(id)).asks![3]!.parts).toEqual([{ to: [], text: `@${KNOWN_PLACEHOLDER}: 누구에게` }]);
     for (const x of t.sent("answer")) expect(x).not.toContain("누구에게");
+  });
+
+  it("the names in what is asked are masked as a first opinion is (C3, C10)", async () => {
+    const [name, value] = [nameValue(), `: 값 ${nameValue()}`];
+    const t = await start({
+      script: talk((who, n) =>
+        n !== "ask"
+          ? undefined
+          : who === SPACE
+            ? [{ text: `@가${value}: 첫 물음` }]
+            : who === AGAINST
+              ? [{ gate: "d-name" }, { text: `@${name}: 두 번째 물음` }]
+              : [{ text: "물을 것이 없어요." }],
+      ),
+    });
+    register(value);
+    const d = await begin(t);
+    await statusIs(t.app, d.id, "awaiting_approval");
+    const people = ["가", `가${KNOWN_PLACEHOLDER}`, SPACE, AGAINST, name];
+    const body = {
+      mode: "analyze",
+      people: people.map((n, i) => ({ name: n, care: `값 ${i}`, against: n === AGAINST })),
+    };
+    expect((await t.act(d.id, "approve", body)).statusCode).toBe(200);
+    await until(() => t.sent("ask").length === 5, "asking");
+    register(name);
+    releaseGate("d-name");
+    await statusIs(t.app, d.id, "done");
+    expect((await t.view(d.id)).asks!.slice(2, 4).map((a) => a.parts)).toEqual([
+      [{ to: [], text: `@가${KNOWN_PLACEHOLDER}: 첫 물음` }],
+      [{ to: ["p5"], text: `@${KNOWN_PLACEHOLDER}: 두 번째 물음` }],
+    ]);
+    expect(t.sent("answer")).toHaveLength(1);
+    expect(t.sent("answer")[0]).toContain("네가 중요하게 보는 것: 값 4\n");
+    expect(t.sent("answer")[0]).toContain("두 번째 물음");
+    expect(t.sent("answer")[0]).not.toContain("첫 물음");
   });
 
   it.each(["going on", "started again"])(

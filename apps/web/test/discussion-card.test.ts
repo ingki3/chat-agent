@@ -476,6 +476,43 @@ describe("the card", () => {
     expect(marked("@각: 왜요?".normalize("NFD"))).toEqual([]);
     expect(marked("@a.b: 왜요? @axb @모르는 사람")).toEqual(["@a.b"]);
   });
+  it("wherever someone's words stand their names are marked, and not a letter of them is changed (#721 C8, C10)", () => {
+    // (A name of a discussion from before #721 may hold an `@`, and one of them be the end of another.)
+    const names = ["가@나", "나", "다"];
+    const plan = {
+      ...job().plan!,
+      people: names.map((name, i) => ({ ...PEOPLE[i]!, id: `p${i + 1}`, name })),
+    };
+    const said = (where: string) => `${where} @가@나, @나: @다@나 @없는 이`;
+    const mark = (s: string) => `<span class="discussion-at">${s}</span>`;
+    const shown = (where: string) =>
+      `<div class="md plain">${where} ${mark("@가@나")}, ${mark("@나")}: ${mark("@다")}${mark("@나")} @없는 이</div>`;
+    const of = (round: 1 | 2 | 3, over: Partial<DiscussionTurn> = {}) =>
+      turn("p1", round, { body: said(`본문${round}`), line: said(`한줄${round}`), ...over });
+    const last = of(3, { changed: said("달라짐"), objection: said("반대") });
+    const now = render(
+      upTo(12, {
+        status: "writing",
+        plan,
+        turns: [of(1), last],
+        asks: [{ person: "p1", status: "done", parts: [{ to: ["p2"], text: said("질문") }] }],
+        answers: [{ person: "p2", status: "done", parts: [{ q: "p1-1", text: said("답") }] }],
+      }),
+    );
+    const before = render({
+      ...upTo(12, { status: "writing", plan, turns: [of(1), of(2), last] }),
+      asks: null,
+      answers: null,
+    });
+    for (const [html, places] of [
+      [now, { 본문1: 1, 한줄1: 1, 본문3: 1, 한줄3: 1, 달라짐: 1, 반대: 1, 질문: 2, 답: 1 }],
+      [before, { 본문1: 1, 한줄1: 1, 본문2: 1, 한줄2: 1, 본문3: 1, 한줄3: 1, 달라짐: 1, 반대: 1 }],
+    ] as const)
+      for (const [where, times] of Object.entries(places)) {
+        expect(html.split(shown(where)).length - 1, where).toBe(times);
+        expect(words(html).split(said(where)).length - 1, where).toBe(times);
+      }
+  });
   it("texts are words, never markup", () => {
     const bad = "<img src=x onerror=1> **값** @나루<b>";
     const html = render(

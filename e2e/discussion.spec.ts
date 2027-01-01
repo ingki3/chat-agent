@@ -3,6 +3,7 @@ import { expect, test, type Locator, type Page } from "@playwright/test";
 import type { DiscussionJob } from "../packages/shared/src/discussion.js";
 import { DISCUSSION_FIXTURE, fixtureText } from "../apps/server/src/runtime/fake-discussion.js";
 import { csrf, newConversation, newMember, signIn } from "./helpers.js";
+import { still } from "./thread-follow-helpers.js";
 
 /**
  * 토론 (#665, PRD FR-18) on the screen: its button in the composer, the plan card, everyone's texts as they are written,
@@ -85,6 +86,16 @@ async function pressAtEnd(page: Page, button: Locator) {
   await page.locator(".thread").evaluate((el) => el.scrollTo({ top: el.scrollHeight }));
   await expect(page.getByRole("button", { name: "맨 아래로" })).toHaveCount(0);
   await button.click();
+}
+/**
+ * Reads up from the thread's end by the reader's own hand: it follows no more (FR-3.1). After a scroll made by code it
+ * would: it goes back to its end with the next text.
+ */
+async function readUp(page: Page, px: number) {
+  await page.locator(".thread").hover();
+  await page.mouse.wheel(0, -px);
+  await expect(page.getByRole("button", { name: "맨 아래로" })).toBeVisible();
+  await still(page);
 }
 /** The composer's buttons, its 보내기 (or 말하기) too, on one row. */
 const oneRow = async (page: Page) => {
@@ -246,10 +257,7 @@ test("still going: whoever ends first, each text comes under the ones there, and
   await expect(writing).toHaveText(`${NAMES[0]!} · 쓰고 있어요 (뒤에 3명)`);
   expect(await shown()).toEqual(all("first"));
   await expect(card.getByTestId("discussion-stage")).toContainText("묻기 (0/4)");
-  // Read up from the thread's end by the reader's own hand: it follows no more (FR-3.1).
-  await page.locator(".thread").hover();
-  await page.mouse.wheel(0, -300);
-  await expect(page.getByRole("button", { name: "맨 아래로" })).toBeVisible();
+  await readUp(page, 300);
   const reading = textsOf(card, "first").nth(2);
   const before = await topOf(reading);
 
@@ -435,12 +443,13 @@ test("중지 while it is read: every stage and text there stands where it stood,
   await open(page, baseURL!, "disc-halt");
   const card = await start(page, "느린 토론: 작은 부엌");
   await card.getByTestId("discussion-approve").click();
+  await expect(card.locator('[data-stage="ask"]')).toBeVisible({ timeout: 15_000 });
+  await readUp(page, 20_000);
   // Nobody has answered yet; the heading is there.
   await expect(card.locator('[data-stage="answer"]')).toBeVisible({ timeout: 15_000 });
   const stages = () =>
     card.locator("[data-stage]").evaluateAll((h) => h.map((e) => (e as HTMLElement).dataset.stage!));
   const said = () => textsOf(card).evaluateAll((li) => li.map((e) => e.textContent!));
-  await page.locator(".thread").evaluate((e) => e.scrollTo({ top: 0 }));
   const reading = textsOf(card, "first").nth(1);
   const [were, texts, top] = [await stages(), await said(), await topOf(reading)];
   // (Pressed where it is: brought into view it would move what is read.)
@@ -450,6 +459,7 @@ test("중지 while it is read: every stage and text there stands where it stood,
   expect(now.slice(0, were.length)).toEqual(were);
   expect(now.at(-1)).toBe("changed");
   expect((await said()).slice(0, texts.length)).toEqual(texts);
+  await still(page);
   expect(await topOf(reading)).toBe(top);
   for (const [i, name] of NAMES.entries()) {
     await expect(textsOf(card, "changed").nth(i).getByTestId("discussion-then")).toHaveText(

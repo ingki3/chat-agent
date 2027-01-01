@@ -464,6 +464,11 @@ describe("a question goes to who it names, or to nobody (#721 C2, C3)", () => {
       ["p2:왜요?"],
     ],
     ["over two lines", ["@쉼을 보는 사람: 왜요?\n까닭도 알려 줘요."], ["p2:왜요?\n까닭도 알려 줘요."]],
+    [
+      "… with no `@` in them, whatever they begin with",
+      ["@쉼을 보는 사람: 왜요?\n- 하나\n① 둘\n**셋**"],
+      ["p2:왜요?\n- 하나\n① 둘\n**셋**"],
+    ],
     ["an @ inside a sentence", ["저는 @쉼을 보는 사람: 이 말이 맞다고 봐요."], []],
     [
       "nobody's name after a question: no part of that question",
@@ -489,6 +494,62 @@ describe("a question goes to who it names, or to nobody (#721 C2, C3)", () => {
     ],
   ])("%s", (_, [text, from], expected) => expect(sentTo(text!, from)).toEqual(expected));
 
+  it.each(["①", "·", "1)", "1.", "가.", "**", "- ", "> ", "※", "저는 ", "a", "＠", "\u200b"])(
+    "an `@` after %j is no question, nor a part of the one above, with what follows it",
+    (before) => {
+      const line = `${before}@반대하는 사람: 둘`;
+      expect(asked(`@쉼을 보는 사람: 하나\n${line}\n셋\n@반대하는 사람: 넷`).parts).toEqual([
+        { to: ["p2"], text: "@쉼을 보는 사람: 하나" },
+        { to: [], text: `${line}\n셋` },
+        { to: ["p5"], text: "@반대하는 사람: 넷" },
+      ]);
+    },
+  );
+  it("another `@` than that one asks nobody, and is no part of a question", () => {
+    for (const at of ["＠", "﹫"])
+      expect(sentTo(`@쉼을 보는 사람: 하나\n${at}반대하는 사람: 둘\n① ${at}반대하는 사람: 셋`)).toEqual([
+        "p2:하나",
+      ]);
+  });
+  it.each(["\r", "\u0085", "\u2028", "\u2029", "\v", "\f"])(
+    "a line that ends with %j alone: nothing after it goes to who the line before it names",
+    (end) => {
+      for (const next of ["@반대하는 사람: 둘", "① @반대하는 사람: 둘", "＠반대하는 사람: 둘"]) {
+        expect(sentTo(`@쉼을 보는 사람: 하나${end}${next}`), next).toEqual([]);
+        expect(sentTo(`@쉼을 보는 사람: 하나\n이어서${end}${next}`), next).toEqual(["p2:하나"]);
+      }
+      // … nor is a name read over its end.
+      expect(sentTo(`@가${end}나: q`, "p1", ABC)).toEqual([]);
+    },
+  );
+  it("one long line is read at once, whatever it is made of", () => {
+    // (The short one first: read as it once was, that takes seconds already, and the long one would never end.)
+    for (const n of [30, 50_000])
+      for (const c of [
+        "*",
+        "_",
+        "* ",
+        "- ",
+        "1",
+        "1) ",
+        " ",
+        "@",
+        "@ ",
+        "@가",
+        ":",
+        "@:",
+        "\u2028",
+        "답 ",
+        "답 1",
+      ])
+        for (const end of ["", " 글", "@", "@쉼을 보는 사람: 왜요?"]) {
+          const line = c.repeat(n / c.length) + end;
+          const from = performance.now();
+          readAsk(`@쉼을 보는 사람: 하나\n${line}`, "p1", FIVE, new Set());
+          readAnswer(`답 1: 하나\n${line}`, ["q1"]);
+          expect(performance.now() - from, JSON.stringify([n, c, end])).toBeLessThan(2_000);
+        }
+  });
   it("letters put together another way are the same name", () =>
     expect(sentTo("@쉼을 보는 사람: 왜요?".normalize("NFD"))[0]?.normalize("NFC")).toBe("p2:왜요?"));
   it("who has no first opinion is not asked", () =>
@@ -605,6 +666,21 @@ describe("what is asked and answered is masked as a first opinion is (#721 C10)"
       { q: "q1", text: "답 1: [숨김]" },
       { q: "q2", text: "답 2: 나" },
     ]);
+  });
+  it("the names in it", () => {
+    const [value, name] = [`: 값 zq6-${"k3v".repeat(6)}`, `zq5-${"k3v".repeat(6)}`];
+    const people = P("묻는 사람", "가", "가[숨김]", "나");
+    const to = (text: string, of = people) => readAsk(text, "p1", of, new Set())!.map((p) => p.to);
+    expect(to("@가[숨김]: 하나\n@나: 둘")).toEqual([["p3"], ["p4"]]);
+    for (const v of [value, name]) register(v);
+    for (const text of [`@가${value}: 하나`, `@나: 하나\n@가${value}: 둘`, `@나 @가${value}: 둘`])
+      expect(readAsk(text, "p1", people, new Set()), text).toEqual([
+        { to: [], text: text.replace(value, "[숨김]") },
+      ]);
+    // One that is such a value itself is still asked.
+    const now = P("묻는 사람", "[숨김]", "나");
+    expect(to(`@${name}: 하나\n@나: 둘`, now)).toEqual([["p2"], ["p3"]]);
+    expect(to(`@나 @${name}에게: 하나`, now)).toEqual([["p3", "p2"]]);
   });
 });
 

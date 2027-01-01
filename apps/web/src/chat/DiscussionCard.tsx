@@ -20,7 +20,6 @@ import {
 import { ApiError, discussion, DISCUSSION_OFF_TEXT } from "../api.js";
 import { askErrorText } from "./discussion.js";
 import { Actions, Clarify, minutes, useAction, useJob, type JobKind } from "./ResearchCard.js";
-import { PlainText } from "./RichText.js";
 import { ThreadFollow } from "./scroll.js";
 import "./discussion.css";
 
@@ -316,7 +315,7 @@ function Talk({ job, whole }: { job: DiscussionJob; whole: boolean }) {
       draw: (i) => (
         <Bubble>
           {/* Of an argued one no other place shows its line: the first's and the last's stand under 달라진 점. */}
-          {id === "argue" && <Muted>{texts[i]!.line}</Muted>}
+          {id === "argue" && <div className="muted small">{says(texts[i]!.line)}</div>}
           {says(texts[i]!.body)}
         </Bubble>
       ),
@@ -561,6 +560,7 @@ type Says = (text: string) => ReactNode;
 /**
  * Someone's words as they were written (no markup of theirs), each `@이름` of these people in them marked: found as names
  * are told apart (`nameKey`), the longest there is on its line, and never a part of a letter.
+ * Everything they wrote is drawn by this, wherever it stands in the card.
  */
 function mentions(names: string[]): Says {
   const keys = new Set(names.map(nameKey));
@@ -579,7 +579,7 @@ function mentions(names: string[]): Says {
   return (text) => {
     const out: ReactNode[] = [];
     let at = 0;
-    for (let i = text.indexOf("@"); i >= 0; i = text.indexOf("@", i + 1)) {
+    for (let i = text.indexOf("@"); i >= 0; i = text.indexOf("@", Math.max(i + 1, at))) {
       const end = endOf(text, i + 1);
       if (end === i + 1) continue;
       out.push(
@@ -674,14 +674,12 @@ function Changed({
       <dl className="discussion-two small">
         <div>
           <dt>처음</dt>
-          <dd data-testid="discussion-then">
-            <PlainText text={first} />
-          </dd>
+          <dd data-testid="discussion-then">{says(first)}</dd>
         </div>
         <div className="now">
           <dt>지금</dt>
           <dd data-testid="discussion-since">
-            {written ? <PlainText text={last.line} /> : <Muted>고쳐 쓰지 못했어요</Muted>}
+            {written ? says(last.line) : <Muted>고쳐 쓰지 못했어요</Muted>}
           </dd>
         </div>
       </dl>
