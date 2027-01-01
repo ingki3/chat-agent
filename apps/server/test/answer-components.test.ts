@@ -285,32 +285,32 @@ describe("the registry (#367 F9 — C12)", () => {
     },
   );
 
-  // #690 C1: the name has another use in the same function (the download link, the list of locked keys). Only that one
-  // left, the evidence fails: it points at the place the words are about.
+  // #690: in the code these two name, the name has another use in the same function. Their form in the document tells the
+  // uses apart — shown on made-up code, so that no comment or line added to the real files touches this.
+  const figure = (src: string) =>
+    `function WebFigure() { return <a href={files.url(id)}><img src={${src}} /></a>; }`;
+  const config = (level: string) =>
+    `function mermaidConfig() { return { securityLevel: "${level}", secure: ["securityLevel", "strict"] }; }`;
   it.each([
     [
       ENTRIES.picture,
+      "files.url",
       "apps/web/src/chat/WebFigure.tsx",
-      "files.url(",
-      (code: string) => code.replaceAll("files.url(fig.fileId, true)", "figure.pageUrl"),
+      figure("files.url(id)"),
+      figure("page"),
     ],
-    [
-      ENTRIES.mermaid,
-      "apps/web/src/chat/mermaid-config.ts",
-      '"securityLevel"',
-      (code: string) => code.replace('securityLevel: "strict",', ""),
-    ],
-  ])("the evidence of %s in %s fails when only another use (%s) is left", (title, file, left, change) => {
-    const refs = evidenceIn(entryOf(title).find((l) => l.startsWith("| F6 "))!).filter(
-      (e) => e.file === file,
-    );
-    const code = read(file);
-    const changed = change(code);
-    expect(changed).not.toBe(code);
-    expect(changed).toContain(left);
-    expect(refs.map((e) => evidenceProblem(e, code)).filter(Boolean)).toEqual([]);
-    expect(refs.map((e) => evidenceProblem(e, changed)).filter(Boolean)).toHaveLength(1);
-  });
+    [ENTRIES.mermaid, "strict", "apps/web/src/chat/mermaid-config.ts", config("strict"), config("loose")],
+  ])(
+    "the evidence of %s, `%s` (`%s`), fails when only another use is left",
+    (title, name, file, code, other) => {
+      const refs = evidenceIn(entryOf(title).find((l) => l.startsWith("| F6 "))!).filter(
+        (e) => e.name === name && e.file === file,
+      );
+      expect(refs).toHaveLength(1);
+      expect(evidenceProblem(refs[0]!, code)).toBeUndefined();
+      expect(evidenceProblem(refs[0]!, other)).toEqual(expect.stringContaining("쓰지 않는다"));
+    },
+  );
 
   it.each(Object.entries(ENTRIES))(
     "the document has the entry of %s with every field F1–F11 filled",
