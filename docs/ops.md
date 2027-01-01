@@ -2628,7 +2628,7 @@ pnpm audio:check       # 합성 음으로 실제 3단계(ffmpeg·Nemotron·Whisp
 - **안 그려질 때:** 문법 오류 → 코드 블록 + "다이어그램을 그릴 수 없습니다"와 mermaid 오류, 대화에서는 "다이어그램 고치기"(진행 중인 답이 없을 때만 — 오류와 원본을 담은 새 메시지를 보낸다). `%%{init}%%`·`---` 설정 머리말은 지우고 그리며, 그래도 mermaid가 설정을 찾으면 "다이어그램 안의 설정(…)은 쓸 수 없어요"로 거절한다. 원본 2만 자 초과·SVG 2백만 자 초과·10초 초과(프레임을 새로 만듦)·번들을 못 받음(시작 30초) → 코드 블록 + 안내.
 - **첫 로드:** 프레임 페이지와 번들(약 5.2MB, gzip 1.5MB)은 첫 다이어그램을 그릴 때만 받는다. 첫 로드 청크에 mermaid가 들어가면 `pnpm build`가 실패한다(`apps/web/build/entry-check.ts`). 서비스 워커는 번들을 미리 받지 않고(받아 본 것만 캐시), `/mermaid-frame`은 건드리지 않는다.
 - **빌드:** `apps/web`의 `build`가 먼저 프레임 번들(`vite.frame.config.ts` → `apps/web/dist-frame/`, git 제외)을 만든 뒤 앱을 만든다. 개발 서버(`pnpm dev`)에서 다이어그램을 보려면 한 번 `pnpm --filter @agentlee/web build:frame`을 돌린다(mermaid를 올렸을 때도).
-- **지침:** `common@8`의 "다이어그램" 절(§14).
+- **지침:** 공통 지침의 "다이어그램" 절(§14. `common@8`에서 처음 들어갔고, 부탁이 없어도 그리는 때는 `common@23`, 집계는 14.5절).
 - **의존성:** `mermaid` 12.3.0 + `pnpm.overrides`(`dompurify` 3.4.17, `cytoscape` 3.34.4, `es-toolkit` 1.53.1, `commander@15` 15.0.0) — 올릴 때는 새 lockfile 항목마다 배포 2주 이상인지 다시 확인한다.
 - **시험:** `apps/web/test/mermaid.test.ts`(블록 인식·파서 기준 펜스 닫힘·init/머리말 제거(NBSP·`\v` 포함)·한도·프레임 프로토콜·큐·시간 초과/취소 때 프레임 폐기·악성 입력은 img 하나·고치기 메시지·빌드 검사), `apps/server/test/app.test.ts`(프레임 페이지 CSP 두 정책·부트 스크립트 해시), `e2e/mermaid.spec.ts`(FakeRuntime `/mdecho` — 받은 마크다운을 그대로, `@@pause@@` 줄에서 1.5초 멈춤; 앱 문서에 mermaid 노드가 들어가지 않음, PNG·SVG·복사·blob 해제).
 

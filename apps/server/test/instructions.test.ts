@@ -627,7 +627,7 @@ describe("templates", () => {
     expect(how).toMatch(/^ {2}- /);
     for (const s of [
       "요점과 주의할 점은 글로 쓰고, 그림에 담은 내용은 글로 되풀이하지 않는다",
-      "휴대폰에서 읽히게 세로로(`flowchart TD`) 그리고 옆으로는 셋까지만 놓는다",
+      "휴대폰에서 읽히게 세로로(흐름도는 `flowchart TD`) 그리고 옆으로는 셋까지만 놓는다",
       "넷 이상이면 묶거나 아래로 나눈다",
     ])
       expect(how).toContain(s);
