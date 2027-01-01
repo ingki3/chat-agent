@@ -13,6 +13,7 @@ import {
 } from "@agentlee/shared";
 import { INSTRUCTIONS_DIR } from "../instructions/assemble.js";
 import { scrubKnown } from "../secrets/known.js";
+import { storedJson } from "../secrets/serialized.js";
 import { firstJson, PROMPT_HEADER } from "./prompts.js";
 import { codeSpan, previewOf } from "./report.js";
 
@@ -58,7 +59,12 @@ const topicLines = (t: Topic) => [
     : []),
 ];
 
-export const discussionPlanTurn = (t: Topic) => [DISCUSSION_MARK.plan, ...topicLines(t)].join("\n\n");
+/** What the plan is asked for a second time with: that it is, and nothing of what was in the first or wrong with it. */
+const PLAN_AGAIN =
+  "앞서 세운 계획은 쓸 수 없었다. 사람의 이름을 다른 말로 다시 지어 계획을 새로 세운다. 이름은 서로 뚜렷이 다르게 하고, 사람과 출력 형식의 규칙을 모두 지킨다.";
+
+export const discussionPlanTurn = (t: Topic, again = false) =>
+  [DISCUSSION_MARK.plan, ...topicLines(t), ...(again ? [PLAN_AGAIN] : [])].join("\n\n");
 
 const MODE_LABEL: Record<DiscussionMode, string> = { create: "창작", analyze: "분석" };
 const ROUND_LABEL = { 1: "첫 생각", 2: "서로 따진 것", 3: "고쳐 쓴 생각" } as const;
@@ -145,16 +151,28 @@ export function parseDiscussionPlan(
   const people = DiscussionPeople.safeParse(v.people);
   if (!mode.success || !people.success) return undefined;
   const title = typeof v.title === "string" ? clip(firstLine(scrubKnown(v.title)), 120) : "";
-  return { kind: "plan", plan: planWith(title || "토론", mode.data, people.data) };
+  const plan = planWith(title || "토론", mode.data, people.data);
+  return plan && { kind: "plan", plan };
 }
 
-/** A plan of these people: their ids and the estimate are the server's. */
-export const planWith = (title: string, mode: DiscussionMode, people: DiscussionPeople): DiscussionPlan => ({
-  title,
-  mode,
-  people: people.map((p, i) => ({ id: `p${i + 1}`, name: p.name, care: p.care, against: p.against })),
-  estimateMinutes: discussionMinutes(people.length),
-});
+/**
+ * A plan of these people: their ids and the estimate are the server's. None when a name, or what someone cares about,
+ * would not be stored as it was written — the people that were checked are the ones kept (C3).
+ */
+export function planWith(
+  title: string,
+  mode: DiscussionMode,
+  people: DiscussionPeople,
+): DiscussionPlan | undefined {
+  const plan: DiscussionPlan = {
+    title,
+    mode,
+    people: people.map((p, i) => ({ id: `p${i + 1}`, name: p.name, care: p.care, against: p.against })),
+    estimateMinutes: discussionMinutes(people.length),
+  };
+  const kept = storedJson(plan, { column: "research_jobs.plan" });
+  return kept.ok && JSON.stringify(kept.value.people) === JSON.stringify(plan.people) ? plan : undefined;
+}
 
 /**
  * `text` within `limit` characters: its whole sentences (`previewOf`) — or, when not one ends within it, its first
@@ -168,11 +186,13 @@ export function cutText(text: string, limit: number): string {
 
 /**
  * A line of the asked form — `label:`, `**label**:` or `**label:**`, a list mark before it or not — and what follows, as
- * written. The bold is closed in one place only: a `**` after that is the writer's. Any other form is no label.
+ * written. The bold is closed in one place only: a `**` after that is the writer's. Any other form is no label. The
+ * space around its parts is of any kind (`GAP`) but a line's end.
  */
-const LABEL = "(한 줄|바꾼 것|(?:끝까지 )?남는 반대)[ \\t]*";
+const GAP = "[^\\S\\n\\v\\f\\r\\u2028\\u2029]";
+const LABEL = `(한 줄|바꾼 것|(?:끝까지 )?남는 반대)${GAP}*`;
 const LABELLED = new RegExp(
-  `^[ \\t]*(?:[-*][ \\t]+)?(?:${LABEL}[:：]|\\*\\*${LABEL}\\*\\*[ \\t]*[:：]|\\*\\*${LABEL}[:：]\\*\\*)(.*)$`,
+  `^${GAP}*(?:[-*]${GAP}+)?(?:${LABEL}[:：]|\\*\\*${LABEL}\\*\\*${GAP}*[:：]|\\*\\*${LABEL}[:：]\\*\\*)${GAP}*(.*)$`,
   "su",
 );
 /** A line with nothing on it but marks (a rule, a fence). */

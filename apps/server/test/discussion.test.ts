@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import path from "node:path";
+import { Writable } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   ARTIFACT_LIMITS,
@@ -58,6 +59,7 @@ async function start(
     script?: FakeScript;
     family?: Family;
     dataDir?: string;
+    logStream?: NodeJS.WritableStream;
   } = {},
 ) {
   const db = o.db ?? createTestDb();
@@ -76,6 +78,7 @@ async function start(
     {
       db,
       logger: false,
+      ...(o.logStream ? { logStream: o.logStream } : {}),
       runtimes,
       runs: { flushMs: 0 },
       research: o.clock ? { clock: o.clock } : {},
@@ -297,7 +300,190 @@ describe("토론: the plan (C2, C3)", () => {
       null,
       null,
     ]);
+    expect(t.counting.turns).toHaveLength(1); // not asked again: only an answer that ended is read
     expectCardOnly(t, c, messageId);
+  });
+
+  /** The plan step alone scripted: `first`, then `again`, in turn — each a plan's fields or the steps themselves. */
+  const plans = (...answers: (object | FakeStep[])[]) => {
+    const left = [...answers];
+    return scripted((x) => {
+      if (!x.startsWith(DISCUSSION_MARK.plan)) return undefined;
+      const a = left.shift();
+      const usage: FakeStep = { usage: { inputTokens: 5, outputTokens: 1 } };
+      return !a || Array.isArray(a) ? a : [{ text: JSON.stringify(a) }, usage];
+    });
+  };
+  const planned = (...over: object[]) => ({
+    title: "t",
+    mode: "create",
+    people: DISCUSSION_FIXTURE.people.map((p, i) => ({ ...p, ...over[i] })),
+  });
+  const ONE_NAME = planned({ name: "이름 하나" }, { name: "이름 하나" });
+  const planRuns = (db: Db, id: string) =>
+    (
+      db.$client
+        .prepare("select run_id as run from usage_records where run_id like ? order by rowid")
+        .all(`discussion:${id}:%`) as { run: string }[]
+    ).map((u) => u.run.split(":")[2]);
+
+  it("a plan that cannot be used is made once more, told nothing of what was wrong; the second is the plan", async () => {
+    const value = `name-${crypto.randomBytes(8).toString("hex")}`;
+    register(value);
+    for (const [first, holds] of [
+      [ONE_NAME, "이름 하나"],
+      [planned({ name: value }), value],
+      [planned({}, { care: `보는 것 ${value}` }), value],
+      [{ ...planned(), people: DISCUSSION_FIXTURE.people.slice(2) }, COST],
+      [{ note: "계획이 없다" }, "계획이 없다"],
+    ] as const) {
+      const t = await start({ script: plans(first) });
+      const { id } = await begin(t);
+      const row = await statusIs(t.app, id, "awaiting_approval", "failed");
+      expect([row.status, row.errorCode]).toEqual(["awaiting_approval", null]);
+      expect((await t.view(id)).plan!.people.map((p) => p.name)).toEqual(NAMES);
+      const [one, two] = t.counting.turns;
+      expect(t.counting.turns).toHaveLength(2);
+      expect(two!.startsWith(`${one!}\n\n`)).toBe(true);
+      expect(two).toContain("이름을 다른 말로 다시");
+      for (const x of [holds, "[숨김]"]) expect(two).not.toContain(x);
+      // Each its own run: what the first one used stays counted.
+      expect(planRuns(t.db, id)).toEqual(["plan", "replan"]);
+    }
+  });
+
+  it("the second cannot be used either: a failed plan, and no third — after an answer too", async () => {
+    const t = await start({ script: plans(ONE_NAME, ONE_NAME) });
+    const { c, id, messageId } = await begin(t);
+    const row = await statusIs(t.app, id, "failed", "awaiting_approval");
+    expect([row.errorCode, row.plan]).toEqual(["plan_failed", null]);
+    expect(t.counting.turns).toHaveLength(2);
+    expectCardOnly(t, c, messageId);
+
+    const asked = await start({ script: plans({ clarify: "누가 쓰나요?" }, { clarify: "또요?" }) });
+    const two = await begin(asked);
+    await statusIs(asked.app, two.id, "clarifying");
+    await asked.act(two.id, "clarify", { answer: "세 사람" });
+    await statusIs(asked.app, two.id, "awaiting_approval");
+    expect(asked.counting.turns).toHaveLength(3);
+    expect(asked.counting.turns[2]).toContain("사용자의 답: 세 사람");
+  });
+
+  it("an error of either is the failure, its own code, and nothing is asked after it", async () => {
+    for (const [answers, turns] of [
+      [[[{ limit: "한도" }]], 1],
+      [[ONE_NAME, [{ limit: "한도" }]], 2],
+    ] as const) {
+      const t = await start({ script: plans(...(answers as unknown as object[])) });
+      const { id } = await begin(t);
+      expect((await statusIs(t.app, id, "failed")).errorCode).toBe("usage_limit");
+      expect(t.counting.turns).toHaveLength(turns);
+    }
+  });
+
+  it("the two share the plan's one minute", async () => {
+    const clock = new ManualClock();
+    const bad: FakeStep[] = [{ gate: "d-first" }, { text: JSON.stringify(ONE_NAME) }];
+    const t = await start({ clock, script: plans(bad, [{ gate: "d-second" }]) });
+    const { id } = await begin(t);
+    await until(() => t.counting.turns.length === 1, "the first");
+    await new Promise((r) => setTimeout(r, 20));
+    clock.advance(40_000);
+    releaseGate("d-first");
+    await until(() => t.counting.turns.length === 2, "the second");
+    await new Promise((r) => setTimeout(r, 20));
+    clock.advance(19_999);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(t.app.research!.get(id)!.status).toBe("planning");
+    clock.advance(1);
+    expect((await statusIs(t.app, id, "failed")).errorCode).toBe("plan_failed");
+    expect(t.counting.turns).toHaveLength(2);
+  });
+
+  it("cancelled before the second, or while it is written: nothing more is asked, nothing of it is kept", async () => {
+    for (const during of ["first", "second"] as const) {
+      const gate = `d-cancel-${during}`;
+      const held = (v: object): FakeStep[] => [{ gate }, { text: JSON.stringify(v) }];
+      const t = await start({
+        script: during === "first" ? plans(held(ONE_NAME)) : plans(ONE_NAME, held(planned())),
+      });
+      const { c, id, messageId } = await begin(t);
+      const turns = during === "first" ? 1 : 2;
+      await until(() => t.counting.turns.length === turns, during);
+      expect((await t.act(id, "cancel")).json().status).toBe("cancelled");
+      releaseGate(gate);
+      await new Promise((r) => setTimeout(r, 50));
+      const row = t.app.research!.get(id)!;
+      expect([row.status, row.plan, row.errorCode]).toEqual(["cancelled", null, null]);
+      expect(t.counting.turns).toHaveLength(turns);
+      expectCardOnly(t, c, messageId);
+    }
+  });
+
+  it("the conversation turned to Codex before the second: it is not asked", async () => {
+    const t = await start({ script: plans([{ gate: "d-turned" }, { text: JSON.stringify(ONE_NAME) }]) });
+    const { c, id } = await begin(t);
+    await until(() => t.counting.turns.length === 1, "the first");
+    t.app.conversations!.setSettings(c, {
+      runtime: "codex",
+      model: "fake-large",
+      effort: null,
+      useShared: false,
+    });
+    releaseGate("d-turned");
+    expect((await statusIs(t.app, id, "failed", "awaiting_approval")).errorCode).toBe("runtime_changed");
+    expect(t.counting.turns).toHaveLength(1);
+  });
+
+  it("a restart while the second is written: planned anew, what both used stays counted (C16, C19)", async () => {
+    const db = createTestDb();
+    const clock = new ManualClock();
+    const usage: FakeStep = { usage: { inputTokens: 7, outputTokens: 1 } };
+    const t1 = await start({ db, clock, script: plans(ONE_NAME, [usage, { gate: "d-replan" }]) });
+    const { id } = await begin(t1);
+    await until(() => planRuns(db, id).length === 2, "the second");
+    await t1.app.close();
+    expect(t1.app.research!.get(id)!.status).toBe("planning");
+    const t2 = await start({
+      db,
+      clock: new ManualClock(clock.now() + MIN),
+      family: t1.f,
+      script: plans(ONE_NAME),
+    });
+    await statusIs(t2.app, id, "awaiting_approval");
+    expect(t2.counting.turns).toHaveLength(2);
+    expect(t2.counting.turns[0]).not.toContain("다시");
+    expect(planRuns(db, id)).toEqual(["plan", "replan", "plan", "replan"]);
+  });
+
+  it("an edited name that would not be kept as written: refused as any other, all as it was, not a word of it", async () => {
+    const value = `name-${crypto.randomBytes(8).toString("hex")}`;
+    let log = "";
+    const logStream = new Writable({
+      write(chunk, _, done) {
+        log += String(chunk);
+        done();
+      },
+    });
+    const t = await start({ logStream, script: talk(() => [{ gate: "d-kept" }]) });
+    const { id } = await begin(t);
+    await statusIs(t.app, id, "awaiting_approval");
+    register(value);
+    const before = [await t.view(id), t.app.research!.get(id)];
+    for (const over of [{ name: value }, { name: `${value} 님` }, { care: `앞 ${value}` }]) {
+      const people = DISCUSSION_FIXTURE.people.map((p, i) => (i ? p : { ...p, ...over }));
+      const r = await t.act(id, "approve", { mode: "create", people });
+      expect([r.statusCode, r.json()]).toEqual([400, { error: "invalid_request" }]);
+      expect([await t.view(id), t.app.research!.get(id)]).toEqual(before);
+    }
+    expect(t.sent(1)).toEqual([]);
+    expect(log).not.toContain(value);
+    expect(log).not.toContain("research.approved");
+    const people = DISCUSSION_FIXTURE.people.map((p, i) => (i ? p : { ...p, name: "다른 이름" }));
+    expect((await t.act(id, "approve", { mode: "create", people })).statusCode).toBe(200);
+    expect((await t.view(id)).plan!.people[0]!.name).toBe("다른 이름");
+    await until(() => t.sent(1).length === 3, "the first thoughts");
+    expect(log).toContain("research.approved");
   });
 
   it("approved as edited: the server's ids, 15 minutes from now; a request the rule refuses changes nothing", async () => {
@@ -861,8 +1047,7 @@ describe("토론: a restart (C16)", () => {
     let t = await start({ db, script: script(2) });
     const { id } = await begin(t, `부엌 ${part}`);
     await statusIs(t.app, id, "awaiting_approval");
-    const people = DISCUSSION_FIXTURE.people.map((p) => ({ ...p, care: `${p.care} ${part}` }));
-    await t.act(id, "approve", { mode: "analyze", people });
+    await t.act(id, "approve");
     for (const [mark, count, next] of [
       [MARK[2], 3, 3],
       [MARK[3], 3, "close"],

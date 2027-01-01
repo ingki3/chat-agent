@@ -27,7 +27,7 @@ const PLAN = planWith("작은 부엌", "analyze", [
   { name: "가람", care: "값", against: false },
   { name: "나루", care: "시간", against: false },
   { name: "다온", care: "자리", against: true },
-]);
+])!;
 const turn = (person: string, round: 1 | 2 | 3, over: Partial<DiscussionTurn>): DiscussionTurn => ({
   person,
   round,

@@ -168,6 +168,7 @@ export type ResearchErrorKind =
   | "no_runtime"
   | "backend_unavailable"
   | "invalid_attachment"
+  | "invalid_request"
   | "forbidden"
   | "discussion_off"
   | "shutting_down";
@@ -507,6 +508,8 @@ export class ResearchEngine {
     this.stillClaude(row);
     if (this.busy(userId)) throw new ResearchError("research_busy", 409);
     const approved = "people" in edits ? planWith(plan.title, edits.mode, edits.people) : plan;
+    // As the people the request's own rule refuses (routes.ts).
+    if (!approved) throw new ResearchError("invalid_request", 400);
     const now = this.clock.now();
     this.saveOwned(
       id,
@@ -996,9 +999,9 @@ export class ResearchEngine {
   // ---- 1. plan ----
 
   private async plan(row: ResearchJobRow, live: Live): Promise<void> {
-    const ctx = this.stepCtx(row);
-    if (typeof ctx === "string") return void this.fail(row.id, ctx, live);
     const t0 = this.clock.now();
+    const began = this.clock.monotonic();
+    let ms = this.limits.planMs;
     const files = this.files(row);
     const talk = row.kind === "discussion";
     const topic = {
@@ -1008,26 +1011,34 @@ export class ResearchEngine {
           ? { question: row.clarifyQuestion, answer: row.clarifyAnswer }
           : null,
     };
-    const r = await this.step(row, ctx, {
-      name: `plan:${t0}`,
-      prompt: "plan",
-      text: talk ? discussionPlanTurn(topic) : planTurn({ ...topic, files }),
-      tools: [],
-      ms: this.limits.planMs,
-      signal: live.abort.signal,
-      // A 토론 shows what is saved, no live progress.
-      live: talk ? undefined : live,
-    });
-    if (live.abort.signal.aborted) return;
-    const activeMs = row.activeMs + (this.clock.now() - t0);
-    if (r.ended === "failed") return void this.fail(row.id, r.error ?? "runtime_error", live);
-    // A 토론 reads only an answer its model finished (#665 C15), as of its texts.
-    if (talk && r.ended !== "done") return void this.fail(row.id, "plan_failed", live);
     const mayClarify = !row.clarifyQuestion;
-    const parsed = talk
-      ? parseDiscussionPlan(r.text, { mayClarify })
-      : parsePlan(r.text, { hasFiles: files.length > 0, mayClarify });
+    let parsed: ReturnType<typeof parseDiscussionPlan> | ReturnType<typeof parsePlan>;
+    // A 토론's finished answer that gives no plan is asked for once more, within the same stage and its time (#665 C3).
+    for (const name of talk ? ["plan", "replan"] : ["plan"]) {
+      const ctx = this.stepCtx(row);
+      if (typeof ctx === "string") return void this.fail(row.id, ctx, live);
+      const r = await this.step(row, ctx, {
+        name: `${name}:${t0}`,
+        prompt: "plan",
+        text: talk ? discussionPlanTurn(topic, name === "replan") : planTurn({ ...topic, files }),
+        tools: [],
+        ms,
+        signal: live.abort.signal,
+        // A 토론 shows what is saved, no live progress.
+        live: talk ? undefined : live,
+      });
+      if (live.abort.signal.aborted) return;
+      if (r.ended === "failed") return void this.fail(row.id, r.error ?? "runtime_error", live);
+      // A 토론 reads only an answer its model finished (#665 C15), as of its texts.
+      if (talk && r.ended !== "done") return void this.fail(row.id, "plan_failed", live);
+      parsed = talk
+        ? parseDiscussionPlan(r.text, { mayClarify })
+        : parsePlan(r.text, { hasFiles: files.length > 0, mayClarify });
+      if (parsed) break;
+      ms = this.limits.planMs - (this.clock.monotonic() - began);
+    }
     if (!parsed) return void this.fail(row.id, "plan_failed", live);
+    const activeMs = row.activeMs + (this.clock.now() - t0);
     if (parsed.kind === "clarify")
       this.save(
         row.id,

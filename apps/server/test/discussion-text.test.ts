@@ -16,7 +16,7 @@ import {
   renderDiscussion,
 } from "../src/research/discussion-text.js";
 import { showsKnown } from "../src/artifacts/shown.js";
-import { knownSecrets, scrubKnown } from "../src/secrets/known.js";
+import { KNOWN_PLACEHOLDER, knownSecrets, scrubKnown } from "../src/secrets/known.js";
 
 /**
  * 토론 (#665): what the server reads of an answer, what it cuts, and the record document
@@ -39,7 +39,7 @@ const people = (over: Partial<{ name: string; care: string; against: boolean }>[
     against: i === 3,
     ...over[i],
   }));
-const PLAN: DiscussionPlan = planWith("작은 부엌", "analyze", people());
+const PLAN: DiscussionPlan = planWith("작은 부엌", "analyze", people())!;
 const turn = (person: string, round: 1 | 2 | 3, over: Partial<DiscussionTurn> = {}): DiscussionTurn => ({
   person,
   round,
@@ -107,6 +107,29 @@ describe("the people of a discussion: one rule for the card, the approval and th
     });
   });
 
+  it("a name, or what one cares about, that would not be kept as it was written is no plan", () => {
+    const value = `zq9-${"k3v".repeat(4)}`;
+    const plans = (ps: ReturnType<typeof people>) => [
+      planWith("t", "create", ps),
+      answer({ title: "t", mode: "create", people: ps }),
+    ];
+    const refused = [
+      people([{ name: value }]),
+      people([{ name: `${value} 님` }]),
+      people([{ name: value.slice(0, 14) }]),
+      people([{ name: value }, { name: KNOWN_PLACEHOLDER }]),
+      people([{}, {}, { care: `앞말 ${value} 뒷말` }]),
+    ];
+    for (const ps of refused) for (const plan of plans(ps)) expect(plan).toBeDefined();
+    register(value);
+    for (const ps of refused) expect(plans(ps)).toEqual([undefined, undefined]);
+    // One that is kept as it is stays allowed, and so does the title, whose masked form is what is checked.
+    for (const plan of plans(people([{ name: KNOWN_PLACEHOLDER }]))) expect(plan).toBeDefined();
+    expect(answer({ title: `제목 ${value}`, mode: "create", people: people() })).toMatchObject({
+      plan: { title: `제목 ${KNOWN_PLACEHOLDER}` },
+    });
+  });
+
   it("the plan as it is, or kind and people together — never a 깊이 조사's request", () => {
     expect(ApproveDiscussionRequest.safeParse({}).success).toBe(true);
     for (const body of [
@@ -146,7 +169,14 @@ describe("the people of a discussion: one rule for the card, the approval and th
 
   it("every prompt is there and asks for the lines the server reads", () => {
     const prompts = loadDiscussionPrompts();
-    for (const said of ["20자", "200자", "세 칸을 모두", "다른 칸은 넣지 않는다", "줄을 바꾸지 않는다"])
+    for (const said of [
+      "20자",
+      "200자",
+      "세 칸을 모두",
+      "다른 칸은 넣지 않는다",
+      "줄을 바꾸지 않는다",
+      "주제와 맥락에 맞게",
+    ])
       expect(prompts.plan).toContain(said);
     for (const id of ["first", "argue", "revise"] as const) expect(prompts[id]).toContain("`한 줄: `");
     expect(prompts.revise).toContain("`바꾼 것: `");
@@ -251,6 +281,34 @@ describe("a finished answer as it is kept (C10)", () => {
     const changed = l.replace(/(끝까지 )?남는 반대/, "바꾼 것");
     expect(readTurn(`글이다.\n${changed}`, 3)).toMatchObject({ body: "글이다.", changed: says });
   });
+
+  const SPACES = [" ", "\t", "\u00A0", "\u2003", "\u202F", "\u3000", " \u3000\t"];
+  it.each(SPACES.map((gap) => [gap.replace(/./gu, (c) => `U+${c.codePointAt(0)!.toString(16)} `), gap]))(
+    "any space but a line's end stands around a label's colon: %s",
+    (_, gap) => {
+      const long = "긴 글이다. ".repeat(400);
+      for (const l of [
+        `남는 반대${gap}：${gap}비용 부담`,
+        `${gap}-${gap}남는 반대${gap}:${gap}비용 부담`,
+        `**남는 반대**${gap}:${gap}비용 부담`,
+        `**남는 반대${gap}:**${gap}비용 부담`,
+      ]) {
+        expect(readTurn(`글이다.\n${l}`, 3), l).toMatchObject({ body: "글이다.", objection: "비용 부담" });
+        // … also where it stands past the end of the body that is kept.
+        const r = readTurn(`${long}\n${l}`, 3)!;
+        expect(r.objection, l).toBe("비용 부담");
+        expect(r.body.endsWith("긴 글이다."), l).toBe(true);
+      }
+    },
+  );
+
+  it.each(["\n", "\r", "\v", "\f", "\u2028", "\u2029"])(
+    "a line's end before the colon is no space: %j",
+    (end) => {
+      const text = `글이다.\n남는 반대${end}: 값`;
+      expect(readTurn(text, 3)).toMatchObject({ body: text, objection: "" });
+    },
+  );
 
   it.each([
     "__바꾼 것__: 값",
