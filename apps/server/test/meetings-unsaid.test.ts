@@ -441,7 +441,7 @@ describe("#653 the known secrets", () => {
   const SPOKEN = "SYNTHbeside653";
   const hexOf = (v: string) => Buffer.from(v).toString("hex");
   for (const [n, first, rest, then] of [
-    [1, hexOf(SPOKEN).slice(0, 2), [`${hexOf(SPOKEN).slice(2, 6)}\\\\`], `n${hexOf(SPOKEN).slice(6)}`],
+    [1, hexOf(SPOKEN).slice(0, 2), [`${hexOf(SPOKEN).slice(2, 10)}\\\\`], `n${hexOf(SPOKEN).slice(10)}`],
     [2, "앞%4", [`6%31${hexOf(VALUE).slice(2, 20)}`, `${hexOf(VALUE).slice(20)} 끝`], "다음 말입니다."],
   ] as const)
     it(`C3, C4: words that may bear on how either unit is masked stay out: both are stored as today (${n})`, async () => {
