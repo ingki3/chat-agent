@@ -320,7 +320,7 @@ function lineStarting(t: string, start: string): string {
 }
 
 describe("the earlier components' instructions are unchanged (#367 C8, #362 C17)", () => {
-  it("common.md: '다이어그램' and '시각 요소' (mermaid, visual blocks) — the section as at common@21, but for the three lines of common@22", () => {
+  it("common.md: '다이어그램' and '시각 요소' (mermaid, visual blocks) — the section as at common@21, but for the lines of common@22 and common@23", () => {
     const t = read("apps/server/instructions/common.md");
     // common@14 (#383) and common@15 (#386) changed the '출처' and '아티팩트' sections only; common@16 (#391, on dev)
     // added one line to '시각 요소' (a report's notes in a `[!NOTE]` box) — dev's, not this PR's: pinned as dev has it.
@@ -330,11 +330,15 @@ describe("the earlier components' instructions are unchanged (#367 C8, #362 C17)
     // dumbbell: its type and limits, a `null` as a dot less, an example.
     // common@22 (#657) adds three lines to '시각 요소' (a chart not asked for) and changes no other: without
     // them the section is common@21's, so its pin stays. The lines themselves are checked in instructions.test.ts.
-    expect(versionOf(t)).toBe("22");
+    // common@23 (#657) adds two lines to '다이어그램' (a diagram not asked for) in the same way.
+    expect(versionOf(t)).toBe("23");
     const lines = section(t, "## 다이어그램", "## 출처").split("\n");
     const added = lines.findIndex((l) => l.startsWith("- **일반 답변에 말하지 않아도"));
     expect(added).toBeGreaterThan(-1);
     lines.splice(added, 3);
+    const diagram = lines.findIndex((l) => l.startsWith("- **일반 답변에 다이어그램을 넣는 때.**"));
+    expect(diagram).toBeGreaterThan(-1);
+    lines.splice(diagram, 2);
     expect(sha(lines.join("\n"))).toBe("6976a2fd7b7af1017e9fe038da81b949b15a0c678a65af7fb84ff78d8d35f42f");
   });
 
