@@ -158,7 +158,8 @@ export const MAX_FAILURES = 5;
  * by id, so nothing is shown twice or lost. Only a new event resets the failure budget (a connection that
  * opens and drops again without sending anything does not), so after `MAX_FAILURES` the stream gives up and
  * the reply is marked `lost` — `reconnect()` starts over. `onEnd` gets the final live state (notices and
- * errors are not stored with the message); `onLost` is told when the stream gave up.
+ * errors are not stored with the message); `onLost` is told when the stream gave up. Without `EventSource` it gives
+ * up at once (#717).
  */
 export function useRunStream(
   run: Run | null | undefined,
@@ -230,6 +231,7 @@ export function useRunStream(
     };
     const open = () => {
       if (ended) return;
+      if (typeof EventSource === "undefined") return giveUp();
       const s = new EventSource(
         `/api/runs/${encodeURIComponent(runId)}/events${lastId ? `?lastEventId=${lastId}` : ""}`,
       );

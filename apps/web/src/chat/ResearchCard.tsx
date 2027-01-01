@@ -54,11 +54,6 @@ type AnyJob = {
 export type JobKind<J extends AnyJob> = {
   /** In the parts' test ids. */
   name: "research" | "discussion";
-  /**
-   * Reads the server again each time the app comes back to its card — and every 3 s while it goes on, where the page
-   * has no live stream at all. What a press answers is written only while the card holds something (#665).
-   */
-  always?: true;
   api: JobApi<J>;
   /** The live stream's job; one it cannot read is dropped. */
   parse: (raw: unknown) => { success: true; data: J } | { success: false };
@@ -151,7 +146,9 @@ export const minutes = (ms: number) => {
 };
 
 /**
- * Follows the job live (server-sent events) while it can still change; a page that cannot falls back to polling.
+ * Reads the server again each time the app comes back to the card, and follows the job live (server-sent events)
+ * while it can still change; a page that cannot falls back to polling. What a press answers (`useAction`) and what the
+ * stream brings are written only to a card already read (#665, #717).
  * `fresh`: what is shown was read while this card was there, not kept from before.
  */
 export function useJob<J extends AnyJob>(kind: JobKind<J>, id: string) {
@@ -160,12 +157,12 @@ export function useJob<J extends AnyJob>(kind: JobKind<J>, id: string) {
   const [polling, setPolling] = useState(false);
   const q = usePart({
     queryKey: key(id),
-    queryFn: (c) => kind.api.get(id, kind.always && c.signal),
+    queryFn: (c) => kind.api.get(id, c.signal),
     // A read that comes back older than what the stream already showed does not replace it.
     structuralSharing: (old: unknown, next: unknown) => kind.newest(old as J | undefined, next as J),
-    ...(kind.always ? { staleTime: 0 } : {}),
+    staleTime: 0,
     refetchInterval: (query) =>
-      (polling || (kind.always && typeof EventSource === "undefined")) &&
+      (polling || typeof EventSource === "undefined") &&
       query.state.data &&
       !RESEARCH_ENDED.has(query.state.data.status)
         ? 3000
@@ -181,7 +178,7 @@ export function useJob<J extends AnyJob>(kind: JobKind<J>, id: string) {
     es.addEventListener("job", (e) => {
       // A bad activity line is dropped, never the whole update (#232).
       const parsed = kind.parse(JSON.parse((e as MessageEvent<string>).data));
-      if (parsed.success) qc.setQueryData<J>(key(id), (old) => kind.newest(old, parsed.data));
+      if (parsed.success) qc.setQueryData<J>(key(id), (old) => old && kind.newest(old, parsed.data));
     });
     es.onerror = () => {
       es.close();
@@ -271,9 +268,8 @@ export function useAction<J extends AnyJob, A>(kind: JobKind<J>, job: J, fn: (a:
   return useMutation({
     mutationFn: fn,
     // The live stream may have brought newer states before this answer arrived (an approval's first progress comes
-    // at once): the newest version wins. A 토론's is written only to a card already read (#665).
-    onSuccess: (next) =>
-      qc.setQueryData<J>(key(job.id), (old) => (kind.always && !old ? undefined : kind.newest(old, next))),
+    // at once): the newest version wins.
+    onSuccess: (next) => qc.setQueryData<J>(key(job.id), (old) => old && kind.newest(old, next)),
     onError: () => void qc.invalidateQueries({ queryKey: key(job.id) }),
   });
 }
