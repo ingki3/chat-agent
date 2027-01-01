@@ -1495,11 +1495,16 @@ export const artifacts = {
     readWith(await ask("GET", `/api/artifacts/${enc(id)}/versions/${version}`), (body) =>
       DocumentRef.parse(JSON.parse(ArtifactVersionContent.parse(body).content)),
     ),
-  /** "내가 만든 것" (#28): the caller's own artifacts across conversations, one page. */
+  /** "내가 만든 것" (#28): the caller's own artifacts across conversations, one page. Says the page's account too. */
   mine: async (cursor?: string) =>
     read(
       MyArtifactsResponse,
-      await ask("GET", `/api/artifacts${cursor ? `?cursor=${encodeURIComponent(cursor)}` : ""}`),
+      await ask(
+        "GET",
+        `/api/artifacts${cursor ? `?cursor=${encodeURIComponent(cursor)}` : ""}`,
+        undefined,
+        accountHeader(pageAccount),
+      ),
     ),
 };
 

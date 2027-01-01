@@ -3,7 +3,7 @@ import { useInfiniteQuery } from "@tanstack/react-query";
 import type { Conversation } from "@agentlee/shared";
 import { conversations } from "../api.js";
 import { notRead, onceEach } from "../conversation-list.js";
-import { ItemList, MoreButton, type ListItem } from "../ItemList.js";
+import { ItemList, MoreButton, useListView, type ListItem } from "../ItemList.js";
 import { useShareWindow, type OpenShare } from "../shares/share-window.js";
 import { TopBar } from "../Shell.js";
 import { CONVERSATIONS_KEY, ConvMenu, RUNTIME_LABEL } from "../Sidebar.js";
@@ -29,6 +29,7 @@ const item = (c: Conversation, onShare: OpenShare): ListItem => ({
 
 /** `/conversations` (#712): every conversation of mine, by date, with its own search and the sidebar's ⋯ menu. */
 export function ConversationsPage() {
+  const [view, viewPick] = useListView("conversations", "list");
   const [q, setQ] = useState("");
   const query = useDeferredValue(q.trim());
   // A key of its own: the pages unfolded here are not read again every minute with the sidebar's list.
@@ -43,7 +44,7 @@ export function ConversationsPage() {
   const why = notRead(list);
   return (
     <>
-      <TopBar title="💬 모든 대화" />
+      <TopBar title="💬 모든 대화">{viewPick}</TopBar>
       <div className="page wide">
         <input
           type="search"
@@ -64,7 +65,7 @@ export function ConversationsPage() {
           <div className="empty muted">{query ? "찾는 대화가 없어요." : "아직 대화가 없어요."}</div>
         )}
         {shareWindow}
-        {items && <ItemList items={items} testid="all-conv" />}
+        {items && <ItemList items={items} view={view} testid="all-conv" />}
         <MoreButton {...list} />
       </div>
     </>

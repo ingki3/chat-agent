@@ -19,6 +19,31 @@ export async function newConversation(request: APIRequestContext, baseURL: strin
   return (await r.json()) as { id: string; title: string };
 }
 
+/** An artifact made by a reply, in a new conversation called `from`: in its maker's list. */
+export async function newArtifact(
+  request: APIRequestContext,
+  baseURL: string,
+  title: string,
+  from = "만든 대화",
+) {
+  const conv = await newConversation(request, baseURL, from);
+  const sent = await request.post(`/api/conversations/${conv.id}/messages`, {
+    data: { text: `/artifact markdown ${title}\n# 본문` },
+    headers: csrf(baseURL),
+  });
+  expect(sent.status()).toBe(201);
+  const made = async () =>
+    (
+      (await (await request.get("/api/artifacts")).json()) as {
+        items: { title: string; conversationId: string }[];
+      }
+    ).items;
+  await expect
+    .poll(async () => (await made()).some((a) => a.conversationId === conv.id && a.title === title))
+    .toBe(true);
+  return conv;
+}
+
 /** Saved sessions (written by first-run.setup.ts) — tests reuse them instead of logging in again and again. */
 export const AUTH_DIR = path.join(".e2e", "auth");
 export const authFile = (who: { email: string }) => path.join(AUTH_DIR, `${who.email}.json`);
