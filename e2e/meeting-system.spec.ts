@@ -778,6 +778,8 @@ test("#724 C9: nothing before the card is changed while the messages are late, w
   await page.getByRole("button", { name: "이전 메시지 보기" }).click();
   await expect(page.getByTestId("user-message")).toHaveCount(2);
   await expect(edits).toHaveCount(1);
+  // (A read of the page's own may be on its way through here as the test ends.)
+  await page.unrouteAll({ behavior: "ignoreErrors" });
 });
 
 test("#724 C5: in a low window the bar and its end stay in view however far a long screen is scrolled; a start refused for good says why there", async ({
