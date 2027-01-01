@@ -17,9 +17,9 @@ const box = (page: Page) => page.getByLabel("메시지 입력");
 const panel = (page: Page) => page.getByTestId("talk");
 const WORDS = "베란다에서 뭘 키우면 좋을까?";
 
-const madeUp = (page: Page) =>
+const madeUp = (page: Page, text = WORDS) =>
   page.route("**/api/dictation", (route) =>
-    route.request().method() === "POST" ? route.fulfill({ json: { text: WORDS } }) : route.continue(),
+    route.request().method() === "POST" ? route.fulfill({ json: { text } }) : route.continue(),
   );
 /** What this page sends to a conversation, from now on; `through`: false — counted only. */
 async function sends(page: Page, through = false) {
@@ -52,7 +52,7 @@ async function listen(page: Page) {
   await page.waitForTimeout(600);
 }
 
-test("said, shown for two seconds, sent once by itself; its turn again after the reply", async ({
+test("said and shown, nothing goes by itself; 보내기: sent once; its turn again after the reply", async ({
   page,
   baseURL,
 }, info) => {
@@ -61,36 +61,43 @@ test("said, shown for two seconds, sent once by itself; its turn again after the
   const seen = await sends(page, true);
   await say(page);
   await expect(panel(page)).toContainText("이렇게 들었어요");
-  const at = Date.now();
   await expect(panel(page)).toContainText(/가짜 받아쓰기 \d+의 첫 문장이에요/);
+  await expect(panel(page)).toContainText("확인하고 보내기를 누르세요.");
   expect(await tracks(page)).toEqual(["ended"]);
+  await page.waitForTimeout(3000);
   expect(seen).toEqual([]);
+  await button(page, "보내기").click();
   await expect.poll(() => seen.length).toBe(1);
-  expect(Date.now() - at).toBeGreaterThan(1500);
   expect(seen[0]).toMatch(/^가짜 받아쓰기 \d+의 첫 문장이에요\. 가짜 받아쓰기 \d+의 둘째 문장이에요\.$/);
   await expect(page.getByTestId("assistant").last()).toHaveAttribute("data-status", "complete");
   await expect(button(page, "눌러서 말하기")).toBeEnabled();
-  await page.waitForTimeout(2500);
   expect(seen).toHaveLength(1);
 });
 
-test("a new chat's first words wait for 보내기; the panel goes along to its conversation", async ({
+test("a new chat's first words: the panel goes along to its conversation, and the time of its reply", async ({
   page,
 }) => {
   await useAccount(page, SON);
   await voiceMic(page);
-  await madeUp(page);
+  // (The reply waits at a gate.)
+  const words = `/gate ${crypto.randomUUID()}`;
+  await madeUp(page, words);
   await page.goto("/");
   const seen = await sends(page, true);
   await say(page);
-  await expect(panel(page)).toContainText("저절로 보내지 않아요");
-  await page.waitForTimeout(3000);
-  expect(seen).toEqual([]);
+  await expect(panel(page)).toContainText(words);
+  const at = Date.now();
   await button(page, "보내기").click();
   await expect(page).toHaveURL(/\/c\//);
-  await expect(panel(page)).toBeVisible();
+  await expect(panel(page)).toContainText(/답을 만드는 중 \d:\d\d/);
+  await page.waitForTimeout(2000);
+  const [, shown] = /답을 만드는 중 0:(\d\d)/.exec((await panel(page).textContent())!)!;
+  expect(Number(shown)).toBeGreaterThanOrEqual(1);
+  expect(Number(shown)).toBeLessThanOrEqual((Date.now() - at) / 1000);
+  await button(page, "■ 답 중지").click();
   await expect(button(page, "눌러서 말하기")).toBeEnabled();
-  expect(seen).toEqual([WORDS]);
+  await expect(panel(page)).not.toContainText(/\d:\d\d/);
+  expect(seen).toEqual([words]);
 });
 
 for (const stage of ["listening", "shown"] as const)
@@ -123,7 +130,7 @@ for (const stage of ["listening", "shown"] as const)
     await expect(box(page)).toHaveValue("");
     await expect(button(page, "말하기")).toBeVisible();
     await expect(page.getByText("화면을 떠나서")).toHaveCount(0);
-    await page.waitForTimeout(2300);
+    await page.waitForTimeout(500);
     expect(seen).toEqual([]);
   });
 
@@ -173,7 +180,7 @@ for (const under of ["보내기", "깊이 조사"] as const)
       await page.touchscreen.tap(at.x, at.y);
     } else await page.mouse.dblclick(at.x, at.y);
     await expect(box(page)).toHaveValue(WORDS);
-    await page.waitForTimeout(2300);
+    await page.waitForTimeout(500);
     expect(seen).toEqual([]);
     // Pressed anew, there it is.
     if (under === "보내기") {
@@ -236,6 +243,6 @@ test("by the keyboard: opened, said, Esc is 고치기; every button 44 px high, 
   await fits();
   await page.keyboard.press("Escape");
   await expect(box(page)).toHaveValue(WORDS);
-  await page.waitForTimeout(2300);
+  await page.waitForTimeout(500);
   expect(seen).toEqual([]);
 });

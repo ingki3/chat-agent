@@ -1,7 +1,7 @@
 import { useSyncExternalStore, type ReactNode } from "react";
 import { recorder } from "../meeting/recorder.js";
 import { DICTATION_TEXT, type Dictation } from "./dictation.js";
-import { SHOW_MS, type TalkState, type Turn } from "./talk.js";
+import type { TalkState } from "./talk.js";
 import { Elapsed, GoingButton } from "./VoiceInput.js";
 
 /** The one round button of the panel: what a press of it does now is its name, under it. */
@@ -23,24 +23,25 @@ function Mic(props: { name: string; icon: string; on?: boolean; onClick?: (() =>
 
 /**
  * 말하기 (#655), in the composer's place: whose turn it is, what was heard, and the buttons for it. It keeps nothing —
- * what is heard is `Dictation`'s, whether it is sent `Talk`'s. Every button goes with the press begun on it
+ * what is heard is `Dictation`'s, and it is sent only by its 보내기. Every button goes with the press begun on it
  * (`GoingButton`): the one that comes in its place is another. One status all along, so each change is read out.
  */
 export function TalkPanel(props: {
   state: TalkState;
   voice: Dictation;
   replying: boolean;
+  /** When that reply's question was written, if that is known. */
+  askedAt?: number | undefined;
   onStop?: (() => void) | undefined;
   onSpeak: () => void;
   /** Nothing can be said into it: not (yet) known to be this account's, or it may not dictate any more. */
   mute: boolean;
-  onSend: (turn: Turn) => void;
+  onSend: () => void;
   onClose: () => void;
 }) {
   const { state, voice } = props;
   const s = useSyncExternalStore(voice.subscribe, voice.snapshot);
   const meeting = useSyncExternalStore(recorder.subscribe, () => recorder.active());
-  const { turn } = state;
   const cancel = (
     <GoingButton key="cancel" onClick={() => voice.cancel()}>
       취소
@@ -51,15 +52,11 @@ export function TalkPanel(props: {
   let left: ReactNode = null;
   let mic: ReactNode = null;
   let wrong = false;
-  if (turn && turn.text !== null) {
+  if (state.heard !== null) {
     title = state.going ? "보내는 중…" : "이렇게 들었어요";
-    hint = state.going
-      ? ""
-      : turn.auto
-        ? `${SHOW_MS / 1000}초 뒤에 보내요.`
-        : "저절로 보내지 않아요. 확인하고 보내기를 눌러 주세요.";
+    hint = state.going ? "" : "확인하고 보내기를 누르세요.";
   } else if (s.phase === "idle" && props.replying) {
-    title = <>답을 만드는 중 {state.sentAt !== null && <Elapsed since={state.sentAt} />}</>;
+    title = <>답을 만드는 중 {props.askedAt !== undefined && <Elapsed since={props.askedAt} />}</>;
     hint = "답은 위의 대화에 나와요. 끝나면 이어서 말할 수 있어요.";
     if (props.onStop)
       left = (
@@ -116,22 +113,17 @@ export function TalkPanel(props: {
         <p className={wrong ? "talk-title error" : "talk-title"}>
           <span>{title}</span>
         </p>
-        {turn?.text && <p className="talk-heard">{turn.text}</p>}
+        {state.heard && <p className="talk-heard">{state.heard}</p>}
         {hint && <p className="talk-hint muted">{hint}</p>}
       </div>
-      {turn?.auto && turn.text !== null && (
-        <div className="talk-count" aria-hidden>
-          <i style={{ animationDuration: `${SHOW_MS}ms` }} />
-        </div>
-      )}
-      {turn && turn.text !== null ? (
+      {state.heard !== null ? (
         !state.going && (
           <div className="talk-send">
             <GoingButton key="fix" onClick={props.onClose}>
               고치기
             </GoingButton>
-            <GoingButton key="send" className="primary" data-sends onClick={() => props.onSend(turn)}>
-              {turn.auto ? "지금 보내기" : "보내기"}
+            <GoingButton key="send" className="primary" data-sends onClick={props.onSend}>
+              보내기
             </GoingButton>
           </div>
         )

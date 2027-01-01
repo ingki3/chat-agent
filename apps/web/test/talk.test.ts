@@ -7,7 +7,6 @@ import { DICTATION_LIMITS, MEETING_LIMITS } from "@agentlee/shared";
 import { ChatPage, NewChatPage } from "../src/pages/ChatPage.js";
 import { Outbox, OutboxContext } from "../src/chat/outbox.js";
 import { Dictation, DICTATION_TEXT } from "../src/chat/dictation.js";
-import { Talk } from "../src/chat/talk.js";
 import type { LiveReply } from "../src/chat/stream.js";
 import { ApiError, conversations, dictationApi, files, meetingsApi, research, settings } from "../src/api.js";
 import { recorder } from "../src/meeting/recorder.js";
@@ -17,7 +16,7 @@ import { fakeMic } from "./helpers/fake-mic.js";
 
 /**
  * 말하기 (#655) as it is wired: the real `ChatPage` and `NewChatPage`, composer, panel and `Outbox` — the API, the
- * microphone and the thread's machinery are fakes, and the two seconds the words are shown are 0.15 (`SHOW_MS`).
+ * microphone and the thread's machinery are fakes.
  */
 
 const run = vi.hoisted(() => ({ live: null as unknown }));
@@ -25,7 +24,6 @@ const run = vi.hoisted(() => ({ live: null as unknown }));
 const chip = vi.hoisted(() => ({ props: null as unknown }));
 /** The new chat's target, answered by hand. */
 const gate = vi.hoisted(() => ({ on: false, answers: [] as ((v: unknown) => void)[] }));
-vi.mock("../src/chat/talk.js", async (orig) => ({ ...(await orig<object>()), SHOW_MS: 150 }));
 vi.mock("../src/chat/new-chat-target.js", async (orig) => {
   const real = await orig<{ NewChatTarget: new (...a: never[]) => object }>();
   const state = { kind: "goesOn", conversationId: "CN" };
@@ -96,7 +94,10 @@ async function scene(at: string | object = "/c/CA", o: { available?: boolean; ru
   vi.spyOn(settings, "defaults").mockResolvedValue({} as never);
   vi.spyOn(settings, "usableRuntimes").mockResolvedValue([] as never);
   vi.spyOn(files, "list").mockResolvedValue([]);
-  vi.spyOn(conversations, "messages").mockResolvedValue({ items: [], nextBefore: null } as never);
+  const rows: object[] = [];
+  vi.spyOn(conversations, "messages").mockImplementation(
+    async () => ({ items: [...rows], nextBefore: null }) as never,
+  );
   vi.spyOn(conversations, "get").mockImplementation(
     async (id: string) => ({ id, owned: true, title: "대화", runtime: "claude-code" }) as never,
   );
@@ -229,6 +230,8 @@ async function scene(at: string | object = "/c/CA", o: { available?: boolean; ru
   await tick();
   return {
     qc,
+    /** What the conversation's list answers from now on. */
+    rows,
     /** 📎's file input. */
     input: () => propsOf(nodes().find((x) => x.attrs.get("data-testid") === "file-input")!),
     outbox,
@@ -259,7 +262,7 @@ async function scene(at: string | object = "/c/CA", o: { available?: boolean; ru
 }
 
 type T = Awaited<ReturnType<typeof scene>>;
-const SHOWN = 260;
+const LATER = 50;
 const STAGES = ["asking", "listening", "closing", "writing", "shown"] as const;
 type Stage = (typeof STAGES)[number];
 /** From the stage before to that one. */
@@ -295,7 +298,7 @@ const texts = (t: T) => t.sent.mock.calls.map((c) => c[1]);
 const taken = (t: T) => t.outbox.snapshot().map((e) => [e.text, e.state]);
 /** Not sent, not queued, not held — and not later either; the words are in the composer. */
 async function kept(t: T, words = "내일 날씨") {
-  await wait(SHOWN);
+  await wait(LATER);
   await t.tick();
   expect(t.sent).not.toHaveBeenCalled();
   expect(taken(t)).toEqual([]);
@@ -311,27 +314,21 @@ const live = (status?: string) =>
   }) as unknown as LiveReply;
 
 describe("the panel (#655)", () => {
-  it("heard, shown, sent once; then the turn again", async () => {
+  it("heard, shown, and left: nothing goes; 보내기 pressed twice: sent once", async () => {
     const t = await scene();
     await talk(t, "shown");
-    expect(t.sent).not.toHaveBeenCalled();
     expect([t.area(), t.said().includes("내일 날씨")]).toEqual([undefined, true]);
-    await wait(SHOWN);
+    expect(t.said()).toContain("확인하고 보내기를 누르세요.");
+    await wait(2300);
+    await t.tick();
+    expect([texts(t), taken(t), !!t.button("고치기")]).toEqual([[], [], true]);
+    const b = t.propsOf(t.button("보내기")!);
+    (b.onClick as () => void)();
+    (b.onClick as () => void)();
+    await wait(LATER);
     await t.tick();
     expect(texts(t)).toEqual(["내일 날씨"]);
     expect(t.said()).toContain("답을 만드는 중");
-    await wait(SHOWN);
-    expect(t.sent).toHaveBeenCalledTimes(1);
-  });
-  it("지금 보내기, twice, and the time over: once", async () => {
-    const t = await scene();
-    await talk(t, "shown");
-    const b = t.propsOf(t.button("지금 보내기")!);
-    (b.onClick as () => void)();
-    (b.onClick as () => void)();
-    await wait(SHOWN);
-    await t.tick();
-    expect(t.sent).toHaveBeenCalledTimes(1);
   });
   it("고치기, ✕: kept", async () => {
     for (const name of ["고치기", "✕ 말하기 끝내기"]) {
@@ -343,23 +340,43 @@ describe("the panel (#655)", () => {
       page!.unmount();
     }
   });
-  it.each([undefined, "done"])(
-    "a reply on its way here meanwhile (%s): kept, and not sent once it is over",
-    async (st) => {
+  const redraw = async (t: T) => {
+    t.qc.setQueryData(["conversation", "CA"], (c: object) => ({ ...c, title: `${Math.random()}` }));
+    await t.tick();
+  };
+  it("a reply on its way here meanwhile: nothing goes as it ends; 보내기 pressed during it says so, the words kept", async () => {
+    for (const pressed of [false, true]) {
       const t = await scene();
       await talk(t, "shown");
-      run.live = live(st);
-      t.qc.setQueryData(["conversation", "CA"], (c: object) => ({ ...c, title: "둘" }));
-      await t.tick();
-      await wait(SHOWN);
-      await t.tick();
-      expect(t.said()).toContain("답변이 끝난 뒤에 보낼 수 있어요.");
+      run.live = live();
+      await redraw(t);
+      if (pressed) {
+        t.press("보내기");
+        await t.tick();
+        expect(t.said()).toContain("답변이 끝난 뒤에 보낼 수 있어요.");
+      }
       run.live = null;
-      t.qc.setQueryData(["conversation", "CA"], (c: object) => ({ ...c, title: "셋" }));
-      await t.tick();
-      await kept(t);
-    },
-  );
+      await redraw(t);
+      await wait(LATER);
+      expect([texts(t), taken(t)]).toEqual([[], []]);
+      if (pressed) await kept(t);
+      else expect([t.said().includes("내일 날씨"), !!t.button("보내기")]).toEqual([true, true]);
+      page!.unmount();
+    }
+  });
+  it("보내기 as the reply before is ending: once it is over, as the composer's own (#141) — once", async () => {
+    const t = await scene();
+    await talk(t, "shown");
+    run.live = live("done");
+    await redraw(t);
+    t.press("보내기");
+    await t.tick();
+    expect(texts(t)).toEqual([]);
+    run.live = null;
+    await redraw(t);
+    await wait(LATER);
+    expect(texts(t)).toEqual(["내일 날씨"]);
+  });
   it("whose conversation is not known yet: no 말하기; known to be mine: there; another's: never", async () => {
     for (const owned of [true, false]) {
       const got = vi.spyOn(conversations, "get");
@@ -374,12 +391,12 @@ describe("the panel (#655)", () => {
       page!.unmount();
     }
   });
-  it("a new chat's first words: shown, never by themselves; 보내기: the composer's own send", async () => {
+  it("a new chat's first words: shown; 보내기: the composer's own send", async () => {
     gate.on = true;
     const t = await scene("/");
     const make = vi.spyOn(conversations, "create").mockImplementation(() => new Promise(() => {}));
     await talk(t, "shown");
-    await wait(SHOWN * 2);
+    await wait(LATER);
     await t.tick();
     expect([gate.answers.length, taken(t).length, t.button("고치기") !== undefined]).toEqual([0, 0, true]);
     t.press("보내기");
@@ -462,7 +479,7 @@ describe("the panel (#655)", () => {
       else t.written[0]!.no(new ApiError(500, "dictation_failed"));
       await t.tick();
       expect([t.said().includes(DICTATION_TEXT[how]), mic.closed()]).toEqual([true, true]);
-      await wait(SHOWN);
+      await wait(LATER);
       expect([texts(t), !!t.button("눌러서 말하기")]).toEqual([[], true]);
     },
   );
@@ -477,23 +494,86 @@ describe("the panel (#655)", () => {
     await t.tick();
     await kept(t);
   });
-  it("a reply begun elsewhere later on is not timed from its own last one", async () => {
+  /** A question and the reply written with it, as the list has them. */
+  const pair = (n: number, at: number, o: object = {}) => {
+    const row = {
+      conversationId: "CA",
+      runtime: null,
+      model: null,
+      effort: null,
+      revision: 0,
+      replaces: null,
+    };
+    return [
+      { ...row, id: `Q${n}`, seq: n * 2, role: "user", status: "complete", parts: [], createdAt: at },
+      {
+        ...row,
+        id: `A${n}`,
+        seq: n * 2 + 1,
+        role: "assistant",
+        status: "pending",
+        parts: [],
+        createdAt: at,
+        ...o,
+      },
+    ];
+  };
+  const reply = (n: number) => ({ ...live(), runId: `R${n}`, messageId: `A${n}` });
+  const shows = async (t: T, id = "CA") => {
+    await t.qc.refetchQueries({ queryKey: ["messages", id] });
+    await t.tick();
+    return /답을 만드는 중( \d+:\d\d)?/.exec(t.said())?.[1]?.trim() ?? "none";
+  };
+  it("the time shown is from the question that reply was written for; not known to be one's: no time", async () => {
     const t = await scene();
-    await talk(t, "shown");
-    await wait(SHOWN);
-    await t.tick();
-    expect(t.said()).toMatch(/답을 만드는 중 0:0\d/);
-    // Its reply over.
-    for (const e of t.outbox.snapshot()) t.outbox.remove(e.key);
-    await t.tick();
-    expect(t.button("눌러서 말하기")).toBeDefined();
-    await wait(1100);
-    await t.tick();
-    run.live = live();
-    t.qc.setQueryData(["conversation", "CA"], (c: object) => ({ ...c, title: "셋" }));
-    await t.tick();
+    t.press("말하기");
+    const now = Date.now();
+    // Its question not in the list yet, however long its run took to be read.
+    run.live = reply(2);
+    await redraw(t);
+    t.rows.push(...pair(1, now - 600_000, { status: "complete" }));
+    expect(await shows(t)).toBe("none");
+    t.rows.push(...pair(2, now - 65_000));
+    expect(await shows(t)).toMatch(/^1:0[5-7]$/);
+    // Another one right after it, begun elsewhere: its own.
+    run.live = reply(3);
+    await redraw(t);
+    expect(await shows(t)).toBe("none");
+    t.rows.push(...pair(3, now - 5_000));
+    expect(await shows(t)).toMatch(/^0:0[5-7]$/);
+    // The one before made again, its first version not in the list any more: still from its own question.
+    t.rows.splice(1, 1, { ...pair(1, now)[1], id: "A1b", status: "complete", replaces: "A1" });
+    expect(await shows(t)).toMatch(/^0:0[5-7]$/);
+    // Made again: no question was written for it.
+    t.rows.splice(0, 9, ...pair(1, now - 600_000), { ...pair(2, now)[1], replaces: "A1" });
+    run.live = reply(2);
+    await redraw(t);
+    expect(await shows(t)).toBe("none");
     expect(t.said()).toContain("답을 만드는 중");
-    expect(t.said()).not.toMatch(/답을 만드는 중 \d/);
+  });
+  it("sent from the panel: timed once its message and the reply are in the list, whichever came first", async () => {
+    for (const first of ["list", "run"]) {
+      const t = await scene();
+      await talk(t, "shown");
+      t.press("보내기");
+      await t.tick();
+      expect(await shows(t)).toBe("none");
+      const list = () => t.rows.push(...pair(1, Date.now() - 2_000));
+      const began = async () => {
+        run.live = reply(1);
+        await redraw(t);
+      };
+      if (first === "list") list();
+      else await began();
+      expect(await shows(t)).toBe("none");
+      if (first === "list") {
+        await wait(1100);
+        await began();
+      } else list();
+      expect(await shows(t)).toMatch(/^0:0[2-5]$/);
+      page!.unmount();
+      run.live = null;
+    }
   });
   it.each([...STAGES, "turn"] as const)(
     "a file its list brings back while %s: the panel and the recording go",
@@ -535,7 +615,7 @@ describe("the panel (#655)", () => {
       await t.tick();
       if (st === "turn") {
         expect([t.area()!.value, t.button("눌러서 말하기")]).toEqual(["돌아온 글", undefined]);
-        await wait(SHOWN);
+        await wait(LATER);
       } else {
         expect(t.outbox.get("K1")!.restoredTo).toBeNull();
         t.press("고치기");
@@ -587,47 +667,36 @@ describe("the panel (#655)", () => {
     await hide(t, false);
     if (st === "asking") mic.asked[0]!.grant();
     t.written[0]?.ok("늦은 글");
-    await wait(SHOWN);
+    await wait(LATER);
     await t.tick();
     expect([texts(t), taken(t), mic.closed()]).toEqual([[], [], true]);
-    expect(t.said()).toContain("화면을 떠나서 멈췄어요");
-    if (st === "shown") expect(t.area()!.value).toBe("내일 날씨");
+    // Words already shown: nothing was stopped, they wait for 보내기 still.
+    expect(t.said().includes("화면을 떠나서 멈췄어요")).toBe(st !== "shown");
+    if (st === "shown") expect([t.said().includes("내일 날씨"), !!t.button("보내기")]).toEqual([true, true]);
     else expect(t.button("눌러서 말하기")).toBeDefined();
   });
   it("another conversation while shown: not sent, nothing there", async () => {
     const t = await scene();
     await talk(t, "shown");
     await t.nav("/c/CB");
-    await wait(SHOWN);
+    await wait(LATER);
     expect([texts(t), t.area()!.value]).toEqual([[], ""]);
   });
-  it.each(["asking", "listening", "closing", "writing", "busy", "shown"] as const)(
-    "the network gone and back while %s: its words in the panel, by hand only — once",
+  it.each(["listening", "writing", "shown"] as const)(
+    "the network gone and back while %s: the words wait in the panel; 보내기: once",
     async (st) => {
       const t = await scene();
-      await talk(t, st === "busy" ? "writing" : st);
-      if (st === "busy") {
-        t.written[0]!.no(new ApiError(409, "dictation_busy"));
+      await talk(t, st);
+      for (const up of [false, true]) {
+        net(up);
         await t.tick();
       }
-      net(false);
-      await t.tick();
-      net(true);
-      await t.tick();
-      if (st === "asking") await on(t, "listening");
-      if (st === "asking" || st === "listening") await on(t, "closing");
-      if (st !== "writing" && st !== "busy" && st !== "shown") await on(t, "writing");
-      if (st === "busy") await wait(DICTATION_LIMITS.busyEveryMs + 50);
-      if (st !== "shown") t.written.at(-1)!.ok("내일 날씨");
-      await t.tick();
-      await wait(SHOWN * 2);
-      await t.tick();
+      for (const s of STAGES.slice(STAGES.indexOf(st) + 1)) await on(t, s);
+      await wait(LATER);
       expect([texts(t), taken(t), t.said().includes("내일 날씨")]).toEqual([[], [], true]);
       t.press("보내기");
-      await t.tick();
-      await wait(SHOWN);
+      await wait(LATER);
       expect(texts(t)).toEqual(["내일 날씨"]);
-      expect(t.said()).toContain("답을 만드는 중");
     },
   );
   it("보내기 while offline: said as ever, its words in the composer; back online nothing goes", async () => {
@@ -648,7 +717,7 @@ describe("the panel (#655)", () => {
     );
     await talk(t, "shown");
     const before = vi.mocked(conversations.activeRun).mock.calls.length;
-    await wait(SHOWN);
+    t.press("보내기");
     await t.tick();
     expect(vi.mocked(conversations.activeRun).mock.calls.length).toBe(before + 1);
     await kept(t);
@@ -657,9 +726,9 @@ describe("the panel (#655)", () => {
     const t = await scene();
     t.sent.mockRejectedValue(new ApiError(409, "run_in_progress"));
     await talk(t, "shown");
-    await wait(SHOWN);
+    t.press("보내기");
     await t.tick();
-    await wait(SHOWN);
+    await wait(LATER);
     await t.tick();
     expect([t.sent.mock.calls.length, t.area()?.value]).toEqual([1, "내일 날씨"]);
   });
@@ -686,16 +755,6 @@ describe("the panel (#655)", () => {
     t.outbox.setLocked(true);
     await t.tick();
     t.outbox.setLocked(false);
-    await kept(t);
-  });
-  it("its time over long after (asleep): kept", async () => {
-    const t = await scene();
-    await talk(t, "shown");
-    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 60_000);
-    await wait(SHOWN);
-    clock.mockRestore();
-    await t.tick();
-    expect(t.said()).toContain("화면을 떠나서");
     await kept(t);
   });
   it.each(["asking", "listening", "closing", "writing"] as const)(
@@ -732,7 +791,7 @@ describe("the panel (#655)", () => {
     await t.tick();
     await kept(t, "손으로");
   });
-  it("a new chat: the panel goes along to its conversation", async () => {
+  it("a new chat: the panel goes along to its conversation, and the time is right there", async () => {
     const t = await scene("/");
     const start = { runtime: "claude-code", model: "m", effort: null, useShared: false };
     t.qc.setQueryData(["settings", "defaults"], { start });
@@ -745,100 +804,74 @@ describe("the panel (#655)", () => {
     } as never);
     Object.assign(page!.win, { location: { pathname: "/" } });
     await talk(t, "shown");
-    await wait(SHOWN);
     expect(t.sent).not.toHaveBeenCalled();
     let refuse!: (e: unknown) => void;
     t.sent.mockImplementation(() => new Promise((_, no) => (refuse = no)));
     t.press("보내기");
     for (let i = 0; i < 6; i++) await t.tick();
     expect(t.sent.mock.calls.map((c) => c.slice(0, 2))).toEqual([["CN", "내일 날씨"]]);
-    expect([t.area(), t.said().includes("답을 만드는 중")]).toEqual([undefined, true]);
+    expect([t.area(), await shows(t, "CN")]).toEqual([undefined, "none"]);
+    t.rows.push(...pair(1, Date.now() - 7_000));
+    run.live = reply(1);
+    t.qc.setQueryData(["conversation", "CN"], (c: object) => ({ ...c, title: "둘" }));
+    expect(await shows(t, "CN")).toMatch(/^0:0[7-9]$/);
+    run.live = null;
+    t.rows.length = 0;
     // Refused there, the composer it was sent from gone: it stays in the outbox as ever, and nothing sends it again.
     refuse(new ApiError(409, "run_in_progress"));
     for (let i = 0; i < 3; i++) await t.tick();
-    await wait(SHOWN);
+    await wait(LATER);
     expect([taken(t), t.sent.mock.calls.length]).toEqual([[["내일 날씨", "refused"]], 1]);
     expect(t.button("눌러서 말하기")).toBeDefined();
   });
-  /** A generator of its own: the same orders every time. */
-  const dice = (seed: number) => () => ((seed = (seed * 48271) % 2147483647) - 1) / 2147483646;
-  it("in any order: a turn that may not go by itself any more never does", () => {
-    const next = dice(655);
-    let byItself = 0;
-    for (let i = 0; i < 20_000; i++) {
-      const talk = new Talk();
-      const lost = new Set<object>();
-      const went = new Set<object>();
-      for (let k = 0; k < 14; k++) {
-        const turn = talk.snapshot().turn;
-        const what = Math.floor(next() * 9);
-        if (what === 0) talk.open();
-        if (what === 1) talk.begin(next() < 0.8);
-        if (what === 2 || what === 3) talk.hear("말");
-        if (what === 4) talk.byHand();
-        if (what === 5) talk.stopped("멈춤");
-        if (what === 6) talk.close();
-        if (what === 7) talk.sent();
-        // An old turn's time too.
-        for (const t of [...lost, ...(turn ? [turn] : [])] as never[])
-          if (what === 8 && talk.go(t, true)) {
-            expect([lost.has(t), went.has(t)]).toEqual([false, false]);
-            went.add(t);
-            byItself++;
-          }
-        if (turn && !turn.auto) lost.add(turn);
-        if (turn && what >= 4 && what <= 7) lost.add(turn);
-        for (const t of lost) expect((t as { auto: boolean }).auto).toBe(false);
-      }
-    }
-    expect(byItself).toBeGreaterThan(100);
-  });
-  it("in any order, on the screen: once stopped, it never goes by itself", async () => {
-    const next = dice(20270101);
-    let alone = 0;
-    for (let i = 0; i < 40; i++) {
+  it("whatever comes, in any order: nothing is sent unless 보내기 was pressed — then once", async () => {
+    // A generator of its own: the same orders every time.
+    let seed = 20270101;
+    const next = () => ((seed = (seed * 48271) % 2147483647) - 1) / 2147483646;
+    let went = 0;
+    for (let i = 0; i < 30; i++) {
       const t = await scene();
       t.press("말하기");
       await t.tick();
-      let stopped = false;
       const order: string[] = [];
       for (const st of STAGES) {
-        const ready =
-          st === "asking" ? t.button("눌러서 말하기") : st === "closing" ? t.button("다 말했어요") : true;
-        if (!ready) break;
-        if (stopped && order.some((o) => o !== "offline")) break;
+        if (st === "asking" && !t.button("눌러서 말하기")) break;
+        if (st === "closing" && !t.button("다 말했어요")) break;
+        if (order.some((o) => o !== "offline" && o !== "reply")) break;
         await on(t, st);
-        if (next() > 0.25) continue;
-        const what = ["offline", "hidden", "locked", "file", "left"][Math.floor(next() * 5)]!;
+        if (next() > 0.35) continue;
+        const what = ["offline", "hidden", "locked", "file", "left", "reply"][Math.floor(next() * 6)]!;
         order.push(what);
-        stopped = true;
-        if (what === "offline") {
-          net(false);
-          if (next() < 0.5) await t.tick();
-          net(true);
-        }
-        if (what === "hidden") {
-          await hide(t);
-          await hide(t, false);
-        }
+        if (what === "offline") for (const up of [false, true]) net(up);
+        if (what === "hidden") for (const on of [true, false]) await hide(t, on);
         if (what === "locked") for (const on of [true, false]) t.outbox.setLocked(on);
         if (what === "file") drop(page!.win, "a.exe");
         if (what === "left") await t.nav("/c/CB");
+        if (what === "reply")
+          for (const l of [live(), live("done"), null]) {
+            run.live = l;
+            await redraw(t);
+          }
         await t.tick();
       }
       // Whatever comes late.
       for (const w of t.written) w.ok("늦은 글");
-      await wait(SHOWN);
+      await wait(LATER);
       await t.tick();
-      if (!stopped) alone++;
-      expect([order, texts(t).length, taken(t).length]).toEqual([order, stopped ? 0 : 1, stopped ? 0 : 1]);
+      expect([order, texts(t), taken(t)]).toEqual([order, [], []]);
+      if (t.button("고치기")) {
+        t.press("보내기");
+        await wait(LATER);
+        expect([order, texts(t)]).toEqual([order, ["내일 날씨"]]);
+        went++;
+      }
       page!.unmount();
       page = undefined;
       vi.restoreAllMocks();
       mic = fakeMic();
     }
-    expect(alone).toBeGreaterThan(3);
-  }, 60_000);
+    expect(went).toBeGreaterThan(5);
+  }, 20_000);
 });
 
 describe("C3: another recording being worked on (#655)", () => {

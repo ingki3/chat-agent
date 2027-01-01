@@ -718,29 +718,6 @@ h2 {
   justify-content: flex-end;
   gap: 8px;
 }
-.talk-count {
-  height: 4px;
-  border-radius: 2px;
-  background: var(--chip);
-  overflow: hidden;
-}
-.talk-count i {
-  display: block;
-  height: 100%;
-  background: var(--accent);
-  transform-origin: left;
-  animation: talk-count linear both;
-}
-@keyframes talk-count {
-  to {
-    transform: scaleX(0);
-  }
-}
-@media (prefers-reduced-motion: reduce) {
-  .talk-count {
-    display: none;
-  }
-}
 /* A sent message's notices (#308): a line of their own above the buttons — never squeezed between them. */
 .composer .bar > [data-testid="send-refused"],
 .composer .bar > [data-testid="research-maybe-asked"] {

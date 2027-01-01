@@ -1,8 +1,10 @@
 import { z } from "zod";
 
 /**
- * Speech into the chat composer (#477): the page records with the microphone, sends the whole recording once
+ * Speech into the chat composer (#477): the page records with the microphone, sends the whole recording in one request
  * (`POST /api/dictation`, a WebM body) and gets its words back in the same answer. Nothing is stored on either side.
+ * 🎤 asks once. The talking panel (#655) sends the same recording again after `dictation_busy`, and only after that
+ * (`busyMs`, `busyEveryMs`).
  */
 
 export const DICTATION_LIMITS = {

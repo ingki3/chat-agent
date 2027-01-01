@@ -4,8 +4,9 @@ import { CAPTURE_FAILURE_TEXT, openSource } from "../meeting/capture.js";
 
 /**
  * Speech into the composer (#477): one recorder per composer, outside React, so what blocks a send (`busy`) is read
- * from it at that very moment. The recording is kept in this page's memory, sent once, and its words are handed to the
- * composer (`put`) — before the composer is free again. Each start is an object of its own (`Run`): it ends once
+ * from it at that very moment. The recording is kept in this page's memory and sent once from 🎤; from the talking panel
+ * (#655) the same one is sent again while the server works on another (`dictation_busy`), no new request ten seconds
+ * after the first such answer. Its words are handed to the composer (`put`) — before the composer is free again. Each start is an object of its own (`Run`): it ends once
  * (`#end`), and whatever comes late for one that ended — the permission, the last data, the answer — is let go.
  */
 
