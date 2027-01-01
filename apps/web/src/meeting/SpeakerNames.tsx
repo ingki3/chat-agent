@@ -1,9 +1,11 @@
 import { useRef, useState, type FormEvent } from "react";
 import {
   meetingNameOf,
+  meetingNameShown,
   meetingSpeaker,
   meetingStamp,
   MEETING_ERRORS,
+  MEETING_FOUND_MARK,
   type MeetingLine,
 } from "@agentlee/shared";
 import { ApiError, errorText } from "../api.js";
@@ -12,11 +14,15 @@ type Speech = Extract<MeetingLine, { kind: "speech" }>;
 /** The place to correct names: closed, open (whether or not a name is being typed), or one name on its way. */
 export type Naming = "closed" | "open" | "saving";
 
+/** Who says a line: the speaker's name — marked when it was found, not written — or number. */
+export const speakerShown = (l: Speech) =>
+  l.name ? meetingNameShown({ name: l.name, foundMs: l.foundMs }) : meetingSpeaker(l.speaker);
+
 /** On a phone the panel scrolls in little room: a refusal is brought into sight. */
 const inSight = (el: HTMLElement | null) => el?.scrollIntoView({ block: "nearest" });
 
 /**
- * Who each speaker number is (#660), above the transcript: the names written — and, once names can be written
+ * Who each speaker number is (#660), above the transcript: the names written or found — and, once names can be written
  * (`onName`), every number with a place to write, correct or clear its name, one at a time. What is typed lives here
  * only: kept when a save fails, gone when the panel goes.
  */
@@ -117,8 +123,9 @@ export function SpeakerNames({
             );
           return (
             <li key={speaker}>
-              <span className="meeting-speaker">{l.name ?? number}</span>
-              {l.name && ` · ${number}`} <span className="meeting-time">[{meetingStamp(l.startMs)}]</span>
+              <span className="meeting-speaker">{speakerShown(l)}</span>
+              {l.name && ` · ${number}`}{" "}
+              <span className="meeting-time">[{meetingStamp(l.foundMs ?? l.startMs)}]</span>
               {editing && (
                 <>
                   {!l.name && <span className="muted meeting-first">{l.text}</span>}
@@ -136,6 +143,9 @@ export function SpeakerNames({
           );
         })}
       </ul>
+      {rows.some(([, l]) => l.foundMs !== undefined) && (
+        <p className="muted">{MEETING_FOUND_MARK}은 대화에서 찾은 이름이에요.</p>
+      )}
       {editing && <p className="muted">이미 만든 회의록과 앞서 한 답은 바뀌지 않아요.</p>}
       {onName && (
         <button

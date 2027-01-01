@@ -316,8 +316,10 @@ export const MeetingView = z.object({
     .optional(),
   /** 실시간 번역 (#287): the languages, whether it can be turned on now, whether lines are still translated. */
   translation: MeetingTranslationView.optional(),
-  /** #660: the names its owner wrote ("": this number stays a number). */
-  names: z.array(z.object({ speaker: z.number().int(), name: z.string() })).optional(),
+  /** #660: the names to show (`SetName`) — decided by the server alone. */
+  names: z
+    .array(z.object({ speaker: z.number().int(), name: z.string(), foundMs: z.number().int().optional() }))
+    .optional(),
 });
 export type MeetingView = z.infer<typeof MeetingView>;
 
@@ -549,8 +551,9 @@ export type MeetingLine =
       index: number;
       startMs: number;
       speaker: number | null;
-      /** #660: the name its owner wrote for that number. */
+      /** #660: that number's name, and — found, not written — when the line it is in was said. */
       name?: string | undefined;
+      foundMs?: number | undefined;
       text: string;
       /** 실시간 번역 (#287): the page's display field (`meetingLineText` never reads it). */
       translation?: MeetingLineTranslation | undefined;
@@ -564,11 +567,11 @@ export type MeetingLine =
  */
 export function meetingLines(
   t: Pick<MeetingTranscript, "pieces" | "liveTail">,
-  /** #660: the names its owner wrote (`MeetingView.names`). */
+  /** #660: the names to show (`MeetingView.names`), only put on here. */
   set: readonly SetName[] = [],
 ): MeetingLine[] {
   const live = new Map((t.liveTail ?? []).map((l) => [`${l.seq}.${l.index}`, l.text]));
-  const names = new Map(set.map((n) => [n.speaker, n.name]));
+  const names = new Map(set.map((n) => [n.speaker, n]));
   return t.pieces.flatMap((p): MeetingLine[] => {
     if (p.status === "failed" || p.status === "missing")
       return [{ kind: "gap", id: `${p.seq}.0`, seq: p.seq, index: 0, code: p.errorCode }];
@@ -576,7 +579,7 @@ export function meetingLines(
     const out: MeetingLine[] = p.segments.flatMap((s, index): MeetingLine[] => {
       const id = `${p.seq}.${index}`;
       const text = s.text + (live.get(id) ?? "");
-      const name = s.speaker === null ? undefined : names.get(s.speaker);
+      const named = s.speaker === null ? undefined : names.get(s.speaker);
       return text
         ? [
             {
@@ -586,7 +589,7 @@ export function meetingLines(
               index,
               startMs: s.startMs,
               speaker: s.speaker,
-              ...(name ? { name } : {}),
+              ...(named?.name ? { name: named.name, foundMs: named.foundMs } : {}),
               text,
               ...(s.translation ? { translation: s.translation } : {}),
             },
@@ -613,11 +616,11 @@ export const meetingGapText = (code: string | null): string =>
 export const meetingSpeaker = (speaker: number | null): string | null =>
   speaker === null ? null : `화자 ${speaker + 1}`;
 
-/** A line as the model reads it: `[mm:ss] 화자 n: 글` (named, #660: `화자 n(이름)`; no speaker: `[mm:ss] 글`), a gap `[--:--] (…)`. */
+/** A line as the model reads it: `[mm:ss] 화자 n: 글` (named, #660: `화자 n(이름)`, found: `화자 n(이름, 추정)`; no speaker: `[mm:ss] 글`), a gap `[--:--] (…)`. */
 export function meetingLineText(l: MeetingLine): string {
   if (l.kind === "speech") {
     const who = meetingSpeaker(l.speaker);
-    return `[${meetingStamp(l.startMs)}] ${who ? `${who}${l.name ? `(${l.name})` : ""}: ` : ""}${l.text}`;
+    return `[${meetingStamp(l.startMs)}] ${who ? `${who}${l.name ? `(${l.name}${l.foundMs === undefined ? "" : ", 추정"})` : ""}: ` : ""}${l.text}`;
   }
   const what = l.kind === "gap" ? "받아쓰기 없음" : "끝부분 받아쓰기 없음";
   return `[--:--] (조각 ${l.seq} ${what}: ${meetingGapText(l.code)})`;

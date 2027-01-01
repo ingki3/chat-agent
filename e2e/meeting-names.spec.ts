@@ -273,6 +273,61 @@ test("written, corrected, cleared: one request a save; the last translation befo
   await expect.poll(u.said).toEqual(["화자 1", "화자 1", "김 서연", "화자 3", "김 서연"]);
 });
 
+test("found names: (추정) on every line and in the list, at the line each is in; written over or cleared, no longer (C1, C6)", async ({
+  page,
+  baseURL,
+}, info) => {
+  const h = await openMeeting(page, baseURL!);
+  h.set(
+    {
+      names: [
+        { speaker: 0, name: "관장", foundMs: 5_000 },
+        { speaker: 1, name: "김팀장", foundMs: 0 },
+        { speaker: 2, name: "홍길동" },
+      ],
+    },
+    [
+      [
+        0,
+        "김팀장님, 안녕하세요? 오늘은 전시를 마친 뒤에 무엇부터 내릴지 정하고 차가 오는 시각을 맞추려고 합니다.",
+      ],
+      [1, "네, 잘 지내시죠 관장님."],
+      [2, "저는 벽에 건 것부터 내리겠습니다."],
+      [3, "차는 뒷문으로 옵니다."],
+      [0, "좋습니다. 시작하죠."],
+    ],
+  );
+  await h.send(1);
+  await unfold(page);
+  const u = ui(page);
+  expect(await u.said()).toEqual(["관장(추정)", "김팀장(추정)", "홍길동", "화자 4", "관장(추정)"]);
+  await expect(u.names).toContainText("관장(추정) · 화자 1 [00:05]");
+  await expect(u.names).toContainText("김팀장(추정) · 화자 2 [00:00]");
+  await expect(u.names).toContainText("홍길동 · 화자 3 [00:10]");
+  await expect(u.names).toContainText("(추정)은 대화에서 찾은 이름이에요.");
+  await fits(page);
+  await u.panel.screenshot({ path: info.outputPath("found.png") });
+  await u.open.click();
+  await fits(page);
+  await u.panel.screenshot({ path: info.outputPath("found-open.png") });
+  // Kept as it is, it is the owner's from now on.
+  await u.row("김팀장").getByRole("button", { name: "고치기" }).click();
+  await expect(u.box).toHaveValue("김팀장");
+  await fits(page);
+  await u.save.click();
+  const one = await h.next(1);
+  expect(one.body).toEqual({ speaker: 1, name: "김팀장", version: 5 });
+  await h.store(one.route);
+  await h.send(2);
+  await expect.poll(u.said).toEqual(["관장(추정)", "김팀장", "홍길동", "화자 4", "관장(추정)"]);
+  await u.row("관장").getByRole("button", { name: "고치기" }).click();
+  await u.clear.click();
+  await h.store((await h.next(2)).route);
+  await h.send(3);
+  await expect.poll(u.said).toEqual(["화자 1", "김팀장", "홍길동", "화자 4", "화자 1"]);
+  await expect(u.names).not.toContainText("추정");
+});
+
 test("a save that failed keeps what was written: no answer, words since changed, minutes being made elsewhere (C9, C12)", async ({
   page,
   baseURL,

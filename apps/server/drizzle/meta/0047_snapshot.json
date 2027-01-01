@@ -1,7 +1,7 @@
 {
   "version": "6",
   "dialect": "sqlite",
-  "id": "c7e660f7-522e-4cc9-99eb-4b5905c4362f",
+  "id": "2c49f182-664a-4518-a883-b0d71c28ca64",
   "prevId": "6c934bcf-f9ae-42ae-a4f5-e3c24f14c1fa",
   "tables": {
     "access_syncs": {
@@ -2755,6 +2755,13 @@
           "notNull": true,
           "autoincrement": false
         },
+        "line": {
+          "name": "line",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false,
+          "autoincrement": false
+        },
         "updated_at": {
           "name": "updated_at",
           "type": "integer",
@@ -4652,14 +4659,6 @@
           "notNull": true,
           "autoincrement": false,
           "default": "'claude'"
-        },
-        "kind": {
-          "name": "kind",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true,
-          "autoincrement": false,
-          "default": "'research'"
         },
         "question": {
           "name": "question",
