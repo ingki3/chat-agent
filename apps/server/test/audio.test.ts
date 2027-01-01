@@ -68,6 +68,8 @@ import { RuntimeRegistry } from "../src/runtime/adapter.js";
 import { FakeRuntime } from "../src/runtime/fake.js";
 import { knownSecrets } from "../src/secrets/known.js";
 import { pythonRuntime } from "../src/mcp/python.js";
+import { contentMatches } from "../src/files/detect.js";
+import { adts, id3 } from "./helpers/adts.js";
 import { createFamily } from "./helpers/permission-matrix.js";
 import { meterWork } from "./helpers/work-meter.js";
 
@@ -524,6 +526,24 @@ describe("audio_transcribe: a call (#173)", () => {
       diarization: "failed",
       speakers: 0,
     });
+  });
+
+  it("#702 C2 — an .aac → speaker-labelled segments; over 2 hours refused; speakers that fail leave the words", async () => {
+    const s = scripted();
+    const t = await start({ runner: s.runner });
+    const c = t.app.conversations!.create(t.f.users.owner.id);
+    const file = await t.sentFile(t.f.cookies.owner, c.id, "회의.aac", adts());
+    const r = await t.send(t.f.cookies.owner, c.id, `/audio ${file.id}`);
+    const out = r.results[0]!.output as Record<string, unknown>;
+    expect(out).toMatchObject({ status: "ok", stt: "local", diarization: "local", speakers: 2 });
+    expect(segmentsOf(out).map((x) => x.speaker)).toEqual(["speaker_1", "speaker_2", "speaker_1"]);
+    expect((out.transcriptFile as { name: string }).name).toBe("회의-대본.md");
+    const scope = await t.scopeOf(c.id);
+    const at = (seconds: number) => t.svc(scripted({ seconds }).runner).run(scope, { fileId: file.id });
+    expect(await at(AUDIO_LIMITS.maxSeconds + 1)).toEqual({ ok: false, code: "audio_too_long" });
+    expect(await at(AUDIO_LIMITS.maxSeconds)).toMatchObject({ ok: true });
+    const words = await t.svc(scripted({ turns: "fail" }).runner).run(scope, { fileId: file.id });
+    expect(words).toMatchObject({ ok: true, output: { diarization: "failed", speakers: 0 } });
   });
 
   it("refuses other users' and conversations' files, unsent files, non-audio files, bad input — before anything runs", async () => {
@@ -1798,6 +1818,31 @@ describe("audio_transcribe: the real ffmpeg in its sandbox (macOS, #173)", () =>
       });
     },
   );
+
+  ffmpegIt("#702 C2 — an .aac is measured by its decoded sound, however its bytes are spread", async () => {
+    const env: AudioEnv = { ...FAKE_ENV, ffmpeg: (realFfmpeg as { ffmpeg: AudioEnv["ffmpeg"] }).ffmpeg };
+    const data = tmp();
+    // 10 s of silence, then 2 s of noise: a reader that estimates from the first frames is off by minutes.
+    const made = path.join(data, "quiet-first.aac");
+    const ff = spawnSync(env.ffmpeg.exe, [
+      ...["-loglevel", "error", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=mono:d=10"],
+      ...["-f", "lavfi", "-i", "anoisesrc=r=44100:d=2:a=0.3", "-filter_complex", "[0][1]concat=n=2:v=0:a=1"],
+      ...["-c:a", "aac", "-b:a", "128k", "-f", "adts", made],
+    ]);
+    expect(ff.status, String(ff.stderr)).toBe(0);
+    const sound = fs.readFileSync(made);
+    const files = { plain: sound, tagged: Buffer.concat([id3(20_000), sound]) };
+    for (const [what, body] of Object.entries(files)) {
+      const workdir = makeAudioWorkdir(data);
+      const input = path.join(workdir, "in", "input.aac");
+      fs.writeFileSync(input, body);
+      // What a real encoder writes passes the upload's check, too.
+      expect(contentMatches(input, "aac"), what).toBe(true);
+      const c = await sandboxedAudioRunner().convert({ env, workdir, input });
+      expect(c, what).toMatchObject({ ok: true });
+      expect(Math.abs((c as { seconds: number }).seconds - 12), what).toBeLessThan(0.2);
+    }
+  });
 });
 
 // ---- the real models (manual: AUDIO_LIVE=1) -------------------------------------------------------------------

@@ -37,6 +37,7 @@ import { FakeRuntime } from "../src/runtime/fake.js";
 import { knownSecrets } from "../src/secrets/known.js";
 import { storagePaths } from "../src/storage/paths.js";
 import { UPLOAD_TAKEN_SQL } from "../src/files/store.js";
+import { adts } from "./helpers/adts.js";
 import { createFamily, shareWithShared } from "./helpers/permission-matrix.js";
 
 /**
@@ -478,6 +479,28 @@ describe("C8 — entries left out, each with its reason; the ones an OS adds wit
     const limits = inflate.mock.calls.map((c) => (c[1] as zlib.ZlibOptions | undefined)?.maxOutputLength);
     expect(limits).toHaveLength(4);
     expect(limits.every((n) => n !== undefined && n < FILE_LIMITS.bytes)).toBe(true);
+  });
+
+  it("#702 C1·C4 — an .aac in a zip is taken; one holding something else is left out alone", async () => {
+    const { app, f } = await newApp();
+    const conv = app.conversations!.create(f.users.owner.id);
+    const mp4 = Buffer.concat([Buffer.from("\0\0\0\x18ftypM4A ", "latin1"), Buffer.alloc(64)]);
+    const sound = adts();
+    const r = await postZip(
+      app,
+      f.cookies.owner,
+      conv.id,
+      makeZip([
+        { name: "녹음.aac", data: sound },
+        { name: "가짜.aac", data: mp4 },
+      ]),
+    );
+    expect(r.statusCode, r.body).toBe(201);
+    const got = r.json<ZipAnswer>();
+    expect(got.files).toMatchObject([{ name: "녹음.aac", kind: "aac", bytes: sound.length }]);
+    expect(got.skipped).toEqual([{ name: "가짜.aac", reason: "mismatch" }]);
+    const stored = app.files!.pathOf(app.files!.get(got.files[0]!.id)!);
+    expect(fs.readFileSync(stored).equals(sound)).toBe(true);
   });
 
   it("the e2e's zip (no 50 MB entry): seven left out", async () => {

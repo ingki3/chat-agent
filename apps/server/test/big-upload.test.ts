@@ -16,6 +16,7 @@ import { FILE_CODES as LOGGABLE_FILE_CODES } from "../src/observability/policy.j
 import { RuntimeRegistry } from "../src/runtime/adapter.js";
 import { FakeRuntime } from "../src/runtime/fake.js";
 import { KNOWN_PLACEHOLDER, knownSecrets, TAIL_MIN } from "../src/secrets/known.js";
+import { adts, id3 } from "./helpers/adts.js";
 import { createFamily, shareWithShared } from "./helpers/permission-matrix.js";
 import { probeEvery } from "./helpers/probe.js";
 import {
@@ -423,6 +424,24 @@ describe("C2(e) refusals: the format, the sizes, the order, the hash, the conten
     expect(r.statusCode).toBe(400);
     // The upload is still there.
     expect((await put(app, f.cookies.owner, conv.id, uploadId, 1, p1)).json()).toEqual({ received: PIECE });
+  });
+
+  it("#702 C1·C4 — an .aac over the one-request limit: in pieces, stored whole; one that is really an m4a is refused, nothing kept", async () => {
+    const { app, f, dataDir } = await newApp();
+    const conv = app.conversations!.create(f.users.owner.id);
+    const fake = await sendAll(app, f.cookies.owner, conv.id, m4a(10_000), "가짜.aac");
+    expect([fake.answer.statusCode, fake.answer.json()]).toEqual([415, { error: "file_type_mismatch" }]);
+    expect(app.files!.list(conv.id)).toEqual([]);
+    // A tag longer than one piece: the frames start in the second.
+    const file = Buffer.concat([id3(PIECE + 500), adts(5000)]);
+    const { answer } = await sendAll(app, f.cookies.owner, conv.id, file, "녹음.aac");
+    expect(answer.statusCode, answer.body).toBe(201);
+    const up = answer.json<UploadedFile>();
+    expect(up).toMatchObject({ kind: "aac", name: "녹음.aac", bytes: file.length });
+    const row = app.files!.get(up.id)!;
+    expect(row.sha256).toBe(sha(file));
+    expect(fs.readFileSync(app.files!.pathOf(row)).equals(file)).toBe(true);
+    expect(bigFiles(dataDir)).toEqual([]);
   });
 
   it("finishing before every piece is 409 and ends the upload (nothing kept); content not what the extension says is 415", async () => {

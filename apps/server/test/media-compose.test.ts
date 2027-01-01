@@ -26,6 +26,8 @@ import { MEDIA_SETTINGS_KEY } from "../src/media/settings.js";
 import { knownSecrets } from "../src/secrets/known.js";
 import {
   checkInputs,
+  DEMUXER,
+  inputKindOf,
   checkTimeline,
   clipArgs,
   H264,
@@ -133,7 +135,8 @@ let media:
       | "silent29"
       | "loud"
       | "rb"
-      | "anim",
+      | "anim"
+      | "aac",
       string
     >
   | undefined;
@@ -377,6 +380,11 @@ function inputs() {
     ...["-itsoffset", "3.5", "-f", "lavfi", "-i", "sine=f=440:r=48000:d=2"],
     ...["-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", path.join(dir, "edit.mp4")],
   );
+  // #702: AAC without a container, 3 s of silence then 1 s of a tone (ffprobe can only estimate its length).
+  ff(
+    ...["-f", "lavfi", "-i", "aevalsrc='if(gte(t\\,3)\\,0.5*sin(2*PI*440*t)\\,0)':s=44100:d=4"],
+    ...["-c:a", "aac", "-f", "adts", path.join(dir, "quiet.aac")],
+  );
   // Exactly 1 s of 44.1 kHz AAC in M4A (its last frame padded).
   ff("-f", "lavfi", "-i", "sine=f=440:r=44100:d=1", "-c:a", "aac", path.join(dir, "one.m4a"));
   // 100 s of VBR MP3 written to a pipe: 5 s of noise, then 95 s of a quiet tone (ffprobe overestimates it).
@@ -501,6 +509,7 @@ function inputs() {
     loud: path.join(dir, "loud.mov"),
     rb: path.join(dir, "rb.mp4"),
     anim: path.join(dir, "anim.webp"),
+    aac: path.join(dir, "quiet.aac"),
     vbr: path.join(dir, "vbr.mp3"),
     png: path.join(dir, "a.png"),
     wide: path.join(dir, "wide.png"),
@@ -1128,6 +1137,10 @@ describe("compose_video: the call and the queue", () => {
       code: "compose_input_kind",
     });
     expect(await t.call(scope, { clips: [{ fileId: audio }] })).toMatchObject({ code: "compose_input_kind" });
+    // An .aac (#702) is sound, as an mp3 is: never a clip.
+    const own = await t.scopeOf();
+    const aac = await t.putFile(own, inputsOrFake().aac, "aac");
+    expect(await t.call(own, { clips: [{ fileId: aac }] })).toMatchObject({ code: "compose_input_kind" });
     // A web picture's copy (#307, `web_images`): never an input (the video would carry it past the mark).
     // (A run of its own: this one's calls are used up above.)
     const fresh = await t.scopeOf();
@@ -2233,6 +2246,12 @@ describe("review r1: the plan (pure)", () => {
     ).toBe(true);
   });
 
+  it("#702 C6 — every kind a recording may be is sound, read by its own demuxer", () => {
+    const kinds = ["mp3", "m4a", "aac", "wav"] as const;
+    expect(kinds.map(inputKindOf)).toEqual(kinds.map(() => "audio"));
+    expect(kinds.map((k) => DEMUXER[k])).toEqual(["mp3", "mov", "aac", "wav"]);
+  });
+
   it("a clip that is all transition (its two transitions meet) has no body of its own", () => {
     const p = planTimeline(
       {
@@ -2312,6 +2331,7 @@ function inputsOrFake() {
     loud: w("loud.mov", "mp4"),
     rb: w("rb.mp4", "mp4"),
     anim: w("anim.webp", "webp"),
+    aac: w("quiet.aac", "aac"),
     vbr: w("vbr.mp3", "mp3"),
   };
 }
@@ -2859,6 +2879,30 @@ describe.skipIf(!HAVE_FFMPEG)("the real composition (local ffmpeg, sandboxed)", 
       music: { fileId: mus, volume: 1, loop: false },
     });
     expect(loudness(pcmOf(out2), 9.5, 9.8)).toBeGreaterThan(300);
+  });
+
+  it("#702 C6 — an .aac as the narration and as the music: heard to its decoded end", async () => {
+    const t = await start({ composer: real });
+    const s1 = await t.scopeOf();
+    const id = await t.queue(s1, {
+      clips: [{ fileId: await t.putFile(s1, inputs().png, "png"), durationSec: 1 }],
+      narration: [{ fileId: await t.putFile(s1, inputs().aac, "aac"), startSec: 0 }],
+    });
+    await t.drive();
+    const done = t.job(id);
+    expect(done.status, String(done.errorCode)).toBe("done");
+    // 4 s decoded (and an encoder's padding): the picture is held that long.
+    expect(done.durationMs).toBeGreaterThanOrEqual(4_000);
+    expect(done.durationMs).toBeLessThan(4_200);
+    const spoken = pcmOf(t.app.files!.pathOf(t.app.files!.get(done.fileId!)!));
+    expect(loudness(spoken, 0.5, 2.5)).toBeLessThan(100);
+    expect(loudness(spoken, 3.5, 3.9)).toBeGreaterThan(1000);
+    const s2 = await t.scopeOf();
+    const out = await composeOne(t, s2, {
+      clips: [{ fileId: await t.putFile(s2, inputs().png, "png"), durationSec: 4 }],
+      music: { fileId: await t.putFile(s2, inputs().aac, "aac"), volume: 1, loop: false },
+    });
+    expect(loudness(pcmOf(out), 3.5, 3.9)).toBeGreaterThan(300);
   });
 
   it("re-plan r3: a long-GOP 1080p trim at 50 s — the frame at 50 s, decoded from the start (time and memory measured)", async () => {

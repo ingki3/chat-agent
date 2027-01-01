@@ -983,7 +983,7 @@ export const TOO_MANY_FILES_TEXT = `한 대화의 파일은 ${FILE_LIMITS.perCon
  * 영상 = MP4·MOV (`FILE_KINDS`; a test keeps every kind named), and zip — unpacked into those (#372 C12).
  */
 export const UNSUPPORTED_TYPE_TEXT =
-  "지원하지 않는 형식이에요. PDF·한글·Word·Excel·CSV·PowerPoint·텍스트·PNG·JPG·WebP·음성(M4A·MP3·WAV)·영상(MP4·MOV)·zip만 올릴 수 있어요.";
+  "지원하지 않는 형식이에요. PDF·한글·Word·Excel·CSV·PowerPoint·텍스트·PNG·JPG·WebP·음성(M4A·AAC·MP3·WAV)·영상(MP4·MOV)·zip만 올릴 수 있어요.";
 
 const MB = 1024 * 1024;
 /**

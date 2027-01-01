@@ -71,12 +71,20 @@ export const ZIP_CODES = [
 ] as const;
 
 /**
- * Kinds a browser may show in the page (`?inline=1`): raster images (PNG, JPG, WebP) and audio (M4A, MP3, WAV —
+ * Kinds a browser may show in the page (`?inline=1`): raster images (PNG, JPG, WebP) and audio (M4A, AAC, MP3, WAV —
  * the chat's `<audio>` player, #238). Everything else — PDF, office files, text, video — is always a download;
  * active content (SVG, HTML, XML) is not even accepted (FILE_KINDS). The one exception (#238 stage 3): an MP4 that a
  * video job checked and stored (`FileStore.isVerifiedVideo`) plays in the card's `<video>` — never an uploaded one.
  */
-export const INLINE_KINDS: ReadonlySet<FileKind> = new Set(["png", "jpg", "webp", "m4a", "mp3", "wav"]);
+export const INLINE_KINDS: ReadonlySet<FileKind> = new Set([
+  "png",
+  "jpg",
+  "webp",
+  "m4a",
+  "aac",
+  "mp3",
+  "wav",
+]);
 /**
  * CSP of every served original: nothing in it may run or load anything, and it gets an opaque origin. An image or
  * an audio file opened on its own is drawn by the browser's own viewer, which loads that one file (`img-src`,

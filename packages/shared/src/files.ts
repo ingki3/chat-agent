@@ -61,6 +61,8 @@ export const FILE_KINDS = {
   webp: { exts: ["webp"], mediaType: "image/webp", label: "WebP 이미지" },
   m4a: { exts: ["m4a"], mediaType: "audio/mp4", label: "M4A 음성" },
   mp3: { exts: ["mp3"], mediaType: "audio/mpeg", label: "MP3 음성" },
+  /** #702: AAC without a container (ADTS). In an MP4 container it is `m4a`. */
+  aac: { exts: ["aac"], mediaType: "audio/aac", label: "AAC 음성" },
   wav: { exts: ["wav"], mediaType: "audio/wav", label: "WAV 음성" },
   mp4: { exts: ["mp4", "mov"], mediaType: "video/mp4", label: "동영상" },
 } as const satisfies Record<string, { exts: readonly string[]; mediaType: string; label: string }>;

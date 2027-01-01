@@ -44,6 +44,7 @@ const KIND_OF: Partial<Record<FileKind, InputKind>> = {
   mp4: "video",
   mp3: "audio",
   m4a: "audio",
+  aac: "audio",
   wav: "audio",
 };
 /** The demuxer each accepted kind is read with — named, never guessed from the bytes. */
@@ -54,6 +55,7 @@ export const DEMUXER: Partial<Record<FileKind, string>> = {
   mp4: "mov",
   mp3: "mp3",
   m4a: "mov",
+  aac: "aac",
   wav: "wav",
 };
 export const inputKindOf = (k: FileKind): InputKind | undefined => KIND_OF[k];
@@ -350,13 +352,16 @@ export function checkInputs(t: ComposeTimeline, inputs: ReadonlyMap<string, Inpu
     const info = inputs.get(n.fileId);
     if (!info) return err("compose_input_missing", `narration[${i}].fileId`);
     if (!info.hasAudio || info.kind === "image")
-      return err("compose_input_kind", `narration[${i}].fileId: audio (mp3/m4a/wav) or a video with sound`);
+      return err(
+        "compose_input_kind",
+        `narration[${i}].fileId: audio (mp3/m4a/aac/wav) or a video with sound`,
+      );
   }
   if (t.music) {
     const info = inputs.get(t.music.fileId);
     if (!info) return err("compose_input_missing", "music.fileId");
     if (!info.hasAudio || info.kind === "image")
-      return err("compose_input_kind", "music.fileId: audio (mp3/m4a/wav) or a video with sound");
+      return err("compose_input_kind", "music.fileId: audio (mp3/m4a/aac/wav) or a video with sound");
   }
   return null;
 }
@@ -476,7 +481,10 @@ export function planTimeline(t: ComposeTimeline, inputs: ReadonlyMap<string, Inp
     const info = inputs.get(n.fileId);
     if (!info) return err("compose_input_missing", `narration[${i}].fileId`);
     if (!info.hasAudio || info.kind === "image")
-      return err("compose_input_kind", `narration[${i}].fileId: audio (mp3/m4a/wav) or a video with sound`);
+      return err(
+        "compose_input_kind",
+        `narration[${i}].fileId: audio (mp3/m4a/aac/wav) or a video with sound`,
+      );
     const startSample = Math.round(n.startSec * RATE);
     // Review r12: its end in whole samples — where it is placed plus its decoded length — then whole frames.
     const soundSamples = Math.round((info.audioSec ?? info.durationSec ?? 0) * RATE);
@@ -508,7 +516,7 @@ export function planTimeline(t: ComposeTimeline, inputs: ReadonlyMap<string, Inp
     const info = inputs.get(t.music.fileId);
     if (!info) return err("compose_input_missing", "music.fileId");
     if (!info.hasAudio || info.kind === "image")
-      return err("compose_input_kind", "music.fileId: audio (mp3/m4a/wav) or a video with sound");
+      return err("compose_input_kind", "music.fileId: audio (mp3/m4a/aac/wav) or a video with sound");
     music = {
       input: info.name,
       fileKind: info.fileKind,

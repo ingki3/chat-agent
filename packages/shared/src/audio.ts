@@ -11,7 +11,7 @@ import { z } from "zod";
 export const AUDIO_SKILL = "audio-transcription";
 
 /** The conversation file kinds the tool takes (uploads, `FILE_KINDS`). */
-export const AUDIO_FILE_KINDS = ["m4a", "mp3", "wav", "mp4"] as const;
+export const AUDIO_FILE_KINDS = ["m4a", "aac", "mp3", "wav", "mp4"] as const;
 
 export const AUDIO_LIMITS = {
   /** Longest recording transcribed (seconds of audio; a longer one is refused after the conversion). */
