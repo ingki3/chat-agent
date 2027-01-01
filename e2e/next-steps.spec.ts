@@ -66,7 +66,10 @@ for (const width of [390, 1280])
       const c = await open(page, baseURL!);
       let go!: () => void;
       c.state.hold = new Promise((r) => (go = r));
-      await send(page, `${long ? "길게 적은 말 ".repeat(60) : ""}(다음: ${THREE.join(" / ")})`);
+      await send(
+        page,
+        `${long ? `${"길게이어적은말".repeat(3)} `.repeat(24) : ""}(다음: ${THREE.join(" / ")})`,
+      );
       await expect.poll(() => c.state.asks).toBe(1);
       await expect(page.getByRole("button", { name: "답변 복사" })).toHaveCount(2);
       const before = await place(page);
