@@ -917,7 +917,7 @@ describe("토론: a text is not begun unless it is saved as begun (C12, C17)", (
     await t.act(id, "approve");
     expect((await statusIs(t.app, id, "failed", "done")).errorCode).toBe("runtime_error");
     expect([refused, t.sent("first").length]).toEqual([1, 0]);
-    expect(statuses(await t.view(id), "first")).toEqual(Array(4).fill("missing"));
+    expect(statuses(await t.view(id), "first")).toEqual(Array(4).fill("waiting"));
     expectCardOnly(t, c, messageId);
   });
 });
@@ -973,7 +973,7 @@ describe("토론: what was cut off is not written (C15)", () => {
     ]);
     expect(STAGES.map((n) => t.sent(n).length)).toEqual([4, 2, 1, 2]);
     // Who is out is nobody to ask.
-    expect(t.sent("ask")[0]).toContain(`- @${TIME}: `);
+    expect(t.sent("ask")[0]).toContain(`\n@${TIME}: `);
     for (const gone of [SPACE, AGAINST]) expect(t.sent("ask")[0]).not.toContain(gone);
     const md = docText(t, c);
     expect(md).toContain(`- \`${SPACE}\`: 첫 의견을 쓰지 못해 뒤에서 빠졌어요.`);
@@ -1211,7 +1211,7 @@ describe("토론: a restart (C16)", () => {
                 {
                   text:
                     n === "ask"
-                      ? `${/^- (@.+: )$/m.exec(turn)![1]}${who}이 묻는다 ${part}`
+                      ? `${/^(@.+: )$/m.exec(turn)![1]}${who}이 묻는다 ${part}`
                       : n === "answer"
                         ? `${who} 글 ${n}. ${part}`
                         : `${who} 글 ${n}. ${part}\n${n === "revise" ? `달라진 점: ${part}\n남는 반대: 자리 ${part}\n` : ""}한 줄: 줄 ${part}`,
@@ -1299,8 +1299,12 @@ describe("토론: asking and answering (#721)", () => {
     expect((await t.act(d.id, "approve", edited(...names))).statusCode).toBe(200);
     return d;
   }
-  const answering = (t: T, who: string) =>
-    t.sent("answer").find((x) => x.includes(`너의 이름: ${who}\n`)) ?? "";
+  /** What `who` was given to answer, of these turns: asked once, no more and no less. */
+  const answering = (sent: string[], who: string) => {
+    const its = sent.filter((x) => x.includes(`너의 이름: ${who}\n`));
+    expect(its, who).toHaveLength(1);
+    return its[0]!;
+  };
 
   it("a question is given to who it names alone; what is sent to nobody is still everyone's to read (C1–C3, C5)", async () => {
     const text = `먼저 한마디.\n@${TIME}: 첫 물음\n@${AGAINST}에게: 두 번째 물음\n이어서\n@없는 사람: 세 번째 물음\n@${COST}: 나에게`;
@@ -1325,7 +1329,9 @@ describe("토론: asking and answering (#721)", () => {
     const SAID = ["먼저 한마디", "첫 물음", "두 번째 물음", "세 번째 물음", "나에게"];
     const holds = (x: string) => SAID.filter((s) => x.includes(s));
     expect(t.sent("answer").map(holds)).toEqual([["첫 물음"], ["두 번째 물음"]]);
-    expect(answering(t, AGAINST)).toContain(`질문 1 (${COST}): @${AGAINST}에게: 두 번째 물음\n이어서`);
+    expect(answering(t.sent("answer"), AGAINST)).toContain(
+      `질문 1 (${COST}): @${AGAINST}에게: 두 번째 물음\n이어서`,
+    );
     for (const x of [...t.sent("revise"), t.counting.turns.at(-1)!, docText(t, c)])
       expect(holds(x)).toEqual(SAID);
   });
@@ -1451,13 +1457,19 @@ describe("토론: asking and answering (#721)", () => {
         }
         await mask();
       }
+      // Asked before any restart, and after one nobody is asked again.
+      const sent = t.sent("answer");
       if (when.endsWith("again")) {
         await t.app.close();
         t = await start({ db, family: t.f });
+        sent.push(...t.sent("answer"));
       }
       shareWithShared(t.f, c);
-      expect(answering(t, TIME) || "첫 번째 물음").toContain("첫 번째 물음");
-      expect(answering(t, TIME)).not.toContain("두 번째 물음");
+      expect(sent).toHaveLength(3);
+      expect(answering(sent, TIME)).toContain("첫 번째 물음");
+      expect(answering(sent, TIME)).not.toContain("두 번째 물음");
+      expect(answering(sent, AGAINST)).toContain("두 번째 물음");
+      expect(answering(sent, AGAINST)).not.toContain("첫 번째 물음");
       for (const who of ["owner", "shared"] as const) {
         const job = await t.view(id, t.f.cookies[who]);
         expect(job.asks!.slice(0, 3).map((a) => a.parts)).toEqual([
@@ -1470,7 +1482,7 @@ describe("토론: asking and answering (#721)", () => {
         ]);
         expect(job.answers![0]!.parts).toEqual(
           when.startsWith("before")
-            ? [{ q: "p2-1", text: `답 1: 첫 답\n${KNOWN_PLACEHOLDER} 두 번째 답` }]
+            ? [{ q: null, text: `답 1: 첫 답\n${KNOWN_PLACEHOLDER} 두 번째 답` }]
             : [
                 { q: "p2-1", text: "답 1: 첫 답" },
                 { q: "p3-1", text: `${KNOWN_PLACEHOLDER} 두 번째 답` },
@@ -1485,6 +1497,52 @@ describe("토론: asking and answering (#721)", () => {
       for (const s of ["첫 번째 물음", "두 번째 물음", "첫 답", "두 번째 답"]) expect(md).toContain(s);
     },
   );
+
+  it("what is asked and answered is masked as a first opinion is, and given on as it is kept (C10)", async () => {
+    const [x, y] = [`@${AGAINST}: 값 ${nameValue()}`, `답 2: 값 ${nameValue()}`];
+    for (const v of [x, y]) register(v);
+    const t = await start({
+      script: talk((who, n) =>
+        n === "ask"
+          ? [
+              {
+                text: {
+                  [COST]: `@${TIME}: 첫 번째 물음\n${x} 두 번째 물음`,
+                  [TIME]: `@${COST}: 하나`,
+                  [SPACE]: `@${COST}: 둘\n@${TIME}: 셋\n@${AGAINST}: 넷`,
+                  [AGAINST]: "물을 것이 없어요.",
+                }[who]!,
+              },
+            ]
+          : n === "answer" && who === COST
+            ? [{ text: `답 1: 첫 답\n${y} 두 번째 답` }]
+            : undefined,
+      ),
+    });
+    const { c, id } = await approved(t);
+    await statusIs(t.app, id, "done");
+    const sent = t.sent("answer");
+    expect(sent).toHaveLength(3);
+    const given = (who: string) =>
+      ["첫 번째 물음", "두 번째 물음", "하나", "둘", "셋", "넷"].filter((s) =>
+        answering(sent, who)
+          .split("\n")
+          .some((l) => l.endsWith(s)),
+      );
+    expect([COST, TIME, AGAINST].map(given)).toEqual([["하나", "둘"], ["셋"], ["넷"]]);
+    const job = await t.view(id);
+    expect(job.asks![0]!.parts).toEqual([
+      { to: [], text: `@${TIME}: 첫 번째 물음\n${KNOWN_PLACEHOLDER} 두 번째 물음` },
+    ]);
+    expect(job.answers![0]!.parts).toEqual([
+      { q: null, text: `답 1: 첫 답\n${KNOWN_PLACEHOLDER} 두 번째 답` },
+    ]);
+    // Nothing of it is lost, and every one of those after is given it as it is kept.
+    for (const s of [docText(t, c), ...t.sent("revise"), t.counting.turns.at(-1)!]) {
+      for (const said of ["첫 번째 물음", "두 번째 물음", "첫 답", "두 번째 답"]) expect(s).toContain(said);
+      for (const v of [x, y]) expect(s).not.toContain(v);
+    }
+  });
 
   describe.each(["ask", "answer", "revise"] as const)("at %s (C10)", (stage) => {
     const at = STAGES.indexOf(stage);
@@ -1529,6 +1587,9 @@ describe("토론: asking and answering (#721)", () => {
       for (const n of STAGES.slice(0, at)) expect(statuses(job, n)).toEqual(Array(4).fill("done"));
       expect(statuses(job, stage)[0]).toBe("done");
       expect(statuses(job, stage).slice(1, 3)).toEqual(["missing", "missing"]);
+      // What was not begun is told as that: how far it came is seen in it (C8).
+      const begun = STAGES.map((n) => statuses(job, n).some((s) => s !== "waiting"));
+      expect(begun).toEqual(STAGES.map((_, i) => i <= at));
       expect(JSON.stringify(job)).not.toContain("쓰던 글");
       expectCardOnly(t, c, messageId);
     });

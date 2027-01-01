@@ -133,7 +133,7 @@ export function personTurn(input: Topic & Said, person: string, stage: keyof typ
     ask: () => [
       [
         "물을 수 있는 사람(이 꼴 그대로 줄을 시작한다):",
-        ...firsts.filter((t) => t.person !== person).map((t) => `- @${nameIn(input.plan)(t.person)}: `),
+        ...firsts.filter((t) => t.person !== person).map((t) => `@${nameIn(input.plan)(t.person)}: `),
       ].join("\n"),
       ...opinions(input, firsts),
     ],
@@ -300,21 +300,34 @@ export function readTurn(
 export const readWords = (text: string): string | undefined =>
   scrubKnown(cutText(scrubKnown(text), DISCUSSION_LIMITS.bodyChars)) || undefined;
 
-/** A line that asks: begun with `@` (a list mark or bold before it or not) — its names, and what follows the first colon. */
+/** A line that asks: begun with `@` — its names, as far as its first colon or its end, and what follows that. */
 function askingLine(line: string): { names: string[]; rest: string } | null {
-  const m = /^\s*(?:[-*]\s+|\d+[.)]\s+)?(?:\*\*)?@/.exec(line);
-  if (!m) return null;
-  const from = line.slice(m[0].length);
-  const colon = from.search(/[:：]/);
-  return colon < 0
-    ? { names: from.split("@"), rest: "" }
-    : { names: from.slice(0, colon).split("@"), rest: from.slice(colon + 1).replace(/^[\s*]+/, "") };
+  const m = /^\s*@([^:：]*)[:：]?(.*)$/su.exec(line);
+  return m && { names: m[1]!.split("@"), rest: m[2]! };
 }
+/** A line that answers, `답 N:` — N, and what follows the colon. */
+const answerLine = (line: string) => /^\s*(?:[-*]\s+)?(?:\*\*)?답\s*(\d+)(?:\*\*)?\s*[:：](.*)$/su.exec(line);
+/** A text as the parts that begin with such lines, in order; what comes before the first is one too. */
+function partsBy<M>(text: string, head: (line: string) => M | null): { head: M | null; lines: string[] }[] {
+  const parts: { head: M | null; lines: string[] }[] = [];
+  for (const l of text.split("\n")) {
+    const h = head(l);
+    if (h || !parts.length) parts.push({ head: h, lines: [l] });
+    else parts.at(-1)!.lines.push(l);
+  }
+  return parts;
+}
+/** Whether nothing is written in a part after its head. */
+const empty = (rest: string, lines: string[]) => BARE.test([rest, ...lines.slice(1)].join("\n"));
+
 type Named = { id: string; name: string };
-/** The one person a written name is: with "에게", "께" or "님" after it or not. Nobody when it may be another, or none. */
+/** The one person a written name can be, whatever of "에게", "께" and "님" is taken off its end. Nobody when two can. */
 function named(raw: string, people: readonly Named[]): string | undefined {
-  const bare = raw.replace(/\*\*\s*,?\s*$/, "").replace(/[\s,]+$/, "");
-  const forms = new Set([raw, bare, bare.replace(/(?:님에게|님께|님|에게|께)$/, "")].map(nameKey));
+  const forms = new Set([nameKey(raw)]);
+  // (A set goes on to what is added to it on the way.)
+  for (const f of forms)
+    for (const end of ["에게", "께", "님", ","])
+      if (f.endsWith(end)) forms.add(f.slice(0, -end.length).trim());
   const hit = people.filter((p) => forms.has(nameKey(p.name)));
   return hit.length === 1 ? hit[0]!.id : undefined;
 }
@@ -330,18 +343,11 @@ export function splitAsk(
   people: readonly Named[],
   out: ReadonlySet<string>,
 ): DiscussionAsk["parts"] {
-  const cut: { asks: ReturnType<typeof askingLine>; lines: string[] }[] = [];
-  for (const l of text.split("\n")) {
-    const asks = askingLine(l);
-    if (asks || !cut.length) cut.push({ asks, lines: [l] });
-    else cut.at(-1)!.lines.push(l);
-  }
   let left: number = DISCUSSION_LIMITS.asks;
-  return cut.map(({ asks, lines }) => {
-    const ids = asks?.names.map((n) => named(n, people)) ?? [];
-    const said = asks?.rest || lines.slice(1).join("").trim();
+  return partsBy(text, askingLine).map(({ head, lines }) => {
+    const ids = head?.names.map((n) => named(n, people)) ?? [];
     const to =
-      said && ids.every((id) => id !== undefined)
+      head && !empty(head.rest, lines) && ids.every((id) => id !== undefined)
         ? [...new Set(ids)].filter((id) => id !== from && !out.has(id)).slice(0, left)
         : [];
     left -= to.length;
@@ -350,19 +356,39 @@ export function splitAsk(
 }
 
 /**
- * Which question each part of an answer is for (#721 C4): a line `답 N:` begins the answer to the Nth of `ids`. Not told
- * apart, all of it is the first one's. Done once, as it is saved.
+ * Which question each part of an answer is for (#721 C4): a line `답 N:` begins the answer to the Nth of `ids`. With a
+ * number nobody asked, or nothing after it, it answers none. Without one such line, all of it is the first one's. Done
+ * once, as it is saved.
  */
 export function splitAnswer(text: string, ids: readonly string[]): DiscussionAnswer["parts"] {
-  const cut: { q: string | null; lines: string[] }[] = [];
-  for (const l of text.split("\n")) {
-    const m = /^\s*(?:[-*]\s+)?(?:\*\*)?답\s*(\d+)(?:\*\*)?\s*[:：]/u.exec(l);
-    if (m || !cut.length) cut.push({ q: (m && ids[Number(m[1]) - 1]) ?? null, lines: [l] });
-    else cut.at(-1)!.lines.push(l);
-  }
-  return cut.some((p) => p.q)
-    ? cut.map(({ q, lines }) => ({ q, text: lines.join("\n") }))
-    : [{ q: ids[0] ?? null, text }];
+  const parts = partsBy(text, answerLine);
+  if (!parts.some((p) => p.head)) return [{ q: ids[0] ?? null, text }];
+  return parts.map(({ head, lines }) => ({
+    q: (head && !empty(head[2]!, lines) && ids[Number(head[1]) - 1]) || null,
+    text: lines.join("\n"),
+  }));
+}
+
+/** Whether a text has the same parts as it is kept. */
+const sameParts = (text: string, head: (line: string) => unknown) => {
+  const of = (t: string) => JSON.stringify(t.split("\n").flatMap((l) => head(l) ?? []));
+  return of(text) === of(scrubKnown(text));
+};
+/** What one asked, and answered, as it is kept; one that would not have the same parts is the writer's own word, whole. */
+export function readAsk(
+  text: string,
+  ...by: [from: string, people: readonly Named[], out: ReadonlySet<string>]
+) {
+  const kept = readWords(text);
+  if (!kept) return undefined;
+  return sameParts(text, (l) => askingLine(l)?.names.length)
+    ? splitAsk(kept, ...by)
+    : [{ to: [], text: kept }];
+}
+export function readAnswer(text: string, ids: readonly string[]) {
+  const kept = readWords(text);
+  if (!kept) return undefined;
+  return sameParts(text, (l) => answerLine(l)?.[1]) ? splitAnswer(kept, ids) : [{ q: null, text: kept }];
 }
 
 /** The closing as it is kept: no `[1]` (it cites nothing — the screen would draw one as a source), cut; or none. */

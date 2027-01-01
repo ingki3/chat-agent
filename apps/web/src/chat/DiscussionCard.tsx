@@ -1,10 +1,11 @@
-import { Fragment, useContext, useEffect, useRef, useState, type ReactNode } from "react";
+import { useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import {
   DISCUSSION_FAILURE_TEXT,
   DISCUSSION_LIMITS,
   DiscussionJob,
   DiscussionPeople,
   movedText,
+  nameKey,
   received,
   RESEARCH_ENDED,
   shownOf,
@@ -303,7 +304,7 @@ function Talk({ job, whole }: { job: DiscussionJob; whole: boolean }) {
   const round = (n: number) => job.turns.filter((t) => t.round === n);
   const noFirst = new Set(
     round(1)
-      .filter((t) => t.status === "missing")
+      .filter((t) => (ended ? t.status !== "done" : t.status === "missing"))
       .map((t) => t.person),
   );
   const opinions = (id: Section, n: number): Part => {
@@ -312,7 +313,13 @@ function Talk({ job, whole }: { job: DiscussionJob; whole: boolean }) {
       id,
       texts,
       count: (i) => Number(texts[i]!.status === "done"),
-      draw: (i) => <Bubble>{says(texts[i]!.body)}</Bubble>,
+      draw: (i) => (
+        <Bubble>
+          {/* Of an argued one no other place shows its line: the first's and the last's stand under 달라진 점. */}
+          {id === "argue" && <Muted>{texts[i]!.line}</Muted>}
+          {says(texts[i]!.body)}
+        </Bubble>
+      ),
     };
   };
   const asks = job.asks ?? [];
@@ -366,16 +373,23 @@ function Talk({ job, whole }: { job: DiscussionJob; whole: boolean }) {
   const steps = job.asks || !round(2).length ? STEPS : OLD_STEPS;
   const at = now === "close" ? steps.length : now ? steps.indexOf(now) : -1;
   const wrote = (t: Text) => t.status === "done" && (!("parts" in t) || (t.parts as unknown[]).length > 0);
+  /**
+   * The last stage it came to, going or ended alike: one with a text that was begun, by who is not out (theirs are
+   * `missing` from the first stage's end on). The first, once approved, with none too: whose are missing (C15).
+   */
+  const last = steps.reduce(
+    (n, id, i) =>
+      id !== "changed" && parts[id]().texts.some((t) => t.status !== "waiting" && !noFirst.has(t.person))
+        ? i
+        : n,
+    0,
+  );
+  /** What changed is there once all have revised — or it ended, with a first line to show (#721 C6). */
+  const compared = ended ? round(1).some(wrote) : now === "close";
   const shown = steps
+    .filter((id, i) => !!job.approvedAt && (id === "changed" ? compared : i <= last))
     .map((id) => parts[id]())
-    .filter(
-      (p, i) =>
-        done ||
-        (now
-          ? i <= at
-          : // Once it was approved, the first stage is there with no text in it too: whose opinions are missing (C15).
-            p.texts.some(wrote) || (p.id === "first" && !!job.approvedAt && p.texts.length > 0)),
-    )
+    .filter((p) => p.texts.length > 0)
     .map((p) => ({ ...p, size: p.id === now ? shownOf(p.texts) : p.texts.length }));
   const total = (p: Part, from: number, to: number) =>
     p.texts.slice(from, to).reduce((n, _, i) => n + p.count(from + i), 0);
@@ -401,9 +415,9 @@ function Talk({ job, whole }: { job: DiscussionJob; whole: boolean }) {
     to.focus({ preventScroll: true });
   };
 
-  const going = shown.find((p) => p.id === now);
+  const going = now && now !== "close" ? parts[now]() : undefined;
   const waited = going?.texts.filter((t) => !idle(going.id, t)) ?? [];
-  const left = going ? going.texts.slice(going.size).filter((t) => !idle(going.id, t)) : [];
+  const left = going?.texts.slice(shownOf(going.texts)).filter((t) => !idle(going.id, t)) ?? [];
   const count = (p: Section) => total(parts[p](), 0, people.length);
   const moved = movedText(job.turns);
   return (
@@ -544,26 +558,45 @@ function Talk({ job, whole }: { job: DiscussionJob; whole: boolean }) {
 }
 
 type Says = (text: string) => ReactNode;
-/** Someone's words as they were written (no markup of theirs), each `@이름` of these people in them marked. */
+/**
+ * Someone's words as they were written (no markup of theirs), each `@이름` of these people in them marked: found as names
+ * are told apart (`nameKey`), the longest there is on its line, and never a part of a letter.
+ */
 function mentions(names: string[]): Says {
-  // The longest first: a name may begin with another.
-  const any = [...names]
-    .sort((a, b) => b.length - a.length)
-    .map((n) => n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/\s+/g, "\\s+"));
-  const at = new RegExp(`(@(?:${any.join("|")}))`, "u");
-  return (text) => (
-    <div className="md plain">
-      {(any.length ? text.split(at) : [text]).map((s, i) =>
-        i % 2 ? (
-          <span key={i} className="discussion-at">
-            {s}
-          </span>
-        ) : (
-          <Fragment key={i}>{s}</Fragment>
-        ),
-      )}
-    </div>
-  );
+  const keys = new Set(names.map(nameKey));
+  const most = Math.max(0, ...[...keys].map((k) => k.length));
+  /** Where the name that begins at `from` ends; `from` when none does. */
+  const endOf = (text: string, from: number) => {
+    let end = from;
+    for (let i = from + 1; i <= text.length && text[i - 1] !== "\n"; i++) {
+      const key = nameKey(text.slice(from, i));
+      if (key.length > most) break;
+      if (keys.has(key) && /\S/.test(text[i - 1]!) && nameKey(text.slice(from, i + 1)).startsWith(key))
+        end = i;
+    }
+    return end;
+  };
+  return (text) => {
+    const out: ReactNode[] = [];
+    let at = 0;
+    for (let i = text.indexOf("@"); i >= 0; i = text.indexOf("@", i + 1)) {
+      const end = endOf(text, i + 1);
+      if (end === i + 1) continue;
+      out.push(
+        text.slice(at, i),
+        <span key={i} className="discussion-at">
+          {text.slice(i, end)}
+        </span>,
+      );
+      at = end;
+    }
+    return (
+      <div className="md plain">
+        {out}
+        {text.slice(at)}
+      </div>
+    );
+  };
 }
 const Bubble = ({ children }: { children: ReactNode }) => <div className="discussion-bubble">{children}</div>;
 
@@ -588,7 +621,7 @@ function Answers({
           <strong>
             질문 {i + 1} · {nameOf(all[i]!.from)}
           </strong>
-          <PlainText text={all[i]!.text} />
+          {says(all[i]!.text)}
         </div>
       )
     );
@@ -648,7 +681,7 @@ function Changed({
         <div className="now">
           <dt>지금</dt>
           <dd data-testid="discussion-since">
-            {written ? <PlainText text={last.line} /> : <Muted>쓰지 못했어요</Muted>}
+            {written ? <PlainText text={last.line} /> : <Muted>고쳐 쓰지 못했어요</Muted>}
           </dd>
         </div>
       </dl>

@@ -18,6 +18,8 @@ import {
   parseDiscussionPlan,
   personTurn,
   planWith,
+  readAnswer,
+  readAsk,
   readClosing,
   readTurn,
   readWords,
@@ -450,10 +452,16 @@ describe("a question goes to who it names, or to nobody (#721 C2, C3)", () => {
     ["… one of them nobody", ["@쉼을 보는 사람 @모르는 사람: 왜요?"], []],
     ["… one of them oneself", ["@쉼을 보는 사람 @자리를 보는 사람: 왜요?"], ["p2:왜요?"]],
     ["… the same one twice", ["@쉼을 보는 사람 @쉼을 보는 사람: 왜요?"], ["p2:왜요?"]],
+    ["spaces before it", ["  @쉼을 보는 사람: 왜요?"], ["p2:왜요?"]],
     [
-      "in a list, in bold",
-      ["- **@쉼을 보는 사람**: 왜요?\n1. **@반대하는 사람:** 두 번째"],
-      ["p2:왜요?", "p5:두 번째"],
+      "in a list, numbered, in bold: no question",
+      ["- @쉼을 보는 사람: 하나\n1. @반대하는 사람: 둘\n**@쉼을 보는 사람:** 셋"],
+      [],
+    ],
+    [
+      "… after a question: part of it, and nobody else's",
+      ["@쉼을 보는 사람: 왜요?\n- @반대하는 사람: 두 번째"],
+      ["p2:왜요?\n- @반대하는 사람: 두 번째"],
     ],
     ["over two lines", ["@쉼을 보는 사람: 왜요?\n까닭도 알려 줘요."], ["p2:왜요?\n까닭도 알려 줘요."]],
     ["an @ inside a sentence", ["저는 @쉼을 보는 사람: 이 말이 맞다고 봐요."], []],
@@ -463,6 +471,7 @@ describe("a question goes to who it names, or to nobody (#721 C2, C3)", () => {
       ["p2:왜요?"],
     ],
     ["nothing asked", ["@쉼을 보는 사람:"], []],
+    ["… but a rule under it", ["@쉼을 보는 사람:\n---"], []],
     [
       "a fourth is not sent",
       ["@쉼을 보는 사람: 1\n@반대하는 사람: 2\n@쉼을 보는 사람: 3\n@반대하는 사람: 4"],
@@ -499,6 +508,19 @@ describe("a question goes to who it names, or to nobody (#721 C2, C3)", () => {
   it("a name that reads as two people goes to neither", () => {
     expect(sentTo("@가님: q", "p1", P("묻는 사람", "가", "가님"))).toEqual([]);
     expect(sentTo("@가님: q", "p1", P("묻는 사람", "가"))).toEqual(["p2:q"]);
+    // … whichever of "에게", "께" and "님" are taken off it.
+    for (const [written, other] of [
+      ["가님께", "가님"],
+      ["가님께", "가님께"],
+      ["가님에게", "가님"],
+      ["가에게", "가에게"],
+      ["가께", "가께"],
+      ["가님께".normalize("NFD"), "가님"],
+    ] as const) {
+      expect(sentTo(`@${written}: q`, "p1", P("묻는 사람", "가", other)), written).toEqual([]);
+      expect(sentTo(`@${written}: q`, "p1", P("묻는 사람", "가")), written).toEqual(["p2:q"]);
+      expect(sentTo(`@${written}: q`, "p1", P("묻는 사람", "다른 이", other)), written).toEqual(["p3:q"]);
+    }
     // … nor do two that have become one since.
     expect(sentTo("@[숨김]: q", "p1", P("묻는 사람", "[숨김]", "[숨김]"))).toEqual([]);
   });
@@ -538,7 +560,11 @@ describe("an answer stands with the question it names (#721 C4)", () => {
     ],
     ["in the order written", "답 2: 나\n답 1: 가", 2, ["q2|답 2: 나", "q1|답 1: 가"]],
     ["a number nobody asked stays", "답 1: 가\n답 9: 다\n이어서", 2, ["q1|답 1: 가", "-|답 9: 다\n이어서"]],
-    ["… alone, it is not told apart", "답 9: 다", 2, ["q1|답 9: 다"]],
+    ["… alone too: the answer to none", "답 9: 다", 2, ["-|답 9: 다"]],
+    ["… nor are two of them", "답 8: 가\n답 9: 다", 2, ["-|답 8: 가", "-|답 9: 다"]],
+    ["nothing after a number", "답 1:\n답 2: 나", 2, ["-|답 1:", "q2|답 2: 나"]],
+    ["… but a rule, or bold", "**답 1:**\n---\n답 2: 나", 2, ["-|**답 1:**\n---", "q2|답 2: 나"]],
+    ["… on its line: what comes under it is the answer", "답 1:\n가", 2, ["q1|답 1:\n가"]],
     ["one number twice", "답 1: 가\n답 1: 더", 1, ["q1|답 1: 가", "q1|답 1: 더"]],
     ["601 characters", `답 1: ${"가".repeat(601)}`, 1, [`q1|답 1: ${"가".repeat(601)}`]],
   ])("%s", (_, text, k, expected) => expect(split(text, k)).toEqual(expected));
@@ -548,6 +574,37 @@ describe("an answer stands with the question it names (#721 C4)", () => {
     expect(Array.from(kept).length).toBeLessThanOrEqual(DISCUSSION_LIMITS.bodyChars);
     expect(split(kept, 2)).toEqual([`q1|${kept}`]);
     expect(readWords(" \n ")).toBeUndefined();
+  });
+});
+
+describe("what is asked and answered is masked as a first opinion is (#721 C10)", () => {
+  const [a, b] = [`@반대하는 사람: 값 zq9-${"k3v".repeat(6)}`, `답 2: 값 zq8-${"k3v".repeat(6)}`];
+  const ask = (text: string) => readAsk(text, "p1", FIVE, new Set());
+  const answer = (text: string) => readAnswer(text, ["q1", "q2"]);
+  it("told apart as it is kept", () => {
+    expect(ask("@쉼을 보는 사람: 하나\n@반대하는 사람: 둘")!.map((p) => p.to)).toEqual([["p2"], ["p5"]]);
+    expect(answer("답 1: 가\n답 2: 나")!.map((p) => p.q)).toEqual(["q1", "q2"]);
+    expect([ask(" \n"), answer(" \n")]).toEqual([undefined, undefined]);
+    // Cut off at its end, it is told apart as far as it goes.
+    expect(
+      ask(`@쉼을 보는 사람: ${"긴 물음이다. ".repeat(400)}\n@반대하는 사람: 둘`)!.map((p) => p.to),
+    ).toEqual([["p2"]]);
+  });
+  it("a value in it", () => {
+    const value = `zq7-${"k3v".repeat(6)}`;
+    for (const v of [a, b, value]) register(v);
+    expect(ask(`@쉼을 보는 사람: 하나\n${a} 둘`)).toEqual([
+      { to: [], text: "@쉼을 보는 사람: 하나\n[숨김] 둘" },
+    ]);
+    expect(answer(`답 1: 가\n${b} 나`)).toEqual([{ q: null, text: "답 1: 가\n[숨김] 나" }]);
+    expect(ask(`@쉼을 보는 사람: ${value} 하나\n@반대하는 사람: 둘`)).toEqual([
+      { to: ["p2"], text: "@쉼을 보는 사람: [숨김] 하나" },
+      { to: ["p5"], text: "@반대하는 사람: 둘" },
+    ]);
+    expect(answer(`답 1: ${value}\n답 2: 나`)).toEqual([
+      { q: "q1", text: "답 1: [숨김]" },
+      { q: "q2", text: "답 2: 나" },
+    ]);
   });
 });
 
@@ -719,7 +776,7 @@ describe("what each person is given (C5, #721 C1, C7)", () => {
   });
   it("ask: every first opinion, and the names that can be asked as they are to be written", () => {
     expect([has(given("ask")), words(given("ask"))]).toEqual([["p11", "p21", "p31", "p41"], []]);
-    expect([...given("ask").matchAll(/^- (@.+: )$/gm)].map((m) => m[1])).toEqual([
+    expect([...given("ask").matchAll(/^(@.+: )$/gm)].map((m) => m[1])).toEqual([
       "@가람: ",
       "@다온: ",
       "@라온: ",

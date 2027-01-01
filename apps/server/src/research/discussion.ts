@@ -25,12 +25,11 @@ import {
   discussionPlanTurn,
   parseDiscussionPlan,
   personTurn,
+  readAnswer,
+  readAsk,
   readClosing,
   readTurn,
-  readWords,
   renderDiscussion,
-  splitAnswer,
-  splitAsk,
   type DiscussionPromptId,
 } from "./discussion-text.js";
 import type { Live, RunCtx } from "./engine.js";
@@ -268,20 +267,22 @@ export class Discussion {
 
     // What is asked and answered is told apart here, once, and saved so: what is stored is never read for it again.
     const asked = await run("ask", asks, (text, t) => {
-      const words = readWords(text);
       // The names as the writer was given them: the plan as it is saved by now.
       const now = discussionPlanOf(this.h.store.get(row.id) ?? row) ?? plan;
       const people = now.people.map((p) => ({ id: p.id, name: scrubKnown(p.name) }));
-      return words ? { parts: splitAsk(words, t.person, people, out) } : undefined;
+      const parts = readAsk(text, t.person, people, out);
+      return parts && { parts };
     });
     if (!asked) return;
     // Nobody asked them anything: nothing to write.
     for (const t of answers)
       if (t.status === "waiting" && !received(asks, t.person).mine.length) t.status = "done";
     const answered = await run("answer", answers, (text, t) => {
-      const words = readWords(text);
-      const ids = received(asks, t.person).mine.map((q) => q.id);
-      return words ? { parts: splitAnswer(words, ids) } : undefined;
+      const parts = readAnswer(
+        text,
+        received(asks, t.person).mine.map((q) => q.id),
+      );
+      return parts && { parts };
     });
     if (!answered) return;
     if (!(await run("revise", round(3), (text) => readTurn(text, 3)))) return;
@@ -382,14 +383,15 @@ export class Discussion {
 
 /**
  * A 토론 as the API shows it — reading it, its live stream and every action's answer alike. Only what is named here
- * goes out; a text still being written when the job ended is one that was not written.
+ * goes out; a text still being written when the job ended is one that was not written, and one that was not begun is
+ * told as that: how far it came is seen in it.
  */
 export function toDiscussionJob(row: ResearchJobRow, opts: { owned: boolean; open: boolean }): DiscussionJob {
   const plan = discussionPlanOf(row);
   const state = discussionStateOf(row);
   const ended = RESEARCH_ENDED.has(row.status);
   const shown = <T extends { status: DiscussionTurn["status"] }>(list: T[]) =>
-    list.map((t) => ({ ...t, status: ended && t.status !== "done" ? ("missing" as const) : t.status }));
+    list.map((t) => ({ ...t, status: ended && t.status === "running" ? ("missing" as const) : t.status }));
   return {
     kind: "discussion",
     id: row.id,

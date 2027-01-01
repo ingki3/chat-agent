@@ -46,7 +46,7 @@ export function discussionSteps(t: string): FakeStep[] | undefined {
       name === space
         ? ["물을 것이 없어요."]
         : // The names it is given to ask, as they are to be written.
-          [...t.matchAll(/^- (@.+: )$/gm)].slice(0, name === time ? 2 : 1).map((m) => m[1] + says),
+          [...t.matchAll(/^(@.+: )$/gm)].slice(0, name === time ? 2 : 1).map((m) => m[1] + says),
     answer: () => {
       const asked = [...t.matchAll(/^질문 (\d+) \(/gm)].map((m) => m[1]);
       return asked.length > 1 ? asked.map((n) => `답 ${n}: ${says}`) : [says];

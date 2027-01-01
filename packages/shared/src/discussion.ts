@@ -96,7 +96,10 @@ export type DiscussionPerson = DiscussionPlan["people"][number];
 export const DiscussionTurn = z.object({
   person: z.string(),
   round: z.union([z.literal(1), z.literal(2), z.literal(3)]),
-  /** `missing`: not written — cut off, failed, empty, or its writer had no first opinion. */
+  /**
+   * `missing`: not written — cut off, failed, empty, or its writer had no first opinion. Of one that has ended,
+   * `waiting` is a text that was not begun.
+   */
   status: z.enum(["waiting", "running", "done", "missing"]),
   /** The rest is empty until `done`. */
   line: z.string(),
@@ -175,7 +178,7 @@ export function received(asks: readonly DiscussionAsk[], person: string) {
 
 /** The questions `a` has no answer to, and what is said of each. */
 export function unanswered(a: DiscussionAnswer, { mine, over }: ReturnType<typeof received>) {
-  const why = a.status === "missing" ? "답을 쓰지 못했어요" : "따로 답하지 않았어요";
+  const why = a.status !== "done" ? "답을 쓰지 못했어요" : "따로 답하지 않았어요";
   return [
     ...mine.filter((q) => !a.parts.some((p) => p.q === q.id)).map((q) => ({ q, why })),
     ...over.map((q) => ({ q, why: "질문이 많아 답하지 못했어요" })),

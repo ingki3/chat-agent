@@ -125,6 +125,23 @@ const upTo = (n: number, over: Partial<DiscussionJob> = {}): DiscussionJob => {
     ...over,
   });
 };
+/** … and it was ended there, as the server tells of it: what was being written is not, what was not begun waits still. */
+const endedAt = (j: DiscussionJob, over: Partial<DiscussionJob> = {}): DiscussionJob => {
+  const cut = <T extends { status: DiscussionTurn["status"] }>(t: T): T =>
+    t.status === "running" ? { ...t, status: "missing" } : t;
+  return {
+    ...j,
+    status: "stopped",
+    endedAt: 60_000,
+    version: j.version + 1,
+    document: false,
+    closing: false,
+    turns: j.turns.map(cut),
+    asks: j.asks && j.asks.map(cut),
+    answers: j.answers && j.answers.map(cut),
+    ...over,
+  };
+};
 const words = (html: string) => html.replace(/<[^>]*>/g, "");
 const render = (j: DiscussionJob) => {
   const client = new QueryClient();
@@ -213,8 +230,22 @@ describe("the card", () => {
         ),
       }),
     );
-    expect(words(html)).toContain("처음p2-1 줄임지금쓰지 못했어요");
-    expect(words(html)).not.toMatch(/처음p2-1 줄임지금쓰지 못했어요달라진 점/);
+    expect(words(html)).toContain("처음p2-1 줄임지금고쳐 쓰지 못했어요");
+    expect(words(html)).not.toMatch(/처음p2-1 줄임지금고쳐 쓰지 못했어요달라진 점/);
+  });
+  it("ended before anyone revised: every first line is there to read, last, and not among the first opinions (#721 C6, C10)", () => {
+    for (const j of [endedAt(upTo(4)), endedAt(upTo(7), { status: "failed", errorCode: "runtime_error" })]) {
+      const [, before, said] = /^(.*)data-stage="changed"(.*)$/s.exec(render(j))!;
+      expect(before).not.toContain("줄임");
+      for (const p of PEOPLE) expect(words(said!)).toContain(`처음${p.id}-1 줄임지금고쳐 쓰지 못했어요`);
+      expect(said).not.toContain("data-stage=");
+      expect(words(said!)).not.toMatch(/달라졌어요|그대로|적지 않았어요/);
+    }
+    // One whose first opinion was not finished has no line; without any there is nothing to set beside.
+    const early = words(render(endedAt(upTo(1))).split('data-stage="changed"')[1]!);
+    expect(early).toContain("처음p1-1 줄임지금고쳐 쓰지 못했어요");
+    expect(early.match(/첫 의견을 쓰지 못해 빠졌어요/g)).toHaveLength(2);
+    expect(render(endedAt(upTo(0)))).not.toContain('data-stage="changed"');
   });
   it("still going: in the order of the people, as far as they are over, then who is writing and how many after (#721 C8)", () => {
     const all = [
@@ -320,8 +351,10 @@ describe("the card", () => {
     );
   });
   it.each(["stopped", "failed"] as const)("%s: why, and what was written stays (C17)", (status) => {
-    const gone = <T extends object>(t: T) => ({ ...t, status: "missing" as const });
-    const turns = job().turns.map((t, i) => (i < 2 ? t : gone(t)));
+    const gone = <T extends object>(t: T) => ({ ...t, status: "waiting" as const });
+    const turns = job().turns.map((t, i) =>
+      i < 2 ? t : i < 3 ? { ...t, status: "missing" as const } : gone(t),
+    );
     const html = render(
       job({
         status,
@@ -404,6 +437,44 @@ describe("the card", () => {
       expect(html).not.toMatch(BUTTONS);
       expect(html).not.toContain(DISCUSSION_OFF_TEXT);
     }
+  });
+  it("ended while it was answered: what was cut off and what was not begun alike are not written (#721 C4)", () => {
+    const html = render(endedAt(upTo(6)));
+    expect(html).toContain("답 0개");
+    const open = words(render({ ...endedAt(upTo(6)), status: "writing" }));
+    expect(open.match(/답을 쓰지 못했어요/g)).toHaveLength(3);
+    expect(open).not.toContain("따로 답하지 않았어요");
+  });
+  it("a name is marked as it is told apart — however it is put together — and stands as it was written (#721 C2, C8)", () => {
+    const names = ["각 진", "가", "가 나", "a.b"];
+    const plan = {
+      ...job().plan!,
+      people: names.map((name, i) => ({ ...PEOPLE[i % 3]!, id: `p${i + 1}`, name })),
+    };
+    const marked = (text: string) => {
+      const asks: DiscussionAsk[] = [{ person: "p1", status: "done", parts: [{ to: ["p2"], text }] }];
+      const answers: DiscussionAnswer[] = [
+        { person: "p2", status: "done", parts: [{ q: "p1-1", text: "답" }] },
+      ];
+      const turns = [turn("p1", 1), turn("p2", 1)];
+      const html = render(upTo(12, { status: "writing", plan, turns, asks, answers }));
+      const [, ask, answer] = html.split(/data-stage="(?:ask|answer)"/);
+      const marks = (s: string) =>
+        [...s.matchAll(/<span class="discussion-at">([^<]*)<\/span>/g)].map((m) => m[1]!);
+      // In the question, and where it stands over its answer; not a letter of it changed.
+      expect(marks(answer!), text).toEqual(marks(ask!));
+      for (const s of [ask!, answer!]) expect(words(s)).toContain(text);
+      return marks(ask!);
+    };
+    const nfd = "@각 진".normalize("NFD");
+    expect(nfd).not.toBe("@각 진");
+    expect(marked(`${nfd}: 왜요?`)).toEqual([nfd]);
+    expect(marked("@각  진에게: 왜요?")).toEqual(["@각  진"]);
+    expect(marked("@각\u200b 진: 왜요?")).toEqual(["@각\u200b 진"]);
+    // The longest of them; no part of a letter.
+    expect(marked("@가 나, @가: 왜요? @가")).toEqual(["@가 나", "@가", "@가"]);
+    expect(marked("@각: 왜요?".normalize("NFD"))).toEqual([]);
+    expect(marked("@a.b: 왜요? @axb @모르는 사람")).toEqual(["@a.b"]);
   });
   it("texts are words, never markup", () => {
     const bad = "<img src=x onerror=1> **값** @나루<b>";
@@ -489,6 +560,8 @@ describe("the card as it is used", () => {
         props(nodes().find((n) => n.nodeName === "FORM")).onSubmit({ preventDefault: () => {} });
         await tick();
       },
+      /** The stages there are, in order, and every line of text under them. */
+      stages: () => nodes().flatMap((n) => n.attrs.get("data-stage") ?? []),
       /** Which texts are open: an opinion as `person-round`, a question or an answer as its words. */
       open: () =>
         [...text().matchAll(/(p\d-\d) 본문|(?<=: )(..의 (?:두 번째 )?질문)|(..의 답)/g)].map(
@@ -548,6 +621,67 @@ describe("the card as it is used", () => {
     await t.press("모두 접기");
     expect(t.open()).toEqual([]);
     expect(t.text()).not.toContain("처음");
+  });
+
+  it("ended wherever it was: the stages and the texts that were there stand as they stood, and what changed comes last (#721 C8)", async () => {
+    // (Nobody asks: nobody is to answer, and it goes on.)
+    const nobody = {
+      asks: ASKS.map((a) => ({ ...a, parts: [{ to: [], text: "묻지 않는다" }] })),
+      answers: ANSWERS.map((a) => ({ ...a, parts: [] })),
+    };
+    /** Between two stages: nothing of the next is begun. */
+    const between = (j: DiscussionJob) => ({
+      ...j,
+      turns: j.turns.map((t) => (t.status === "running" ? { ...t, status: "waiting" as const } : t)),
+      asks: j.asks!.map((t) => (t.status === "running" ? { ...t, status: "waiting" as const } : t)),
+      answers: j.answers!.map((t) => (t.status === "running" ? { ...t, status: "waiting" as const } : t)),
+    });
+    const out = (j: DiscussionJob): DiscussionJob => {
+      const gone = <T extends { person: string }>(t: T) =>
+        t.person === "p3" ? { ...t, status: "missing" as const, body: "", line: "", parts: [] } : t;
+      return { ...j, turns: j.turns.map(gone), asks: j.asks!.map(gone), answers: j.answers!.map(gone) };
+    };
+    const ALL = ["first", "ask", "answer", "revise"];
+    const cases: [string, DiscussionJob, string[]][] = [
+      ...Array.from({ length: 12 }, (_, n): [string, DiscussionJob, string[]] => [
+        `${n} over`,
+        upTo(n),
+        ALL.slice(0, Math.floor(n / 3) + 1),
+      ]),
+      ["nobody asked, the first revising", upTo(9, nobody), ALL],
+      ["… one over", upTo(10, nobody), ALL],
+      ...[0, 3, 6, 9].map((n): [string, DiscussionJob, string[]] => [
+        `between, ${n} over`,
+        between(upTo(n)),
+        ALL.slice(0, Math.max(1, n / 3)),
+      ]),
+      ["one without a first opinion, asking", out(upTo(4)), ALL.slice(0, 2)],
+      ["summing up", upTo(12, { status: "writing" }), [...ALL, "changed"]],
+    ];
+    for (const [name, going, stages] of cases) {
+      vi.spyOn(discussion, "get").mockResolvedValue(going);
+      const t = await show();
+      expect(t.stages(), name).toEqual(stages);
+      expect(t.text(), name).toContain("쓰고 있어요");
+      const open = t.open();
+      const nobodyAsked = t.text().includes("에게는 질문이 없었어요");
+      await t.told(endedAt(going));
+      const any = going.turns.some((x) => x.round === 1 && x.status === "done");
+      expect(t.stages(), name).toEqual(
+        any ? [...ALL.slice(0, stages.filter((s) => s !== "changed").length), "changed"] : stages,
+      );
+      expect(t.open().slice(0, open.length), name).toEqual(open);
+      expect(t.text().includes("에게는 질문이 없었어요"), name).toBe(nobodyAsked);
+      page!.unmount();
+    }
+  });
+  it("one from before people asked each other: what was argued is read with its line (#721 C10)", async () => {
+    vi.spyOn(discussion, "get").mockResolvedValue(old());
+    const t = await show();
+    await t.press("서로 따진 것 3개펼치기");
+    for (const p of PEOPLE) expect(t.text()).toContain(`${p.id}-2 줄임${p.id}-2 본문`);
+    await t.press("모두 펼치기");
+    for (const r of [1, 3]) expect(t.text()).not.toContain(`p1-${r} 줄임p1-${r} 본문`);
   });
 
   const waiting: Partial<DiscussionJob> = {

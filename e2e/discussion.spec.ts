@@ -30,14 +30,19 @@ async function toldAs(page: Page) {
   });
   return (next: typeof as) => void (as = next);
 }
-/** … still going, `over` of everyone's texts finished (`stage-person`, in any order); the rest being written. */
+/** … still going, `over` of everyone's texts finished (`stage-person`, in any order); the rest of that stage being written, the later ones not begun. */
 const going =
   (version: number, over: (key: string) => boolean) =>
   (job: DiscussionJob): object => {
+    const at = STAGES.findIndex((s) => job.plan!.people.some((p) => !over(`${s}-${p.id}`)));
     const cut =
-      <T extends { person: string }>(stage: string, empty: object) =>
+      <T extends { person: string }>(stage: (typeof STAGES)[number], empty: object) =>
       (t: T) =>
-        over(`${stage}-${t.person}`) ? t : { ...t, ...empty, status: "running" };
+        STAGES.indexOf(stage) > at
+          ? { ...t, ...empty, status: "waiting" }
+          : over(`${stage}-${t.person}`)
+            ? t
+            : { ...t, ...empty, status: "running" };
     const none = { line: "", body: "", changed: "", objection: "" };
     return {
       version,
@@ -47,7 +52,9 @@ const going =
       closing: false,
       turns: job.turns.map((t) => cut<typeof t>(t.round === 1 ? "first" : "revise", none)(t)),
       asks: job.asks!.map(cut("ask", { parts: [] })),
-      answers: job.answers!.map((a) => (a.parts.length ? cut<typeof a>("answer", { parts: [] })(a) : a)),
+      answers: job.answers!.map((a) =>
+        a.parts.length || at < 2 ? cut<typeof a>("answer", { parts: [] })(a) : a,
+      ),
     };
   };
 /** How far under the thread's top an element is, for one that must not move. */
@@ -298,15 +305,16 @@ test("one from before people asked each other: read as it was, and one that was 
   await expect(textsOf(card, "changed").nth(1)).toContainText("바꾼 것");
   await card.getByRole("button", { name: "서로 따진 것 4개" }).click();
   await expect(textsOf(card, "argue")).toHaveCount(4);
-  await expect(textsOf(card, "argue").first()).toContainText("따지는 글");
+  // … its line with it, which stands nowhere else.
+  await expect(textsOf(card, "argue").first()).toContainText(`${NAMES[0]!}의 지금 한 줄따지는 글`);
   await expect(card).not.toContainText("질문");
 
   told((job) => {
     const { turns, ...rest } = old(job);
-    const none = { line: "", body: "", changed: "", objection: "", status: "missing" };
+    const none = { line: "", body: "", changed: "", objection: "" };
     return {
       ...rest,
-      turns: turns.map((t) => (t.round === 1 ? t : { ...t, ...none })),
+      turns: turns.map((t) => (t.round === 1 ? t : { ...t, ...none, status: "waiting" })),
       status: "failed",
       errorCode: "server_restart",
       document: false,
@@ -316,7 +324,11 @@ test("one from before people asked each other: read as it was, and one that was 
   await page.reload();
   await expect(card.getByTestId("discussion-ended")).toContainText("서버 재시작으로 중단됐어요");
   await card.getByRole("button", { name: "첫 의견 4개" }).click();
-  await expect(textsOf(card)).toHaveCount(4);
+  await expect(textsOf(card, "first")).toHaveCount(4);
+  // The line saved with each first opinion can still be read.
+  await expect(textsOf(card)).toHaveCount(8);
+  for (const [i, name] of NAMES.entries())
+    await expect(textsOf(card, "changed").nth(i)).toContainText(`${name}의 처음 한 줄`);
 });
 
 test("left while it goes on and come back to once over: what changed alone, though it was last seen going", async ({
@@ -414,6 +426,39 @@ test("approved as it is and refused (400): the card stays, asks for the people a
   await pressAtEnd(page, card.getByTestId("discussion-approve"));
   await at(card, "done");
   await expect(card).toContainText("다시 적은 이름");
+});
+
+test("중지 while it is read: every stage and text there stands where it stood, and the first lines come under them (#721 C6, C8)", async ({
+  page,
+  baseURL,
+}) => {
+  await open(page, baseURL!, "disc-halt");
+  const card = await start(page, "느린 토론: 작은 부엌");
+  await card.getByTestId("discussion-approve").click();
+  // Nobody has answered yet; the heading is there.
+  await expect(card.locator('[data-stage="answer"]')).toBeVisible({ timeout: 15_000 });
+  const stages = () =>
+    card.locator("[data-stage]").evaluateAll((h) => h.map((e) => (e as HTMLElement).dataset.stage!));
+  const said = () => textsOf(card).evaluateAll((li) => li.map((e) => e.textContent!));
+  await page.locator(".thread").evaluate((e) => e.scrollTo({ top: 0 }));
+  const reading = textsOf(card, "first").nth(1);
+  const [were, texts, top] = [await stages(), await said(), await topOf(reading)];
+  // (Pressed where it is: brought into view it would move what is read.)
+  await card.getByTestId("discussion-stop").dispatchEvent("click");
+  await at(card, "stopped");
+  const now = await stages();
+  expect(now.slice(0, were.length)).toEqual(were);
+  expect(now.at(-1)).toBe("changed");
+  expect((await said()).slice(0, texts.length)).toEqual(texts);
+  expect(await topOf(reading)).toBe(top);
+  for (const [i, name] of NAMES.entries()) {
+    await expect(textsOf(card, "changed").nth(i).getByTestId("discussion-then")).toHaveText(
+      `${name}의 처음 한 줄`,
+    );
+    await expect(textsOf(card, "changed").nth(i).getByTestId("discussion-since")).toHaveText(
+      "고쳐 쓰지 못했어요",
+    );
+  }
 });
 
 for (const how of ["cut off", "not there at all"])
