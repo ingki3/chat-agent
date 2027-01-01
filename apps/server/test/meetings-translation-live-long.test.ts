@@ -93,7 +93,9 @@ it("r18 P2: a long meeting (1,320 translated lines), an adopted result with 1 or
     expect(samples.at(-1)!.reads).toBe(1);
     agreements.push(samples.at(-1)!.ms);
   }
-  // The agreeing adoptions' own median. Generous (a loaded machine): the reads and spans above are what tell one read
-  // from one per sentence.
-  expect(agreements.sort((a, b) => a - b)[1]!).toBeLessThan(300);
+  // The agreeing adoptions' median against that of the three with the same six sentence ends above, in this same run:
+  // about as long (1.0 measured) — a limit in ms failed on a slow machine (#698).
+  const median = (xs: number[]) => xs.sort((a, b) => a - b)[1]!;
+  const sixEnds = samples.slice(0, 6).flatMap((x, i) => (i % 2 === 1 ? [x.ms] : []));
+  expect(median(agreements)).toBeLessThan(3 * median(sixEnds));
 });
