@@ -1092,7 +1092,9 @@ export async function followedResearch(page: Page, act: () => Promise<unknown>, 
   await act();
   const card = page.getByTestId("research-card").last();
   await expect(card).toHaveAttribute("data-status", "awaiting_approval", { timeout: 20_000 });
-  await card.getByTestId("research-approve").click();
+  // Pressed where it is: a button that moved in that very frame (the thread following the plan) has Playwright try again
+  // with a `scrollIntoView` of its own — the thread moved up just before the press, as if the user had (#685).
+  await card.getByTestId("research-approve").click({ scroll: "none" });
   await expect
     .poll(async () => (await readWatch(page))?.done ?? null, {
       timeout: 90_000,
