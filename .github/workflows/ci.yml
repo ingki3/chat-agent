@@ -71,17 +71,19 @@ jobs:
       # A new row: docs/ops.md §57.2.
       matrix:
         include:
-          # The untagged tests, a quarter each (Vitest shards by file). Left out by path: artifact-export.test.ts (it
+          # The untagged tests, a fifth each (Vitest shards by file). Left out by path: artifact-export.test.ts (it
           # needs the real Chrome Headless Shell even to load in CI — the tagged shard runs it), and the files with a
           # shard of their own below, which keep every shard well within 7:00 (T5).
-          - id: 1-of-4
-            args: "--shard=1/4 --tags-filter '!slow && !browser' --exclude apps/server/test/artifact-export.test.ts --exclude apps/server/test/file-tools.test.ts --exclude apps/server/test/public-links-location-pieces.test.ts --exclude apps/server/test/public-links-location-combos.test.ts"
-          - id: 2-of-4
-            args: "--shard=2/4 --tags-filter '!slow && !browser' --exclude apps/server/test/artifact-export.test.ts --exclude apps/server/test/file-tools.test.ts --exclude apps/server/test/public-links-location-pieces.test.ts --exclude apps/server/test/public-links-location-combos.test.ts"
-          - id: 3-of-4
-            args: "--shard=3/4 --tags-filter '!slow && !browser' --exclude apps/server/test/artifact-export.test.ts --exclude apps/server/test/file-tools.test.ts --exclude apps/server/test/public-links-location-pieces.test.ts --exclude apps/server/test/public-links-location-combos.test.ts"
-          - id: 4-of-4
-            args: "--shard=4/4 --tags-filter '!slow && !browser' --exclude apps/server/test/artifact-export.test.ts --exclude apps/server/test/file-tools.test.ts --exclude apps/server/test/public-links-location-pieces.test.ts --exclude apps/server/test/public-links-location-combos.test.ts"
+          - id: 1-of-5
+            args: "--shard=1/5 --tags-filter '!slow && !browser' --exclude apps/server/test/artifact-export.test.ts --exclude apps/server/test/file-tools.test.ts --exclude apps/server/test/public-links-location-pieces.test.ts --exclude apps/server/test/public-links-location-combos.test.ts"
+          - id: 2-of-5
+            args: "--shard=2/5 --tags-filter '!slow && !browser' --exclude apps/server/test/artifact-export.test.ts --exclude apps/server/test/file-tools.test.ts --exclude apps/server/test/public-links-location-pieces.test.ts --exclude apps/server/test/public-links-location-combos.test.ts"
+          - id: 3-of-5
+            args: "--shard=3/5 --tags-filter '!slow && !browser' --exclude apps/server/test/artifact-export.test.ts --exclude apps/server/test/file-tools.test.ts --exclude apps/server/test/public-links-location-pieces.test.ts --exclude apps/server/test/public-links-location-combos.test.ts"
+          - id: 4-of-5
+            args: "--shard=4/5 --tags-filter '!slow && !browser' --exclude apps/server/test/artifact-export.test.ts --exclude apps/server/test/file-tools.test.ts --exclude apps/server/test/public-links-location-pieces.test.ts --exclude apps/server/test/public-links-location-combos.test.ts"
+          - id: 5-of-5
+            args: "--shard=5/5 --tags-filter '!slow && !browser' --exclude apps/server/test/artifact-export.test.ts --exclude apps/server/test/file-tools.test.ts --exclude apps/server/test/public-links-location-pieces.test.ts --exclude apps/server/test/public-links-location-combos.test.ts"
           # 5–6 minutes of its own.
           - id: file-tools
             args: "apps/server/test/file-tools.test.ts --tags-filter '!slow && !browser'"
