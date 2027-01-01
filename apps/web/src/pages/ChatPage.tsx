@@ -74,7 +74,7 @@ import {
   startSettleLoop,
   type Ending,
 } from "../chat/settle.js";
-import { LOCKED_TEXT, SAID, whyNot, type SendFacts } from "../chat/can-send.js";
+import { SAID, whyNot, type SendFacts } from "../chat/can-send.js";
 import { IDLE, enter, free, type Deferred, type Queued } from "../chat/deferred-send.js";
 import { DividerView, FileRef, Parts, RUNTIME_LABEL, textOf } from "../chat/Parts.js";
 import { RuntimeChip } from "../chat/RuntimeChip.js";
@@ -1871,6 +1871,13 @@ const AssistantMessage = memo(function AssistantMessage({
   );
 });
 
+/**
+ * Whether a start to listen is taken: nothing the composer holds on its way out or in. One rule for what 말하기 looks
+ * like and for its press (#707): on, and pressed, it listens — or the panel says why not (a meeting recorded, a reply).
+ */
+const hears = (not: Record<"sending" | "checking" | "puttingBack" | "locked", boolean>) =>
+  !Object.values(not).some(Boolean);
+
 function Composer(props: {
   busy: boolean;
   /** Busy only until the ended run is confirmed (#141): an Enter is queued instead of ignored. */
@@ -2331,6 +2338,7 @@ function Composer(props: {
         )
       : undefined;
   const restoring = useRef<string | null>(null);
+  const [puttingBack, setPuttingBack] = useState(false);
   /**
    * Whether a sent message may be put into this composer now — one rule for its own refusal (by itself or its
    * 입력창으로) and the tray: a composer that can send here, empty, with nothing on its way that could still clear it
@@ -2350,6 +2358,7 @@ function Composer(props: {
     // Only one surely not stored (#308 r11): anything possibly stored is never a second message.
     if (restoring.current || !eligibleNow() || !restorable(outbox.get(e.key))) return false;
     restoring.current = e.key;
+    setPuttingBack(true);
     try {
       let chips = e.attachments;
       const note = e.error ?? "";
@@ -2392,6 +2401,7 @@ function Composer(props: {
       return true;
     } finally {
       restoring.current = null;
+      setPuttingBack(false);
     }
   };
   const seenBack = useRef(new Set<string>());
@@ -2537,9 +2547,18 @@ function Composer(props: {
     return () => document.removeEventListener("visibilitychange", away);
   }, [talk, voice]);
   const canTalk = useDictationAccess();
+  /** A start to listen is taken (`hears`): as drawn — 말하기 and 눌러서 말하기 are pressed only then — and at this moment. */
+  const hearing = hears({ sending: sending || holding, checking, puttingBack, locked: outbox.locked });
+  const hearsNow = () =>
+    hears({
+      sending: ownSending() || inFlight.current || waitingNow.current,
+      checking: checkingRef.current,
+      puttingBack: !!restoring.current,
+      locked: outbox.locked,
+    });
   /** 말하기: the panel in the composer's place, listening at once (#707) — or why not, or that a reply is waited for. */
   const openTalk = () => {
-    if (outbox.locked) return setError(LOCKED_TEXT);
+    if (!hearsNow()) return;
     setDeferred(IDLE);
     setError(null);
     voice.forget();
@@ -2580,8 +2599,7 @@ function Composer(props: {
    * while this tab records a meeting. A queued Enter is dropped.
    */
   const startVoice = () => {
-    if (ownSending() || inFlight.current || waitingNow.current || checkingRef.current) return;
-    if (restoring.current || outbox.locked || recorder.active()) return;
+    if (!hearsNow() || recorder.active()) return;
     setDeferred(IDLE);
     const { open } = talk.snapshot();
     talk.turn();
@@ -2661,7 +2679,7 @@ function Composer(props: {
             askedAt={props.askedAt}
             onStop={stop}
             onSpeak={startVoice}
-            mute={!writable || !canTalk}
+            mute={!writable || !canTalk || !hearing}
             onSend={() => flushSync(sendHeard)}
             onClose={close}
           />
@@ -2670,7 +2688,7 @@ function Composer(props: {
     );
   }
   const talkHere =
-    canTalk && writable && !props.blocked && !text && !attach.items.length && !replying && !holding;
+    canTalk && writable && !props.blocked && !text && !attach.items.length && !replying && hearing;
   return (
     <div className="composer">
       {speechNote && (

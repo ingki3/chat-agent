@@ -46,7 +46,8 @@ async function say(page: Page) {
 }
 async function listen(page: Page) {
   await expect(panel(page)).toContainText("듣는 중");
-  expect((await tracks(page)).at(-1)).toBe("live");
+  // (Earlier ones may be there, ended.)
+  expect((await tracks(page)).filter((t) => t === "live")).toHaveLength(1);
   // Longer than what is taken for a slip (half a second).
   await page.waitForTimeout(600);
 }
@@ -307,8 +308,31 @@ test.describe("a press right after (#707)", () => {
   test("the panel gone by itself: by the keyboard 말하기 is taken at once", async ({ page, baseURL }) => {
     await answered(page, baseURL!);
     await expect(button(page, "표로 정리해줘")).toBeVisible();
-    await goes(page);
-    await button(page, "말하기").press("Enter");
+    await page.evaluate(() => {
+      const w = Object.assign(window as unknown as { keyed: number }, { keyed: 0 });
+      window.addEventListener("keydown", (e) => (w.keyed = e.timeStamp), true);
+    });
+    await button(page, "말하기").click();
+    // Within the half second a finger's is not taken, by the page's own clock: pressed later (a busy machine), that one
+    // tells nothing — left, and done again.
+    let after = Infinity;
+    for (let i = 0; i < 4 && after >= 500; i++) {
+      await page.evaluate(() => Object.assign(window, { came: 0 }));
+      await button(page, "취소").click();
+      await page.waitForFunction(() => {
+        if (!(window as unknown as { came: number }).came) return false;
+        document.querySelector<HTMLElement>(".talk-open")!.focus();
+        return true;
+      });
+      await page.keyboard.press("Enter");
+      await expect(panel(page)).toContainText("듣는 중");
+      after = await page.evaluate(() => {
+        const w = window as unknown as { came: number; keyed: number };
+        return w.keyed - w.came;
+      });
+    }
+    expect(after).toBeGreaterThan(0);
+    expect(after).toBeLessThan(500);
     await expect.poll(() => live(page)).toBe(true);
   });
 

@@ -617,6 +617,133 @@ describe("the panel (#655)", () => {
     await t2.tick();
     expect([mic.asked.length, !!t2.button("잠시만요")]).toEqual([n + 2, true]);
   });
+  /** No 말하기 to be pressed: 보내기 in its place, off — over an empty composer, as ever. */
+  const noTalk = (t: T) => {
+    expect([!!t.area(), t.area()!.value, t.button("말하기")]).toEqual([true, "", undefined]);
+    expect(t.propsOf(t.button("보내기")!).disabled).toBe(true);
+  };
+  /** 말하기 is there, and one press of it listens. */
+  const listens = async (t: T) => {
+    const n = mic.asked.length;
+    t.press("말하기");
+    await t.tick();
+    mic.asked.at(-1)!.grant();
+    await t.tick();
+    expect([mic.asked.length, !!t.button("다 말했어요")]).toEqual([n + 1, true]);
+  };
+  const F1 = { id: "F1", conversationId: "CA", messageId: null, name: "a.txt", kind: "txt", size: 1 };
+  /** The files' list, answered by hand from now on. */
+  const listing = () => {
+    const answers: { ok: (v: unknown) => void; no: (e: unknown) => void }[] = [];
+    vi.mocked(files.list).mockImplementation(
+      () => new Promise((ok, no) => void answers.push({ ok: ok as (v: unknown) => void, no })),
+    );
+    return answers;
+  };
+  it.each(["there", "gone", "not read"] as const)(
+    "its message refused for a file, the files looked at: no 말하기 to press until that is over — the file %s (#707)",
+    async (how) => {
+      const t = await scene();
+      vi.spyOn(files, "upload").mockResolvedValue(F1 as never);
+      (t.input().onChange as (e: object) => void)({ target: { files: [new File(["x"], "a.txt")] } });
+      await t.type("되돌릴 글");
+      const answers = listing();
+      t.sent.mockRejectedValueOnce(new ApiError(409, "invalid_attachment"));
+      t.press("보내기");
+      await t.tick();
+      expect([t.sent.mock.calls.length, answers.length]).toEqual([1, 1]);
+      noTalk(t);
+      if (how === "not read") answers[0]!.no(new ApiError(500, "x"));
+      else answers[0]!.ok(how === "there" ? [F1] : []);
+      await t.tick();
+      expect([t.button("눌러서 말하기"), mic.asked.length]).toEqual([undefined, 0]);
+      if (how === "not read") {
+        // It waits beside the composer, and 말하기 is what it says.
+        expect(t.button("입력창으로")).toBeDefined();
+        await listens(t);
+      } else {
+        expect([t.area()!.value, t.button("말하기")]).toEqual(["되돌릴 글", undefined]);
+        expect(t.propsOf(t.button("보내기")!).disabled).toBe(false);
+      }
+      expect(t.sent).toHaveBeenCalledTimes(1);
+    },
+  );
+  /** A message refused for its file, for the tray to hand over. */
+  const refused = (t: T) => {
+    const attachments = [{ key: "a", name: "a.txt", status: "done", file: F1 } as never];
+    const e = {
+      target: "CA",
+      draft: null,
+      text: "되돌릴 글",
+      input: "되돌릴 글",
+      fileIds: ["F1"],
+      attachments,
+    };
+    t.outbox.add({ key: "K1", ...e });
+    t.outbox.fail("K1", "refused", "거절됐어요", "invalid_attachment");
+  };
+  it("…pressed in the very moment that begins, 말하기 still drawn: no panel, the message in (#707)", async () => {
+    const t = await scene();
+    refused(t);
+    await t.tick();
+    const answers = listing();
+    const back = t.outbox.usableComposer()!.take(t.outbox.get("K1")!);
+    t.press("말하기");
+    await t.tick();
+    noTalk(t);
+    answers[0]!.ok([F1]);
+    expect(await back).toBe(true);
+    await t.tick();
+    expect([t.area()!.value, mic.asked.length]).toEqual(["되돌릴 글", 0]);
+  });
+  it("…handed over while the panel is at its turn: 눌러서 말하기 is off until that is over (#707)", async () => {
+    const t = await scene();
+    await turn(t);
+    refused(t);
+    await t.tick();
+    const answers = listing();
+    const off = () => t.propsOf(t.button("눌러서 말하기")!).disabled;
+    expect(off()).toBe(false);
+    const back = t.outbox.usableComposer()!.take(t.outbox.get("K1")!);
+    await t.tick();
+    expect(off()).toBe(true);
+    t.press("눌러서 말하기");
+    await t.tick();
+    expect([mic.asked.length, !!t.button("눌러서 말하기")]).toEqual([1, true]);
+    answers[0]!.no(new ApiError(500, "x"));
+    expect(await back).toBe(false);
+    await t.tick();
+    t.press("눌러서 말하기");
+    await t.tick();
+    expect(mic.asked.length).toBe(2);
+  });
+  it.each(["a new chat's target checked", "깊이 조사 asked", "sent", "locked"] as const)(
+    "%s, the composer emptied: no 말하기 to press; over: one press listens (#707)",
+    async (why) => {
+      const checked = why.startsWith("a new");
+      gate.on = checked;
+      const t = await scene(checked ? "/" : undefined);
+      let no!: (e: unknown) => void;
+      const never = () => new Promise<never>((_ok, bad) => void (no = bad));
+      if (why === "locked") t.outbox.setLocked(true);
+      else {
+        await t.type("보낼 글");
+        t.asked.mockImplementation(never);
+        t.sent.mockImplementation(never);
+        t.press(why === "깊이 조사 asked" ? "깊이 조사" : "보내기");
+        await t.tick();
+        if (why !== "sent") await t.type("");
+      }
+      await t.tick();
+      noTalk(t);
+      if (why === "locked") t.outbox.setLocked(false);
+      else if (checked) gate.answers[0]!("go");
+      else no(new ApiError(400, "x"));
+      await t.tick();
+      if (t.area()!.value) await t.type("");
+      await listens(t);
+    },
+  );
   it.each(["silent", "failed", "short"] as const)(
     "%s: nothing sent, why is said, and its turn again",
     async (how) => {
