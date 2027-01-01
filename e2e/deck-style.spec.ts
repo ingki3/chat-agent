@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import { expect, test, type Page } from "@playwright/test";
 import { chartColors, contrastRatio } from "../packages/shared/src/visual/palette.js";
+import { fitTables } from "../apps/server/src/artifacts/deck-fit.js";
 import { deckHtml } from "../apps/server/src/artifacts/deck.js";
 import { deckStyle, fromDesign, LAYOUTS, placesOf } from "../apps/server/src/artifacts/deck-style.js";
 import { DECK_SLIDES, deckBefore } from "../apps/server/test/helpers/deck-before.js";
@@ -194,12 +195,7 @@ const STAYS: [why: string, looks: RegExp, of: string, style?: "basic" | "framed"
   ["a grey that is see-through, on any paper", /^(background|border-.*)-color$/, "code,pre,blockquote,hr"],
   ["the colours after a chart's first", /^(fill|stroke)$/, 'svg [style*="vz-s"]:not([style*="vz-s0"])'],
   ["the ink a slice's colour asks for", /^fill$/, 'svg [style*="vz-on"]'],
-  [
-    "the violet all pages have",
-    /^(color|stroke|background-color|border-left-color)$/,
-    ".callout-important,.callout-important *",
-    "basic",
-  ],
+  ["the violet all pages have", /^(background|border-left)-color$/, ".callout-important", "basic"],
   ["a circle", /radius$/, ".vz-tl-dot,.vz-step-n"],
 ];
 
@@ -223,7 +219,7 @@ const SHOWS: [place: string, look: string, basic: string, framed?: string, own?:
   [
     "colors.on-surface",
     "color",
-    ".in>:is(h1,h2,h3,p),li:not(.vz *),td",
+    ".in>:is(h1,h2,h3,p),li:not(.vz *),td,.callout-important .callout-title",
     `${FRAMED},.bd>p,li:not(.vz *,.qa *),td:not([class^=v-])`,
     { evidence: `${FRAMED},li:not(.vz *),td:not([class^=v-])`, bigword: FRAMED },
   ],
@@ -236,6 +232,14 @@ const SHOWS: [place: string, look: string, basic: string, framed?: string, own?:
   ],
   ["colors.primary", "border-left-color", "", "", { evidence: "header h2" }],
   ["colors.primary", "color", "", "", { bigword: "header strong" }],
+  // In a framed style the box, its title and its drawing are all of the primary colour.
+  [
+    "colors.on-surface",
+    "stroke",
+    ".callout-important .callout-icon path",
+    "",
+    { conclusion: "", evidence: "", bigword: "" },
+  ],
   ["colors.on-surface", "fill", 'svg text[style*="vz-fg"]'],
   [
     "colors.muted",
@@ -953,7 +957,7 @@ test.describe("the report style (C3)", () => {
         expect(cols.split(" ")).toHaveLength(view.width > 600 ? 2 : 1);
       });
 
-  for (const id of STYLES.filter((s) => LAYOUTS[s].framed))
+  for (const id of STYLES)
     for (const view of [VIEWS[0]!, VIEWS[1]!, PAPER])
       test(`every text stands out from what is behind it, ${id}, ${name(view)}`, async ({ page }) => {
         await show(page, deckHtml("발표", [...ALL, ...DECK_SLIDES, ...ON_COLOUR], id), view);
@@ -1423,6 +1427,13 @@ const EVERYWHERE = [
   ...["###", "####", "#####", "######"].map((h) => `${h} ${HOLDS}`),
   `${FENCE}js\nconst a = 1;\n${FENCE}`,
 ].join("\n\n");
+/** An item that holds a block of code, and one inside it that does. */
+const IN_ITEMS = ["- ", "  - ✓ "]
+  .map((m, i) => `${m}${HOLDS}\n\n${`${FENCE}js\nconst a = 1;\n${FENCE}`.replace(/^/gm, "  ".repeat(i + 1))}`)
+  .join("\n\n");
+const BOXES = ["NOTE", "TIP", "WARNING", "CAUTION", "IMPORTANT"];
+/** A block that cannot be drawn says why, in a colour of its own. */
+const NOT_DRAWN = `${FENCE}chart\n{"type":"line"}\n${FENCE}`;
 /** … and in every place that has a colour or a ground of its own around it. */
 const COLOURED = [
   ...["", "✓ ", "△ ", "✕ "].flatMap((m) => [`# ${m}${HOLDS}\n\n글`, `## ${m}${HOLDS}\n\n글`]),
@@ -1430,8 +1441,12 @@ const COLOURED = [
   `## 본문 안의 제목\n\n글\n\n# ✓ ${HOLDS}\n\n## ✕ ${HOLDS}`,
   `## 두 단\n\n### ${HOLDS}\n\n${HOLDS}\n\n### ✓ ${HOLDS}\n\n${EVERYWHERE.replace(/^### .*$/m, "")}`,
   `## 인용\n\n${quoted(EVERYWHERE)}\n>\n${quoted(quoted(HOLDS))}`,
-  ...["NOTE", "TIP", "WARNING", "CAUTION", "IMPORTANT"].map(
-    (k) => `## 상자\n\n> [!${k}]\n${quoted(`${EVERYWHERE}\n\n${STEPS}\n\n${STATS}`)}`,
+  ...BOXES.map(
+    (k) => `## 상자\n\n> [!${k}]\n${quoted(`${EVERYWHERE}\n\n${STEPS}\n\n${STATS}\n\n${NOT_DRAWN}`)}`,
+  ),
+  // Code in a list in a quote or a box: in one column, in one of two and under a question, whose list has a colour of its own.
+  ...["", "### 왼쪽\n\n글\n\n### 오른쪽\n\n", "### 왜인가?\n\n"].flatMap((at) =>
+    ["", ...BOXES.map((k) => `> [!${k}]\n`)].map((k) => `## 목록 안의 코드\n\n${at}${k}${quoted(IN_ITEMS)}`),
   ),
 ];
 
@@ -1545,17 +1560,52 @@ const outside = (page: Page) =>
     });
   });
 test.describe("whatever a slide holds, wherever it stands (C9)", () => {
-  for (const id of ["evidence", "bigword"] as const) {
+  // Up to five steps the report style's columns stay side by side; from six on they stand one under the other (#661).
+  const picture: View = { ...VIEWS[0]!, width: 800, height: 100 };
+  for (const view of [VIEWS[0]!, PAPER, picture])
+    test(`conclusion: two columns make room for six steps or more, ${name(view)}, ${view.height} high`, async ({
+      page,
+    }) => {
+      const beside = ["- 글", verdicts("✓ 가능"), verdicts("✓ 가능", 9), steps(5)];
+      const cases = [5, 6, 8, 10].flatMap((n) =>
+        beside.flatMap((o, i) =>
+          [0, 1].map((side) => ({ n, i, slide: [steps(n), o].sort(() => (side ? -1 : 1)) })),
+        ),
+      );
+      const slides = cases.map(({ slide: [a, b] }) => `## 장\n\n### 왼쪽\n\n${a}\n\n### 오른쪽\n\n${b}`);
+      await show(page, deckHtml("발표", slides, "conclusion"), view);
+      if (view !== VIEWS[0]) expect(await page.evaluate(fitTables(1e9))).toBe("ok");
+      const under = await page.locator(".cols").evaluateAll((l) =>
+        l.map((c) => {
+          const [a, b] = [...c.children].map((e) => e.getBoundingClientRect());
+          return b!.top >= a!.bottom && b!.left === a!.left && b!.width === a!.width;
+        }),
+      );
+      const got = cases.map(({ n, i }, k) => `${n} ${i} ${under[k]}`);
+      // Five beside a wide table, where nothing scrolls: the table's own rule, as before.
+      const own = (n: number, i: number) => n === 5 && i === 2 && view !== VIEWS[0];
+      for (const [k, { n, i }] of cases.entries()) if (!own(n, i)) expect(got[k]).toBe(`${n} ${i} ${n > 5}`);
+      expect((await outside(page)).flatMap((o, k) => (o ? [`${got[k]}: ${o}`] : []))).toEqual([]);
+    });
+  for (const id of STYLES)
     for (const view of [...VIEWS, PAPER])
       test(`${id}: every text stands out from what is behind it, ${name(view)}`, async ({ page }) => {
         await show(page, deckHtml("발표", COLOURED, id), view);
         // What is looked at is there: code, a link and a bold word in cells of each verdict, in a box and out of one.
         for (const v of ["ok", "warn", "no"])
           for (const e of ["code", "a", "strong"])
-            for (const box of [".callout", ".bd > .tw"])
+            for (const box of LAYOUTS[id].framed ? [".callout", ".bd > .tw"] : [])
               expect(await page.locator(`${box} td.v-${v} ${e}`).count()).toBeGreaterThan(1);
+        for (const box of [
+          "blockquote",
+          ".callout",
+          ...(id === "conclusion" ? [".qa .callout", ".qa blockquote"] : []),
+        ])
+          for (const e of ["li>pre", "li li>pre", "li code"])
+            expect(await page.locator(`${box} ${e}`).count(), `${box} ${e}`).toBeGreaterThan(0);
         expect(await faint(page)).toEqual([]);
       });
+  for (const id of STYLES)
     for (const view of [
       ...PLACES.map(([width, height]) => ({ ...VIEWS[0]!, width, height })),
       { ...VIEWS[0]!, width: 844, height: 390 },
@@ -1566,10 +1616,19 @@ test.describe("whatever a slide holds, wherever it stands (C9)", () => {
       }) => {
         const slides = PLACED.map(([, d]) => d);
         await show(page, deckHtml("발표", slides, id), view);
-        const got = await outside(page);
-        expect(got).toHaveLength(slides.length);
-        expect(got.flatMap((o, i) => (o ? [`${PLACED[i]![0]}: ${o}`] : []))).toEqual([]);
+        const inside = async () => {
+          const got = await outside(page);
+          expect(got).toHaveLength(slides.length);
+          expect(got.flatMap((o, i) => (o ? [`${PLACED[i]![0]}: ${o}`] : []))).toEqual([]);
+        };
+        if (view.media === "print") {
+          // These two keep inside on a browser's own paper too; every style does once the export has fitted it (#621).
+          if (id === "evidence" || id === "bigword") await inside();
+          expect(await page.evaluate(fitTables(1e9))).toBe("ok");
+        }
+        await inside();
       });
+  for (const id of ["evidence", "bigword"] as const) {
     test(`${id}: a long verdict takes no room from the short words beside it, on paper`, async ({ page }) => {
       const cells = (last: string) => row(["금·토만", "1,234명", "96명", "조건부", "0명", last]);
       const slide = [cells("판정"), row(Array<string>(6).fill("---")), cells(`✓ ${spaced(200)}`)].join("\n");

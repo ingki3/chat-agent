@@ -24,6 +24,10 @@ const DECK_STYLE =
   "@media print{html,body{height:auto;display:block}main{display:block;overflow:visible}nav{display:none}" +
   "section.md{display:block;overflow:visible;font-size:26px;break-after:page;position:relative}section.md:last-child{break-after:auto}" +
   ".in{max-width:none;padding:.5in .7in;box-decoration-break:clone;-webkit-box-decoration-break:clone}.md :is(tr,li,h2){break-inside:avoid}.md h2{break-after:avoid}}";
+/** What #661 changed since: the links, the good and the careful, an important box's title and a quote that read. */
+const READS =
+  ".md a{color:#2f5d8a}.md{--vc-ok:#2b774b;--vc-warn:#9d5519}.callout-important>.callout-title{color:inherit}.md blockquote{opacity:1}" +
+  "@media screen and (prefers-color-scheme:dark){.md a{color:#7fb0e0}.md{--vc-ok:#6cc08f;--vc-warn:#e3a066}}";
 const slideBefore = (markdown: string) =>
   markdownHtml(markdown)
     .replaceAll('<a href="', '<a target="_blank" rel="noreferrer" href="')
@@ -36,7 +40,7 @@ export function deckBefore(slides: readonly string[]): string {
   );
   return page(
     "발표",
-    `<style>${MARKDOWN_STYLE}${VISUAL_STYLE}${DECK_STYLE}</style><main tabindex="0">${sections.join("")}</main><nav aria-label="장 넘기기"><button type="button" aria-label="이전 장">‹</button><output>1 / ${slides.length}</output><button type="button" aria-label="다음 장">›</button></nav>`,
+    `<style>${MARKDOWN_STYLE}${VISUAL_STYLE}${DECK_STYLE}${READS}</style><main tabindex="0">${sections.join("")}</main><nav aria-label="장 넘기기"><button type="button" aria-label="이전 장">‹</button><output>1 / ${slides.length}</output><button type="button" aria-label="다음 장">›</button></nav>`,
   );
 }
 

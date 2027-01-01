@@ -82,6 +82,7 @@ beforeEach(() => {
 afterEach(() => {
   page?.unmount();
   page = undefined;
+  vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
@@ -89,7 +90,9 @@ const hush = vi.hoisted(() => ({ tell: undefined as undefined | ((h: unknown) =>
 vi.mock("../src/chat/quiet.js", () => ({
   watchQuiet: (_s: unknown, tell: (h: unknown) => void) => ((hush.tell = tell), () => void hush.stopped++),
 }));
-const wait = (ms = 5) => new Promise((r) => setTimeout(r, ms));
+/** (On the clock of a test that has one of its own.) */
+const wait = (ms = 5): Promise<unknown> =>
+  vi.isFakeTimers() ? vi.advanceTimersByTimeAsync(ms) : new Promise((r) => setTimeout(r, ms));
 
 /** `runFails`: whether a reply is being made there cannot be read. */
 async function scene(at: string | object = "/c/CA", o: { available?: boolean; runFails?: boolean } = {}) {
@@ -250,6 +253,11 @@ async function scene(at: string | object = "/c/CA", o: { available?: boolean; ru
     enter,
     type,
     speak,
+    /** A press, or a key, on the panel's box itself. */
+    touch: (by: "onPointerDown" | "onKeyDown") =>
+      (propsOf(nodes().find((n) => n.attrs.get("data-testid") === "talk")!)[by] as (e: unknown) => void)({
+        key: "Shift",
+      }),
     /** The panel's Esc. */
     esc: () =>
       (
@@ -271,7 +279,8 @@ const STAGES = ["asking", "listening", "closing", "writing", "shown"] as const;
 type Stage = (typeof STAGES)[number];
 /** From the stage before to that one. */
 async function on(t: T, stage: Stage, words = "내일 날씨") {
-  if (stage === "asking") t.press("눌러서 말하기");
+  // (말하기 asks by itself: pressed again only where the panel was left.)
+  if (stage === "asking" && t.button("눌러서 말하기")) t.press("눌러서 말하기");
   if (stage === "listening") mic.asked.at(-1)!.grant();
   if (stage === "closing") {
     const now = Date.now();
@@ -288,6 +297,13 @@ async function talk(t: T, stage: Stage, words = "내일 날씨") {
   if (t.button("말하기")) t.press("말하기");
   await t.tick();
   for (const s of STAGES.slice(0, STAGES.indexOf(stage) + 1)) await on(t, s, words);
+}
+/** The panel at its turn, the microphone off. */
+async function turn(t: T) {
+  t.press("말하기");
+  await t.tick();
+  t.press("취소");
+  await t.tick();
 }
 const net = (up: boolean) => {
   Object.defineProperty(navigator, "onLine", { value: up, configurable: true });
@@ -471,6 +487,263 @@ describe("the panel (#655)", () => {
     await t.tick();
     expect(mic.asked.length).toBe(1);
   });
+  /** From here on the clock is the test's: exactly so long goes by, and what came of it is drawn. */
+  const passes = async (ms: number) => {
+    await vi.advanceTimersByTimeAsync(ms);
+    await page!.caughtUp();
+  };
+  const clocked = () => vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+  const BACK = 3000;
+  /** The composer is there, 말하기 in it — or the panel still. */
+  const back = (t: T) => {
+    expect(!!t.button("말하기")).toBe(!!t.area());
+    return !!t.area();
+  };
+  it("its turn and nothing pressed for 3 s: the composer, by itself; a press or a key in its box: counted anew (#707)", async () => {
+    const t = await scene();
+    clocked();
+    await turn(t);
+    expect(t.said()).toContain("가만히 두면 글 입력으로 바뀌어요.");
+    run.live = live();
+    await redraw(t);
+    // Waiting for the reply: not counted.
+    await passes(BACK * 2);
+    expect([back(t), t.said().includes("답을 만드는 중")]).toEqual([false, true]);
+    run.live = null;
+    t.qc.setQueryData(["conversation", "CA"], (c: object) => ({ ...c, title: "끝" }));
+    await passes(0);
+    expect(t.button("눌러서 말하기")).toBeDefined();
+    for (const by of ["onPointerDown", "onKeyDown"] as const) {
+      await passes(BACK - 100);
+      expect(back(t)).toBe(false);
+      t.touch(by);
+      await passes(0);
+    }
+    await passes(BACK - 1);
+    expect(back(t)).toBe(false);
+    await passes(1);
+    expect([back(t), mic.asked.length]).toEqual([true, 1]);
+    // Long after: still off. 말하기: at once.
+    await passes(60_000);
+    expect([mic.asked.length, mic.closed()]).toEqual([1, true]);
+    t.press("말하기");
+    await t.tick();
+    mic.asked.at(-1)!.grant();
+    await t.tick();
+    expect([mic.asked.length, !!t.button("다 말했어요")]).toEqual([2, true]);
+  });
+  it.each(["complete", "stopped", "error"])("its reply over (%s): the same 3 s (#707)", async (status) => {
+    const t = await unfinished();
+    run.live = reply(1);
+    expect(await shows(t)).toMatch(/^0:0\d$/);
+    clocked();
+    t.rows.splice(0, 9, ...pair(1, Date.now(), { status }));
+    run.live = null;
+    t.qc.setQueryData(["conversation", "CA"], (c: object) => ({ ...c, title: "끝" }));
+    expect(await shows(t)).toBe("its turn");
+    await passes(BACK - 200);
+    expect(back(t)).toBe(false);
+    await passes(200);
+    expect([back(t), mic.closed()]).toEqual([true, true]);
+  });
+  it.each(["denied", "silent", "failed", "short", "hidden", "meeting", "shown"] as const)(
+    "%s: it stays (#707)",
+    async (why) => {
+      const t = await scene();
+      clocked();
+      const meeting = vi.spyOn(recorder, "active").mockReturnValue(why === "meeting");
+      t.press("말하기");
+      await t.tick();
+      if (why === "denied") mic.asked[0]!.deny();
+      if (why === "short") {
+        await on(t, "listening");
+        t.press("다 말했어요");
+      }
+      if (why === "silent" || why === "failed" || why === "shown") {
+        for (const s of STAGES.slice(1, 4)) await on(t, s);
+        if (why === "failed") t.written[0]!.no(new ApiError(500, "dictation_failed"));
+        else t.written[0]!.ok(why === "silent" ? "" : "내일 날씨");
+      }
+      if (why === "hidden") for (const on of [true, false]) await hide(t, on);
+      await t.tick();
+      await passes(60_000);
+      expect([back(t), !!t.button(why === "shown" ? "보내기" : "눌러서 말하기")]).toEqual([false, true]);
+      if (why !== "meeting") return;
+      expect([mic.asked.length, t.said().includes(DICTATION_TEXT.meeting)]).toEqual([0, true]);
+      // Recorded no more: counted from there.
+      meeting.mockReturnValue(false);
+      await passes(0);
+      await passes(BACK - 1);
+      expect(back(t)).toBe(false);
+      await passes(1);
+      expect([back(t), mic.asked.length]).toEqual([true, 0]);
+    },
+  );
+  it("its turn shown, whether the run is over still being read: counted as it is shown (#707)", async () => {
+    const t = await unfinished();
+    clocked();
+    expect(await shows(t)).toBe("waiting");
+    ended(t);
+    unanswered();
+    await wait(2100);
+    await t.tick();
+    expect(now(t)).toBe("its turn");
+    await passes(BACK);
+    expect([back(t), mic.closed()]).toEqual([true, true]);
+  });
+  it("말하기, then 취소 before the microphone is allowed: a late yes opens nothing (#707)", async () => {
+    const t = await scene();
+    await turn(t);
+    mic.asked[0]!.grant();
+    await t.tick();
+    expect([mic.closed(), !!t.button("눌러서 말하기")]).toEqual([true, true]);
+  });
+  it("말하기 while an answer is being made by the list: waited for, the microphone off (#707)", async () => {
+    const t = await unfinished();
+    expect(await shows(t)).toBe("waiting");
+    const n = mic.asked.length;
+    t.press("✕ 말하기 끝내기");
+    await t.tick();
+    t.press("말하기");
+    await t.tick();
+    expect([now(t), mic.asked.length]).toEqual(["waiting", n]);
+    page!.unmount();
+    // Whether one is being made cannot be read: not waited for, here either.
+    const t2 = await unfinished({ runFails: true });
+    expect(await shows(t2)).toBe("its turn");
+    t2.press("✕ 말하기 끝내기");
+    await t2.tick();
+    t2.press("말하기");
+    await t2.tick();
+    expect([mic.asked.length, !!t2.button("잠시만요")]).toEqual([n + 2, true]);
+  });
+  /** No 말하기 to be pressed: 보내기 in its place, off — over an empty composer, as ever. */
+  const noTalk = (t: T) => {
+    expect([!!t.area(), t.area()!.value, t.button("말하기")]).toEqual([true, "", undefined]);
+    expect(t.propsOf(t.button("보내기")!).disabled).toBe(true);
+  };
+  /** 말하기 is there, and one press of it listens. */
+  const listens = async (t: T) => {
+    const n = mic.asked.length;
+    t.press("말하기");
+    await t.tick();
+    mic.asked.at(-1)!.grant();
+    await t.tick();
+    expect([mic.asked.length, !!t.button("다 말했어요")]).toEqual([n + 1, true]);
+  };
+  const F1 = { id: "F1", conversationId: "CA", messageId: null, name: "a.txt", kind: "txt", size: 1 };
+  /** The files' list, answered by hand from now on. */
+  const listing = () => {
+    const answers: { ok: (v: unknown) => void; no: (e: unknown) => void }[] = [];
+    vi.mocked(files.list).mockImplementation(
+      () => new Promise((ok, no) => void answers.push({ ok: ok as (v: unknown) => void, no })),
+    );
+    return answers;
+  };
+  it.each(["there", "gone", "not read"] as const)(
+    "its message refused for a file, the files looked at: no 말하기 to press until that is over — the file %s (#707)",
+    async (how) => {
+      const t = await scene();
+      vi.spyOn(files, "upload").mockResolvedValue(F1 as never);
+      (t.input().onChange as (e: object) => void)({ target: { files: [new File(["x"], "a.txt")] } });
+      await t.type("되돌릴 글");
+      const answers = listing();
+      t.sent.mockRejectedValueOnce(new ApiError(409, "invalid_attachment"));
+      t.press("보내기");
+      await t.tick();
+      expect([t.sent.mock.calls.length, answers.length]).toEqual([1, 1]);
+      noTalk(t);
+      if (how === "not read") answers[0]!.no(new ApiError(500, "x"));
+      else answers[0]!.ok(how === "there" ? [F1] : []);
+      await t.tick();
+      expect([t.button("눌러서 말하기"), mic.asked.length]).toEqual([undefined, 0]);
+      if (how === "not read") {
+        // It waits beside the composer, and 말하기 is what it says.
+        expect(t.button("입력창으로")).toBeDefined();
+        await listens(t);
+      } else {
+        expect([t.area()!.value, t.button("말하기")]).toEqual(["되돌릴 글", undefined]);
+        expect(t.propsOf(t.button("보내기")!).disabled).toBe(false);
+      }
+      expect(t.sent).toHaveBeenCalledTimes(1);
+    },
+  );
+  /** A message refused for its file, for the tray to hand over. */
+  const refused = (t: T) => {
+    const attachments = [{ key: "a", name: "a.txt", status: "done", file: F1 } as never];
+    const e = {
+      target: "CA",
+      draft: null,
+      text: "되돌릴 글",
+      input: "되돌릴 글",
+      fileIds: ["F1"],
+      attachments,
+    };
+    t.outbox.add({ key: "K1", ...e });
+    t.outbox.fail("K1", "refused", "거절됐어요", "invalid_attachment");
+  };
+  it("…pressed in the very moment that begins, 말하기 still drawn: no panel, the message in (#707)", async () => {
+    const t = await scene();
+    refused(t);
+    await t.tick();
+    const answers = listing();
+    const back = t.outbox.usableComposer()!.take(t.outbox.get("K1")!);
+    t.press("말하기");
+    await t.tick();
+    noTalk(t);
+    answers[0]!.ok([F1]);
+    expect(await back).toBe(true);
+    await t.tick();
+    expect([t.area()!.value, mic.asked.length]).toEqual(["되돌릴 글", 0]);
+  });
+  it("…handed over while the panel is at its turn: 눌러서 말하기 is off until that is over (#707)", async () => {
+    const t = await scene();
+    await turn(t);
+    refused(t);
+    await t.tick();
+    const answers = listing();
+    const off = () => t.propsOf(t.button("눌러서 말하기")!).disabled;
+    expect(off()).toBe(false);
+    const back = t.outbox.usableComposer()!.take(t.outbox.get("K1")!);
+    await t.tick();
+    expect(off()).toBe(true);
+    t.press("눌러서 말하기");
+    await t.tick();
+    expect([mic.asked.length, !!t.button("눌러서 말하기")]).toEqual([1, true]);
+    answers[0]!.no(new ApiError(500, "x"));
+    expect(await back).toBe(false);
+    await t.tick();
+    t.press("눌러서 말하기");
+    await t.tick();
+    expect(mic.asked.length).toBe(2);
+  });
+  it.each(["a new chat's target checked", "깊이 조사 asked", "sent", "locked"] as const)(
+    "%s, the composer emptied: no 말하기 to press; over: one press listens (#707)",
+    async (why) => {
+      const checked = why.startsWith("a new");
+      gate.on = checked;
+      const t = await scene(checked ? "/" : undefined);
+      let no!: (e: unknown) => void;
+      const never = () => new Promise<never>((_ok, bad) => void (no = bad));
+      if (why === "locked") t.outbox.setLocked(true);
+      else {
+        await t.type("보낼 글");
+        t.asked.mockImplementation(never);
+        t.sent.mockImplementation(never);
+        t.press(why === "깊이 조사 asked" ? "깊이 조사" : "보내기");
+        await t.tick();
+        if (why !== "sent") await t.type("");
+      }
+      await t.tick();
+      noTalk(t);
+      if (why === "locked") t.outbox.setLocked(false);
+      else if (checked) gate.answers[0]!("go");
+      else no(new ApiError(400, "x"));
+      await t.tick();
+      if (t.area()!.value) await t.type("");
+      await listens(t);
+    },
+  );
   it.each(["silent", "failed", "short"] as const)(
     "%s: nothing sent, why is said, and its turn again",
     async (how) => {
@@ -548,7 +821,7 @@ describe("the panel (#655)", () => {
   const unanswered = () => vi.mocked(conversations.activeRun).mockImplementation(() => new Promise(() => {}));
   it("the time shown is from the question that reply was written for; not known to be one's: no time", async () => {
     const t = await scene();
-    t.press("말하기");
+    await turn(t);
     const at = Date.now();
     // Its question not in the list yet, however long its run took to be read.
     run.live = reply(2);
@@ -608,7 +881,7 @@ describe("the panel (#655)", () => {
   /** The panel open, over a list whose last answer is not finished. */
   const unfinished = async (o: Parameters<typeof scene>[1] = {}) => {
     const t = await scene("/c/CA", o);
-    t.press("말하기");
+    await turn(t);
     t.rows.push(...pair(1, Date.now() - 2_000));
     return t;
   };
@@ -685,7 +958,7 @@ describe("the panel (#655)", () => {
     async (st) => {
       vi.spyOn(files, "extract").mockResolvedValue({ status: "ok", code: null } as never);
       const t = await scene();
-      if (st === "turn") t.press("말하기");
+      if (st === "turn") await turn(t);
       else await talk(t, st);
       const file = {
         id: "F9",
@@ -708,7 +981,7 @@ describe("the panel (#655)", () => {
   it("a message come back: into the panel's empty composer, the panel gone; over words shown it waits in the tray", async () => {
     for (const st of ["turn", "shown"] as const) {
       const t = await scene();
-      if (st === "turn") t.press("말하기");
+      if (st === "turn") await turn(t);
       else await talk(t, st);
       await t.tick();
       const slot = t.outbox.usableComposer();
@@ -959,7 +1232,7 @@ describe("the panel (#655)", () => {
       await t.tick();
       const order: string[] = [];
       for (const st of STAGES) {
-        if (st === "asking" && !t.button("눌러서 말하기")) break;
+        if (st === "asking" && !t.button("잠시만요")) break;
         if (st === "closing" && !t.button("다 말했어요")) break;
         if (order.some((o) => o !== "offline" && o !== "reply")) break;
         await on(t, st);

@@ -17,6 +17,7 @@ export function NextSteps({ items, onPress }: { items: readonly string[]; onPres
       role="group"
       aria-label="이어서 할 일"
       data-testid="next-steps"
+      data-after-panel
       onPointerDown={() => (pressed.current = true)}
     >
       <p className="muted small" aria-hidden>

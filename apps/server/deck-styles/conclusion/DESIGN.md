@@ -20,7 +20,7 @@ colors:
     topic-1: "#1d5d8f"
     topic-2: "#2f7a5a"
     topic-3: "#6b4fa0"
-    ok: "#2f7a4a"
+    ok: "#2d7648"
     ok-soft: "#e6f4ea"
     warn: "#8a5a00"
     warn-soft: "#fff4d6"

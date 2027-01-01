@@ -335,7 +335,7 @@ describe("a style's file as it is read (#591 C1)", () => {
   let real: typeof import("node:fs");
   beforeAll(async () => (real = await vi.importActual("node:fs")));
   it("once; a wrong one fails that style alone, with why, until a restart", () => {
-    const wrong = file("basic").replace('ok: "#2e7d4f"', 'ok: "green"');
+    const wrong = file("basic").replace('ok: "#2b774b"', 'ok: "green"');
     read.mockClear();
     read.mockImplementationOnce(() => wrong);
     expect(() => deckHtml("발표", ["# 하나"])).toThrow("bad value: colors.light.ok");

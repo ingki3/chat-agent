@@ -493,12 +493,12 @@ export function registerPublicLinkRoutes(app: FastifyInstance, o: PublicLinkRout
       if (format !== undefined && format !== "html" && format !== "png" && format !== "pdf")
         return gone(reply);
       const kind = r.live.artifact.kind;
-      const send = (type: string, body: string | Buffer, ext: string) =>
+      const send = (type: string, body: string | Buffer, ext: string, cut?: boolean) =>
         reply
           .headers(PUBLIC_HEADERS)
           // A download is never rendered by the page; if a browser shows it anyway it is as sandboxed as the original.
           .header("Content-Security-Policy", artifactCsp([]))
-          .header("Content-Disposition", attachment(r.title, ext))
+          .header("Content-Disposition", attachment(r.title, ext, cut))
           .type(type)
           .send(body);
       if (format === undefined) {
@@ -525,7 +525,8 @@ export function registerPublicLinkRoutes(app: FastifyInstance, o: PublicLinkRout
           .header("Content-Security-Policy", artifactCsp([]))
           .send({ error: out.code });
       }
-      return send(out.type, out.body, format);
+      // This page runs no script that could say that a picture is cut: its name does (#706).
+      return send(out.type, out.body, format, out.cut);
     },
   );
 }
