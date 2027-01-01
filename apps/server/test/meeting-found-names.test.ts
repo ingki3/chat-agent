@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { meetingLines, meetingLineText, type MeetingLine } from "@agentlee/shared";
 import { checkNames, namesShown, type OfferedName } from "../src/meetings/names.js";
+import { maskMeeting } from "../src/meetings/redact.js";
+import { KnownSecrets } from "../src/secrets/known.js";
 
 /**
  * #660: the names a model offers for a meeting's speakers, checked against the transcript it read — and which stored
@@ -83,6 +85,32 @@ describe("checkNames (C2, C3)", () => {
     ]);
   });
 
+  it("only a line as it was said is evidence", () => {
+    const registry = new KnownSecrets();
+    registry.add("SYNTH660 가나 다라마바");
+    const said: Said[] = [
+      [0, "저는 홍길동입니다"],
+      [0, "번호는 SYNTH660 가"],
+      [0, "나 다"],
+      [1, "라마바 저는 이하늘입니다"],
+      [2, "저는 박도윤입니다"],
+    ];
+    const masked = maskMeeting(
+      said.map(([, text]) => text),
+      undefined,
+      registry,
+    ).stored;
+    expect(masked[3]).toBe(" 저는 이하늘입니다");
+    const read = said.map(([speaker], i): Said => [speaker, masked[i]!, i * 5000]);
+    const offers = [offer(0, "홍길동", "00:00"), offer(1, "이하늘", "00:15"), offer(2, "박도윤", "00:20")];
+    const names = (lines: Said[]) =>
+      checkNames(made(lines), offers, new Set()).map((n) => `${n.speaker}:${n.name}`);
+    expect(names(read)).toEqual(["0:홍길동", "2:박도윤"]);
+    expect(names(said)).toEqual(["0:홍길동", "1:이하늘", "2:박도윤"]);
+    // Nor is it the speaker's own word for a name another line says.
+    expect(checkNames(made(read), [offer(1, "박도윤", "00:15", "00:20")], new Set())).toEqual([]);
+  });
+
   it("one name for two numbers, its spaces apart: both stay numbers — also when one of them would fail anyway", () => {
     const said: Said[] = [
       [0, "저는 홍길동입니다", 10_000],
@@ -151,6 +179,14 @@ describe("namesShown (C3, C5)", () => {
   it("one its line no longer says, or that is masked itself, is not shown", () => {
     expect(show(found(1, "이서연", "1.0"), found(0, "홍길동", "9.9"))).toEqual([]);
     expect(show(found(3, "[숨김]", "1.5"))).toEqual([]);
+  });
+
+  it("a name is looked for in what its line says alone", () => {
+    const says = (text: string) => namesShown([found(0, "숨김", "1.0")], made([[0, text]]));
+    expect(says("저는 숨김이라고 해요")).toHaveLength(1);
+    expect(says("[숨김] 저는 숨김이라고 해요")).toHaveLength(1);
+    expect(says("저는 [숨김]이라고 해요")).toEqual([]);
+    expect(namesShown([found(0, "홍길동", "1.0")], made([[0, "저는 홍[숨김]길동"]]))).toEqual([]);
   });
 });
 

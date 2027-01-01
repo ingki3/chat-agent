@@ -26,8 +26,8 @@ const TEXTS = {
   400: "그럼 시작하죠.",
 };
 type App = Awaited<ReturnType<typeof start>>;
-/** A line by its words: its speaker as the tool counts them (from 1), and its time as the transcript shows it. */
-type Of = (word: string) => { speaker: number; at: string };
+/** A line by its words: its speaker as the tool counts them (from 1), its time as the transcript shows it, its id. */
+type Of = (word: string) => { speaker: number; at: string; line: string };
 type Attempt = (of: Of) => FakeStep[];
 const NAMES = "meeting_speaker_names";
 const call = (input: Record<string, unknown>): FakeStep => ({ call: NAMES, input });
@@ -53,7 +53,7 @@ async function meeting(attempts: Attempt[], o: { question?: Attempt; texts?: Rec
     const snap = t.app.meetings!.snapshot(id, { original: true })!;
     const l = meetingLines(snap.transcript).find((x) => x.kind === "speech" && x.text.includes(word));
     if (l?.kind !== "speech") throw new Error(`no line with ${word}`);
-    return { speaker: l.speaker! + 1, at: meetingStamp(l.startMs) };
+    return { speaker: l.speaker! + 1, at: meetingStamp(l.startMs), line: l.id };
   };
   const runtime = new FakeRuntime({
     runTools: true,
@@ -172,14 +172,35 @@ it("C4: called twice — the last one of the right shape replaces them all; one 
 });
 
 it("C4: replacing them fails halfway — all of the earlier ones stay, the minutes are made", async () => {
-  const x = await meeting([
-    (of) => [call({ speakers: [KIM(of)] }), call({ speakers: [HONG(of), { ...KIM(of) }] }), MINUTES],
-  ]);
+  const LEE = (of: Of) => ({
+    ...HONG(of),
+    speaker: of("이하늘").speaker,
+    name: "이하늘",
+    at: [of("이하늘").at],
+  });
+  const x = await meeting(
+    [
+      (of) => [
+        call({ speakers: [KIM(of), HONG(of)] }),
+        call({ speakers: [LEE(of), { ...HONG(of), name: "홍길" }] }),
+        MINUTES,
+      ],
+    ],
+    { texts: { ...TEXTS, 400: "이하늘입니다. 그럼 시작하죠." } },
+  );
+  // The second of the new ones: the earlier ones are gone by then, and the first new one is in.
   x.t.db.$client.exec(
-    "create trigger refuse before insert on meeting_speaker_names when new.name = '홍길동' begin select raise(abort, 'refused'); end",
+    `create trigger refuse before insert on meeting_speaker_names
+     when new.name = '홍길' and (select group_concat(name) from meeting_speaker_names) = '이하늘'
+     begin select raise(abort, 'refused'); end`,
   );
   expect(await x.finish()).toBe("done");
-  expect(await names(x)).toEqual([`${x.of("지내시죠").speaker}:김팀장?`]);
+  expect(x.rows()).toEqual(
+    [
+      { speaker: x.of("지내시죠").speaker, name: "김팀장", line: x.of("김팀장").line },
+      { speaker: x.of("홍길동").speaker, name: "홍길동", line: x.of("홍길동").line },
+    ].sort((a, b) => a.speaker - b.speaker),
+  );
   expect(x.minutes()).toHaveLength(1);
 });
 
@@ -369,6 +390,29 @@ it("C5: a value known before is no name; one registered later takes the name awa
   await x.t.app.storedRescrub!.idle();
   await gone();
   knownSecrets.remove(longer);
+});
+
+it("C2: a line not as it was said is no evidence, as it is stored too", async () => {
+  const value = "SYNTH660Gamma이름은";
+  knownSecrets.add(value);
+  closers.push(() => knownSecrets.remove(value));
+  const x = await meeting(
+    [
+      (of) => [
+        call({
+          speakers: [
+            { speaker: of("이하늘").speaker, name: "이하늘", at: [of("이하늘").at], why: "" },
+            { speaker: of("박도윤").speaker, name: "박도윤", at: [of("박도윤").at], why: "" },
+          ],
+        }),
+        MINUTES,
+      ],
+    ],
+    { texts: { ...TEXTS, 100: "SYNTH660Gamma", 201: "이름은 이하늘입니다.", 302: "저는 박도윤입니다." } },
+  );
+  expect(await x.finish()).toBe("done");
+  expect(x.tool()).toContain(":  이하늘입니다.");
+  expect(await names(x)).toEqual([`${x.of("박도윤").speaker}:박도윤?`]);
 });
 
 it("C5: a name itself registered later: a number — before the row is masked and after, when both read the same", async () => {

@@ -381,18 +381,20 @@ describe("templates", () => {
       '이름은 지금 대본에서 "화자 n" 바로 뒤 괄호 안에 있는 것만 쓴다. `화자 1(홍길동)`은 사용자가 적은 이름이니 그대로 쓰고 "(추정)"을 붙이지 않는다.',
       "괄호가 없는 화자는 소개하거나 부르는 말이 있어도, 앞의 답에 이름이 있어도 번호로 쓴다.",
       "끝까지 읽은 뒤 `meeting_speaker_names`를 **한 번** 부른다.",
-      "회의록에는 도구의 답에 적힌 이름만 그대로 쓴다",
-      "오류가 나면 앞서 성공한 답을 쓰고, 그것도 없으면 모두 번호로 쓴다.",
+      '회의록에서는 화자마다 도구의 답에 적힌 표기를 그대로 쓴다(`화자 1 → 홍길동(추정)`이면 "홍길동(추정)", `화자 2 → 박도윤`이면 "박도윤", `화자 3 → 화자 3`이면 "화자 3"). 내가 낸 이름과 달라도 답의 표기를 쓰고, 답에 없는 화자는 번호로 쓴다. 오류가 나면 앞서 성공한 답을 쓰고, 그것도 없으면 모두 번호로 쓴다.',
       '이름이 같은 화자는 한 줄로 합치고("홍길동 — 화자 1, 3"), 그 가운데 하나라도 "(추정)"이 없으면 "(추정)"을 붙이지 않는다.',
     ])
       expect(meeting.text).toContain(rule);
+    // What the tool gave back is used, whatever was offered: nothing in the instruction goes by the offered name.
+    expect(meeting.text.match(/내가 낸 이름[^.]*\./g)).toEqual([
+      "내가 낸 이름과 달라도 답의 표기를 쓰고, 답에 없는 화자는 번호로 쓴다.",
+    ]);
     // C14: when a number stays a number.
     const finding = meeting.text.slice(meeting.text.indexOf("## 화자의 이름 찾기"));
     for (const not of [
       "대답이 부른 말에 이어지는지",
       "다른 사람이 대신 답했을 수 있으면",
       "묻는 말과 그 대답이 함께 있으면 두 사람의 말이 한 줄에 섞인 것",
-      "대본이 몇 줄뿐이라 앞뒤 이야기가 없으면",
       "일, 물건, 역할, 상태를 뜻하는 낱말",
       "농담",
       "예로 든 말",
@@ -401,6 +403,11 @@ describe("templates", () => {
       "같은 직함으로 불린 사람이 둘이면 둘을 구별하는 이름이 없는 한 둘 다 `null`이다.",
     ])
       expect(finding).toContain(not);
+    // A short transcript: the whole rule, with no exception.
+    expect(finding.split("\n").filter((l) => /몇 줄|앞뒤 이야기/.test(l))).toEqual([
+      "- 대본이 몇 줄뿐이라 앞뒤 이야기가 없으면 모든 화자가 `null`이다. 성과 이름이 분명한 자기소개도 예외가 아니다.",
+    ]);
+    expect(finding).not.toContain("아닌 한");
     for (const line of meeting.text.split("\n").filter((l) => l.includes("회의록")))
       expect(line).not.toMatch(/`html`/);
   });
