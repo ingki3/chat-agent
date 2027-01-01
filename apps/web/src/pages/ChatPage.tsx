@@ -104,6 +104,7 @@ import {
   type Outgoing,
 } from "../chat/outbox.js";
 import { TopBar } from "../Shell.js";
+import { useShareWindow } from "../shares/share-window.js";
 import { CONVERSATIONS_KEY, ConvMenu } from "../Sidebar.js";
 import { ResearchToggle } from "../citations/ResearchToggle.js";
 import { ReferencesButton } from "../citations/ReferencesExport.js";
@@ -182,6 +183,7 @@ export function ChatPage() {
   // Every request of the conversation's and its messages' reads (retries too) starts a check of its finance charts
   // and tables (#306 replan RX1).
   const readStarts = useReadStarts();
+  const [openShare, shareWindow] = useShareWindow();
   const conv = useQuery({
     queryKey: ["conversation", id],
     queryFn: () => {
@@ -980,7 +982,8 @@ export function ChatPage() {
         {conv.data?.owned === true && <ResearchToggle c={conv.data} />}
         {conv.data && <ReferencesButton conversationId={conv.data.id} />}
         {/* Only the server-confirmed owner manages it (#52): a shared reader gets no menu, no share dialog. */}
-        {conv.data?.owned === true && <ConvMenu c={conv.data} />}
+        {conv.data?.owned === true && <ConvMenu c={conv.data} onShare={openShare} />}
+        {shareWindow}
       </TopBar>
       {/* The conversation column keeps its place in every conversation (review r1 P2): a meeting found out once the
           conversation has loaded only adds its panel beside it — the thread, its scroll watch and the composer's

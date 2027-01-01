@@ -109,6 +109,22 @@ describe("conversations", () => {
     expect(seen).toEqual(all);
   });
 
+  it("a new name moves nothing: the order and the time stay (#712)", async () => {
+    const { mom, store, f } = await start();
+    const ids: string[] = [];
+    for (let i = 0; i < 3; i++) {
+      ids.unshift(store.create(f.users.owner.id, { title: `대화 ${i}` }).id);
+      await new Promise((r) => setTimeout(r, 2));
+    }
+    const before = parseList((await mom.get("/api/conversations")).json());
+    expect(before.map((c) => c.id)).toEqual(ids);
+    const renamed = Conversation.parse(
+      (await mom.patch(`/api/conversations/${ids[2]}`, { title: "바꾼 이름" })).json(),
+    );
+    expect([renamed.title, renamed.updatedAt]).toEqual(["바꾼 이름", before[2]!.updatedAt]);
+    expect(parseList((await mom.get("/api/conversations")).json())).toEqual([before[0], before[1], renamed]);
+  });
+
   it("keeps conversations apart: a message id from another conversation is not found", async () => {
     const { mom } = await start();
     const a = Conversation.parse((await mom.post("/api/conversations")).json());

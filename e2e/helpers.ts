@@ -65,6 +65,16 @@ export async function signIn(page: Page, baseURL: string, who: { email: string; 
 }
 
 /**
+ * Signs `page` in as a fresh account of its own: for a test that opens a conversation from the sidebar, which shows the
+ * ten most recent only (#712) — in an account several tests share, the others' new ones push it off.
+ */
+export async function ownAccount(page: Page, baseURL: string, label: string) {
+  const me = await newMember(page.context().browser()!, baseURL, label);
+  await signIn(page, baseURL, me);
+  return me;
+}
+
+/**
  * Unfolds an answer's source list (#150: folded behind its summary by default — only unverified rows show; #400:
  * the data sources fold with it). A list with nothing to fold (citations alone, every one failed) has no toggle
  * and is left as it is.

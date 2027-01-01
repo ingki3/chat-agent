@@ -1,11 +1,21 @@
 import { expect, test } from "@playwright/test";
-import { ADMIN, MOM, SON, csrf, newConversation, useAccount } from "./helpers.js";
+import {
+  ADMIN,
+  MOM,
+  SON,
+  csrf,
+  newConversation,
+  newMember,
+  ownAccount,
+  signIn,
+  useAccount,
+} from "./helpers.js";
 
 test("drawer opens and closes on narrow screens; moving to a conversation closes it", async ({
   page,
   baseURL,
 }, info) => {
-  await useAccount(page, MOM);
+  await ownAccount(page, baseURL!, "shell-drawer");
   const c = await newConversation(page.request, baseURL!, `서랍 ${info.project.name} ${Date.now()}`);
   await page.goto("/");
   const sidebar = page.getByTestId("sidebar");
@@ -37,14 +47,15 @@ test("each family member sees only their own conversations, after reload and in 
   const tag = `${info.project.name}-${Date.now()}`;
   const people = [
     { who: ADMIN, title: `아빠 대화 ${tag}` },
-    { who: MOM, title: `엄마 대화 ${tag}` },
-    { who: SON, title: `아들 대화 ${tag}` },
+    { who: await newMember(browser, baseURL!, "shell-mom"), title: `엄마 대화 ${tag}` },
+    { who: await newMember(browser, baseURL!, "shell-son"), title: `아들 대화 ${tag}` },
   ];
   const pages = [];
   for (const p of people) {
     const ctx = await browser.newContext({ baseURL: baseURL! });
     const page = await ctx.newPage();
-    await useAccount(page, p.who);
+    if ("temporaryPassword" in p.who) await signIn(page, baseURL!, p.who);
+    else await useAccount(page, p.who);
     await newConversation(page.request, baseURL!, p.title);
     pages.push({ ...p, ctx, page });
   }
@@ -61,7 +72,10 @@ test("each family member sees only their own conversations, after reload and in 
   // Another browser (a fresh context) signed in as mom sees the same list.
   const other = await browser.newContext({ baseURL: baseURL! });
   const otherPage = await other.newPage();
-  await useAccount(otherPage, MOM);
+  await otherPage.request.post("/api/auth/login", {
+    data: { email: people[1]!.who.email, password: "admin-e2e-password-1" },
+    headers: csrf(baseURL!),
+  });
   await otherPage.goto("/");
   if (info.project.name === "mobile") await otherPage.getByRole("button", { name: "메뉴 열기" }).click();
   await expect(otherPage.getByTestId("sidebar").getByText(`엄마 대화 ${tag}`)).toBeVisible();
@@ -142,7 +156,7 @@ test("going back to a conversation that is still streaming does not repeat the t
   page,
   baseURL,
 }, info) => {
-  await useAccount(page, SON);
+  await ownAccount(page, baseURL!, "shell-back");
   const other = await newConversation(page.request, baseURL!, `다른 ${Date.now()}`);
   await page.goto("/");
   // Long enough (~15 s) that the check below happens while the reply is still streaming.
@@ -173,7 +187,7 @@ test("going back to a conversation that is still streaming does not repeat the t
 
 test("drawer: focus moves in and back, and Back never reopens it", async ({ page, baseURL }, info) => {
   test.skip(info.project.name !== "mobile", "the drawer exists on narrow screens");
-  await useAccount(page, MOM);
+  await ownAccount(page, baseURL!, "shell-focus");
   const c = await newConversation(page.request, baseURL!, `포커스 ${Date.now()}`);
   await page.goto("/settings");
   const sidebar = page.getByTestId("sidebar");
@@ -203,34 +217,4 @@ test("widening the window with the drawer open leaves a usable page", async ({ p
   expect(await page.locator("main").evaluate((m) => (m as HTMLElement).inert)).toBe(false);
   await page.getByText("어둡게").click();
   await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
-});
-
-test("long lists load more: conversations and older messages", async ({ page, browser, baseURL }) => {
-  // Its own account, so 55 extra conversations push no other test's items off the first page.
-  const admin = await browser.newContext({ baseURL: baseURL! });
-  const adminPage = await admin.newPage();
-  await useAccount(adminPage, ADMIN);
-  const email = `pages-${Date.now()}-${Math.round(Math.random() * 1e6)}@example.com`;
-  const created = await adminPage.request.post("/api/admin/users", {
-    data: { name: "목록", email },
-    headers: csrf(baseURL!),
-  });
-  const { temporaryPassword } = (await created.json()) as { temporaryPassword: string };
-  await admin.close();
-  await page.request.post("/api/auth/login", {
-    data: { email, password: temporaryPassword },
-    headers: csrf(baseURL!),
-  });
-  await page.request.post("/api/auth/password", {
-    data: { currentPassword: temporaryPassword, newPassword: "pages-password-1" },
-    headers: csrf(baseURL!),
-  });
-  for (let i = 0; i < 55; i++) await newConversation(page.request, baseURL!, `목록 ${i}`);
-  await page.setViewportSize({ width: 1200, height: 800 });
-  await page.goto("/");
-  const sidebar = page.getByTestId("sidebar");
-  await expect(sidebar.getByRole("button", { name: "더 보기" })).toBeVisible();
-  const before = await sidebar.getByTestId("conv").count();
-  await sidebar.getByRole("button", { name: "더 보기" }).click();
-  await expect.poll(() => sidebar.getByTestId("conv").count()).toBeGreaterThan(before);
 });

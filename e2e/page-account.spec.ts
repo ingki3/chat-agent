@@ -1,5 +1,5 @@
 import { expect, test, type Browser, type BrowserContext, type Page } from "@playwright/test";
-import { csrf, newMember, signIn } from "./helpers.js";
+import { csrf, newConversation, newMember, signIn } from "./helpers.js";
 
 /**
  * #510: the browser's session becomes another account's while a page still shows the last one's screens. The page says
@@ -168,6 +168,149 @@ test.describe("the session is another account's, and the page does not know", ()
     await expect(whoami(a.page)).toHaveText(b.name);
     expect(seen).toEqual([{ account: a.id, status: 409 }]);
     expect(await holds(b)).toBe(false);
+  });
+});
+
+test.describe("the conversation lists go through the account check (#712)", () => {
+  /** Notes whether `title` was ever on the page while it still showed `w`'s screens. */
+  const watch = (w: Who, title: string) =>
+    w.page.evaluate(
+      ([name, text]) => {
+        const seen = window as unknown as { leaked: boolean };
+        seen.leaked = false;
+        const look = () => {
+          const who = document.querySelector("[data-testid=whoami]")?.textContent;
+          if (who === name && document.querySelector("#root")?.textContent?.includes(text!))
+            seen.leaked = true;
+        };
+        new MutationObserver(look).observe(document, { childList: true, subtree: true, characterData: true });
+      },
+      [w.name, title],
+    );
+  const leaked = (w: Who) => w.page.evaluate(() => (window as unknown as { leaked: boolean }).leaked);
+  /** Every read of a conversation list (`path`: or of one conversation) the page makes from now on. */
+  const reads = (page: Page, path = "/api/conversations") => {
+    const seen: { account: string | undefined; status: number }[] = [];
+    page.on("response", (r) => {
+      if (r.request().method() === "GET" && new URL(r.url()).pathname === path)
+        seen.push({ account: r.request().headers()["x-agentlee-account"], status: r.status() });
+    });
+    return seen;
+  };
+
+  for (const how of ["opened", "더 보기"])
+    test(`모든 대화: ${how}`, async ({ browser, baseURL, isMobile }) => {
+      const [a, b] = [await member(browser, baseURL!, "pa-r"), await member(browser, baseURL!, "pa-s")];
+      const title = `합성 대화 ${b.name}`;
+      await newConversation(b.page.request, baseURL!, title);
+      if (how === "더 보기")
+        for (let i = 0; i < 55; i++) await newConversation(a.page.request, baseURL!, `내 대화 ${i}`);
+      await a.page.goto(how === "opened" ? "/settings" : "/conversations");
+      const more = a.page.locator("main").getByRole("button", { name: "더 보기" });
+      // This account's own lists are read by now.
+      if (how === "opened") await expect(a.page.getByText("아직 대화가 없어요.")).toBeAttached();
+      else await expect(more).toBeVisible();
+      await watch(a, title);
+      await become(a.ctx, b);
+      const seen = reads(a.page);
+      if (how === "더 보기") await more.click();
+      else {
+        if (isMobile) await a.page.getByRole("button", { name: "메뉴 열기" }).click();
+        await a.page.getByRole("link", { name: "모든 대화 보기" }).click();
+      }
+      await expect(whoami(a.page)).toHaveText(b.name);
+      expect(seen[0]).toEqual({ account: a.id, status: 409 });
+      // The new account's own screens then have its own.
+      await expect(a.page.getByTestId("all-conv")).toHaveText([new RegExp(title)]);
+      expect(await leaked(a)).toBe(false);
+    });
+
+  test("the sidebar's reads: refused, the screens are locked at once", async ({ browser, baseURL }) => {
+    const [a, b] = [await member(browser, baseURL!, "pa-v"), await member(browser, baseURL!, "pa-w")];
+    const c = await newConversation(a.page.request, baseURL!, `합성 대화 ${a.name}`);
+    const shared = await a.page.request.post(`/api/conversations/${c.id}/shares`, {
+      data: { target: { audience: "users", userIds: [b.id] }, mode: "live" },
+      headers: csrf(baseURL!),
+    });
+    expect(shared.status()).toBe(201);
+    // Its own first read of what is shared with it is over before the switch: the next one is the one looked at.
+    const first = a.page.waitForResponse((r) => new URL(r.url()).pathname === "/api/shared-with-me");
+    await a.page.goto("/settings");
+    await (await first).finished();
+    await expect(a.page.getByTestId("sidebar").getByTestId("conv")).toHaveCount(1);
+    await a.page.evaluate((name) => {
+      const seen = window as unknown as { leaked: boolean };
+      seen.leaked = false;
+      const look = () => {
+        if (document.querySelector("[data-testid=whoami]")?.textContent !== name) return;
+        if (document.querySelector("[data-testid=shared-item]")) seen.leaked = true;
+      };
+      new MutationObserver(look).observe(document, { childList: true, subtree: true });
+    }, a.name);
+    // These two wait until the end.
+    let hold = true;
+    const held: (() => void)[] = [];
+    for (const url of [/\/api\/conversations(\?|$)/, /\/api\/auth\/state$/])
+      await a.page.route(url, async (route) => {
+        if (hold) await new Promise<void>((go) => held.push(go));
+        await route.fallback().catch(() => undefined);
+      });
+    const seen = reads(a.page, "/api/shared-with-me");
+    await become(a.ctx, b);
+    await a.page.waitForTimeout(5_500);
+    await a.page.evaluate(() => window.dispatchEvent(new Event("visibilitychange")));
+    await expect.poll(() => seen[0]).toEqual({ account: a.id, status: 409 });
+    await expect(a.page.getByTestId("auth-lock")).toBeVisible();
+    hold = false;
+    for (const go of held.splice(0)) go();
+    await expect(whoami(a.page)).toHaveText(b.name);
+    await expect(a.page.getByTestId("shared-item")).toHaveCount(1);
+    expect(await leaked(a)).toBe(false);
+  });
+
+  test("one conversation on screen, shared with this account: never in its own list", async ({
+    browser,
+    baseURL,
+  }) => {
+    const [a, b] = [await member(browser, baseURL!, "pa-t"), await member(browser, baseURL!, "pa-u")];
+    const c = await newConversation(b.page.request, baseURL!, `합성 대화 ${b.name}`);
+    const shared = await b.page.request.post(`/api/conversations/${c.id}/shares`, {
+      data: { target: { audience: "users", userIds: [a.id] }, mode: "live" },
+      headers: csrf(baseURL!),
+    });
+    expect(shared.status()).toBe(201);
+    await a.page.goto(`/c/${c.id}`);
+    await expect(a.page.locator(".topbar .title")).toHaveText(c.title);
+    const own = a.page.getByTestId("sidebar").getByTestId("conv");
+    await expect(own).toHaveCount(0);
+    await a.page.evaluate((name) => {
+      const seen = window as unknown as { leaked: boolean };
+      seen.leaked = false;
+      const look = () => {
+        if (document.querySelector("[data-testid=whoami]")?.textContent !== name) return;
+        if (document.querySelector("[data-testid=sidebar] [data-testid=conv]")) seen.leaked = true;
+      };
+      new MutationObserver(look).observe(document, { childList: true, subtree: true });
+    }, a.name);
+    // These two wait until the end.
+    let hold = true;
+    const held: (() => void)[] = [];
+    for (const url of [/\/api\/conversations(\?|$)/, /\/api\/auth\/state$/])
+      await a.page.route(url, async (route) => {
+        if (hold) await new Promise<void>((go) => held.push(go));
+        await route.fallback().catch(() => undefined);
+      });
+    const seen = reads(a.page, `/api/conversations/${c.id}`);
+    await become(a.ctx, b);
+    await a.page.waitForTimeout(5_500);
+    await a.page.evaluate(() => window.dispatchEvent(new Event("visibilitychange")));
+    await expect.poll(() => seen[0]).toEqual({ account: a.id, status: 409 });
+    await expect(a.page.getByTestId("auth-lock")).toBeVisible();
+    expect(await leaked(a)).toBe(false);
+    hold = false;
+    for (const go of held.splice(0)) go();
+    await expect(whoami(a.page)).toHaveText(b.name);
+    expect(await leaked(a)).toBe(false);
   });
 });
 
