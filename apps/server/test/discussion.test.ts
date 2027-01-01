@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   ARTIFACT_LIMITS,
@@ -23,7 +24,7 @@ import { FakeRuntime, releaseGate, type FakeScript, type FakeStep } from "../src
 import { DISCUSSION_FIXTURE, fixtureText } from "../src/runtime/fake-discussion.js";
 import { knownSecrets } from "../src/secrets/known.js";
 import { createFamily, shareWithShared, type Family } from "./helpers/permission-matrix.js";
-import { closers, Counting, failingWrites, MIN, scripted, statusIs, until } from "./helpers/research.js";
+import { closers, Counting, failingWrites, MIN, scripted, statusIs, tmp, until } from "./helpers/research.js";
 
 /**
  * 토론 (#665) on a real server: started, answered, approved and read over HTTP, the model alone scripted
@@ -50,7 +51,14 @@ afterEach(() => {
 });
 
 async function start(
-  o: { db?: Db; on?: boolean | undefined; clock?: ManualClock; script?: FakeScript; family?: Family } = {},
+  o: {
+    db?: Db;
+    on?: boolean | undefined;
+    clock?: ManualClock;
+    script?: FakeScript;
+    family?: Family;
+    dataDir?: string;
+  } = {},
 ) {
   const db = o.db ?? createTestDb();
   const fake = new FakeRuntime({ runTools: true, script: o.script ?? scripted(() => undefined) });
@@ -59,13 +67,20 @@ async function start(
   runtimes.register(counting);
   runtimes.register(new FakeRuntime({ id: "codex", runTools: true }));
   const on = o.on ?? true;
-  const app = await buildApp(loadConfig({ NODE_ENV: "test", ...(on ? { DISCUSSION_ENABLED: "1" } : {}) }), {
-    db,
-    logger: false,
-    runtimes,
-    runs: { flushMs: 0 },
-    research: o.clock ? { clock: o.clock } : {},
-  });
+  const app = await buildApp(
+    loadConfig({
+      NODE_ENV: "test",
+      ...(on ? { DISCUSSION_ENABLED: "1" } : {}),
+      ...(o.dataDir ? { DATA_DIR: o.dataDir } : {}),
+    }),
+    {
+      db,
+      logger: false,
+      runtimes,
+      runs: { flushMs: 0 },
+      research: o.clock ? { clock: o.clock } : {},
+    },
+  );
   closers.push(() => app.close());
   await app.ready();
   const f = o.family ?? (await createFamily(app));
@@ -342,6 +357,7 @@ describe("토론: the course (C5–C7, C11, C12, C14, C18, C19)", () => {
       expect(ctx.mcp).toBeUndefined();
       expect(ctx.history).toEqual([]);
       expect(ctx.systemPrompt).not.toContain("비밀스러운 취향");
+      expect(ctx.systemPrompt).not.toContain(defaultTemplates().research.body);
       expect(ctx.systemPrompt).toMatch(/# 토론: /);
     }
     // The card, the closing as a usual answer, the document.
@@ -410,11 +426,35 @@ describe("토론: the course (C5–C7, C11, C12, C14, C18, C19)", () => {
     for (const ctx of t.fake.contexts) expect(ctx.systemPrompt).toContain(defaultTemplates().youth.body);
   });
 
-  it("the earlier files of the conversation are no part of it", async () => {
-    const t = await start();
-    const { id } = await begin(t);
-    expect(t.app.research!.get(id)!.fileIds).toBe("[]");
-    expect(t.app.research!.get(id)!.kind).toBe("discussion");
+  it("words alone (C1): a file sent with the topic is refused, one sent earlier is no part of it", async () => {
+    const t = await start({ dataDir: path.join(tmp(), "data") });
+    const c = newChat(t);
+    const upload = async () => {
+      const r = await t.app.inject({
+        method: "POST",
+        url: `/api/conversations/${c}/files`,
+        headers: {
+          host: "localhost:3000",
+          cookie: t.owner,
+          origin: "http://localhost:3000",
+          [CSRF_HEADER]: "1",
+          "x-upload-id": crypto.randomUUID(),
+          "x-file-name": encodeURIComponent("메모.txt"),
+          "content-type": "application/octet-stream",
+        },
+        payload: Buffer.from("앞서 붙인 글"),
+      });
+      expect(r.statusCode, r.body).toBe(201);
+      return r.json().id as string;
+    };
+    const fileId = await upload();
+    const refused = await ask(t, c, "주제", { fileIds: [fileId] });
+    expect([refused.statusCode, refused.json()]).toEqual([400, { error: "invalid_attachment" }]);
+    expect(t.app.conversations!.messages(c, { limit: 9 })).toEqual([]);
+    t.app.files!.attach(c, t.app.conversations!.append(c, { role: "user", parts: [] }).id, [fileId]);
+    const r = await ask(t, c, "주제");
+    const row = t.app.research!.get(DiscussionJob.parse(r.json().job).id)!;
+    expect([row.kind, row.fileIds]).toEqual(["discussion", "[]"]);
   });
 
   it("a tool the model names is not run", async () => {
