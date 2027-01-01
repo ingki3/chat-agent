@@ -892,6 +892,7 @@ export const files = sqliteTable(
         "jpg",
         "webp",
         "m4a",
+        "aac",
         "mp3",
         "wav",
         "mp4",

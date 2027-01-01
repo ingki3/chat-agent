@@ -72,7 +72,7 @@ export const OCR_KINDS: ReadonlySet<FileKind> = new Set(["pdf", "png", "jpg"]);
  * Settled as `extract_unsupported` without starting the worker: it reads the whole file first (a made video may be
  * 1 GB) and answers one over the upload size with `extract_changed`, which would tell the user the wrong thing.
  */
-export const NO_TEXT_KINDS: ReadonlySet<FileKind> = new Set(["webp", "m4a", "mp3", "wav", "mp4"]);
+export const NO_TEXT_KINDS: ReadonlySet<FileKind> = new Set(["webp", "m4a", "aac", "mp3", "wav", "mp4"]);
 
 /** What the worker answers. */
 export type WorkerSegment = {

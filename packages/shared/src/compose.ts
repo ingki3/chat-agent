@@ -115,7 +115,7 @@ export const ComposeTimeline = z
       .array(
         z
           .object({
-            fileId: FileId.describe("An audio file (mp3/m4a/wav) — or a video whose sound is used."),
+            fileId: FileId.describe("An audio file (mp3/m4a/aac/wav) — or a video whose sound is used."),
             startSec: Sec,
           })
           .strict(),

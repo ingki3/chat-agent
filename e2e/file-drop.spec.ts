@@ -37,7 +37,7 @@ const COVER = "여기에 놓으면 첨부돼요";
 const NOTICE = "파일은 대화 화면에서 놓아 주세요.";
 // zip is among them since #372 (unpacked by the server).
 const UNSUPPORTED =
-  "지원하지 않는 형식이에요. PDF·한글·Word·Excel·CSV·PowerPoint·텍스트·PNG·JPG·WebP·음성(M4A·MP3·WAV)·영상(MP4·MOV)·zip만 올릴 수 있어요.";
+  "지원하지 않는 형식이에요. PDF·한글·Word·Excel·CSV·PowerPoint·텍스트·PNG·JPG·WebP·음성(M4A·AAC·MP3·WAV)·영상(MP4·MOV)·zip만 올릴 수 있어요.";
 const TOO_MANY =
   "한 대화의 파일은 20개까지예요(에이전트가 만든 파일 포함). 다 차면 새 대화에서 이어서 해 주세요.";
 
@@ -643,6 +643,34 @@ test("C6 — 15 files sent, 7 dropped: 5 go, 2 fail on the limit; a shared reade
   } finally {
     await ctx.close();
   }
+});
+
+test("#702 C1·C3 — an .aac dropped on the conversation is attached and sent: a chip to download it, no player", async ({
+  page,
+  baseURL,
+}) => {
+  await useAccount(page, SON);
+  const c = await newConversation(page.request, baseURL!, `녹음 놓기 ${tag()}`);
+  await page.goto(`/c/${c.id}`);
+  await expect(page.locator(".topbar .title")).toHaveText(c.title);
+  // Two ADTS frames of 64 bytes (made here — no sound is played).
+  const frame = [0xff, 0xf1, 0x50, 0x40, 0x08, 0x1f, 0xfc, ...Array<number>(57).fill(0x21)];
+  const dropped = Date.now();
+  const r = await dropOn(
+    page.getByTestId("thread"),
+    await filesTransfer(page, [{ name: "녹음.aac", bytes: [...frame, ...frame], type: "audio/aac" }]),
+  );
+  expect(r).toMatchObject({ over: false, drop: false });
+  await oneMoreChip(page, 0, "녹음.aac", dropped, "thread");
+  await page.getByLabel("메시지 입력").fill("녹음 보냄");
+  await page.getByRole("button", { name: "보내기" }).click();
+  const sent = page.getByTestId("user-message");
+  await expect(sent.getByTestId("file-ref")).toContainText("녹음.aac");
+  await expect(sent.getByTestId("file-ref-audio")).toHaveCount(0);
+  const href = await sent.getByTestId("file-ref").getAttribute("href");
+  const got = await page.request.get(href!);
+  expect(got.headers()["content-type"]).toBe("audio/aac");
+  expect([...(await got.body())]).toEqual([...frame, ...frame]);
 });
 
 test("C14 — an unsupported file dropped: the chip names every format the app takes (one text, zip too — #372)", async ({

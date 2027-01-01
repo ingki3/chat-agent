@@ -57,7 +57,7 @@ describe("C7 · the conversation's file limit says the same in all three places 
 describe("C14 · the formats said the same in both places (#361) — zip among them (#372 C12)", () => {
   it("the composer's check and the server's refusal are one text", () => {
     expect(UNSUPPORTED_TYPE_TEXT).toBe(
-      "지원하지 않는 형식이에요. PDF·한글·Word·Excel·CSV·PowerPoint·텍스트·PNG·JPG·WebP·음성(M4A·MP3·WAV)·영상(MP4·MOV)·zip만 올릴 수 있어요.",
+      "지원하지 않는 형식이에요. PDF·한글·Word·Excel·CSV·PowerPoint·텍스트·PNG·JPG·WebP·음성(M4A·AAC·MP3·WAV)·영상(MP4·MOV)·zip만 올릴 수 있어요.",
     );
     expect(precheck(new File(["<svg/>"], "그림.svg"), 0)).toBe(UNSUPPORTED_TYPE_TEXT);
     expect(precheck(new File(["x"], "묶음.7z"), 0)).toBe(UNSUPPORTED_TYPE_TEXT);
@@ -67,10 +67,10 @@ describe("C14 · the formats said the same in both places (#361) — zip among t
     expect(precheck(new File(["x"], "묶음.zip"), FILE_LIMITS.perConversation)).toBe(TOO_MANY_FILES_TEXT);
   });
 
-  it("the 📎 picker offers zip", () => {
+  it("the 📎 picker offers zip, and .aac (#702)", () => {
     expect(FILE_ACCEPT.split(",")).toContain(".zip");
     const html = renderToStaticMarkup(createElement(AttachButton, { onPick: () => {} }));
-    expect(attribute(html, "accept")?.split(",")).toContain(".zip");
+    expect(attribute(html, "accept")?.split(",")).toEqual(expect.arrayContaining([".zip", ".m4a", ".aac"]));
   });
 
   it("every kind the app takes is named — by a representative name where several share one — and zip too", () => {
@@ -90,6 +90,7 @@ describe("C14 · the formats said the same in both places (#361) — zip among t
       jpg: "JPG",
       webp: "WebP",
       m4a: "M4A",
+      aac: "AAC",
       mp3: "MP3",
       wav: "WAV",
       mp4: "MP4",
@@ -125,7 +126,7 @@ describe("#376 C2(d) · the size limits by kind said the same in all three place
   it("before an upload, by kind: audio and video up to 500MB (MOV and capitals too); documents, images and zip 50MB", () => {
     const over500 = "500MB를 넘어서 올릴 수 없어요.";
     const over50 = "50MB를 넘어서 올릴 수 없어요.";
-    for (const name of ["녹음.m4a", "노래.MP3", "회의.wav", "영상.mp4", "영상.MOV"]) {
+    for (const name of ["녹음.m4a", "녹음.aac", "노래.MP3", "회의.wav", "영상.mp4", "영상.MOV"]) {
       expect(precheck(sized(name, FILE_LIMITS.bigBytes), 0), name).toBeUndefined();
       expect(precheck(sized(name, FILE_LIMITS.bytes + 1), 0), name).toBeUndefined();
       expect(precheck(sized(name, FILE_LIMITS.bigBytes + 1), 0), name).toBe(over500);

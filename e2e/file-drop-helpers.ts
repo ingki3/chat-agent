@@ -13,7 +13,8 @@ import { csrf } from "./helpers.js";
  * clock (`performance.now()`), so the 0.1 s / 0.5 s / 5 s limits are measured where they happen.
  */
 
-export type DropFile = { name: string; text: string; type?: string };
+/** `bytes` in place of `text`: a file that is not text. */
+export type DropFile = { name: string; text?: string; bytes?: number[]; type?: string };
 export type DragType = "dragstart" | "dragenter" | "dragover" | "dragleave" | "drop" | "dragend";
 export type DropLog = { at: number; what: string }[];
 
@@ -23,7 +24,10 @@ export const tag = () => crypto.randomBytes(4).toString("hex");
 export function filesTransfer(page: Page, files: readonly DropFile[]): Promise<JSHandle<DataTransfer>> {
   return page.evaluateHandle((list) => {
     const dt = new DataTransfer();
-    for (const f of list) dt.items.add(new File([f.text], f.name, { type: f.type ?? "text/plain" }));
+    for (const f of list) {
+      const body = f.bytes ? new Uint8Array(f.bytes) : (f.text ?? "");
+      dt.items.add(new File([body], f.name, { type: f.type ?? "text/plain" }));
+    }
     return dt;
   }, files);
 }
