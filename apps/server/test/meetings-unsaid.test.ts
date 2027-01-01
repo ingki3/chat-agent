@@ -58,6 +58,8 @@ type Part = {
 function rig(o: Part) {
   const jobs: { name: string; job: ModelsJob; pcm: Buffer }[] = [];
   const asked: { name: string; pcm: Buffer }[] = [];
+  /** Every question to the speaker model, the live window's too: the file, its sound, and all it was asked with. */
+  const heard: { name: string; pcm: Buffer; how: object }[] = [];
   const { runner } = scripted();
   let transcribed = false;
   const fake: AudioRunner = {
@@ -77,14 +79,20 @@ function rig(o: Part) {
       };
     },
     async diarize(job, signal) {
-      if (path.basename(job.wav) !== "check.wav") return { ok: true, turns: [] };
       const pcm = readWavPcm(job.wav)!;
+      const file = path.basename(job.wav);
+      const check = file === "check.wav";
+      const how = Object.fromEntries(
+        Object.entries(job).filter(([k]) => !["env", "workdir", "wav"].includes(k)),
+      );
+      heard.push({ name: check ? (transcribed ? "stretch" : "unit") : file, pcm, how });
+      if (!check) return { ok: true, turns: [] };
       asked.push({ name: transcribed ? "stretch" : "unit", pcm });
       if (!transcribed) return { ok: true, turns: turns([0, secs(pcm)]) };
       return o.voices ? o.voices(signal, secs(pcm)) : { ok: true, turns: turns([0, secs(pcm)]) };
     },
   };
-  return { fake, jobs, asked, stretches: () => jobs.filter((j) => j.name === "unsaid.wav") };
+  return { fake, jobs, asked, heard, stretches: () => jobs.filter((j) => j.name === "unsaid.wav") };
 }
 async function run(
   o: Part & {
@@ -207,18 +215,22 @@ describe("#653 a unit whose words leave some speech out", () => {
         again: job.again,
         keys: Object.keys(job).sort(),
       }));
-    /** The same requests and questions, in the same order, with the same sound (every byte). */
+    /** The same requests and questions, in the same order, asked the same way, with the same sound (every byte). */
     const same = (x: Awaited<ReturnType<typeof run>>, y: Awaited<ReturnType<typeof run>>) => {
       expect(req(x)).toEqual(req(y));
-      expect(x.asked.map((q) => q.name)).toEqual(y.asked.map((q) => q.name));
-      for (const k of ["jobs", "asked"] as const)
+      expect(x.heard.map(({ name, how }) => ({ name, how }))).toEqual(
+        y.heard.map(({ name, how }) => ({ name, how })),
+      );
+      for (const k of ["jobs", "heard"] as const)
         expect(x[k].map((q, i) => q.pcm.equals(y[k][i]!.pcm))).toEqual(y[k].map(() => true));
     };
     const off = await run({ off: true });
     const on = await run();
     expect(off.texts).toEqual(TODAY);
-    const before = off.asked.length;
-    same({ ...on, jobs: on.jobs.slice(0, 1), asked: on.asked.slice(0, before) }, off);
+    // With a stretch left out: its own question and request between, all the others today's.
+    expect(off.heard.map((q) => q.name)).toEqual(["window.wav", "full.wav"]);
+    expect(on.heard.map((q) => q.name)).toEqual(["stretch", "window.wav", "full.wav"]);
+    same({ ...on, jobs: on.jobs.slice(0, 1), heard: on.heard.filter((q) => q.name !== "stretch") }, off);
     const whole = [seg(0, 12, "앞의 말"), seg(12, 23.5, "뒤의 말")];
     const [a, b] = [await run({ own: whole, off: true }), await run({ own: whole })];
     same(b, a);
@@ -484,7 +496,7 @@ describe("#653 the known secrets", () => {
     // The held words count as the ones before.
     const held: Held = { parts: [{ rowId: "p", index: 0, raw: "앞 a" }], masks: [] };
     expect(mayAdd(held, [], 0, ["새 말"], reg)).toBe(false);
-    // No value registered: always.
+    // No value registered: these two plain ones are free to be added to.
     for (const t of ["앞 a", "앞 Z"])
       expect(mayAdd(undefined, [t], 1, ["새 말 Z"], new KnownSecrets())).toBe(true);
   });
