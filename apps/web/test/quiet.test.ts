@@ -55,6 +55,24 @@ describe("when someone talking has stopped (#655)", () => {
     const got = told(...SAID, ...n(20, LOW), ...n(50, null), ...n(30, LOW)).slice(SAID.length + 20);
     expect([got.indexOf("blind"), got[49], got[50], end(got)]).toEqual([9, "blind", null, 79]);
   });
+  it("the level first known after 9.9 s: no sound heard is told at 10 s all the same", () => {
+    const got = told(...n(99, null), ...n(5, LOW));
+    expect([got[98], ...got.slice(99)]).toEqual(["blind", ...Array(5).fill("unheard")]);
+  });
+  it("told that nothing was heard: one look not known does not take it back", () => {
+    expect(told(...n(105, LOW), null, LOW).slice(99)).toEqual(Array(8).fill("unheard"));
+  });
+  it("the level not known for 8 s: how quiet it was before is over with, a steady room is no sound", () => {
+    const got = told(...n(4, LOW), ...n(80, null), ...n(109, -45));
+    expect([got.some((h) => typeof h === "number"), got.at(-1)]).toEqual([false, "unheard"]);
+  });
+  it("the level not known for a while, then known: a sound is heard, and 3 s of quiet end it", () => {
+    // Shorter than the 8 s: what was quiet before still tells the first word.
+    expect(end(told(...n(5, LOW), ...n(20, null), ...n(10, LOUD), ...n(30, LOW)))).toBe(5 + 20 + 10 + 29);
+    // Longer, with the words before it, or after it.
+    expect(end(told(...SAID, ...n(100, null), ...n(30, LOW)))).toBe(SAID.length + 100 + 29);
+    expect(end(told(...n(100, null), ...SAID, ...n(30, LOW)))).toBe(100 + SAID.length + 29);
+  });
 });
 
 describe("watched (#655)", () => {
@@ -62,7 +80,7 @@ describe("watched (#655)", () => {
     vi.useRealTimers();
     vi.unstubAllGlobals();
   });
-  const audio = (state: string) => {
+  const audio = (state: string, read: (buf: Float32Array) => void = () => {}) => {
     const close = vi.fn(async () => {});
     const node = { connect: (x: unknown) => x };
     vi.stubGlobal(
@@ -74,7 +92,7 @@ describe("watched (#655)", () => {
       },
     );
     vi.stubGlobal("BiquadFilterNode", class { connect = node.connect; }); // prettier-ignore
-    vi.stubGlobal("AnalyserNode", class { fftSize = 8; getFloatTimeDomainData = () => {}; }); // prettier-ignore
+    vi.stubGlobal("AnalyserNode", class { fftSize = 8; getFloatTimeDomainData = read; }); // prettier-ignore
     return close;
   };
   it("no audio graph in this browser: told at once, never over", () => {
@@ -101,5 +119,24 @@ describe("watched (#655)", () => {
     stop();
     vi.advanceTimersByTime(5000);
     expect([close.mock.calls.length, tell.mock.calls.length]).toEqual([1, before]);
+  });
+  it("reading it fails meanwhile: no count left standing, told after a second; read again: counted afresh", () => {
+    vi.useFakeTimers();
+    let level: number | null = 0;
+    audio("running", (buf) => {
+      if (level === null) throw new Error("synthetic");
+      buf.fill(level);
+    });
+    const tell = vi.fn();
+    const stop = watchQuiet({} as MediaStream, tell);
+    const after = (ms: number, now: number | null) => {
+      level = now;
+      vi.advanceTimersByTime(ms);
+      return tell.mock.lastCall![0] as Hush;
+    };
+    expect([after(500, 0), after(1000, 0.1), after(1500, 0)]).toEqual([null, null, 2]);
+    expect([after(100, null), after(800, null), after(100, null)]).toEqual([null, null, "blind"]);
+    expect([after(100, 0), after(2800, 0), after(100, 0)]).toEqual([null, 1, 0]);
+    stop();
   });
 });
