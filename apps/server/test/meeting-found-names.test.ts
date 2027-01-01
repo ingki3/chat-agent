@@ -111,7 +111,7 @@ describe("checkNames (C2, C3)", () => {
     expect(checkNames(made(read), [offer(1, "박도윤", "00:15", "00:20")], new Set())).toEqual([]);
   });
 
-  it("the line right after a masked one is no evidence, whole as it may be (a known limit): another line is", () => {
+  it("the line right after one that ends in a mask is no evidence, whole as it may be (a known limit): another line is", () => {
     const registry = new KnownSecrets();
     registry.add("SYNTH660 가나 다라마바");
     const texts = [
