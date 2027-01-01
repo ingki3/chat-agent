@@ -363,7 +363,7 @@ test("the report (#386): opened from its card in its frame, a source in a new ta
   await page.goto("/artifacts");
   const item = page.getByTestId("artifact-item");
   await expect(item).toContainText("마크다운 · v2");
-  await item.locator("a.art-open").click();
+  await item.locator("a.thing").click();
   await page.getByTestId("artifact-version").selectOption("1");
   await page.getByTestId("artifact-revert").click();
   await expect(page.getByTestId("artifact-version")).toHaveValue("3");

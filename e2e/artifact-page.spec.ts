@@ -1,6 +1,16 @@
 import crypto from "node:crypto";
 import { expect, test, type Frame, type Page } from "@playwright/test";
-import { MOM, SON, backToChat, csrf, newConversation, sendMessage as send, useAccount } from "./helpers.js";
+import {
+  MOM,
+  SON,
+  backToChat,
+  csrf,
+  newArtifact,
+  newConversation,
+  ownAccount,
+  sendMessage as send,
+  useAccount,
+} from "./helpers.js";
 
 /**
  * Artifacts from the chat (#28, #172, PRD FR-6.1·6.2·6.6): a reply that makes an artifact moves to the artifact page
@@ -295,6 +305,313 @@ test("the artifact list: mine across conversations, each opens on its page; anot
   // tests share their own artifacts with the family, and their titles rightly show in SON's sidebar (#270).
   await expect(son.locator("body")).not.toContainText(`메모 본문 ${tag}`);
   await ctx.close();
+});
+
+test.describe("아티팩트 and 모든 대화, drawn alike (#712 C8, C9, C10)", () => {
+  const VIEWS = { 목록: "list", 카드: "cards" } as const;
+  type View = keyof typeof VIEWS;
+  const ITEM = { "/artifacts": "artifact-item", "/conversations": "all-conv" } as const;
+  type Where = keyof typeof ITEM;
+  const pick = (page: Page) => page.getByRole("group", { name: "보기 방식" });
+  const button = (page: Page, view: View) => pick(page).getByRole("button", { name: view, exact: true });
+  /** `view` is the one shown, and the one its button says. */
+  async function shows(page: Page, where: Where, view: View) {
+    for (const v of ["목록", "카드"] as const)
+      await expect(button(page, v)).toHaveAttribute("aria-pressed", String(v === view));
+    await expect(page.getByTestId(ITEM[where]).first()).toBeVisible();
+    await expect(page.locator(`main .things.${VIEWS[view]}`).first()).toBeVisible();
+    await expect(page.locator(`main .things:not(.${VIEWS[view]})`)).toHaveCount(0);
+  }
+  async function opens(page: Page, where: Where, view: View) {
+    await page.goto(where);
+    await shows(page, where, view);
+  }
+  /** One artifact, in the one conversation. */
+  async function oneOfEach(page: Page, baseURL: string, label: string) {
+    await ownAccount(page, baseURL, label);
+    return newArtifact(page.request, baseURL, "전기 요금");
+  }
+
+  test("cards here and rows there at first; each keeps its own choice past a reload (C8, C10)", async ({
+    page,
+    baseURL,
+  }) => {
+    await oneOfEach(page, baseURL!, "view-kept");
+    await opens(page, "/conversations", "목록");
+    await opens(page, "/artifacts", "카드");
+    // By keyboard, and the focus stays on the button.
+    await button(page, "목록").focus();
+    await page.keyboard.press("Enter");
+    await shows(page, "/artifacts", "목록");
+    await expect(button(page, "목록")).toBeFocused();
+    await page.reload();
+    await shows(page, "/artifacts", "목록");
+    await button(page, "카드").click();
+    await opens(page, "/conversations", "목록");
+    await button(page, "카드").click();
+    await shows(page, "/conversations", "카드");
+    await opens(page, "/artifacts", "카드");
+    await button(page, "목록").click();
+    await opens(page, "/conversations", "카드");
+    // Nothing of what is listed is kept with it.
+    const kept = await page.evaluate(() =>
+      Object.entries(localStorage).filter(([k]) => k.includes(".view.")),
+    );
+    expect(kept.sort()).toEqual([
+      ["agentlee.view.artifacts", "list"],
+      ["agentlee.view.conversations", "cards"],
+    ]);
+    // There is nothing to draw on the other tab.
+    await page.goto("/artifacts?tab=shared");
+    await expect(page.getByTestId("artifacts-shared-empty")).toBeVisible();
+    await expect(pick(page)).toHaveCount(0);
+  });
+
+  test("the browser keeps nothing: chosen all the same, while the page is open (C8)", async ({
+    page,
+    baseURL,
+  }) => {
+    await oneOfEach(page, baseURL!, "view-unkept");
+    await opens(page, "/artifacts", "카드");
+    await button(page, "목록").click();
+    await page.addInitScript(() => {
+      const blocked = (...[key]: [string, ...unknown[]]) => {
+        if (key.includes(".view.")) throw new DOMException("synthetic", "QuotaExceededError");
+      };
+      const set = Storage.prototype.setItem;
+      Storage.prototype.setItem = function (k, v) {
+        blocked(k);
+        set.call(this, k, v);
+      };
+    });
+    // What was kept before, then another for now.
+    await opens(page, "/artifacts", "목록");
+    await button(page, "카드").click();
+    await shows(page, "/artifacts", "카드");
+    await page.getByRole("tab", { name: "공유받은 것" }).click();
+    await page.getByRole("tab", { name: "내가 만든 것" }).click();
+    await shows(page, "/artifacts", "카드");
+    await opens(page, "/artifacts", "목록");
+  });
+
+  for (const [width, height] of [
+    [1280, 800],
+    [390, 844],
+  ] as const)
+    test(`the same buttons, rows, cards and dates at ${width}px, nothing wider than the page (C9)`, async ({
+      page,
+      baseURL,
+      isMobile,
+    }) => {
+      test.skip(isMobile !== width < 600, "the other project's size");
+      await page.setViewportSize({ width, height });
+      // One noon for the browser and the lists: no midnight comes between them.
+      const noon = new Date().setHours(12, 0, 0, 0);
+      await page.clock.setFixedTime(noon);
+      await ownAccount(page, baseURL!, `view-same-${width}`);
+      const long = "긴 이름 ".repeat(20).trim();
+      const unbroken = "W".repeat(90);
+      const titles = ["짧은 이름", long, unbroken];
+      const DAY = 86_400_000;
+      const ages = [noon, noon - 3 * DAY, noon - 3 * DAY - 1];
+      const from = new Map<string, string>();
+      for (const t of titles) from.set(t, (await newArtifact(page.request, baseURL!, t, t)).id);
+      // Both lists at the same times, in this order.
+      await page.route(/\/api\/(artifacts|conversations)(\?|$)/, async (route) => {
+        const response = await route.fetch();
+        const json = (await response.json()) as { items: { title: string }[] };
+        const items = json.items
+          .map((i) => ({ ...i, updatedAt: ages[titles.indexOf(i.title)]! }))
+          .sort((a, b) => b.updatedAt - a.updatedAt);
+        await route.fulfill({ response, json: { ...json, items } });
+      });
+      /** Where everything is, from the page's own first date down; the buttons, on the screen. */
+      const look = async (where: Where) => {
+        await expect(page.getByTestId(ITEM[where])).toHaveCount(3);
+        const places = await page.locator("main").evaluate((main) => {
+          const top = main.querySelector(".things")!.getBoundingClientRect().top;
+          const place = (e: Element, from = 0) => {
+            const r = e.getBoundingClientRect();
+            return [r.left, r.top - from, r.width, r.height].map(Math.round);
+          };
+          const all = (q: string) => [...main.querySelectorAll(q)];
+          return {
+            pick: all(".view-pick, .view-pick button").map((e) => place(e)),
+            dates: all(".things h2").map((e) => [e.textContent, ...place(e, top)]),
+            items: all(".things li").map((e) => place(e, top)),
+            titles: all(".thing b").map((e) => [e.textContent, ...place(e, top)]),
+            whole: all(".thing").map((e) => e.getAttribute("title")),
+            when: all(".things time").map((e) => e.textContent),
+          };
+        });
+        // Nothing is cut off at the side, and no title is taller than its lines.
+        const wide = await page
+          .locator("main")
+          .evaluate(
+            (main) =>
+              [main, ...main.querySelectorAll(".page, .things, .things li")].filter(
+                (e) => e.scrollWidth > e.clientWidth,
+              ).length,
+          );
+        expect(wide).toBe(0);
+        return places;
+      };
+      for (const view of ["목록", "카드"] as const) {
+        const seen = [];
+        for (const where of ["/artifacts", "/conversations"] as const) {
+          await page.goto(where);
+          await button(page, view).click();
+          await shows(page, where, view);
+          seen.push(await look(where));
+        }
+        const [artifacts, conversations] = seen as [(typeof seen)[0], (typeof seen)[0]];
+        expect(artifacts).toEqual(conversations);
+        expect(artifacts.dates.map(([d]) => d)).toEqual(["오늘", "지난 7일"]);
+        expect(artifacts.whole).toEqual(titles);
+        // A row's title is one line, a card's two at most.
+        const [one, two, cut] = artifacts.titles.map((t) => t[4] as number) as [number, number, number];
+        if (view === "목록") expect([two, cut]).toEqual([one, one]);
+        else {
+          expect(two).toBeGreaterThan(one * 1.5);
+          expect(two).toBeLessThan(one * 2.5);
+          expect(cut).toBeLessThan(one * 2.5);
+        }
+        // The artifact's own conversation, one link away in both.
+        await page.goto("/artifacts");
+        await button(page, view).click();
+        const source = page.getByTestId("artifact-item").first().getByRole("link", { name: "💬 짧은 이름" });
+        await source.click();
+        await expect(page).toHaveURL(new RegExp(`/c/${from.get("짧은 이름")}$`));
+      }
+      await page.unrouteAll({ behavior: "ignoreErrors" });
+    });
+
+  /** A long title, its conversation as long; each of 모든 대화 says "새 결과". */
+  async function longTitle(page: Page, baseURL: string, label: string) {
+    await ownAccount(page, baseURL, label);
+    const long = "긴 이름 ".repeat(20).trim();
+    await newArtifact(page.request, baseURL, long, long);
+    await page.route(/\/api\/conversations(\?|$)/, async (route) => {
+      const response = await route.fetch();
+      const json = (await response.json()) as { items: object[] };
+      const items = json.items.map((i) => ({ ...i, newResult: true }));
+      await route.fulfill({ response, json: { ...json, items } });
+    });
+  }
+  /** The one row: how wide what it says is, what lies over what, and whether all of it is on one line. */
+  const row = (page: Page, where: Where) =>
+    page.getByTestId(ITEM[where]).evaluate((li) => {
+      const parts = [...li.querySelectorAll(".thing b, .badge, .thing-meta, .thing-from, time, .menu-wrap")];
+      const at = parts.map((e) => ({ name: e.className || e.localName, r: e.getBoundingClientRect() }));
+      const over = at.flatMap(({ name, r }, i) =>
+        at
+          .slice(i + 1)
+          .filter((o) => r.left < o.r.right && o.r.left < r.right && r.top < o.r.bottom && o.r.top < r.bottom)
+          .map((o) => `${name} / ${o.name}`),
+      );
+      const box = (q: string) => li.querySelector(q)?.getBoundingClientRect();
+      return {
+        title: box(".thing b")!.width,
+        from: box(".thing-from")?.width,
+        badge: box(".badge")?.width,
+        over,
+        oneLine: box(".thing-meta")!.top < box(".thing b")!.bottom,
+      };
+    });
+  /** The title and, by page, its conversation or "새 결과" can be read. */
+  async function canRead(page: Page, where: Where, at: string, title: number) {
+    const r = await row(page, where);
+    expect.soft(r.title, `${at}: the title's own width`).toBeGreaterThanOrEqual(title);
+    expect.soft(r.over, `${at}: what lies over what`).toEqual([]);
+    if (where === "/artifacts") expect.soft(r.from, `${at}: where it is from`).toBeGreaterThanOrEqual(160);
+    else expect.soft(r.badge, `${at}: 새 결과`).toBeGreaterThan(0);
+    return r;
+  }
+
+  test("a window between a phone's and a desktop's: a row's title can be read, and nothing lies over another (C3, C9)", async ({
+    page,
+    baseURL,
+    isMobile,
+  }) => {
+    test.skip(isMobile, "the window's width is set here");
+    await longTitle(page, baseURL!, "view-between");
+    for (const where of ["/conversations", "/artifacts"] as const) {
+      await page.goto(where);
+      await button(page, "목록").click();
+      await shows(page, where, "목록");
+      // The sidebar is a drawer up to 900px, and takes its own width from the page above that.
+      for (const width of [601, 680, 768, 815, 816, 900, 901, 1024, 1079, 1080]) {
+        await page.setViewportSize({ width, height: 800 });
+        const at = `${where} at ${width}px`;
+        const { oneLine } = await canRead(page, where, at, 160);
+        expect.soft(oneLine, `${at}: on one line`).toBe([816, 900, 1080].includes(width));
+      }
+    }
+    await page.unrouteAll({ behavior: "ignoreErrors" });
+  });
+
+  test("a browser that knows no @container: a phone's rows can be read all the same (C3, C9)", async ({
+    page,
+    baseURL,
+  }) => {
+    await longTitle(page, baseURL!, "view-old");
+    await page.setViewportSize({ width: 390, height: 844 });
+    for (const where of ["/conversations", "/artifacts"] as const) {
+      await page.goto(where);
+      await button(page, "목록").click();
+      await shows(page, where, "목록");
+      // Such a browser drops those rules as it reads the styles.
+      const dropped = await page.evaluate(() => {
+        let n = 0;
+        for (const sheet of document.styleSheets)
+          for (let i = sheet.cssRules.length - 1; i >= 0; i--)
+            if (sheet.cssRules[i] instanceof CSSContainerRule) {
+              sheet.deleteRule(i);
+              n++;
+            }
+        return n;
+      });
+      expect(dropped, "the rules there were").toBeGreaterThan(0);
+      await canRead(page, where, `${where} at 390px`, 120);
+    }
+    await page.unrouteAll({ behavior: "ignoreErrors" });
+  });
+
+  test("a card's ⋯ menu is all on the screen, in every column (C9)", async ({ page, baseURL, isMobile }) => {
+    const titles = ["하나", "둘", "셋", "넷"];
+    // One noon for the browser and the list: all four are under one date.
+    const noon = new Date().setHours(12, 0, 0, 0);
+    await page.clock.setFixedTime(noon);
+    await ownAccount(page, baseURL!, "view-menu");
+    for (const t of titles) await newConversation(page.request, baseURL!, t);
+    await page.route(/\/api\/conversations(\?|$)/, async (route) => {
+      const response = await route.fetch();
+      const json = (await response.json()) as { items: object[] };
+      const items = json.items.map((i) => ({ ...i, updatedAt: noon }));
+      await route.fulfill({ response, json: { ...json, items } });
+    });
+    await page.goto("/conversations");
+    await button(page, "카드").click();
+    await expect(page.getByTestId("all-conv")).toHaveCount(titles.length);
+    const lefts = await page
+      .getByTestId("all-conv")
+      .evaluateAll((cards) => new Set(cards.map((c) => c.getBoundingClientRect().left)).size);
+    expect(lefts, "columns").toBe(isMobile ? 2 : 4);
+    for (const t of titles) {
+      const dots = page.locator("main").getByRole("button", { name: `${t} 메뉴`, exact: true });
+      await dots.click();
+      const menu = page.locator("main").getByRole("menu").first();
+      await expect(menu.getByRole("menuitem", { name: "삭제" })).toBeInViewport({ ratio: 1 });
+      // Nothing lies over it, and nothing of it is beyond the page's edge.
+      const at = (await menu.boundingBox())!;
+      const main = (await page.locator("main").boundingBox())!;
+      expect(at.x).toBeGreaterThanOrEqual(main.x);
+      for (const item of await menu.getByRole("menuitem").all()) await item.click({ trial: true });
+      await dots.click();
+      await expect(menu).toHaveCount(0);
+    }
+    await page.unrouteAll({ behavior: "ignoreErrors" });
+  });
 });
 
 test("a run this page did not start (seen again on load) never leaves the chat, even while it streams", async ({

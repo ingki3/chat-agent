@@ -12,8 +12,8 @@ export const notRead = (list: { isPaused: boolean; isError: boolean; error: unkn
       ? errorText(list.error)
       : undefined;
 
-/** Pages read one after another, as one list: a conversation that moved meanwhile is there once, as last read. */
-export function onceEach(read: readonly Conversation[]): Conversation[] {
+/** Pages read one after another, as one list: what moved meanwhile is there once, as last read. */
+export function onceEach<T extends { id: string }>(read: readonly T[]): T[] {
   const last = new Map(read.map((c, i) => [c.id, i]));
   return read.filter((c, i) => last.get(c.id) === i);
 }
