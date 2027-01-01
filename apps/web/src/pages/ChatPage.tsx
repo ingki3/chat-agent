@@ -2057,7 +2057,7 @@ function Composer(props: {
   const [waiting, setWaitingState] = useState(false);
   /**
    * A 깊이 조사 question whose answer was lost (it may be asked): exactly what it sent. While the composer holds just
-   * that, neither Enter nor 깊이 조사 sends it again — changed, it is a new message (r12).
+   * that, neither Enter nor 깊이 조사 sends it again — changed, it is a new message (r12). Whether it is said: `lost`.
    */
   const [maybeAsked, setMaybeAsked] = useState<{
     kind: ResearchKind;
@@ -2664,6 +2664,9 @@ function Composer(props: {
     ),
   };
   const noTopic = noDiscussion(asIs);
+  // A question whose answer was lost: said while the composer holds it — of a 토론 (#665), whatever it holds by now.
+  const asAsked = isMaybeAsked(text, attach.ready);
+  const lost = asAsked || maybeAsked?.kind === "discussion" ? maybeAsked : null;
   const discussionLook = props.research && {
     className: "small discussion-start",
     "data-testid": "discussion-start",
@@ -2799,13 +2802,18 @@ function Composer(props: {
               </button>
             </span>
           )}
-          {isMaybeAsked(text, attach.ready) && (
+          {lost && (
             <span className="error small" role="alert" data-testid="research-maybe-asked">
-              {ASKED_AS[maybeAsked!.kind]} 보냈는지 확인하지 못했어요 — 그대로는 다시 보내지 않아요.{" "}
+              {ASKED_AS[lost.kind]} 보냈는지 확인하지 못했어요
+              {asAsked
+                ? " — 그대로는 다시 보내지 않아요."
+                : `: “${lost.text.slice(0, 30)}${lost.text.length > 30 ? "…" : ""}”`}{" "}
               <button
                 type="button"
                 className="ghost small"
-                onClick={() => void navigator.clipboard.writeText(text).catch(() => undefined)}
+                onClick={() =>
+                  void navigator.clipboard.writeText(asAsked ? text : lost.text).catch(() => undefined)
+                }
               >
                 복사
               </button>{" "}
@@ -2814,9 +2822,11 @@ function Composer(props: {
                 className="ghost small"
                 onClick={() => {
                   // Thrown away by the user: the question, and the messages it took (the tray's rows) — together.
-                  for (const k of maybeAsked?.keys ?? []) outbox.remove(k);
+                  for (const k of lost.keys) outbox.remove(k);
                   setMaybeAsked(null);
                   setError(null);
+                  // (What the composer holds since is not it.)
+                  if (!asAsked) return;
                   setText("");
                   attach.sent([...attach.ready]);
                 }}

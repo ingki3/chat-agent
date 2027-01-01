@@ -78,7 +78,7 @@ test("from the topic to the record: the plan edited and approved, each text as i
   await expect(card.getByTestId("discussion-person")).toHaveCount(4);
   await expect(card).toContainText("예상 5분 · 최대 15분");
 
-  // 고치기: another kind, a name, one more person.
+  // 고치기: another kind, a name, one person fewer.
   await card.getByTestId("discussion-edit").click();
   await card.getByRole("button", { name: "창작" }).click();
   await card.getByRole("textbox", { name: "1번째 사람의 이름" }).fill("살림하는 사람");
@@ -254,20 +254,61 @@ test("approved as it is and refused (400): the card stays, asks for the people a
   await expect(card).toContainText("다시 적은 이름");
 });
 
-test("중지, its live stream cut off: the texts come with the next read, and what was written stays", async ({
-  page,
-  baseURL,
-}) => {
-  await page.route(/\/api\/research\/[^/]+\/events$/, (r) => r.abort());
-  await open(page, baseURL!, "disc-stop");
-  const card = await start(page, "느린 토론: 작은 부엌");
+for (const how of ["cut off", "not there at all"])
+  test(`중지, its live stream ${how}: the texts come with the next read — open, after 모두 접기 too — and what was written stays`, async ({
+    page,
+    baseURL,
+  }) => {
+    if (how === "cut off") await page.route(/\/api\/research\/[^/]+\/events$/, (r) => r.abort());
+    else await page.addInitScript(() => delete (window as { EventSource?: unknown }).EventSource);
+    await open(page, baseURL!, "disc-stop");
+    const card = await start(page, "느린 토론: 작은 부엌");
+    await card.getByTestId("discussion-approve").click();
+    await expect(textsOf(card).first()).toContainText("첫 생각이에요", { timeout: 10_000 });
+    const folded = card.locator('[data-testid="discussion-turn"][data-open="false"]');
+    await card.getByTestId("discussion-all").click();
+    const before = await folded.count();
+    expect(before).toBeGreaterThan(0);
+    const opened = card.locator('[data-testid="discussion-turn"][data-open="true"]');
+    await expect(opened.first()).toContainText(/첫 생각이에요|따지는 글이에요/, { timeout: 10_000 });
+    await card.getByTestId("discussion-stop").click();
+    await at(card, "stopped");
+    await expect(folded).toHaveCount(before);
+    await expect(card.getByTestId("discussion-ended")).toHaveText("중지했어요.");
+    await expect(textsOf(card).first()).toContainText(`${NAMES[0]!} ① 따로 쓰기`);
+    await expect(page.getByTestId("artifact-card")).toHaveCount(0);
+  });
+
+test("토론 카드는 화면에 돌아올 때마다 서버를 다시 읽는다", async ({ page, baseURL, isMobile }) => {
+  const c = await open(page, baseURL!, "disc-back");
+  const card = await start(page, "작은 부엌");
   await card.getByTestId("discussion-approve").click();
-  await expect(textsOf(card).first()).toContainText("첫 생각이에요", { timeout: 10_000 });
-  await card.getByTestId("discussion-stop").click();
-  await at(card, "stopped");
-  await expect(card.getByTestId("discussion-ended")).toHaveText("중지했어요.");
-  await expect(textsOf(card).first()).toContainText("첫 생각이에요");
-  await expect(page.getByTestId("artifact-card")).toHaveCount(0);
+  await at(card, "done");
+  await expect(textsOf(card)).toHaveCount(12);
+  let reads = 0;
+  let status = 200;
+  await page.route(/\/api\/research\/[^/]+$/, async (r) => {
+    reads++;
+    await (status === 200 ? r.continue() : r.fulfill({ status, json: { error: "forbidden" } }));
+  });
+  const menu = async () => {
+    if (isMobile) await page.getByRole("button", { name: "메뉴 열기" }).click();
+  };
+  const awayAndBack = async () => {
+    await menu();
+    await page.getByRole("link", { name: "✏️ 새 대화" }).click();
+    await expect(card).toHaveCount(0);
+    await menu();
+    await page.locator(`[data-testid="conv"][href="/c/${c.id}"]`).click();
+  };
+  await awayAndBack();
+  await expect(textsOf(card)).toHaveCount(12);
+  await expect.poll(() => reads).toBe(1);
+  status = 403;
+  await awayAndBack();
+  await expect(card).toContainText("토론을 불러오지 못했어요.");
+  await expect(textsOf(card)).toHaveCount(0);
+  expect(reads).toBe(2);
 });
 
 test("without a closing, a person without a first thought, no document: each is said", async ({
@@ -399,8 +440,16 @@ test("turned off since this page was loaded: refused with the text kept; a card 
   });
   await pressAtEnd(page, card.getByTestId("discussion-approve"));
   await expect(card).toContainText(OFF);
-  await expect(card.getByTestId("discussion-approve")).toHaveCount(0);
+  // What was written is there, and nothing but 취소 to press.
+  await expect(card.getByTestId("discussion-person").first()).toContainText("고친 이름");
+  await expect(card.getByRole("textbox")).toHaveCount(0);
+  await expect(card.getByRole("button")).toHaveCount(1);
+  // Known to be on again (the page looked back at): gone on with from there.
+  await page.unroute(/\/api\/research\/[^/]+$/);
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange", { bubbles: true })));
   await expect(card.getByRole("textbox", { name: "1번째 사람의 이름" })).toHaveValue("고친 이름");
+  await expect(card).not.toContainText(OFF);
+  await expect(card.getByTestId("discussion-approve")).toBeEnabled();
   await pressAtEnd(page, card.getByTestId("discussion-cancel"));
   await at(card, "cancelled");
 });
@@ -429,6 +478,43 @@ test("its answer lost: said so, the text stays and does not go again by itself; 
   await page.reload();
   await expect(cardOf(page)).toHaveCount(1);
   expect(await messagesOf(page, c.id)).toHaveLength(2);
+});
+
+test("its answer lost after the composer was written in: said of that 토론, and what is there now may go (C1)", async ({
+  page,
+  baseURL,
+}) => {
+  const c = await open(page, baseURL!, "disc-lost-edit");
+  let lose = () => {};
+  const held = new Promise<void>((r) => (lose = r));
+  await page.route(
+    `**/api/conversations/${c.id}/research`,
+    async (route) => {
+      await held;
+      await route.abort("connectionreset");
+    },
+    { times: 1 },
+  );
+  await box(page).fill("답을 잃을 주제");
+  await startButton(page).click();
+  await box(page).fill("그 사이에 적은 글");
+  const notice = page.getByTestId("research-maybe-asked");
+  await expect(notice).toHaveCount(0);
+  lose();
+  await expect(notice).toContainText("토론 주제로 보냈는지 확인하지 못했어요: “답을 잃을 주제”");
+  // The same words again are still not sent; 버리기 leaves what was written since.
+  await box(page).fill("답을 잃을 주제");
+  await expect(notice).toContainText("그대로는 다시 보내지 않아요");
+  await startButton(page).click();
+  await box(page).fill("그 사이에 적은 글");
+  await expect(cardOf(page)).toHaveCount(0);
+  await expect(startButton(page)).toBeEnabled();
+  await notice.getByRole("button", { name: "버리기" }).click();
+  await expect(notice).toHaveCount(0);
+  await expect(box(page)).toHaveValue("그 사이에 적은 글");
+  await startButton(page).click();
+  await at(cardOf(page), "awaiting_approval");
+  expect((await messagesOf(page, c.id)).length).toBe(2);
 });
 
 test("a new chat starts with a 토론; 390 and 1280 px wide, nothing is wider than the screen (C20)", async ({

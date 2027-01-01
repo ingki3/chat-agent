@@ -54,6 +54,11 @@ type AnyJob = {
 export type JobKind<J extends AnyJob> = {
   /** In the parts' test ids. */
   name: "research" | "discussion";
+  /**
+   * Reads the server again each time the screen comes back to its card — and every 3 s while it goes on, where the page
+   * has no live stream at all (#665).
+   */
+  always?: true;
   api: JobApi<J>;
   /** The live stream's job; one it cannot read is dropped. */
   parse: (raw: unknown) => { success: true; data: J } | { success: false };
@@ -158,8 +163,13 @@ export function useJob<J extends AnyJob>(kind: JobKind<J>, id: string) {
     queryFn: () => kind.api.get(id),
     // A read that comes back older than what the stream already showed does not replace it.
     structuralSharing: (old: unknown, next: unknown) => kind.newest(old as J | undefined, next as J),
+    ...(kind.always ? { staleTime: 0 } : {}),
     refetchInterval: (query) =>
-      polling && query.state.data && !RESEARCH_ENDED.has(query.state.data.status) ? 3000 : false,
+      (polling || (kind.always && typeof EventSource === "undefined")) &&
+      query.state.data &&
+      !RESEARCH_ENDED.has(query.state.data.status)
+        ? 3000
+        : false,
   });
   const status = q.data?.status;
   const live = !!status && !RESEARCH_ENDED.has(status);
@@ -313,7 +323,7 @@ export function Actions<J extends AnyJob>({
   );
 }
 
-/** `off`: why it cannot be answered now — said in the button's place; what was typed stays. */
+/** `off`: why it cannot be answered now — said in the button's place; what was typed is shown, to go on with once it can. */
 export function Clarify<J extends AnyJob>({
   kind,
   job,
@@ -327,6 +337,10 @@ export function Clarify<J extends AnyJob>({
 }) {
   const [answer, setAnswer] = useState("");
   const send = useAction(kind, job, (a: string) => kind.api.clarify(job.id, a));
+  const { reset } = send;
+  useEffect(() => {
+    if (off) reset();
+  }, [off, reset]);
   return (
     <>
       <p className="small">{job.clarify?.question}</p>
@@ -338,7 +352,9 @@ export function Clarify<J extends AnyJob>({
             if (answer.trim() && !off) send.mutate(answer.trim());
           }}
         >
-          {(!off || answer) && (
+          {off ? (
+            answer && <span className="small">적던 답: {answer}</span>
+          ) : (
             <input
               aria-label="확인 질문에 답하기"
               value={answer}

@@ -23,6 +23,7 @@ import "./discussion.css";
  */
 const DISCUSSION: JobKind<DiscussionJob> = {
   name: "discussion",
+  always: true,
   api: discussion,
   parse: (raw) => DiscussionJob.safeParse(raw),
   // Of the same version, the one arriving now: only whether it is open can differ (a restart).
@@ -85,7 +86,7 @@ export function DiscussionCard({ jobId }: { jobId: string }) {
       ) : job.status === "awaiting_approval" ? (
         <PlanReview job={job} off={off} />
       ) : (
-        <Talk job={job} whole={whole ?? true} setWhole={setWhole} />
+        <Talk job={job} whole={whole ?? true} />
       )}
     </div>
   );
@@ -106,6 +107,13 @@ function PlanReview({ job, off }: { job: DiscussionJob; off: string | undefined 
   const approve = useAction(DISCUSSION, job, (d: Draft | null) => discussion.approve(job.id, d ?? {}));
   const refused = approve.error instanceof ApiError && approve.error.status === 400;
   const { mode, people } = draft ?? plan;
+  /** What is being edited. Turned off, it is shown as it was left and nothing of it changes; on again, it goes on. */
+  const editing = off ? null : draft;
+  // What was refused before is not said of it once it is on again.
+  const { reset } = approve;
+  useEffect(() => {
+    if (off) reset();
+  }, [off, reset]);
   const valid = !draft || DiscussionPeople.safeParse(people).success;
   const change = (i: number, p: Partial<DiscussionPeople[number]>) =>
     edit({
@@ -137,7 +145,7 @@ function PlanReview({ job, off }: { job: DiscussionJob; off: string | undefined 
       <ul className="discussion-people" data-testid="discussion-people">
         {people.map((p, i) => (
           <li key={i} data-testid="discussion-person">
-            {draft ? (
+            {editing ? (
               <>
                 <input
                   aria-label={`${i + 1}번째 사람의 이름`}
@@ -152,7 +160,7 @@ function PlanReview({ job, off }: { job: DiscussionJob; off: string | undefined 
                   aria-label={`${i + 1}번째 사람 빼기`}
                   title={p.against ? "반대 맡은 사람은 뺄 수 없어요" : undefined}
                   disabled={p.against || people.length <= DISCUSSION_LIMITS.minPeople}
-                  onClick={() => edit({ people: draft.people.filter((_, j) => j !== i) })}
+                  onClick={() => edit({ people: editing.people.filter((_, j) => j !== i) })}
                 >
                   ✕
                 </button>
@@ -173,7 +181,7 @@ function PlanReview({ job, off }: { job: DiscussionJob; off: string | undefined 
           </li>
         ))}
       </ul>
-      {!valid && (
+      {!off && !valid && (
         <p className="small" role="status" data-testid="discussion-rule">
           이름은 {DISCUSSION_LIMITS.nameChars}자, 중요하게 보는 것은 {DISCUSSION_LIMITS.careChars}자까지 적어
           주세요. 이름은 서로 달라야 해요.
@@ -187,11 +195,11 @@ function PlanReview({ job, off }: { job: DiscussionJob; off: string | undefined 
       </p>
       {job.owned && (
         <div className="research-actions">
-          {draft && !off && people.length < DISCUSSION_LIMITS.maxPeople && (
+          {editing && people.length < DISCUSSION_LIMITS.maxPeople && (
             <button
               type="button"
               className="ghost small"
-              onClick={() => edit({ people: [...draft.people, { name: "", care: "", against: false }] })}
+              onClick={() => edit({ people: [...editing.people, { name: "", care: "", against: false }] })}
             >
               + 사람 추가
             </button>
@@ -214,7 +222,7 @@ function PlanReview({ job, off }: { job: DiscussionJob; off: string | undefined 
               {draft ? "고친 계획으로 승인" : "승인"}
             </button>
           )}
-          {draft ? (
+          {editing ? (
             <button
               type="button"
               className="ghost small"
@@ -249,19 +257,11 @@ const Against = () => <span className="chip small discussion-against">반대 맡
 const turnKey = (t: DiscussionTurn) => `${t.round}:${t.person}`;
 
 /** From the approval on: each round's texts in the order they are read, whatever it ended as. */
-function Talk({
-  job,
-  whole,
-  setWhole,
-}: {
-  job: DiscussionJob;
-  whole: boolean;
-  setWhole: (whole: boolean) => void;
-}) {
+function Talk({ job, whole }: { job: DiscussionJob; whole: boolean }) {
   const card = useRef<HTMLDivElement>(null);
   const release = useContext(ThreadFollow);
-  /** The texts turned the other way than `whole`. */
-  const [turned, setTurned] = useState<ReadonlySet<string>>(new Set());
+  /** The texts the reader opened (true) or folded. Any other — one that comes later too — is as `whole` says. */
+  const [chosen, setChosen] = useState<ReadonlyMap<string, boolean>>(new Map());
   const ended = RESEARCH_ENDED.has(job.status);
   const done = job.status === "done";
   const written = job.turns.filter((t) => t.status === "done");
@@ -270,26 +270,21 @@ function Talk({
     : job.status === "writing"
       ? 4
       : (job.turns.find((t) => t.status === "waiting" || t.status === "running")?.round ?? 3);
-  const shown = ROUNDS.filter((r) => done || (now ? r <= now : written.some((t) => t.round === r)));
-  const isOpen = (t: DiscussionTurn) => whole !== turned.has(turnKey(t));
+  // Once it was approved, the first round is there with no text in it too: whose first thoughts are missing (C15).
+  const first = !!job.approvedAt && job.turns.length > 0;
+  const shown = ROUNDS.filter(
+    (r) => done || (now ? r <= now : (r === 1 && first) || written.some((t) => t.round === r)),
+  );
+  const isOpen = (t: DiscussionTurn) => chosen.get(turnKey(t)) ?? whole;
   const nameOf = (id: string) => job.plan?.people.find((p) => p.id === id)?.name ?? "사람";
   const noFirst = (t: DiscussionTurn) =>
     t.round > 1 && job.turns.some((f) => f.round === 1 && f.person === t.person && f.status === "missing");
-  const toggle = (t: DiscussionTurn) => {
+  const choose = (turns: DiscussionTurn[], open: boolean) => {
     // Opened at the thread's end, what is opened stays where it was pressed.
-    if (!isOpen(t)) release?.();
-    setTurned((cur) => {
-      const next = new Set(cur);
-      if (!next.delete(turnKey(t))) next.add(turnKey(t));
-      return next;
-    });
+    if (open) release?.();
+    setChosen((cur) => new Map([...cur, ...turns.map((t) => [turnKey(t), open] as const)]));
   };
   const allOpen = written.every(isOpen);
-  const toggleAll = () => {
-    if (!allOpen) release?.();
-    setTurned(new Set());
-    setWhole(!allOpen);
-  };
   /** To a round's heading; ④ is the message's text after the card. */
   const go = (step: number) => {
     const to =
@@ -343,7 +338,12 @@ function Talk({
         </nav>
       )}
       {written.length > 0 && (
-        <button type="button" className="small" onClick={toggleAll} data-testid="discussion-all">
+        <button
+          type="button"
+          className="small"
+          onClick={() => choose(written, !allOpen)}
+          data-testid="discussion-all"
+        >
           {allOpen ? "모두 접기" : "모두 펼치기"}
         </button>
       )}
@@ -366,7 +366,7 @@ function Talk({
                     </span>
                   }
                   open={isOpen(t)}
-                  onToggle={() => toggle(t)}
+                  onToggle={() => choose([t], !isOpen(t))}
                   missing={noFirst(t) ? "첫 생각을 쓰지 못해 빠졌어요" : "쓰지 못했어요"}
                 />
               ))}
