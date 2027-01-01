@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { SkillResult } from "@agentlee/mcp-tools";
 import { McpTokens } from "../src/isolation/tokens.js";
 import { sanitizeRecord } from "../src/logging.js";
@@ -13,7 +13,8 @@ import { registerToolNames } from "../src/observability/policy.js";
  */
 
 type Fields = Record<string, unknown>;
-type Seen = ["info" | "warn", string, Fields] | ["error", Fields];
+type Level = "info" | "warn" | "error";
+type Seen = [Level, string, Fields] | ["recent error", Fields];
 type Host = { runTool: (name: string, input: Fields, scope: object) => Promise<SkillResult> };
 
 const ok = (output: unknown = {}) => ({ ok: true, output });
@@ -57,12 +58,16 @@ const LISTED = [
 // The web tools are not offered without a web service here: their names are still ours.
 registerToolNames(Object.keys(METHOD));
 
+/** How long every stubbed tool takes, on a clock that moves only then. */
+const TOOK_MS = 1234;
+beforeEach(() => void vi.useFakeTimers({ toFake: ["Date"] }));
+afterEach(() => void vi.useRealTimers());
+
 /** One call of `tool` whose own method (`METHOD`) gives `result`; what was recorded and what was answered. */
 async function call(tool: string, result: object | Error, o: { input?: Fields; stopped?: boolean } = {}) {
   const stub = METHOD[tool]!;
   const seen: Seen[] = [];
-  const log = (level: "info" | "warn") => (fields: Fields, event: string) =>
-    void seen.push([level, event, fields]);
+  const log = (level: Level) => (fields: Fields, event: string) => void seen.push([level, event, fields]);
   const scope = {
     userId: crypto.randomUUID(),
     conversationId: crypto.randomUUID(),
@@ -71,6 +76,7 @@ async function call(tool: string, result: object | Error, o: { input?: Fields; s
   const tokens = new McpTokens();
   tokens.issue(scope);
   const give = () => {
+    vi.setSystemTime(Date.now() + TOOK_MS);
     if (o.stopped) tokens.revokeRun(scope.runId);
     if (result instanceof Error) throw result;
     return result;
@@ -78,8 +84,8 @@ async function call(tool: string, result: object | Error, o: { input?: Fields; s
   const present = {} as never;
   const opts: McpServiceOptions = {
     skills: [],
-    log: { info: log("info"), warn: log("warn"), error: log("warn") } as never,
-    errors: { record: (e: Fields) => void seen.push(["error", e]) } as never,
+    log: { info: log("info"), warn: log("warn"), error: log("error") } as never,
+    errors: { record: (e: Fields) => void seen.push(["recent error", e]) } as never,
     finance: { secrets: {} },
     artifacts: present,
     memory: present,
@@ -117,7 +123,7 @@ function expectLog(
       ...scope,
       tool: want.tool,
       status: want.ok ? "ok" : "error",
-      durationMs: expect.any(Number) as number,
+      durationMs: TOOK_MS,
       ...want.own,
     },
   ]);
@@ -185,7 +191,7 @@ describe("what a tool call records (#689)", () => {
     ["xlsx_fill", ok(), "doc.finished", { docCode: "doc_ok", docKind: "xlsx" }],
   ];
   const listed = (tool: string, code: string, scope: object) => [
-    "error",
+    "recent error",
     { source: "tool", code, category: "tool", tool, ...scope },
   ];
 
