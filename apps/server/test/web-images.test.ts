@@ -2580,6 +2580,12 @@ describe("#328: pictures unless the turn refuses them", () => {
       "If the user wanted a picture and you could not add one, say so briefly in the answer.", // (f)
     );
     expect(WEB_IMAGE_ATTACH_TOOL.description).toContain(`${WEB_IMAGE_WHEN} ${WEB_IMAGE_MISSED}`);
+    // Nor does the caption: the picture is not seen.
+    const caption = (WEB_IMAGE_ATTACH_TOOL.input.caption as z.ZodType).description;
+    for (const said of [WEB_IMAGE_ATTACH_TOOL.description, caption]) {
+      expect(said).toMatch(/what the picture was found for/i);
+      expect(said).not.toMatch(/what the picture shows/i);
+    }
     // search-google: its description in a run with web_image_attach says (f) too; the plain one (runs without the
     // picture tool — a youth account, a scheduled run, no decoder) says (a–e) only. Nothing else differs.
     const withTool = SEARCH_GOOGLE_SKILL.pictureDescription!;
