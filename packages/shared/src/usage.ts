@@ -20,6 +20,8 @@ export const USAGE_PURPOSES = [
   "media",
   /** 회의록 모드 실시간 번역 (#287): one translation batch (Haiku 5.5 on the meeting's own Claude connection). */
   "meeting_translation",
+  /** 이어서 할 일 (#668): the suggestions under an answer, on the answer's own connection. */
+  "next",
 ] as const;
 export const UsagePurpose = z.enum(USAGE_PURPOSES);
 export type UsagePurpose = z.infer<typeof UsagePurpose>;

@@ -90,7 +90,7 @@ import type { UserStore } from "../auth/users.js";
 import { EgressService } from "../isolation/egress.js";
 import type { McpTokens } from "../isolation/tokens.js";
 import { runIsolated, type RunIsolatedOptions, type RunResult } from "../isolation/sandbox.js";
-import { logEvent, type EventLogger } from "../logging.js";
+import { logEvent, type EventLogger, type LogEvent, type LogFields } from "../logging.js";
 import { registerToolNames } from "../observability/policy.js";
 import type { InstallState } from "./install.js";
 import type { ErrorLog } from "../observability/errors.js";
@@ -1380,17 +1380,28 @@ export class McpService {
         const limited = this.tokens.take(scope.runId, name);
         if (limited)
           return { ok: false, code: limited === "tool_quota" ? "skill_quota" : "skill_not_allowed" };
-        if (name === MEMORY_LIST_TOOL.name || name === MEMORY_PROPOSE_TOOL.name) {
-          const r = this.callMemoryTool(name, input, scope);
-          logEvent(this.opts.log, r.ok ? "info" : "warn", "memory.proposed", {
-            userId: scope.userId,
-            conversationId: scope.conversationId,
-            runId: scope.runId,
+        // The one place a tool's log line and its recent error (`listed`: the admin's list, FR-10.4) are written (#689):
+        // the log first, both before the answer. `own` holds fixed values only.
+        const record = (
+          r: { ok: true } | { ok: false; code: string },
+          event: LogEvent,
+          own: LogFields,
+          o: { listed?: boolean } = {},
+        ) => {
+          const ids = { userId: scope.userId, conversationId: scope.conversationId, runId: scope.runId };
+          logEvent(this.opts.log, r.ok ? "info" : "warn", event, {
+            ...ids,
             tool: name,
             status: r.ok ? "ok" : "error",
             durationMs: now() - t0,
-            memoryCode: r.ok ? "memory_ok" : r.code,
+            ...own,
           });
+          if (!r.ok && o.listed)
+            this.opts.errors?.record({ source: "tool", code: r.code, category: "tool", tool: name, ...ids });
+        };
+        if (name === MEMORY_LIST_TOOL.name || name === MEMORY_PROPOSE_TOOL.name) {
+          const r = this.callMemoryTool(name, input, scope);
+          record(r, "memory.proposed", { memoryCode: r.ok ? "memory_ok" : r.code });
           return r;
         }
         // Anything else may bring outside content into the run (web pages, files, tool output).
@@ -1405,184 +1416,89 @@ export class McpService {
             : names
               ? m.nameTool({ ...reader, runId: scope.runId }, input)
               : m.readTool(reader, input);
-          logEvent(
-            this.opts.log,
-            r.ok ? "info" : "warn",
+          // How many lines, matches or names; never the query, a word, a name or a cursor.
+          record(
+            r,
             names ? "meeting.names" : "meeting.transcript_read",
-            {
-              userId: scope.userId,
-              conversationId: scope.conversationId,
-              runId: scope.runId,
-              tool: name,
-              status: r.ok ? "ok" : "error",
-              durationMs: now() - t0,
-              // How many lines, matches or names; never the query, a word, a name or a cursor.
-              ...(r.ok ? { count: r.count } : { meetingCode: r.code }),
-            },
+            r.ok ? { count: r.count } : { meetingCode: r.code },
           );
           return r.ok ? { ok: true, output: r.output } : { ok: false, code: r.code };
         }
         const composed = composedByName.get(name);
         if (composed) {
           const r = await this.callFinanceChart(input, scope);
-          logEvent(this.opts.log, r.ok ? "info" : "warn", "finance.finished", {
-            userId: scope.userId,
-            conversationId: scope.conversationId,
-            runId: scope.runId,
-            tool: name,
-            status: r.ok ? "ok" : "error",
-            durationMs: now() - t0,
-            ...(r.ok ? {} : { financeCode: r.code }),
-          });
           // The user's own stop is no failure for the admin's list (#402).
-          if (!r.ok && !this.tokens.wasRevoked(scope.runId))
-            this.opts.errors?.record({
-              source: "tool",
-              code: r.code,
-              category: "tool",
-              tool: name,
-              userId: scope.userId,
-              conversationId: scope.conversationId,
-              runId: scope.runId,
-            });
+          record(r, "finance.finished", r.ok ? {} : { financeCode: r.code }, {
+            listed: !this.tokens.wasRevoked(scope.runId),
+          });
           return r;
         }
         const fin = financeByName.get(name);
         if (fin) {
           const r = await this.callFinanceTool(fin, input, scope);
-          logEvent(this.opts.log, r.ok ? "info" : "warn", "finance.finished", {
-            userId: scope.userId,
-            conversationId: scope.conversationId,
-            runId: scope.runId,
-            tool: name,
-            status: r.ok ? "ok" : "error",
-            durationMs: now() - t0,
-            ...(r.ok ? {} : { financeCode: r.code }),
-          });
           // Finance tools are skills too (PRD §7): their failures join the admin's skill failure list, by tool name
           // and fixed `finance_*` code only.
-          if (!r.ok)
-            this.opts.errors?.record({
-              source: "tool",
-              code: r.code,
-              category: "tool",
-              tool: name,
-              userId: scope.userId,
-              conversationId: scope.conversationId,
-              runId: scope.runId,
-            });
+          record(r, "finance.finished", r.ok ? {} : { financeCode: r.code }, { listed: true });
           return r;
         }
         if (name === CITE_TOOL.name || name === SOURCES_LIST_TOOL.name || name === WEB_FIND_TOOL.name) {
           const r = this.callCitationTool(toolByName.get(name), input, scope);
           const status = r.ok ? (r.output as { status?: unknown }).status : undefined;
-          logEvent(this.opts.log, r.ok ? "info" : "warn", "citation.finished", {
-            userId: scope.userId,
-            conversationId: scope.conversationId,
-            runId: scope.runId,
-            tool: name,
-            status: r.ok ? "ok" : "error",
-            durationMs: now() - t0,
-            // The fixed outcome only: never the source id, the snippet or the page text.
-            ...(r.ok ? (typeof status === "string" ? { citeCode: status } : {}) : { citeCode: r.code }),
-          });
+          // The fixed outcome only: never the source id, the snippet or the page text.
+          record(
+            r,
+            "citation.finished",
+            r.ok ? (typeof status === "string" ? { citeCode: status } : {}) : { citeCode: r.code },
+          );
           return r;
         }
         if (name === SCHEDULE_CREATE_TOOL.name) {
           const r = this.callScheduleTool(input, scope);
-          logEvent(this.opts.log, r.ok ? "info" : "warn", "schedule.proposed", {
-            userId: scope.userId,
-            conversationId: scope.conversationId,
-            runId: scope.runId,
-            tool: name,
-            status: r.ok ? "ok" : "error",
-            durationMs: now() - t0,
-            ...(r.ok ? {} : { scheduleCode: r.code }),
-          });
+          record(r, "schedule.proposed", r.ok ? {} : { scheduleCode: r.code });
           return r;
         }
         if (FILE_TOOLS.some((t) => t.name === name)) {
           const r = await this.callFileTool(toolByName.get(name), input, scope);
           const status = r.ok ? (r.output as { status?: unknown }).status : undefined;
-          logEvent(this.opts.log, r.ok ? "info" : "warn", "file.tool_finished", {
-            userId: scope.userId,
-            conversationId: scope.conversationId,
-            runId: scope.runId,
-            tool: name,
-            status: r.ok ? "ok" : "error",
-            durationMs: now() - t0,
-            // The fixed outcome only: never the file id, the query, the snippet or the text.
-            ...(r.ok
-              ? typeof status === "string"
-                ? { fileToolCode: status }
-                : {}
-              : { fileToolCode: r.code }),
-          });
+          // The fixed outcome only: never the file id, the query, the snippet or the text.
+          record(
+            r,
+            "file.tool_finished",
+            r.ok ? (typeof status === "string" ? { fileToolCode: status } : {}) : { fileToolCode: r.code },
+          );
           return r;
         }
         if (ARTIFACT_TOOLS.some((t) => t.name === name)) {
           const r = this.callArtifactTool(toolByName.get(name), input, scope);
-          logEvent(this.opts.log, r.ok ? "info" : "warn", "artifact.finished", {
-            userId: scope.userId,
-            conversationId: scope.conversationId,
-            runId: scope.runId,
-            tool: name,
-            status: r.ok ? "ok" : "error",
-            durationMs: now() - t0,
-            ...(r.ok ? {} : { artifactCode: r.code }),
-          });
+          record(r, "artifact.finished", r.ok ? {} : { artifactCode: r.code });
           return r;
         }
         if (name === PYTHON_RUN_TOOL.name) {
           const r = await this.callPythonTool(input, scope);
           const status = r.ok ? (r.output as { status?: unknown }).status : undefined;
-          logEvent(this.opts.log, r.ok ? "info" : "warn", "python.finished", {
-            userId: scope.userId,
-            conversationId: scope.conversationId,
-            runId: scope.runId,
-            tool: name,
-            status: r.ok ? "ok" : "error",
-            durationMs: now() - t0,
-            // The fixed outcome only: never the code, its output, the file ids or names.
-            pythonCode: r.ok ? (status === "ok" ? "python_ok" : "python_error") : r.code,
-          });
-          if (!r.ok)
-            this.opts.errors?.record({
-              source: "tool",
-              code: r.code,
-              category: "tool",
-              tool: name,
-              userId: scope.userId,
-              conversationId: scope.conversationId,
-              runId: scope.runId,
-            });
+          // The fixed outcome only: never the code, its output, the file ids or names.
+          record(
+            r,
+            "python.finished",
+            { pythonCode: r.ok ? (status === "ok" ? "python_ok" : "python_error") : r.code },
+            { listed: true },
+          );
           return r;
         }
         if (name === AUDIO_TRANSCRIBE_TOOL.name) {
           const r = await this.callAudioTool(input, scope);
           const out = r.ok ? (r.output as { stt?: unknown; diarization?: unknown }) : undefined;
-          logEvent(this.opts.log, r.ok ? "info" : "warn", "audio.finished", {
-            userId: scope.userId,
-            conversationId: scope.conversationId,
-            runId: scope.runId,
-            tool: name,
-            status: r.ok ? "ok" : "error",
-            durationMs: now() - t0,
-            // Fixed values only: never the file, its name, the words or the speakers.
-            audioCode: r.ok ? "audio_ok" : r.code,
-            ...(out && typeof out.stt === "string" ? { audioStt: out.stt } : {}),
-            ...(out && typeof out.diarization === "string" ? { audioDiarization: out.diarization } : {}),
-          });
-          if (!r.ok)
-            this.opts.errors?.record({
-              source: "tool",
-              code: r.code,
-              category: "tool",
-              tool: name,
-              userId: scope.userId,
-              conversationId: scope.conversationId,
-              runId: scope.runId,
-            });
+          // Fixed values only: never the file, its name, the words or the speakers.
+          record(
+            r,
+            "audio.finished",
+            {
+              audioCode: r.ok ? "audio_ok" : r.code,
+              ...(out && typeof out.stt === "string" ? { audioStt: out.stt } : {}),
+              ...(out && typeof out.diarization === "string" ? { audioDiarization: out.diarization } : {}),
+            },
+            { listed: true },
+          );
           return r;
         }
         if (name === YOUTUBE_AUDIO_TOOL.name) {
@@ -1590,26 +1506,8 @@ export class McpService {
           // The guard's refusal is told to the model as an ordinary failure; the log and the error list keep why.
           const shown: SkillResult =
             !r.ok && r.code === "youtube_secret_blocked" ? { ok: false, code: "youtube_failed" } : r;
-          logEvent(this.opts.log, r.ok ? "info" : "warn", "youtube.finished", {
-            userId: scope.userId,
-            conversationId: scope.conversationId,
-            runId: scope.runId,
-            tool: name,
-            status: r.ok ? "ok" : "error",
-            durationMs: now() - t0,
-            // A fixed code only: never the address, the video id, the title or the file.
-            youtubeCode: r.ok ? "youtube_ok" : r.code,
-          });
-          if (!r.ok)
-            this.opts.errors?.record({
-              source: "tool",
-              code: r.code,
-              category: "tool",
-              tool: name,
-              userId: scope.userId,
-              conversationId: scope.conversationId,
-              runId: scope.runId,
-            });
+          // A fixed code only: never the address, the video id, the title or the file.
+          record(r, "youtube.finished", { youtubeCode: r.ok ? "youtube_ok" : r.code }, { listed: true });
           return shown;
         }
         const mediaTool = this.mediaTools.find((t) => t.name === name);
@@ -1623,26 +1521,8 @@ export class McpService {
           // The guard's refusal is told to the model as an ordinary failure; the log and the error list keep why.
           const shown: SkillResult =
             !r.ok && r.code === "media_secret_blocked" ? { ok: false, code: "media_failed" } : r;
-          logEvent(this.opts.log, r.ok ? "info" : "warn", "media.finished", {
-            userId: scope.userId,
-            conversationId: scope.conversationId,
-            runId: scope.runId,
-            tool: name,
-            status: r.ok ? "ok" : "error",
-            durationMs: now() - t0,
-            // A fixed code only: never the prompt, the text, the voice or the file.
-            mediaCode: r.ok ? "media_ok" : r.code,
-          });
-          if (!r.ok)
-            this.opts.errors?.record({
-              source: "tool",
-              code: r.code,
-              category: "tool",
-              tool: name,
-              userId: scope.userId,
-              conversationId: scope.conversationId,
-              runId: scope.runId,
-            });
+          // A fixed code only: never the prompt, the text, the voice or the file.
+          record(r, "media.finished", { mediaCode: r.ok ? "media_ok" : r.code }, { listed: true });
           return speech && !shown.ok ? speechFailure(shown) : shown;
         }
         if (name === WEB_IMAGE_ATTACH_TOOL.name) {
@@ -1654,16 +1534,8 @@ export class McpService {
                 ok: false,
                 code: "web_busy",
               });
-          logEvent(this.opts.log, r.ok ? "info" : "warn", "web.finished", {
-            userId: scope.userId,
-            conversationId: scope.conversationId,
-            runId: scope.runId,
-            tool: name,
-            status: r.ok ? "ok" : "error",
-            durationMs: now() - t0,
-            // A fixed code only: never the address, the caption or the host.
-            ...(r.ok ? {} : { webCode: r.code }),
-          });
+          // A fixed code only: never the address, the caption or the host.
+          record(r, "web.finished", r.ok ? {} : { webCode: r.code });
           // The guard's refusal is told to the model as any refused address (#113): only the log says why.
           if (!r.ok) return r.code === "web_secret_blocked" ? { ok: false, code: "web_blocked" } : r;
           // What the model gets, masked once more right before it goes (secrets registered meanwhile).
@@ -1672,14 +1544,8 @@ export class McpService {
         if (name === DOC_CREATE_TOOL.name || name === XLSX_FILL_TOOL.name) {
           const fill = name === XLSX_FILL_TOOL.name;
           const r = await this.callDocTool(input, scope, fill);
-          logEvent(this.opts.log, r.ok ? "info" : "warn", "doc.finished", {
-            userId: scope.userId,
-            conversationId: scope.conversationId,
-            runId: scope.runId,
-            tool: name,
-            status: r.ok ? "ok" : "error",
-            durationMs: now() - t0,
-            // The fixed outcome and the format only: never the title, the blocks, the cells, the values or a file name.
+          // The fixed outcome and the format only: never the title, the blocks, the cells, the values or a file name.
+          record(r, "doc.finished", {
             docCode: r.ok ? "doc_ok" : r.code,
             ...(fill ? { docKind: "xlsx" } : typeof input.kind === "string" ? { docKind: input.kind } : {}),
           });
@@ -1691,16 +1557,12 @@ export class McpService {
         const r: SkillResult = called.ok
           ? { ok: true, output: scrubKnownDeep(called.output, { tail: false }) }
           : called;
-        logEvent(this.opts.log, r.ok ? "info" : "warn", "web.finished", {
-          userId: scope.userId,
-          conversationId: scope.conversationId,
-          runId: scope.runId,
-          tool: name,
-          status: r.ok ? "ok" : "error",
-          durationMs: now() - t0,
-          // The guard's refusal is told to the model as an ordinary failure; only the log says why (#113).
-          ...(blockedByEgress(called) ? { webCode: "web_secret_blocked" } : r.ok ? {} : { webCode: r.code }),
-        });
+        // The guard's refusal is told to the model as an ordinary failure; only the log says why (#113).
+        record(
+          r,
+          "web.finished",
+          blockedByEgress(called) ? { webCode: "web_secret_blocked" } : r.ok ? {} : { webCode: r.code },
+        );
         return r;
       },
       ...(this.opts.now ? { now: this.opts.now } : {}),

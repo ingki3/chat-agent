@@ -149,6 +149,10 @@ export const PICTURES_TOOL = WEB_IMAGE_ATTACH_TOOL.name;
 const hasTool = (tools: readonly string[], name: string) =>
   tools.some((n) => n === name || n === `${OUR_TOOL_PREFIX}${name}`);
 
+/** The youth guideline, for an account it is for — of every session that writes to it (the suggestions' too, #668). */
+export const youthGuideline = (user: InstructionUser, t: Templates): Template[] =>
+  user.youth === true ? [t.youth] : [];
+
 export function assembleInstructions(input: {
   user: InstructionUser;
   mode: InstructionMode;
@@ -167,8 +171,7 @@ export function assembleInstructions(input: {
   if (input.tools.some(isFinanceTool)) family.push(t.finance);
   // A tool's rules, before the family-wide AGENT.md part (which may add to them).
   if (hasTool(input.tools, PICTURES_TOOL)) family.push(t.pictures);
-  const after: Template[] = [];
-  if (input.user.youth === true) after.push(t.youth);
+  const after: Template[] = youthGuideline(input.user, t);
   if (input.mode === "research") after.push(t.research);
   if (hasTool(input.tools, MEETING_TOOL)) after.push(t.meeting);
   const sections = [...family, ...after];

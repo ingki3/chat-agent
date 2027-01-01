@@ -8,14 +8,18 @@ import {
   ListConversationsQuery,
   ListMessagesQuery,
   type Message,
+  NextStepsRequest,
+  type NextStepsResponse,
   RegenerateRequest,
   SendMessageRequest,
   UpdateConversationRequest,
 } from "@agentlee/shared";
 import type { z } from "zod";
+import { requestStillAllowed } from "../authz/resources.js";
 import { deny } from "../auth/plugin.js";
 import type { UserStore } from "../auth/users.js";
 import { RunAccessDenied } from "../connections/access.js";
+import { logEvent } from "../logging.js";
 import type { DefaultsService } from "../users/defaults.js";
 import { idempotencyKey, MessageNotFoundError, StaleScreenError, startRun } from "../runtime/routes.js";
 import type { RunManager } from "../runtime/runs.js";
@@ -274,6 +278,25 @@ export function registerConversationRoutes(
         }),
         nextBefore: page.hasMore ? page.items[0]!.seq : null,
       });
+    },
+  );
+
+  // 이어서 할 일 (#668): what to do after this answer, written now for the page that saw it end — or none, never why.
+  app.post<{ Params: MsgParams }>(
+    "/api/conversations/:id/messages/:messageId/next",
+    { config: conv("write") },
+    async (req, reply) => {
+      const body = parse(NextStepsRequest, req.body ?? {}, reply);
+      if (!body) return reply;
+      const { id, messageId } = req.params;
+      if (!store.message(id, messageId)) return notFound(reply);
+      const ids = { userId: req.ctx.user!.id, conversationId: id };
+      if (body.used) logEvent(req.log, "info", "next.used", ids);
+      const items = body.used ? [] : await runs.nextSteps(id, messageId);
+      // It took a while: signed out, or not theirs any more, meanwhile.
+      if (!requestStillAllowed(app, req)) return deny(reply, 403, "forbidden");
+      if (items.length) logEvent(req.log, "info", "next.given", { ...ids, count: items.length });
+      return reply.header("Cache-Control", "no-store").send({ items } satisfies NextStepsResponse);
     },
   );
 

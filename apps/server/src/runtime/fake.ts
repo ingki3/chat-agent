@@ -21,6 +21,7 @@ import {
   type CitationScenarioName,
 } from "./fake-citations.js";
 import { messageText, renderPriorContext, SUMMARY_MARKER } from "./context.js";
+import { NEXT_MARKER } from "../conversations/next.js";
 import { TITLE_MARKER } from "../conversations/title.js";
 import { docScenario } from "./fake-docs.js";
 import { xlsxFillScenario } from "./fake-xlsx.js";
@@ -668,6 +669,13 @@ export const defaultScript: FakeScript = (input, memory, lastChart) => {
   if (t.startsWith(TITLE_MARKER)) {
     const want = /\(제목: (.+?)\)/.exec(t)?.[1];
     return want ? [{ text: want }, { usage: { inputTokens: 300, outputTokens: 12 } }] : [];
+  }
+  // What to do next (#668): the ones the question asks for (`(다음: … / …)`), else none.
+  if (t.startsWith(NEXT_MARKER)) {
+    const want = /\(다음: (.+?)\)/.exec(t)?.[1];
+    return want
+      ? [{ text: want.split(" / ").join("\n") }, { usage: { inputTokens: 1200, outputTokens: 80 } }]
+      : [];
   }
   if (t.startsWith(TEST_MARKER)) return connectionTestSteps(t);
   // 회의록 모드 실시간 번역 (#287): a batch's lines, "translated".

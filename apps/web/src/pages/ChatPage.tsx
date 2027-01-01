@@ -79,6 +79,8 @@ import { DividerView, FileRef, Parts, RUNTIME_LABEL, textOf } from "../chat/Part
 import { RuntimeChip } from "../chat/RuntimeChip.js";
 import { appendSaid, Dictation, DICTATION_KEY } from "../chat/dictation.js";
 import { GoingButton, VoiceInput, useDictationAccess, useSendPresses } from "../chat/VoiceInput.js";
+import { NextSteps } from "../chat/NextSteps.js";
+import { NextSteps as NextStepsState } from "../chat/next-steps.js";
 import { TalkPanel } from "../chat/TalkPanel.js";
 import { Talk } from "../chat/talk.js";
 import { ThreadFollow, useStickToBottom } from "../chat/scroll.js";
@@ -161,6 +163,11 @@ function useOnline() {
   }, []);
   return online;
 }
+
+const onVisibility = (fn: () => void) => {
+  document.addEventListener("visibilitychange", fn);
+  return () => document.removeEventListener("visibilitychange", fn);
+};
 
 export function ChatPage() {
   const { id = "" } = useParams();
@@ -278,6 +285,17 @@ export function ChatPage() {
   const readRun = () => {
     if (!active.isFetching) void active.refetch();
   };
+  // 이어서 할 일 (#668): after an answer whose run the server said was going while this screen was there (an answer kept
+  // from before, older than the cache's 5 s, says nothing).
+  const [nextSteps] = useState(
+    () => new NextStepsState((m, signal) => conversations.nextSteps(id, m, signal)),
+  );
+  const next = useSyncExternalStore(nextSteps.subscribe, nextSteps.snapshot);
+  useEffect(() => () => nextSteps.close(), [nextSteps]);
+  const going = active.data?.endedAt === null && !active.isStale ? active.data.id : null;
+  useEffect(() => {
+    if (going && !outbox.ended.has(going)) nextSteps.saw(going);
+  }, [going, outbox, nextSteps]);
   // No run in progress, yet the latest reply reads as unfinished: opened as its run ended (the messages read before
   // the end, the run after it), or a reply sent from another tab — settled like any end (#103 review).
   const lastAssistant = list?.findLast((m) => m.role === "assistant");
@@ -302,6 +320,16 @@ export function ChatPage() {
   // conversation is left.
   const around = useEffectEvent(() => refreshAround());
   const followAgain = useEffectEvent(() => reconnect());
+  /** Settled: the newest page was read after the end (`settleEnd`), drawn yet or not. */
+  const answerEnded = useEffectEvent((e: Ending) => {
+    const newest = qc.getQueryData<typeof messages.data>(["messages", id])?.pages[0]?.items;
+    if (e.runId !== null)
+      nextSteps.ended(
+        e.runId,
+        e.messageId,
+        newest?.findLast((m) => m.role !== "system"),
+      );
+  });
   const marked = ending?.conversationId === id ? ending : null;
   // What is being settled, as plain values (the loop restarts only for another reply or run).
   const settleMessage = marked ? marked.messageId : null;
@@ -323,6 +351,7 @@ export function ChatPage() {
         }),
       (r) => {
         if (r === "running" && settling.runId !== null && closedRun.current === settling.runId) followAgain();
+        if (r === "final") answerEnded(settling);
         setEnding((e) =>
           e && e.conversationId === id && e.messageId === settleMessage && e.runId === settleRun ? null : e,
         );
@@ -346,6 +375,16 @@ export function ChatPage() {
   const sendingHere = outgoing.some((e) => e.target === id && e.state === "sending" && !e.confirmed);
   // A lost stream does not keep the conversation busy: edit, regenerate and send are available again.
   const busy = (!!live && !lost) || starting || sendingHere;
+  // Free to be shown what to do next (#668): nothing in the composer, nothing on its way, the window in sight.
+  const sayable = useSyncExternalStore(outbox.subscribe, () => !!outbox.composerOf(id)?.say);
+  const free = !busy && sayable;
+  const inSight = useSyncExternalStore(onVisibility, () => !document.hidden);
+  const lastId = lastSaid?.id;
+  // (`!!`: React Compiler's lint takes what an array's method answers for something the store may change.)
+  const saidNext = !!sendingHere || (!!live && live.messageId !== lastId);
+  useEffect(() => {
+    nextSteps.look({ last: lastId, said: saidNext, free: free && inSight });
+  }, [nextSteps, next, lastId, saidNext, free, inSight]);
   // The list shows an answer being made, its run not followed yet (#655): the talking panel waits for it. One over by
   // then is settled as above (the list read again); neither read failing, nor a stream given up on, keeps it waiting.
   const answering = unfinished && !live && !active.isError && !messages.isError;
@@ -836,6 +875,17 @@ export function ChatPage() {
             </DiagramFixContext.Provider>
           </FileViewContext.Provider>
         </ThreadFollow.Provider>
+        {next.phase === "shown" && free && shown && (
+          <NextSteps
+            key={next.messageId}
+            items={next.items}
+            // They go once the outbox has it (`look`): kept out, they stay, the composer saying why.
+            onPress={(text) => {
+              if (outbox.composerOf(id)?.say?.(text))
+                conversations.nextUsed(id, next.messageId).catch(() => {});
+            }}
+          />
+        )}
       </div>
       {away && (
         <div className="jump">
@@ -2332,6 +2382,24 @@ function Composer(props: {
   useEffect(() => {
     if (back) onBack(back);
   }, [back]);
+  // Free (the run confirmed ended, and the owner known) — not while locked (#308 RY8): the queue stays as it is until the
+  // account is known again.
+  const ready =
+    !props.busy &&
+    !props.readRun &&
+    !sending &&
+    !attach.uploading &&
+    !props.ownerUnknown &&
+    !outbox.locked &&
+    !talking;
+  /** What to do next (#668), pressed: the composer's own send, of these words alone — as things are at this very moment. */
+  const say = useEffectEvent((words: string) => {
+    if (!ready || panel.open || !eligibleNow()) return false;
+    let taken = false;
+    deliverNow({ text: words, fileIds: [] }, undefined, () => (taken = true));
+    return taken;
+  });
+  const sayable = ready && eligible && !panel.open;
   // On screen (#308): the tray may hand this composer an entry, while it is empty.
   const takeFromTray = useEffectEvent((e: Outgoing) => giveBack(e));
   const slotTarget = out && out.draft === null ? out.target : null;
@@ -2342,8 +2410,9 @@ function Composer(props: {
       empty: eligible,
       writable,
       take: (e) => takeFromTray(e),
+      say: sayable ? (words) => say(words) : null,
     });
-  }, [outbox, composerId, slotTarget, eligible, writable]);
+  }, [outbox, composerId, slotTarget, eligible, writable, sayable]);
   useEffect(() => () => outbox.setComposer(composerId, null), [outbox, composerId]);
   /** Sends the composer's text and files as a 깊이 조사 question (never queued: a plan card comes first). */
   const startResearch = async () => {
@@ -2457,17 +2526,7 @@ function Composer(props: {
     talk.open();
   };
   const replying = sending || props.busy;
-  // Free again (the run confirmed ended, and the owner known): a queued Enter goes now, as it was — only if the
-  // composer still holds it.
-  // Not while locked (#308 RY8): the queue stays as it is until the account is known again.
-  const ready =
-    !props.busy &&
-    !props.readRun &&
-    !sending &&
-    !attach.uploading &&
-    !props.ownerUnknown &&
-    !outbox.locked &&
-    !talking;
+  // Free again: a queued Enter goes now, as it was — only if the composer still holds it.
   const onReady = useEffectEvent(() => {
     if (outbox.locked || voice.busy()) return;
     const step = free(deferred, { text, fileIds: attach.ready });
