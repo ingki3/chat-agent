@@ -908,7 +908,7 @@ pnpm skills:status                        # 설치 상태·python·설정된 비
 - 청소년 계정(`users.youth = 1`, 14.2절)은 스킬 권한이 기본값 `"all"`이어도 **금융 스킬 네 개와 그 도구가 숨겨진다**(목록에 없고, 불러도 `finance_not_allowed`).
 - 켜려면 목록으로 이름을 적는다: `PUT /api/admin/users/<id>/skills {"skills": ["google-news-search-skill", "kr-stock-skill"]}` — `kr-stock-skill`의 도구(`kr_*`, `fx_usdkrw`)만 켜진다.
 - 어른 계정도 목록에서 금융 스킬을 빼면 그 도구가 빠진다. 실행 중에도 다음 호출부터 적용된다.
-- 매년 12월: 다음 해 KRX 휴장일(거래소 공지)과 NYSE 휴장·조기 폐장일을 `calendar.ts`에 넣고 `CALENDAR_YEARS`를 늘린다. 시험(`finance.test.ts` "covers the years around today")이 올해와 내년이 표에 없으면 실패한다.
+- 매년 12월: 다음 해의 KRX 휴장일을 거래소 공지와 대조하고, **다다음 해**의 KRX 휴장일(공지가 없으면 지금의 공휴일 규칙으로)과 NYSE 휴장·조기 폐장일을 `calendar.ts`에 넣고 `CALENDAR_YEARS`를 늘린다. 시험(`finance.test.ts` "covers the years around today")은 올해와 내년이 표에 없으면 실패하므로, 다음 해까지만 넣어 두면 1월 1일(UTC)에 모든 PR이 막힌다(2027-01-01에 실제로 있었다, #675).
 
 ### 19.5 녹화와 스냅샷 시험
 - 시험은 네트워크를 쓰지 않는다. `apps/server/test/fixtures/finance/<이름>.json`(도구, 입력, 물은 시각 `now`, URL별 응답)을 재생하고(`helpers/finance-replay.ts`), 결과를 `__snapshots__/finance/<이름>.json`과 비교한다. 출처 합치기(#400)는 합성 6개월 일봉(127거래일 — `sixMonthHistory`)으로 `finance.test.ts`·`finance-runs.test.ts`가 보고, 화면은 가짜 런타임의 `/finance history`(같은 127일, 네트워크 없음)로 `e2e/finance.spec.ts`가 본다.

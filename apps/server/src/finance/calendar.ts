@@ -13,7 +13,7 @@ import { localDate, localParts, offsetMinutes } from "@agentlee/shared";
  * Saturday request; when Friday is a holiday it is the latest trading day before it — further back over a run of
  * holidays (KRX: Saturday 2026-09-26 → Wednesday 09-23, Saturday 2027-01-02 → Wednesday 2026-12-30).
  *
- * Holidays are a maintained table (docs/ops.md §19.4: add next year's dates each December). A year outside the
+ * Holidays are a maintained table (docs/ops.md §19.4: each December, add the year after next). A year outside the
  * table falls back to weekends only, and the value's own trading date from the source still decides the label.
  */
 
@@ -37,7 +37,7 @@ export const CALENDAR_YEARS = [2025, 2026, 2027, 2028] as const;
  * KRX closed days on weekdays (KRX 휴장일 — public holidays, substitute holidays, election days, 근로자의 날 and
  * the year-end closing day: 12-31, or the last weekday before it when that is a weekend).
  * 2028 follows the holiday rules as they stand on 2027-01-01; check it against the official calendar once that is
- * out (docs/ops.md §19.4).
+ * out (docs/ops.md §19.2, §19.4).
  */
 const KRX_HOLIDAYS = new Set([
   // 2025
