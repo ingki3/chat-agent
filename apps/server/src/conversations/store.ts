@@ -84,9 +84,13 @@ export type AnsweredWith = {
 };
 
 /** `owned`: whether the caller owns it — every route but the shared read (`GET …/:id`) is the owner's own. */
-export function toConversation(c: ConversationRow, owned = true, meetingCardId?: string): Conversation {
+export function toConversation(
+  c: ConversationRow,
+  owned = true,
+  card?: Pick<MessageRow, "id" | "seq">,
+): Conversation {
   return {
-    ...(meetingCardId ? { meetingCardId } : {}),
+    ...(card ? { meetingCardId: card.id, meetingCardSeq: card.seq } : {}),
     owned,
     id: c.id,
     // Known secrets never leave in an API response (review round 23) — also ones registered after this was stored.
@@ -574,7 +578,7 @@ export class ConversationStore {
 
   /** The conversation as its owner's own requests answer it, with its meeting's card. */
   own(id: string): Conversation {
-    return toConversation(this.get(id)!, true, this.meetingCard(id)?.id);
+    return toConversation(this.get(id)!, true, this.meetingCard(id));
   }
 
   setPinned(id: string, pinned: boolean): void {

@@ -398,6 +398,14 @@ h2 {
 .close-drawer {
   display: none;
 }
+/* The recording bar, and the screen under it. */
+.main-frame {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
 .main {
   flex: 1;
   display: flex;
@@ -2911,6 +2919,11 @@ fieldset.plain {
   min-width: 0;
   word-break: keep-all;
   overflow-wrap: anywhere;
+}
+.meeting-menu small {
+  display: block;
+  white-space: normal;
+  word-break: keep-all;
 }
 @media (min-width: 641px) {
   .menu .meeting-menu {

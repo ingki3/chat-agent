@@ -119,6 +119,7 @@ import {
   MeetingMenuItem,
   MeetingOpen,
   StartHere,
+  useNoMeeting,
   useStartHere,
 } from "../meeting/MeetingCard.js";
 import { holdReload, useHoldReload } from "../outer-login.js";
@@ -810,6 +811,8 @@ export function ChatPage() {
   }, [newResult, resultShown, linkOk, resultId, id, qc]);
   /** #724: the panel that starts a meeting here, in the composer's place. */
   const [startsMeeting, setStartsMeeting] = useState(false);
+  /** …why it cannot be opened now, as the composer says (`useNoMeeting`): for the menu. */
+  const [noMeeting, setNoMeeting] = useState<string | null>(null);
   const changeSettings = async (change: ChangeSettingsRequest) => {
     const c = await conversations.changeSettings(id, change, outbox.account);
     qc.setQueryData(["conversation", id], c);
@@ -824,7 +827,8 @@ export function ChatPage() {
   const meeting = conv.data?.kind === "meeting" && conv.data.owned === true;
   // #724: its card among the messages, in its message's place; one without a card keeps its panel beside.
   const cardId = meeting ? conv.data?.meetingCardId : undefined;
-  const cardSeq = shown?.find((m) => m.id === cardId)?.seq ?? 0;
+  // (Its place is the conversation's word, not looked for in the list: that may be late, or not reach back to it.)
+  const cardSeq = conv.data?.meetingCardSeq ?? 0;
   const chat = (
     <>
       <div className="thread" data-testid="thread" ref={scroller}>
@@ -985,7 +989,13 @@ export function ChatPage() {
         bigConversation={id}
         meeting={
           conv.data?.owned === true
-            ? { c: conv.data, opened: startsMeeting, open: setStartsMeeting, selection: chatSettings }
+            ? {
+                c: conv.data,
+                opened: startsMeeting,
+                open: setStartsMeeting,
+                no: setNoMeeting,
+                selection: chatSettings,
+              }
             : undefined
         }
         research={
@@ -1013,6 +1023,7 @@ export function ChatPage() {
           <ConvMenu c={conv.data} onShare={openShare}>
             {(close) => (
               <MeetingMenuItem
+                no={noMeeting}
                 onOpen={() => {
                   close();
                   setStartsMeeting(true);
@@ -2007,6 +2018,8 @@ function Composer(props: {
         c: Conversation;
         opened: boolean;
         open: (on: boolean) => void;
+        /** Told why it cannot be opened now, or null. */
+        no: (why: string | null) => void;
         selection: ChatSettings | null | undefined;
       }
     | undefined;
@@ -2620,6 +2633,12 @@ function Composer(props: {
   }, [talk, voice]);
   const canTalk = useDictationAccess();
   const startsMeeting = useStartHere(props.meeting?.c.id, !!props.meeting?.opened);
+  const noMeeting = useNoMeeting({
+    spoken: talking || panel.open,
+    sending: sending || holding || checking,
+  });
+  const tellNoMeeting = props.meeting?.no;
+  useLayoutEffect(() => tellNoMeeting?.(noMeeting), [tellNoMeeting, noMeeting]);
   /** A start to listen is taken (`hears`): as drawn — 말하기 and 눌러서 말하기 are pressed only then — and at this moment. */
   const hearing = hears({ sending: sending || holding, checking, puttingBack, locked: outbox.locked });
   const hearsNow = () =>
@@ -2958,12 +2977,7 @@ function Composer(props: {
                 onClick={() => void startResearch("discussion")}
               />
             ))}
-          {props.meeting && (
-            <MeetingOpen
-              onOpen={() => props.meeting?.open(true)}
-              disabled={talking || sending || holding || checking}
-            />
-          )}
+          {props.meeting && <MeetingOpen onOpen={() => props.meeting?.open(true)} no={noMeeting} />}
           {stop ? (
             <GoingButton key="stop" onClick={stop}>
               ■ 중지

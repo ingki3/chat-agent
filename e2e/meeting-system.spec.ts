@@ -1,4 +1,4 @@
-import { expect, test, type Browser, type Page, type Route } from "@playwright/test";
+import { expect, test, type Browser, type Locator, type Page, type Route } from "@playwright/test";
 import { ADMIN, csrf, newConversation, newMember, sendMessage, signIn, useAccount } from "./helpers.js";
 
 /**
@@ -283,6 +283,19 @@ const openHere = (page: Page) => page.getByTestId("meeting-open").click();
 const press = (page: Page) => here(page).getByRole("button", { name: "녹음 시작" }).click();
 const card = (page: Page) => page.getByTestId("meeting-card");
 const bar = (page: Page) => page.getByTestId("recording-bar");
+/** The conversation's own menu, opened, and its 🎙️ 회의 (on a narrow screen alone). */
+const dots = (page: Page) =>
+  page
+    .getByTestId("chat-split")
+    .locator("xpath=..")
+    .getByRole("button", { name: / 메뉴$/ });
+const inMenu = (page: Page) => page.getByRole("menuitem", { name: "🎙️ 회의" });
+/** Another screen, without loading the page again. */
+const away = (page: Page, path: string) =>
+  page.evaluate((to) => {
+    history.pushState(null, "", to);
+    dispatchEvent(new PopStateEvent("popstate"));
+  }, path);
 const state = async (page: Page, id: string) => {
   const c = (await (await page.request.get(`/api/conversations/${id}`)).json()) as {
     kind: string;
@@ -342,7 +355,12 @@ test("#724 C1, C2, C7, C9: 🎙️ 회의 in a used conversation — refused, ca
   await here(page).getByTestId("meeting-target-lang").selectOption("en");
   const sent = page.waitForRequest((r) => HERE(new URL(r.url())));
   await press(page);
-  expect((await sent).postDataJSON()).toEqual({ sourceLang: "ko", targetLang: "en", place: "usual" });
+  expect((await sent).postDataJSON()).toEqual({
+    sourceLang: "ko",
+    targetLang: "en",
+    place: "usual",
+    useShared: false,
+  });
   // The same conversation, its card in it without reading the page again.
   await expect(card(page).getByTestId("meeting-status")).toHaveText("녹음 중");
   await expect(card(page)).toContainText("나만 볼 수 있어요");
@@ -393,15 +411,8 @@ test("#724 C1, C2, C3 at 390 px: from the conversation's menu; a microphone refu
   const asked: string[] = [];
   page.on("request", (r) => HERE(new URL(r.url())) && asked.push(r.url()));
   await expect(page.getByTestId("meeting-open")).toBeHidden();
-  const menu = async () => {
-    await page
-      .getByTestId("chat-split")
-      .locator("xpath=..")
-      .getByRole("button", { name: "바자회 준비 메뉴" })
-      .click();
-    await page.getByRole("menuitem", { name: "🎙️ 회의" }).click();
-  };
-  await menu();
+  await dots(page).click();
+  await inMenu(page).click();
   await page.evaluate(() => {
     const w = window as unknown as { __real: MediaDevices["getUserMedia"] };
     w.__real = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
@@ -629,4 +640,265 @@ test("#724 C5: the account leaves while it records — the microphone closed, no
   await expect(bar(page)).toHaveCount(0);
   expect((await mine.stop(id)).status()).toBe(200);
   await mine.close();
+});
+
+test("#724 C1: one sound at a time — spoken to, neither the button nor the menu starts a meeting, and both say why; a meeting's sound asked for, nothing is spoken to", async ({
+  page,
+  browser,
+  baseURL,
+}) => {
+  const open = await sounds(page);
+  const { go } = await atUsed(page, browser, baseURL!, "here-voice");
+  const narrow = () => page.setViewportSize({ width: 390, height: 844 });
+  const wide = () => page.setViewportSize({ width: 1280, height: 800 });
+  const mic = page.getByRole("button", { name: /^음성으로 입력/ });
+  const talk = page.getByRole("button", { name: "말하기", exact: true });
+  const SPOKEN = "음성 입력을 끝낸 뒤에 시작할 수 있어요";
+  /** As the menu has it, whatever it was pressed with. */
+  const menuSays = async (why: string) => {
+    await narrow();
+    await dots(page).click();
+    await expect(inMenu(page)).toBeDisabled();
+    await expect(inMenu(page).getByText(why)).toBeVisible();
+    await inMenu(page).click({ force: true });
+    await expect(here(page)).toHaveCount(0);
+    await dots(page).click();
+  };
+  await page.getByLabel("메시지 입력").fill("쓰던 글");
+  await mic.click();
+  await expect(page.getByTestId("voice")).toContainText("듣는 중");
+  await expect(page.getByTestId("meeting-open")).toBeDisabled();
+  await expect(page.getByTestId("meeting-open")).toHaveAttribute("title", SPOKEN);
+  await menuSays(SPOKEN);
+  await expect(page.getByTestId("voice")).toContainText("듣는 중");
+  await page.getByTestId("voice").getByRole("button", { name: "취소" }).click();
+  // Over: both open again. While the panel stands there is nothing to speak to.
+  await dots(page).click();
+  await inMenu(page).click();
+  await expect(here(page)).toBeVisible();
+  await expect(mic.or(talk)).toHaveCount(0);
+  await here(page).getByRole("button", { name: "취소" }).click();
+  await expect(page.getByLabel("메시지 입력")).toHaveValue("쓰던 글");
+  // The talking panel, too.
+  await page.getByLabel("메시지 입력").fill("");
+  await talk.click();
+  await expect(page.getByTestId("talk")).toContainText("듣는 중");
+  await menuSays(SPOKEN);
+  await expect(page.getByTestId("talk")).toContainText("듣는 중");
+  await page.getByRole("button", { name: "✕ 말하기 끝내기" }).click();
+  await expect.poll(open).toEqual(["ended", "ended"]);
+  // The other way round: the meeting's own sound is being asked for.
+  await wide();
+  await page.evaluate(() => {
+    const w = window as unknown as { __asked: number; __refuse: () => void };
+    w.__asked = 0;
+    navigator.mediaDevices.getUserMedia = () => {
+      w.__asked++;
+      return new Promise((_, no) => (w.__refuse = () => no(new DOMException("no", "NotAllowedError"))));
+    };
+  });
+  await openHere(page);
+  await press(page);
+  await go("다른 이야기");
+  await expect(mic).toBeDisabled();
+  await expect(mic).toHaveAttribute("title", "회의를 녹음하는 동안에는 쓸 수 없어요");
+  await expect(page.getByTestId("meeting-open")).toHaveAttribute("title", "녹음 중인 회의가 있어요");
+  await menuSays("녹음 중인 회의가 있어요");
+  await talk.click();
+  await expect(page.getByTestId("talk")).toContainText("회의를 녹음하는 동안에는 쓸 수 없어요.");
+  await expect(page.getByTestId("talk").getByRole("button", { name: "눌러서 말하기" })).toBeDisabled();
+  expect(await page.evaluate(() => (window as unknown as { __asked: number }).__asked)).toBe(1);
+  await page.evaluate(() => (window as unknown as { __refuse: () => void }).__refuse());
+  await expect(page.getByTestId("meeting-start-failed")).toContainText("마이크를 쓸 수 없어요");
+});
+
+test("#724 C9: nothing before the card is changed while the messages are late, when they fail, and when the card is not among them; what comes after it is", async ({
+  page,
+  browser,
+  baseURL,
+}) => {
+  const { id } = await atUsed(page, browser, baseURL!, "here-late");
+  const edits = page.getByRole("button", { name: "수정" });
+  await expect(edits).toHaveCount(1);
+  let way: "hold" | "fail" | "after" | "as is" = "hold";
+  let held = 0;
+  const waiting: (() => void)[] = [];
+  await page.route(
+    (u) => u.pathname === `/api/conversations/${id}/messages`,
+    async (route) => {
+      if (route.request().method() !== "GET" || way === "as is") return route.fallback();
+      if (way === "hold") {
+        held++;
+        await new Promise<void>((r) => waiting.push(r));
+      }
+      if (way === "fail") return route.fulfill({ status: 500, json: { error: "internal_error" } });
+      const response = await route.fetch().catch(() => null);
+      if (!response) return;
+      const list = (await response.json()) as { items: { id: string; seq: number }[] };
+      const c = (await (await page.request.get(`/api/conversations/${id}`)).json()) as {
+        meetingCardId: string;
+      };
+      const at = list.items.find((m) => m.id === c.meetingCardId)!.seq;
+      // The first page ends right after the card: the card itself is on the one before.
+      const first = !new URL(route.request().url()).searchParams.get("before");
+      return route.fulfill({
+        json: first
+          ? { items: list.items.filter((m) => m.seq > at), nextBefore: at + 1 }
+          : { items: list.items.filter((m) => m.seq <= at), nextBefore: null },
+      });
+    },
+  );
+  await openHere(page);
+  await press(page);
+  await expect(bar(page)).toContainText("회의 녹음 중");
+  await expect.poll(() => held).toBeGreaterThan(0);
+  await expect(card(page)).toHaveCount(0);
+  await expect(page.getByTestId("user-message")).toContainText(QUESTION);
+  await expect(edits).toHaveCount(0);
+  way = "fail";
+  waiting.splice(0).forEach((go) => go());
+  await page.waitForTimeout(1_500);
+  await expect(card(page)).toHaveCount(0);
+  await expect(edits).toHaveCount(0);
+  way = "as is";
+  await page.reload();
+  await expect(card(page)).toBeVisible();
+  await sendMessage(page, "끝난 뒤에 볼 것은?");
+  await expect(edits).toHaveCount(1);
+  const r = await page.request.post(`/api/meetings/${id}/stop`, {
+    data: { reason: "user" },
+    headers: csrf(baseURL!),
+  });
+  expect(r.status()).toBe(200);
+  way = "after";
+  await page.reload();
+  const last = page.getByTestId("user-message").last();
+  await expect(last).toContainText("끝난 뒤에 볼 것은?");
+  await expect(last.getByRole("button", { name: "수정" })).toBeVisible();
+  await page.getByRole("button", { name: "이전 메시지 보기" }).click();
+  await expect(page.getByTestId("user-message")).toHaveCount(2);
+  await expect(edits).toHaveCount(1);
+});
+
+test("#724 C5: in a low window the bar and its end stay in view however far a long screen is scrolled; a start refused for good says why there", async ({
+  page,
+  browser,
+  baseURL,
+}) => {
+  const { id, other } = await atUsed(page, browser, baseURL!, "here-low");
+  const long = `<h1>안내</h1>${"<p>줄</p>".repeat(80)}`;
+  const asked = await page.request.post(`/api/conversations/${other}/messages`, {
+    data: { text: `/artifact html 긴 안내\n${long}` },
+    headers: csrf(baseURL!),
+  });
+  expect(asked.status()).toBe(201);
+  const docs = async () =>
+    ((await (await page.request.get("/api/artifacts")).json()) as { items: { id: string }[] }).items;
+  await expect.poll(async () => (await docs()).length).toBe(1);
+  const doc = (await docs())[0]!;
+  const SIZES = [
+    { width: 390, height: 500 },
+    { width: 1280, height: 500 },
+  ];
+  /** Every scroller of the screen at its end, and something did scroll. */
+  const toEnd = () =>
+    page.evaluate(() => {
+      let by = 0;
+      for (const el of document.querySelectorAll<HTMLElement>(".main, .main *")) {
+        if (!/auto|scroll/.test(getComputedStyle(el).overflowY)) continue;
+        el.scrollTop = el.scrollHeight;
+        by += el.scrollTop;
+      }
+      return by;
+    });
+  const inSight = async (what: Locator, button: Locator) => {
+    for (const path of [`/a/${doc.id}`, "/settings"])
+      for (const size of SIZES) {
+        await page.setViewportSize(size);
+        await away(page, path);
+        await expect(
+          path === "/settings"
+            ? page.getByRole("heading").first()
+            : page.getByTestId("artifact-page").getByTestId("artifact-frame"),
+        ).toBeVisible();
+        await expect.poll(toEnd).toBeGreaterThan(0);
+        await expect(what).toBeInViewport({ ratio: 1 });
+        await expect(button).toBeInViewport({ ratio: 1 });
+      }
+  };
+  // Refused by the server's own word, which the page has left meanwhile: that word, not that nothing is known.
+  const failed = page.getByTestId("meeting-start-failed");
+  const answers: [object, string][] = [
+    [{ status: 507, json: { error: "meeting_disk_full" } }, "서버의 저장 공간이 부족해요."],
+    [{ status: 503, json: { error: "meeting_unavailable" } }, "지금 받아쓰기를 할 수 없어요."],
+    [{ status: 502, contentType: "text/html", body: "<html>bad</html>" }, "시작됐는지 확인하지 못했어요"],
+  ];
+  for (const [answer, says] of answers) {
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    await page.route(
+      HERE,
+      async (route) => {
+        await held;
+        await route.fulfill(answer);
+      },
+      { times: 1 },
+    );
+    await away(page, `/c/${id}`);
+    await openHere(page);
+    await press(page);
+    await expect(here(page).getByRole("button", { name: "시작하는 중…" })).toBeVisible();
+    await away(page, `/c/${other}`);
+    release();
+    await expect(failed).toContainText(says);
+    if (says.startsWith("서버")) {
+      await inSight(failed, failed.getByRole("button", { name: "닫기" }));
+      await page.setViewportSize({ width: 1280, height: 720 });
+      await away(page, `/c/${id}`);
+      await expect(here(page).getByTestId("meeting-start-notice")).toContainText(says);
+      await here(page).getByRole("button", { name: "취소" }).click();
+    } else await failed.getByRole("button", { name: "닫기" }).click();
+  }
+  await away(page, `/c/${id}`);
+  await openHere(page);
+  await press(page);
+  await expect(card(page).getByTestId("meeting-status")).toHaveText("녹음 중");
+  await inSight(bar(page), page.getByTestId("recording-bar-finish"));
+  // Stopped, not finished: an end waits for what is still transcribed, and the next test's start would be refused.
+  const stop = await page.request.post(`/api/meetings/${id}/stop`, {
+    data: { reason: "user" },
+    headers: csrf(baseURL!),
+  });
+  expect(stop.status()).toBe(200);
+});
+
+test("#724 C1, C2: with translation, a start whose connection choice is not the one this page shows is refused; then begun with what it is", async ({
+  page,
+  browser,
+  baseURL,
+}) => {
+  const { id } = await atUsed(page, browser, baseURL!, "here-choice");
+  await openHere(page);
+  await here(page).getByTestId("meeting-target-lang").selectOption("en");
+  const r = await page.request.put(`/api/conversations/${id}/settings`, {
+    data: { useShared: true },
+    headers: csrf(baseURL!),
+  });
+  expect(r.status()).toBe(200);
+  const before = await state(page, id);
+  await press(page);
+  await expect(page.getByTestId("meeting-start-notice")).toHaveText(
+    "이 대화의 연결 설정이 바뀌었어요. 확인하고 다시 시작해 주세요.",
+  );
+  expect(await state(page, id)).toEqual(before);
+  await expect(here(page).getByTestId("meeting-target-lang")).toHaveValue("en");
+  const sent = page.waitForRequest((x) => HERE(new URL(x.url())));
+  await press(page);
+  expect((await sent).postDataJSON()).toMatchObject({ targetLang: "en", useShared: true });
+  await expect(card(page).getByTestId("meeting-status")).toHaveText("녹음 중");
+  const stop = await page.request.post(`/api/meetings/${id}/stop`, {
+    data: { reason: "user" },
+    headers: csrf(baseURL!),
+  });
+  expect(stop.status()).toBe(200);
 });

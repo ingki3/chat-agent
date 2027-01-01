@@ -12,6 +12,7 @@ import { Link, useNavigate } from "react-router";
 import {
   MEETING_CLOSED,
   MEETING_CODE_TEXT,
+  MEETING_ERRORS,
   MEETING_FAILED_TEXT,
   MEETING_LANG_TEXT,
   MEETING_PLACE_TEXT,
@@ -51,6 +52,7 @@ import {
   WEB_END_TEXT,
   WEB_FAIL_TEXT,
   type RecorderState,
+  type StartFailure,
 } from "./recorder.js";
 import {
   CaptureError,
@@ -204,6 +206,19 @@ const START_LOST_TEXT =
   "회의가 시작됐는지 확인하지 못했어요. 이 대화에 회의 카드가 생겼으면 '녹음 중단'을 누르고, 새 대화에서 다시 시작해 주세요.";
 
 /**
+ * #724: what a failed start `here` says, in its panel and in the bar alike. A refusal of a meeting — whatever its status,
+ * a full disk's 507 too — is the server's own word that nothing was made: its reason. Lost: no such word came.
+ */
+export function hereFailure(e: unknown): StartFailure {
+  const code = errorCode(e);
+  const said =
+    code === "account_unsure" ||
+    (e instanceof ApiError && Object.hasOwn(MEETING_ERRORS, code)) ||
+    firstOutcome(e) === "refused";
+  return said ? { code, text: errorText(e) } : { code: START_LOST, text: START_LOST_TEXT };
+}
+
+/**
  * "🎙️ 회의록 모드로 시작" (shown only while the admin's switch is on and this account may transcribe). Checks the
  * browser first — nothing is made where it cannot record — then opens the chosen sound source (#277: the microphone,
  * the meeting tab or — #301 — the system's sound, with the microphone or alone), then makes the meeting; on any
@@ -293,7 +308,9 @@ export function MeetingStart(props: {
           checkAccount();
           const langs = { sourceLang, targetLang: noTranslation ? null : targetLang, place };
           if (!here) return meetingsApi.create(settings, langs, outbox.account);
-          const m = await meetingsApi.startHere(here.id, langs, outbox.account);
+          // The connection choice this page showed at the press: the server starts translation with no other.
+          const choice = { ...langs, useShared: sel?.useShared ?? null };
+          const m = await meetingsApi.startHere(here.id, choice, outbox.account);
           // A read of it still on its way is from before: it must not come back over this answer.
           await qc.cancelQueries({ queryKey: ["conversation", here.id], exact: true });
           return m;
@@ -325,8 +342,7 @@ export function MeetingStart(props: {
         return;
       }
       const code = errorCode(e);
-      const lost = here && code !== "account_unsure" && firstOutcome(e) === "unknown";
-      const failure = lost ? { code: START_LOST, text: START_LOST_TEXT } : { code, text: errorText(e) };
+      const failure = here ? hereFailure(e) : { code, text: errorText(e) };
       // (Blocked meanwhile: said by the page, #480.)
       if (!recorder.end(mine, code === "runtime_not_chosen" ? null : failure)) return;
       void qc.invalidateQueries({ queryKey: MEETINGS_KEY });

@@ -45,6 +45,7 @@ import {
 } from "../db/schema.js";
 import type { SettingsStore } from "../db/settings-store.js";
 import { meetingCardId, type ConversationRow, type ConversationStore } from "../conversations/store.js";
+import { ShareStore } from "../shares/store.js";
 import type { AudioState } from "../audio/packages.js";
 import type { AudioRunner } from "../audio/runner.js";
 import { workFolders, type Fail } from "../audio/runner.js";
@@ -1061,6 +1062,8 @@ export class MeetingService {
       sourceLang?: MeetingSourceLang | undefined;
       targetLang?: MeetingTargetLang | null | undefined;
       place?: MeetingPlace | undefined;
+      /** #724, with `into`: 공용으로 쓰기 as the page that asks shows it. */
+      useShared?: boolean | null | undefined;
     } = {},
     into?: string,
   ): { conversation: ConversationRow; meeting: MeetingRow; token: string } {
@@ -1072,6 +1075,8 @@ export class MeetingService {
     // that connection is pinned (P1): every batch goes on it or not at all.
     let pin: Approval | undefined;
     if (targetLang !== null) {
+      if (into !== undefined && langs.useShared !== (start.settings?.useShared ?? null))
+        throw new MeetingRefusal("meeting_connection_changed", 409);
       const p = this.translationPin(userId, { settings: start.settings });
       if ("code" in p) throw new MeetingRefusal(p.code, 409);
       pin = p;
@@ -1168,11 +1173,9 @@ export class MeetingService {
     if (c.kind === "meeting") throw new MeetingRefusal("meeting_here_already", 409);
     if (c.kind !== "normal") throw new MeetingRefusal("meeting_not_here", 409);
     if (this.o.runs?.active(id)) throw new MeetingRefusal("meeting_reply_running", 409);
-    // Shared with the family, it or a document of it, in any way (`shares.conversation_id` holds both).
-    const shared = this.o.db.$client
-      .prepare("select 1 from shares where conversation_id = ? and revoked_at is null")
-      .get(id);
-    if (shared) throw new MeetingRefusal("meeting_shared_here", 409);
+    // Shared with the family, it or a document of it, in any way.
+    if (new ShareStore(this.o.db).activeInConversation(id).length)
+      throw new MeetingRefusal("meeting_shared_here", 409);
     if (!this.o.conversations.becomeMeeting(id)) throw new MeetingRefusal("meeting_not_here", 409);
     return this.o.conversations.get(id)!;
   }

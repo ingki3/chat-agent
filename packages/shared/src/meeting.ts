@@ -87,6 +87,8 @@ export const MEETING_CODES = [
   "meeting_not_here",
   "meeting_reply_running",
   "meeting_shared_here",
+  /** #724: translation asked for, and the conversation's connection choice is not the one the page showed. */
+  "meeting_connection_changed",
   "meeting_disk_full",
   /** A piece could not be written to the disk (a write or its fsync failed). */
   "meeting_storage_failed",
@@ -399,8 +401,13 @@ export const MeetingAdmin = z.object({ enabled: z.boolean() });
 export type MeetingAdmin = z.infer<typeof MeetingAdmin>;
 export const SetMeetingAdminRequest = z.object({ enabled: z.boolean() }).strict();
 
-/** `POST /api/conversations/:id/meeting` (#724): the meeting starts in that conversation, on its own settings. */
-export const StartMeetingHereRequest = CreateMeetingRequest.omit({ settings: true });
+/**
+ * `POST /api/conversations/:id/meeting` (#724): the meeting starts in that conversation, on its own settings.
+ * `useShared`: 공용으로 쓰기 as the page shows it (null: no settings of its own) — with translation, refused if it is not so.
+ */
+export const StartMeetingHereRequest = CreateMeetingRequest.omit({ settings: true }).extend({
+  useShared: z.boolean().nullable().optional(),
+});
 
 /** What the page says for a refusal. */
 export const MEETING_ERRORS: Record<string, string> = {
@@ -415,6 +422,7 @@ export const MEETING_ERRORS: Record<string, string> = {
   meeting_reply_running: "답을 쓰는 중이에요. 답이 끝난 뒤에 시작해 주세요.",
   meeting_shared_here:
     "이 대화나 안의 문서를 가족에게 공유하고 있어 여기서는 회의를 시작할 수 없어요. 공유를 끄거나 새 대화에서 시작해 주세요.",
+  meeting_connection_changed: "이 대화의 연결 설정이 바뀌었어요. 확인하고 다시 시작해 주세요.",
   meeting_card:
     "회의가 시작되기 전의 글은 고치거나 다시 만들 수 없어요. 회의 카드가 함께 지워지기 때문이에요.",
   meeting_disk_full: "서버의 저장 공간이 부족해요.",

@@ -28,6 +28,7 @@ vi.mock("../src/meeting/Meeting.js", () => ({ MeetingStart: () => null, MeetingP
 vi.mock("../src/meeting/MeetingCard.js", () => ({
   MeetingMenuItem: () => null,
   MeetingOpen: () => null,
+  useNoMeeting: () => null,
   useStartHere: () => false,
 }));
 // The conversation page's thread machinery (only `ChatPage` uses it): no stream (but where a test follows runs), no

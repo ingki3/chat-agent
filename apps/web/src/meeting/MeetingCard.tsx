@@ -15,18 +15,26 @@ import { recorder } from "./recorder.js";
 const useMeetings = (): boolean =>
   useQuery({ queryKey: MEETINGS_KEY, queryFn: meetingsApi.state }).data?.enabled === true;
 
-/** One sound at a time: none of a meeting's is open here now. */
-const useFree = () => !useSyncExternalStore(recorder.subscribe, () => recorder.active());
+/**
+ * Why no meeting can be started from the composer now, in words (null: one can) — one answer for the two ways in, its
+ * button and the menu's. One sound at a time: none of a meeting's is open here, nor is the composer spoken to.
+ */
+export const useNoMeeting = (composer: { spoken: boolean; sending: boolean }): string | null => {
+  const meeting = useSyncExternalStore(recorder.subscribe, () => recorder.active());
+  if (meeting) return "녹음 중인 회의가 있어요";
+  if (composer.spoken) return "음성 입력을 끝낸 뒤에 시작할 수 있어요";
+  return composer.sending ? "보내는 중이에요. 잠시 뒤에 시작해 주세요" : null;
+};
 
-export function MeetingOpen({ onOpen, disabled }: { onOpen: () => void; disabled: boolean }) {
-  const free = useFree();
+type Way = { onOpen: () => void; no: string | null };
+export function MeetingOpen({ onOpen, no }: Way) {
   if (!useMeetings()) return null;
   return (
     <button
       type="button"
       className="small meeting-open"
-      disabled={disabled || !free}
-      title={free ? "이 대화에서 회의를 녹음하고 받아써요" : "녹음 중인 회의가 있어요"}
+      disabled={!!no}
+      title={no ?? "이 대화에서 회의를 녹음하고 받아써요"}
       onClick={onOpen}
       data-testid="meeting-open"
     >
@@ -36,12 +44,13 @@ export function MeetingOpen({ onOpen, disabled }: { onOpen: () => void; disabled
 }
 
 /** The same in the conversation's menu, where the composer has no room for it. */
-export function MeetingMenuItem({ onOpen }: { onOpen: () => void }) {
-  const free = useFree();
+export function MeetingMenuItem({ onOpen, no }: Way) {
   if (!useMeetings()) return null;
   return (
-    <button type="button" role="menuitem" className="meeting-menu" disabled={!free} onClick={onOpen}>
+    <button type="button" role="menuitem" className="meeting-menu" disabled={!!no} onClick={onOpen}>
       🎙️ 회의
+      {/* (A finger finds no title.) */}
+      {no && <small>{no}</small>}
     </button>
   );
 }

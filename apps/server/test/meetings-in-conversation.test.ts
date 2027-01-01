@@ -85,6 +85,7 @@ describe("starting in a used conversation (C2, C4, C6, C12)", () => {
       ...was,
       kind: "meeting",
       meetingCardId: expect.any(String),
+      meetingCardSeq: messages(t, c.id).at(-1)!.seq,
       updatedAt: expect.any(Number),
     });
     expect(m.meeting).toMatchObject({ conversationId: c.id, status: "recording" });
@@ -94,11 +95,12 @@ describe("starting in a used conversation (C2, C4, C6, C12)", () => {
     expect(textOf(now.at(-1)!)).toMatch(/^회의 \d+월 \d+일 \d\d:\d\d$/);
     expect(t.db.$client.prepare("select count(*) n from conversations").get()).toEqual({ n: 1 });
     // Read, renamed or set again: the card's place comes with it.
-    expect((await read(t, c.id)).meetingCardId).toBe(m.conversation.meetingCardId);
+    const place = { meetingCardId: m.conversation.meetingCardId, meetingCardSeq: now.at(-1)!.seq };
+    expect(await read(t, c.id)).toMatchObject(place);
     const set = await t.api(t.f.cookies.owner, "PUT", `/api/conversations/${c.id}/settings`, {
       runtime: "claude-code",
     });
-    expect(set.json().meetingCardId).toBe(m.conversation.meetingCardId);
+    expect(set.json()).toMatchObject(place);
   });
 
   it("a question while it records goes with the transcript and what was said before, in a session of its own; the minutes end in it", async () => {

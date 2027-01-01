@@ -111,10 +111,13 @@ export function Shell({ user, onSignedOut }: { user: AuthUser; onSignedOut: (s: 
             onNavigate={() => setDrawer(false)}
           />
           {drawer && <div className="scrim" data-testid="scrim" onClick={close} />}
-          <main className="main" inert={drawer || undefined}>
+          {/* The bar above `main`, not in it: a screen longer than a low window scrolls there (#724). */}
+          <div className="main-frame" inert={drawer || undefined}>
             <RecordingBar />
-            <Outlet />
-          </main>
+            <main className="main" inert={drawer || undefined}>
+              <Outlet />
+            </main>
+          </div>
           {/* Outside `main`: the open drawer makes `main` inert, and a drop on the drawer still attaches (#361). */}
           <FileDropLayer registry={drops} />
         </div>

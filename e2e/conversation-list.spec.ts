@@ -111,10 +111,16 @@ test.describe("the sidebar", () => {
     await page.waitForTimeout(5_500);
     await refocus(page);
     await expect.poll(() => sideTitles(page)).toEqual(TEN.map((i) => `대화 ${i}`));
-    // By keyboard, still in the window: on to its last button, seen to have the focus — however many accounts it lists.
-    const last = page.getByTestId("share-dialog").locator("button:enabled").last();
+    // By keyboard, still in the window after every Tab, on to its last button — in no more than it has places to stop.
+    const dialog = page.getByTestId("share-dialog");
+    const stops = await dialog.locator("button:enabled, input:enabled, select:enabled, a[href]").count();
+    const last = dialog.locator("button:enabled").last();
     const there = () => last.evaluate((el) => el === document.activeElement);
-    for (let i = 0; i < 100 && !(await there()); i++) await page.keyboard.press("Tab");
+    for (let i = 1; i <= stops && !(await there()); i++) {
+      await page.keyboard.press("Tab");
+      const inside = await dialog.evaluate((el) => el.contains(document.activeElement));
+      expect(inside, `in the window after Tab ${i} of ${stops}`).toBe(true);
+    }
     await expect(last).toBeFocused();
     await sendsIt(page, it);
     // Its row is gone: on from there, still in the sidebar (on a phone: the open drawer).

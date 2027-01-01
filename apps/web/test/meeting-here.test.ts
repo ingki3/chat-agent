@@ -197,7 +197,7 @@ it("🎙️ 회의 stands only where the switch is on and the account may use it
   const { MeetingOpen, StartHere } = await import("../src/meeting/MeetingCard.js");
   const drawn = (
     state: unknown,
-    what: ReactElement = createElement(MeetingOpen, { onOpen: () => {}, disabled: false }),
+    what: ReactElement = createElement(MeetingOpen, { onOpen: () => {}, no: null }),
   ) => {
     const client = new QueryClient();
     if (state) client.setQueryData(MEETINGS_KEY, state);
@@ -213,4 +213,45 @@ it("🎙️ 회의 stands only where the switch is on and the account may use it
   const c = { id: "c1", kind: "normal" } as Conversation;
   const panel = createElement(StartHere, { c, selection: null, onClose: () => {} });
   for (const s of [state, off]) expect(drawn(s, panel)).toContain("취소");
+});
+
+it("a start that failed: the server's word is said, whatever its status; only an answer that could not be read is lost", async () => {
+  const { hereFailure, START_LOST } = await load();
+  const { ApiError } = await import("../src/api.js");
+  for (const [e, code, says] of [
+    [new ApiError(507, "meeting_disk_full"), "meeting_disk_full", "저장 공간이 부족해요"],
+    [new ApiError(503, "meeting_unavailable"), "meeting_unavailable", "받아쓰기를 할 수 없어요"],
+    [new ApiError(503, "shutting_down"), "shutting_down", ""],
+    [new ApiError(409, "meeting_busy"), "meeting_busy", "다른 회의가 녹음 중"],
+    [new ApiError(403, "access_denied"), "access_denied", ""],
+    [new ApiError(0, "account_unsure"), "account_unsure", "로그인을 다시 확인하고"],
+  ] as const) {
+    const f = hereFailure(e);
+    expect(f.code).toBe(code);
+    expect(f.text).toContain(says);
+  }
+  for (const e of [
+    new TypeError("Failed to fetch"),
+    new ApiError(502, "unknown"),
+    new ApiError(500, "internal_error"),
+    new ApiError(503, "toString"),
+  ])
+    expect(hereFailure(e).code).toBe(START_LOST);
+});
+
+it("one answer for the button and the menu: why no meeting can be started, or that one can", async () => {
+  const { recorder } = await load();
+  const { useNoMeeting } = await import("../src/meeting/MeetingCard.js");
+  const says = (spoken: boolean, sending: boolean) => {
+    const Say = () => useNoMeeting({ spoken, sending }) ?? "-";
+    return renderToStaticMarkup(createElement(Say));
+  };
+  expect(says(false, false)).toBe("-");
+  expect(says(true, false)).toContain("음성 입력을 끝낸 뒤에");
+  expect(says(false, true)).toContain("보내는 중이에요");
+  // A sound being chosen counts as a recording; one that failed does not.
+  const start = recorder.press("me", "c1")!;
+  expect(says(false, false)).toBe("녹음 중인 회의가 있어요");
+  recorder.end(start, { code: "x", text: "x" });
+  expect(says(false, false)).toBe("-");
 });

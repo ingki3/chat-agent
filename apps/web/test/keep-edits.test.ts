@@ -46,6 +46,7 @@ vi.mock("../src/meeting/Meeting.js", () => ({ MeetingStart: () => null, MeetingP
 vi.mock("../src/meeting/MeetingCard.js", () => ({
   MeetingMenuItem: () => null,
   MeetingOpen: () => null,
+  useNoMeeting: () => null,
   useStartHere: () => false,
 }));
 vi.mock("../src/chat/stream.js", async (orig) => ({
