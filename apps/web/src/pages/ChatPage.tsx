@@ -1228,9 +1228,11 @@ export function NewChatPage() {
   const [draft] = useState(() => `d-${crypto.randomUUID()}`);
   // This screen's first messages (while their conversation is being made).
   const pending = pendingOf(outgoing, (e) => e.draft === draft, undefined);
-  const held = useRef<Handover>({ text: "", chips: [] });
+  /** `asked`: its text is the 🔬 question on its way — until it is edited, whatever it is edited to (#687). */
+  const held = useRef<Handover & { asked?: boolean }>({ text: "", chips: [] });
   const keepDraft = useCallback((d: Handover) => {
-    held.current = d;
+    const { text, asked } = held.current;
+    held.current = asked && d.text === text ? { ...d, asked } : d;
   }, []);
   const alive = useRef(true);
   useEffect(() => {
@@ -1260,14 +1262,22 @@ export function NewChatPage() {
   };
   /**
    * All a first message and a first 🔬 question do before their own request (#687): the chip's choice, the
-   * conversation, its settings. `known`: told the conversation as soon as it is known, before its settings.
+   * conversation, its settings. `known`: told the conversation as soon as it is known, before its settings. `its`: a
+   * question's files — one of a conversation deleted here since (its menu) stops it, as one found deleted: it fits
+   * nowhere else.
    */
-  const prepare = async (as?: SendAs, known?: (id: string) => void): Promise<string> => {
+  const prepare = async (
+    as?: SendAs,
+    known?: (id: string) => void,
+    its: Handover["chips"] = [],
+  ): Promise<string> => {
     // Something queued or asked: this new chat is the account's no longer — the next one starts afresh (#376 U3).
     big?.releaseChat(slot);
+    const left = () => its.some((a) => outbox.isDeleted(a.file!.conversationId));
     try {
       // Waits for a preview still on its way; a failed one stops it (its error shows under the composer).
       const sent = await settled(as);
+      if (left()) throw new ApiError(404, "not_found");
       const made = await make(undefined, sent);
       await stillHere();
       known?.(made.id);
@@ -1275,8 +1285,9 @@ export function NewChatPage() {
       return made.id;
     } catch (err) {
       if (outbox.closed) throw err;
-      // Its conversation was deleted meanwhile (the server says so): the next one makes a new one.
-      if (isGone(err)) dropCreated(slot);
+      // Its conversation was deleted meanwhile (the server says so): the next one makes a new one. (Deleted here:
+      // `make` sees to it — the one here now may be another already, made by a file put in since.)
+      if (isGone(err) && !left()) dropCreated(slot);
       // Nothing of it reached the server: the next one of a new chat going on is checked again (#376 review 4).
       target.sendRefused();
       throw err;
@@ -1332,12 +1343,15 @@ export function NewChatPage() {
   }, [goneTarget, slot]);
   /** 🔬 깊이 조사 as the first question (#211): the same conversation creation and chip choice as a send. */
   const startResearch = async (text: string, fileIds: string[], as?: SendAs) => {
-    // Before its request (the chip choice, the conversation, its settings): nothing was asked — a `PreSendError`, so a
-    // message it took is refused as it was, never "maybe asked" (r12).
-    const id = await prepare(as).catch((e: unknown) => {
-      throw new PreSendError(e);
-    });
+    held.current = { ...held.current, asked: true };
+    const its = held.current.chips.filter((a) => fileIds.includes(a.file!.id));
+    let id: string;
     try {
+      // Before its request (the chip choice, the conversation, its settings): nothing was asked — a `PreSendError`, so
+      // a message it took is refused as it was, never "maybe asked" (r12).
+      id = await prepare(as, undefined, its).catch((e: unknown) => {
+        throw new PreSendError(e);
+      });
       const r = await research.start(id, text, fileIds);
       // Its files went with the question (#376 U3): sent in the account's list — an older read never brings them back.
       const asked = messageIdOf(r.message);
@@ -1345,8 +1359,9 @@ export function NewChatPage() {
     } catch (e) {
       // Refused: nothing of it was written — checked again as well.
       if (firstOutcome(e) === "refused") target.sendRefused();
-      // Deleted right before it: as in `prepare`.
+      // Deleted right before it: as in `prepare` — and, either way, the next press starts a new one at once.
       if (isGone(e)) dropCreated(slot);
+      if (isGone(failureOf(e))) target.gone();
       throw e;
     }
     // Something went to it: the next new chat starts a conversation of its own (#376).
@@ -1354,10 +1369,10 @@ export function NewChatPage() {
     await qc.invalidateQueries({ queryKey: CONVERSATIONS_KEY });
     // What its composer holds since goes along, as a send's (#687) — not the question, its files and what was put back
     // into it: they went with it.
-    const now = held.current;
+    const { asked: still, ...now } = held.current;
     moveThere(id, {
       ...now,
-      text: now.text.trim() === text ? "" : now.text,
+      text: still ? "" : now.text,
       chips: now.chips.filter((a) => !fileIds.includes(a.file!.id)),
       restored: [],
     });
@@ -1862,7 +1877,7 @@ function Composer(props: {
   fromNewChat?: boolean;
   /**
    * 🔬 깊이 조사 (#211): the composer's text (and files) as a research question. `disabled`: the reason it cannot be
-   * used here (a Codex conversation) — shown on the button. Absent: no button (a shared reader, the new-chat screen).
+   * used here (a Codex conversation) — shown on the button. Absent: no button (a shared reader).
    */
   research?:
     | {
@@ -2339,6 +2354,8 @@ function Composer(props: {
     // Only what it took is cleared when it is answered (#308): text put into the composer meanwhile (the tray's
     // 입력창으로) stays.
     const asked = text;
+    const filesNow = () => attachRef.current.items.filter((a) => a.status === "done" && !!a.file);
+    const had = filesNow();
     // What was put back into it goes with the question: taken (put into no composer) until it is answered.
     const took = outbox.restoredIn(composerId);
     outbox.researching(took);
@@ -2355,9 +2372,10 @@ function Composer(props: {
       outbox.researched(took, how);
       if (how === "unknown") setMaybeAsked({ text: asked.trim(), fileIds, keys: took });
       // The new chat's conversation found deleted (#687): its files fit nowhere else — named, as a send's coming back.
+      // (Its chips may have gone with the conversation already.)
       const lost =
         props.fromNewChat && isGone(failureOf(e))
-          ? attachRef.current.items.filter((a) => a.status === "done" && !!a.file)
+          ? [...new Map([...had, ...filesNow()].map((a) => [a.file!.id, a])).values()]
           : [];
       attachRef.current.drop(lost.map((a) => a.file!.id));
       setError(errorText(failureOf(e)), lost.length ? [fileNote("다시 붙일 수 없는 파일", lost)] : []);
