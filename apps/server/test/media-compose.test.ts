@@ -143,7 +143,11 @@ let media:
 function inputs() {
   if (media) return media;
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "agentlee-compose-in-")));
-  const ff = (...a: string[]) => execFileSync(FFMPEG, ["-hide_banner", "-v", "error", "-y", ...a]);
+  const ff = (...a: string[]) =>
+    execFileSync(FFMPEG, ["-hide_banner", "-v", "error", "-y", ...a], {
+      timeout: 30_000,
+      killSignal: "SIGKILL",
+    });
   ff("-f", "lavfi", "-i", "color=c=red:s=64x48", "-frames:v", "1", path.join(dir, "a.png"));
   ff("-f", "lavfi", "-i", "color=c=blue:s=96x32", "-frames:v", "1", path.join(dir, "wide.png"));
   ff(

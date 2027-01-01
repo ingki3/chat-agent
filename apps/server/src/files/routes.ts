@@ -453,7 +453,7 @@ const nameParts = (name: string) => {
  *   streaming), count (before, and atomically on insert), content matches the extension. 201 `UploadedFile`.
  * - `GET /api/conversations/:id/files` — the conversation's files (owner only)
  * - `GET /api/files/:id` — one file's metadata; `GET /api/files/:id/content` — the original, a download
- *   (`?inline=1` shows a PNG/JPG in the page; nothing else is ever inline)
+ *   (`?inline=1`: a picture or a sound (`INLINE_KINDS`), or a video made here, in the page; nothing else is ever inline)
  * - `DELETE /api/files/:id` — an unsent file (409 `file_attached` once it went with a message)
  * - `GET /api/files/:id/extract?from=&limit=` — its extracted text with locators (#48), `FileTextResponse`
  * - `GET /api/files/:id/view?loc=&from=&to=&limit=` — the viewer's window of it and where `loc` is (#24), `FileViewResponse`

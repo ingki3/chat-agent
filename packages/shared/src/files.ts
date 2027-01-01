@@ -28,7 +28,7 @@ export const FILE_LIMITS = {
 
 /**
  * The supported formats (FR-4.2): PDF, HWP/HWPX, DOCX, XLSX/CSV, PPTX, TXT/MD, PNG/JPG/WebP images and — for
- * `audio_transcribe` (#173) — M4A/MP3/WAV audio and MP4 video (no text is extracted from those). Nothing else is
+ * `audio_transcribe` (#173) — M4A/AAC/MP3/WAV audio and MP4 video (no text is extracted from those). Nothing else is
  * stored — in particular no SVG, HTML or XML (active content), no archives and no executables. A zip (#372) is not a
  * kind either: its own route unpacks it and stores the entries of these kinds (`ZIP_ERRORS`). `exts` are the
  * extensions a name may end with; `mediaType` is what the server answers with (never the browser's guess).

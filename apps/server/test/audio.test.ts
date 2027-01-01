@@ -1824,11 +1824,22 @@ describe("audio_transcribe: the real ffmpeg in its sandbox (macOS, #173)", () =>
     const data = tmp();
     // 10 s of silence, then 2 s of noise: a reader that estimates from the first frames is off by minutes.
     const made = path.join(data, "quiet-first.aac");
-    const ff = spawnSync(env.ffmpeg.exe, [
-      ...["-loglevel", "error", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=mono:d=10"],
-      ...["-f", "lavfi", "-i", "anoisesrc=r=44100:d=2:a=0.3", "-filter_complex", "[0][1]concat=n=2:v=0:a=1"],
-      ...["-c:a", "aac", "-b:a", "128k", "-f", "adts", made],
-    ]);
+    const ff = spawnSync(
+      env.ffmpeg.exe,
+      [
+        ...["-loglevel", "error", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=mono:d=10"],
+        ...[
+          "-f",
+          "lavfi",
+          "-i",
+          "anoisesrc=r=44100:d=2:a=0.3",
+          "-filter_complex",
+          "[0][1]concat=n=2:v=0:a=1",
+        ],
+        ...["-c:a", "aac", "-b:a", "128k", "-f", "adts", made],
+      ],
+      { timeout: 30_000, killSignal: "SIGKILL" },
+    );
     expect(ff.status, String(ff.stderr)).toBe(0);
     const sound = fs.readFileSync(made);
     const files = { plain: sound, tagged: Buffer.concat([id3(20_000), sound]) };

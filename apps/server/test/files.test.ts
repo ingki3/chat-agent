@@ -762,7 +762,7 @@ describe("serving the original (#22 범위: 권한, attachment, nosniff, 활성 
     expect(decodeURIComponent(cd.split("filename*=UTF-8''")[1]!)).toBe("보고서 _최종_;.pdf");
   });
 
-  it("?inline=1 shows PNG/JPG in the page; anything else stays a download (no active content inline)", async () => {
+  it("?inline=1 shows a picture in the page; a document stays a download (no active content inline)", async () => {
     const { app, f, up } = await withFiles();
     const png = await up("사진.png", PNG);
     const r = await get(app, f.cookies.owner, `/api/files/${png.id}/content?inline=1`);
