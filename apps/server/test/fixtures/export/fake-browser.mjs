@@ -7,6 +7,7 @@ import net from "node:net";
 const mode = process.argv[2];
 // `exit127` (#170): a browser that starts and exits 127 by itself (not an exec failure).
 if (mode === "exit127") process.exit(127);
+// `fit-ok`, `fit-error` (#621): what a deck's step answers, alone or with an error of the page.
 // $PIDFILE (#170): the stand-in records its pid as it starts (a test can then check it never outlived its watchdog).
 if (process.env.PIDFILE) fs.writeFileSync(process.env.PIDFILE, String(process.pid));
 // $FD5FILE (#170): what it got as fd 5 — the lock's inode, and whether it can write through it (it must not).
@@ -99,6 +100,10 @@ function handle(m) {
     case "Target.attachToTarget":
       return json({ id: m.id, result: { sessionId: m.params.targetId.replace("t", "s") } });
     case "Runtime.evaluate":
+      if (mode.startsWith("fit-")) {
+        const error = mode === "fit-error" ? { exceptionDetails: { exceptionId: 1, text: "Uncaught" } } : {};
+        return json({ id: m.id, result: { result: { type: "string", value: "ok" }, ...error } });
+      }
       return json({ id: m.id, result: draws && m.sessionId === "s1" ? { result: { objectId: "o1" } } : {} });
     case "Runtime.callFunctionOn": {
       const [source, n] = m.params.arguments.map((a) => a.value);
