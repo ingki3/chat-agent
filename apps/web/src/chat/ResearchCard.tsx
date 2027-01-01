@@ -55,8 +55,8 @@ export type JobKind<J extends AnyJob> = {
   /** In the parts' test ids. */
   name: "research" | "discussion";
   /**
-   * Reads the server again each time the screen comes back to its card — and every 3 s while it goes on, where the page
-   * has no live stream at all (#665).
+   * Reads the server again each time the app comes back to its card — and every 3 s while it goes on, where the page
+   * has no live stream at all. What a press answers is written only while the card holds something (#665).
    */
   always?: true;
   api: JobApi<J>;
@@ -271,8 +271,9 @@ export function useAction<J extends AnyJob, A>(kind: JobKind<J>, job: J, fn: (a:
   return useMutation({
     mutationFn: fn,
     // The live stream may have brought newer states before this answer arrived (an approval's first progress comes
-    // at once): the newest version wins.
-    onSuccess: (next) => qc.setQueryData<J>(key(job.id), (old) => kind.newest(old, next)),
+    // at once): the newest version wins. A 토론's is written only to a card that is open (#665).
+    onSuccess: (next) =>
+      qc.setQueryData<J>(key(job.id), (old) => (kind.always && !old ? undefined : kind.newest(old, next))),
     onError: () => void qc.invalidateQueries({ queryKey: key(job.id) }),
   });
 }

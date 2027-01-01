@@ -308,6 +308,11 @@ describe("the card as it is used", () => {
         qc.setQueryData(["research", j.id], j);
         await tick();
       },
+      /** Everything shown is read again. */
+      reread: async () => {
+        void qc.invalidateQueries();
+        await tick();
+      },
       /** Another screen, or back to this one. */
       go: async (to: boolean) => {
         here = to;
@@ -349,6 +354,11 @@ describe("the card as it is used", () => {
     approvedAt: null,
     endedAt: null,
   };
+  const ASKING = {
+    status: "clarifying",
+    plan: null,
+    clarify: { question: "몇 명?", answer: null },
+  } as const;
   it("known to be off: the plan being edited is shown, 취소 alone; known to be on again, edited on from there (C21)", async () => {
     const get = vi.spyOn(discussion, "get").mockResolvedValue(job(waiting));
     const t = await show();
@@ -387,12 +397,7 @@ describe("the card as it is used", () => {
     expect(t.inputs().slice(0, 2)).toEqual(["", "값"]);
   });
   it("… an answer being typed: shown, not to be changed, then gone on with (C21)", async () => {
-    const asking = {
-      ...waiting,
-      status: "clarifying",
-      plan: null,
-      clarify: { question: "몇 명?", answer: null },
-    } as const;
+    const asking = { ...waiting, ...ASKING };
     const get = vi.spyOn(discussion, "get").mockResolvedValue(job(asking));
     vi.spyOn(discussion, "clarify").mockRejectedValue(new ApiError(409, "discussion_off"));
     const t = await show();
@@ -454,6 +459,18 @@ describe("the card as it is used", () => {
       onTestFinished(() => void vi.unstubAllGlobals());
       return sent;
     }
+    const planning = (question: string) => ({
+      ...RESEARCH,
+      id: "j2",
+      question,
+      plan: null,
+      stage: "plan",
+      round: 0,
+      sources: 0,
+      elapsedMs: 0,
+      files: 0,
+      result: null,
+    });
     const cards = (...ids: string[]) => ids.map((key) => createElement(DiscussionCard, { key, jobId: "j1" }));
 
     it("돌아온 뒤에 보낸 것의 답을 쓴다", async () => {
@@ -529,6 +546,66 @@ describe("the card as it is used", () => {
       await t.go(false);
       await t.go(true);
       expect(sent.map((s) => [s.id, s.signal])).toEqual([["j2", undefined]]);
+      expect(t.text()).toBe("깊이 조사를 불러오는 중…");
+      sent[0]!.answer(planning("보낸 것의 답"));
+      await t.tick();
+      expect(t.text()).toContain("「보낸 것의 답」");
+      expect(sent).toHaveLength(1);
+    });
+
+    describe("누른 일의 답은 카드가 열려 있을 때만 카드에 쓴다", () => {
+      it("토론", async () => {
+        const sent = requests();
+        const t = await show();
+        sent[0]!.answer(going(2));
+        await t.tick();
+        await t.press("■ 중지");
+        await t.go(false);
+        await t.go(true);
+        expect(sent.map((s) => s.id)).toEqual(["j1", "stop", "j1"]);
+        sent[2]!.answer({ error: "forbidden" }, 403);
+        await t.tick();
+        const closed = t.text();
+        expect(closed).toContain("토론을 불러오지 못했어요.");
+        sent[1]!.answer(going(2, { status: "stopped", version: 9 }));
+        await t.tick();
+        expect(t.text()).toBe(closed);
+        expect(sent).toHaveLength(3);
+      });
+      it.each([
+        ["승인", waiting, "approve", "토론하는 중이에요"],
+        ["답하기", { ...waiting, ...ASKING }, "clarify", "토론하는 중이에요"],
+        ["■ 중지", { status: "researching", endedAt: null }, "stop", "중지했어요"],
+      ] as const)("열려 있으면 바로 쓴다: %s", async (name, from, id, said) => {
+        const sent = requests();
+        const t = await show();
+        sent[0]!.answer(job(from));
+        await t.tick();
+        if (name === "답하기") {
+          await t.type(0, "네 사람");
+          await t.submit();
+        } else await t.press(name);
+        expect(sent.map((s) => s.id)).toEqual(["j1", id]);
+        expect(t.text()).not.toContain(said);
+        sent[1]!.answer(going(2, id === "stop" ? { status: "stopped" } : {}));
+        await t.tick();
+        expect(t.text()).toContain(said);
+      });
+      it("깊이 조사는 그대로다", async () => {
+        const sent = requests();
+        const t = await show(createElement(ResearchCard, { jobId: "j2" }));
+        sent[0]!.answer(planning("처음 읽은 것"));
+        await t.tick();
+        await t.press("취소");
+        await t.reread();
+        expect(sent.map((s) => s.id)).toEqual(["j2", "cancel", "j2"]);
+        sent[2]!.answer({ error: "forbidden" }, 403);
+        await t.tick();
+        expect(t.text()).toContain("깊이 조사를 불러오지 못했어요.");
+        sent[1]!.answer({ ...planning("처음 읽은 것"), status: "cancelled", version: 9 });
+        await t.tick();
+        expect(t.text()).toContain("취소했어요");
+      });
     });
   });
   it("where the page has no live stream at all: read again by itself (C12); 깊이 조사 as it was", async () => {
