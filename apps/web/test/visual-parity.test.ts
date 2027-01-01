@@ -1547,3 +1547,38 @@ describe("review 14: a table row's cells past the header's count are not shown",
     expect(shownMarkers(ok).map((m) => m.n)).toEqual([1]);
   });
 });
+
+describe("number cards (#663)", () => {
+  it("are read in the same order on both sides — name, value, change, note — with the change's spoken name", () => {
+    const doc = fence(
+      "stats",
+      JSON.stringify({
+        items: [
+          { label: "연료비", value: 312, unit: "원", delta: "46% 적음", trend: "down", note: "경유와 견줌" },
+          { label: "방문", value: 1280, trend: "up" },
+          { label: "고장", value: 9, trend: "flat", note: "충전기" },
+        ],
+      }),
+    );
+    for (const [side, html] of [
+      ["app", app(doc)],
+      ["server", markdownHtml(doc)],
+    ] as const) {
+      const rows = html.split('<div class="vz-stat">').slice(1);
+      const spoken = rows.map((r) =>
+        r
+          .replace(/<\/dl>[\s\S]*/, "")
+          .replace(/<span(?=[^>]*role="img")[^>]*aria-label="([^"]*)"[^>]*>[^<]*<\/span>/g, "($1)")
+          .replace(/<\/d[td]>/g, "|")
+          .replace(/<[^>]*>/g, "")
+          .replace(/\s+/g, " ")
+          .replace(/ ?\| ?/g, "|"),
+      );
+      expect(spoken, side).toEqual([
+        "연료비|312원|(감소) 46% 적음|경유와 견줌|",
+        "방문|1,280|(증가)|",
+        "고장|9|(변화 없음)|충전기|",
+      ]);
+    }
+  });
+});

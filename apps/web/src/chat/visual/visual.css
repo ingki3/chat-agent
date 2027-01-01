@@ -175,32 +175,42 @@
   font-size: 12px;
   color: var(--muted);
 }
+/* Number cards: thin rows like a table's (#663) — the name and the note at the left, the value and the change at the
+   right. The right side takes what its text needs, at most 55%; both wrap inside their side. The server's documents
+   have the same rules (`STAT_ROWS_STYLE`, apps/server/src/artifacts/visual.ts). */
+.vz-stats {
+  max-width: 560px;
+}
 .vz-stat-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
-  gap: 10px;
+  /* All rows beside the mark at the corner of a card without a title, not the first alone. */
+  display: flow-root;
   margin: 0;
-  padding: 12px 14px 14px;
+  padding: 2px 14px 8px;
 }
 .vz-stat {
-  min-width: 0;
-  padding: 10px 12px;
-  border-radius: 10px;
-  background: var(--bg);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) fit-content(55%);
+  column-gap: 12px;
+  align-items: baseline;
+  padding: 7px 0;
+  overflow-wrap: anywhere;
+}
+.vz-stat + .vz-stat {
+  border-top: 1px solid var(--line);
 }
 .vz-stat dt {
-  font-size: 12.5px;
-  color: var(--muted);
+  font-size: 14px;
 }
 .vz-stat dd {
   margin: 0;
 }
 .vz-stat-value {
-  margin-top: 2px !important;
-  font-size: 24px;
+  grid-area: 1 / 2;
+  font-size: 17px;
   font-weight: 650;
   line-height: 1.2;
   letter-spacing: -0.01em;
+  text-align: right;
 }
 .vz-stat-unit {
   font-size: 14px;
@@ -208,9 +218,10 @@
   color: var(--muted);
 }
 .vz-stat-delta {
-  margin-top: 4px !important;
+  grid-area: 2 / 2;
   font-size: 12.5px;
   font-variant-numeric: tabular-nums;
+  text-align: right;
   color: var(--muted);
 }
 .vz-stat-delta.tone-good {
@@ -220,18 +231,14 @@
   color: var(--error);
 }
 .vz-stat-note {
-  margin-top: 4px !important;
+  grid-area: 2 / 1;
   font-size: 12px;
+  line-height: 1.45;
   color: var(--muted);
 }
-/* A narrow column (a 390px phone): one card under another. */
-@container (max-width: 420px) {
-  .vz-stat-grid {
-    grid-template-columns: minmax(0, 1fr);
-  }
-  .vz-stat-value {
-    font-size: 21px;
-  }
+/* No change beside it: the note takes the whole row. */
+.vz-stat-value + .vz-stat-note {
+  grid-column: 1 / -1;
 }
 
 .vz .vz-step-list {

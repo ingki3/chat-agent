@@ -20,7 +20,7 @@ import {
 import { scrubKnown } from "../secrets/known.js";
 import { MARKDOWN_STYLE, markdownHtml, REPORT_STYLE } from "./markdown.js";
 import { hasDiagram } from "./diagrams.js";
-import { VISUAL_STYLE } from "./visual.js";
+import { STAT_ROWS_STYLE, VISUAL_STYLE } from "./visual.js";
 
 /**
  * How an artifact version is served (#27, PRD FR-6.5, docs/decisions/isolation.md "아티팩트 서빙").
@@ -960,7 +960,7 @@ export function serveVersion(
             : kind === "markdown"
               ? page(
                   title,
-                  `<style>${MARKDOWN_STYLE}${VISUAL_STYLE}${opts.report ? REPORT_STYLE : ""}</style><article class="md${opts.report ? " report" : ""}">${markdownHtml(content, opts.diagrams, !opts.file)}</article>`,
+                  `<style>${MARKDOWN_STYLE}${VISUAL_STYLE}${STAT_ROWS_STYLE}${opts.report ? REPORT_STYLE : ""}</style><article class="md${opts.report ? " report" : ""}">${markdownHtml(content, opts.diagrams, !opts.file)}</article>`,
                 )
               : page(
                   title,
