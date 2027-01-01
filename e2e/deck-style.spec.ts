@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import { expect, test, type Page } from "@playwright/test";
 import { chartColors, contrastRatio } from "../packages/shared/src/visual/palette.js";
+import { fitTables } from "../apps/server/src/artifacts/deck-fit.js";
 import { deckHtml } from "../apps/server/src/artifacts/deck.js";
 import { deckStyle, fromDesign, LAYOUTS, placesOf } from "../apps/server/src/artifacts/deck-style.js";
 import { DECK_SLIDES, deckBefore } from "../apps/server/test/helpers/deck-before.js";
@@ -1559,6 +1560,33 @@ const outside = (page: Page) =>
     });
   });
 test.describe("whatever a slide holds, wherever it stands (C9)", () => {
+  // Up to five steps the report style's columns stay side by side; from six on they stand one under the other (#661).
+  const picture: View = { ...VIEWS[0]!, width: 800, height: 100 };
+  for (const view of [VIEWS[0]!, PAPER, picture])
+    test(`conclusion: two columns make room for six steps or more, ${name(view)}, ${view.height} high`, async ({
+      page,
+    }) => {
+      const beside = ["- 글", verdicts("✓ 가능"), verdicts("✓ 가능", 9), steps(5)];
+      const cases = [5, 6, 8, 10].flatMap((n) =>
+        beside.flatMap((o, i) =>
+          [0, 1].map((side) => ({ n, i, slide: [steps(n), o].sort(() => (side ? -1 : 1)) })),
+        ),
+      );
+      const slides = cases.map(({ slide: [a, b] }) => `## 장\n\n### 왼쪽\n\n${a}\n\n### 오른쪽\n\n${b}`);
+      await show(page, deckHtml("발표", slides, "conclusion"), view);
+      if (view !== VIEWS[0]) expect(await page.evaluate(fitTables(1e9))).toBe("ok");
+      const under = await page.locator(".cols").evaluateAll((l) =>
+        l.map((c) => {
+          const [a, b] = [...c.children].map((e) => e.getBoundingClientRect());
+          return b!.top >= a!.bottom && b!.left === a!.left && b!.width === a!.width;
+        }),
+      );
+      const got = cases.map(({ n, i }, k) => `${n} ${i} ${under[k]}`);
+      // Five beside a wide table, where nothing scrolls: the table's own rule, as before.
+      const own = (i: number) => i === 2 && view !== VIEWS[0];
+      for (const [k, { n, i }] of cases.entries()) if (!own(i)) expect(got[k]).toBe(`${n} ${i} ${n > 5}`);
+      expect((await outside(page)).flatMap((o, k) => (o ? [`${got[k]}: ${o}`] : []))).toEqual([]);
+    });
   for (const id of STYLES)
     for (const view of [...VIEWS, PAPER])
       test(`${id}: every text stands out from what is behind it, ${name(view)}`, async ({ page }) => {
@@ -1577,7 +1605,7 @@ test.describe("whatever a slide holds, wherever it stands (C9)", () => {
             expect(await page.locator(`${box} ${e}`).count(), `${box} ${e}`).toBeGreaterThan(0);
         expect(await faint(page)).toEqual([]);
       });
-  for (const id of ["evidence", "bigword"] as const) {
+  for (const id of STYLES)
     for (const view of [
       ...PLACES.map(([width, height]) => ({ ...VIEWS[0]!, width, height })),
       { ...VIEWS[0]!, width: 844, height: 390 },
@@ -1588,10 +1616,13 @@ test.describe("whatever a slide holds, wherever it stands (C9)", () => {
       }) => {
         const slides = PLACED.map(([, d]) => d);
         await show(page, deckHtml("발표", slides, id), view);
+        // What the export does to a wide table first (#621).
+        if (view.media === "print") expect(await page.evaluate(fitTables(1e9))).toBe("ok");
         const got = await outside(page);
         expect(got).toHaveLength(slides.length);
         expect(got.flatMap((o, i) => (o ? [`${PLACED[i]![0]}: ${o}`] : []))).toEqual([]);
       });
+  for (const id of ["evidence", "bigword"] as const) {
     test(`${id}: a long verdict takes no room from the short words beside it, on paper`, async ({ page }) => {
       const cells = (last: string) => row(["금·토만", "1,234명", "96명", "조건부", "0명", last]);
       const slide = [cells("판정"), row(Array<string>(6).fill("---")), cells(`✓ ${spaced(200)}`)].join("\n");

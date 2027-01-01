@@ -328,7 +328,10 @@ export const LAYOUTS: Record<DeckStyle, Layout> = {
       `${C} .in{border-top:.28em solid var(--muted);padding-top:calc(var(--pad)*.6875)}${C} .in[data-topic="1"]{border-top-color:var(--topic-1)}${C} .in[data-topic="2"]{border-top-color:var(--topic-2)}${C} .in[data-topic="3"]{border-top-color:var(--topic-3)}` +
       `${C} .qa{margin:0 0 .9em}${C} .qa h3{color:var(--on-surface);font-size:1.05em;margin:0 0 .2em}${C} .qa h3::before{content:"Q";color:var(--primary);background:var(--primary-soft);border-radius:.35em;padding:.05em .5em;margin-right:.6em;font-size:.85em}${C} .qa h3+p{color:var(--primary);font-weight:600;margin:0 0 .2em 2.2em}${C} .qa ul{margin:0 0 0 2.2em;color:var(--muted);font-size:.92em}` +
       // The muted colour of an answer's list is too faint for a block of code on a box's own colour.
-      `${C} .callout pre{color:var(--on-surface)}`,
+      `${C} .callout pre{color:var(--on-surface)}` +
+      // More steps than the file advises have the slide's whole width: two columns stand one under the other, beside a
+      // table on paper and in the picture too (there `FRAME_CSS` has them in a row of boxes).
+      `${C} .cols:has(.vz-step-list>:nth-child(6)){display:grid;grid-template-columns:minmax(0,1fr)}`,
     phone: `${C}{--kb:calc(1/.72);--kl:calc(.8/.58);--kp:calc(1.2/1.6)}`,
   },
   evidence: {
