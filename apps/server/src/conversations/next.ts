@@ -1,4 +1,4 @@
-import { hasMask, MARKER_TOKEN, publicParts, type MessagePart } from "@agentlee/shared";
+import { citationMarkers, hasMask, MARKER_TOKEN, publicParts, type MessagePart } from "@agentlee/shared";
 import { messageText } from "../runtime/context.js";
 import { realClock } from "../research/clock.js";
 import { runStep, type StepDeps, type StepSpec } from "../research/step.js";
@@ -40,13 +40,21 @@ const chars = (s: string) => Array.from(s);
 
 /**
  * Whether an answer is worth suggestions: not a research card, nothing empty, nor a short one that asks the user — one
- * with a question mark after its last letter or digit. Its source numbers (`[1]`) are none, nor the faces made of one.
+ * with one of seven question marks after its last letter or digit (another script's, as U+061F, is not known). Its
+ * source numbers (`[1]`, as the citation check reads them: not in code) are none, nor the faces made of one.
  */
 export function wantsNext(parts: readonly MessagePart[]): boolean {
   if (parts.some((p) => p.type === "research")) return false;
   const text = messageText(parts).trim();
-  const said = text.replace(MARKER_TOKEN, "").replace(/[\d#*]\ufe0f?\u20e3|ℹ/gu, "");
-  return !!text && !(chars(text).length < ASKS_BACK_CHARS && /[?？❓❔⁇⁈⁉][^\p{L}\p{N}]*$/u.test(said));
+  if (!text || chars(text).length >= ASKS_BACK_CHARS) return !!text;
+  // Each part read on its own, as the screen does.
+  const unsourced = (t: string) => {
+    const sources = new Set(citationMarkers(t).map((m) => m.start));
+    return t.replace(MARKER_TOKEN, (token, _n, at: number) => (sources.has(at) ? "" : token));
+  };
+  const said = publicParts(parts).flatMap((p) => (p.type === "text" ? [unsourced(p.text)] : []));
+  const words = said.join("\n").replace(/[\d#*]\ufe0f?\u20e3|ℹ/gu, "");
+  return !/[?？❓❔⁇⁈⁉][^\p{L}\p{N}]*$/u.test(words);
 }
 
 /**

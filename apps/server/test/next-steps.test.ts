@@ -44,6 +44,11 @@ describe("whether an answer gets suggestions (C2)", () => {
     ["…a source in the next part", [...text("어느 지역이 궁금하세요?"), ...text("[3]")], false],
     ["…a question mark that is a face", text("어느 지역이 궁금하세요❓"), false],
     ["…a source before it", text("어느 지역이 궁금하세요[1]?"), false],
+    ["…a source in emphasis after it", text("어느 지역이 궁금하세요? **[1]**"), false],
+    ["…a number in code after it", text("결과가 뭐냐고요? `[1]`"), true],
+    ["…a number in a code block after it", text("결과가 뭐냐고요?\n```\n[1]\n```"), true],
+    ["…a source and a number in code after it", text("결과가 뭐냐고요? [1] `[1]`"), true],
+    ["…a number in code in the next part", [...text("결과가 뭐냐고요?"), ...text("`[1]`")], true],
     ["…a word after it, on the next line", text("어느 지역이요?\n서울로 볼게요."), true],
     ["…a number after it", text("얼마냐고요? 30"), true],
     ["…asked before the last sentence", text("어느 지역이요? 서울이면 3.5도예요."), true],
@@ -53,6 +58,13 @@ describe("whether an answer gets suggestions (C2)", () => {
     ["nothing said", [], false],
     ["a research card", [{ type: "research", jobId: "j" }, ...text("요약이에요.")], false],
   ])("%s", (_, parts, wanted) => expect(wantsNext(parts)).toBe(wanted));
+
+  // These seven and no other (the user's decision, 2027-01-01).
+  it.each(["?", "？", "❓", "❔", "⁇", "⁈", "⁉"])("asking back ends on %s: none", (mark) =>
+    expect(wantsNext(text(`어느 지역이 궁금하세요${mark}`))).toBe(false),
+  );
+  it("한계: 다른 모양의 물음표(U+061F)로 되묻는 답에는 추천을 붙일 수 있다", () =>
+    expect(wantsNext(text("أي مدينة تقصد\u061f"))).toBe(true));
 });
 
 describe("what may be shown (C8, C9)", () => {
@@ -236,7 +248,7 @@ describe("what may be shown (C8, C9)", () => {
     },
   );
 
-  it("any other character there is, anywhere in a line, drops it", () => {
+  it("between two words, of every character from U+0000 to U+1FFFF but a line feed and surrogates, only - ~ · fit", () => {
     const plain = /[가-힣A-Za-z0-9 ]/;
     const kept: string[] = [];
     for (let c = 0; c <= 0x1ffff; c++) {
@@ -244,7 +256,6 @@ describe("what may be shown (C8, C9)", () => {
       const x = String.fromCodePoint(c);
       if (!plain.test(x) && SHAPE.test(`이 표${x}로 정리해줘`)) kept.push(x);
     }
-    // (Between two words only: the three that join them.)
     expect(kept).toEqual(["-", "~", "·"].sort());
   });
 
