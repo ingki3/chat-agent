@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import path from "node:path";
 import { Writable } from "node:stream";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   ARTIFACT_LIMITS,
   CSRF_HEADER,
@@ -43,15 +43,11 @@ const MARK = { 1: DISCUSSION_MARK.first, 2: DISCUSSION_MARK.argue, 3: DISCUSSION
 
 /** Short enough to be a name, a word after it too. */
 const nameValue = () => `name-${crypto.randomBytes(6).toString("hex")}`;
-const registered: string[] = [];
-const register = (v: string) => {
-  knownSecrets.add(v);
-  registered.push(v);
-};
-afterEach(() => {
-  vi.restoreAllMocks();
-  for (const v of registered.splice(0)) knownSecrets.remove(v);
-});
+const register = (v: string) => knownSecrets.add(v);
+// The process knows nothing of the tests before: the keys, sessions and tokens of every closed app stay registered
+// otherwise, and each text is looked through for all of them — every test slower than the one before it.
+beforeEach(() => knownSecrets.clear());
+afterEach(() => void vi.restoreAllMocks());
 
 async function start(
   o: {
