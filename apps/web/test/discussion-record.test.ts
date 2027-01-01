@@ -101,18 +101,20 @@ describe.each(Object.entries(drawn))("토론 기록 as %s shows it", (_, draw) =
           turn("p1", 3, { body: written, changed: written, objection: written }),
           turn("p2", 3, {}),
         ],
+        asks: [{ person: "p1", status: "done", parts: [{ to: ["p2"], text: written }] }],
+        answers: [{ person: "p2", status: "done", parts: [{ q: "p1-1", text: written }] }],
         closing: "맺음\n\n[정리]: https://example.org/z\n[이름]: https://example.org/y\n\n[^1]: 정리의 각주",
       }),
     );
-    // A box ends its last line.
-    expect(shownIn(html, "pre")).toEqual(
-      [written, written, written, written, "다음 사람의 글", written, written, written, "글"].map(
-        (t) => `${t}\n`,
-      ),
-    );
-    expect(html.match(/<code class="(?:hljs )?language-글">/g)).toHaveLength(9);
+    // A box ends its last line. In the card's order: the topic, the first opinions, the question, it again with its
+    // answer, the revised ones, and of each the first line, the one now, what changed and what stays.
+    const first = [written, written, written, written, "다음 사람의 글"];
+    const talked = [written, written, written];
+    const last = [written, "글", "줄임", "줄임", written, written, "줄임", "줄임"];
+    expect(shownIn(html, "pre")).toEqual([...first, ...talked, ...last].map((t) => `${t}\n`));
+    expect(html.match(/<code class="(?:hljs )?language-글">/g)).toHaveLength(16);
     expect(shownIn(html, "h1")).toEqual(["작은 부엌"]);
-    expect(shownIn(html, "h3")).toEqual(["가람", "나루", "가람", "나루"]);
+    expect(shownIn(html, "h3")).toEqual("가람 나루 가람 나루 가람 나루 가람 나루".split(" "));
     expect(shownIn(html, "li")).toEqual(["가람: 값", "나루: 시간", "다온: 자리 — 반대를 맡음"]);
     expect(shownIn(html, "p").filter((p) => p === "적지 않았어요")).toHaveLength(2);
     for (const tag of ["aside", "table", "blockquote", "math", "del", "em", "hr"])

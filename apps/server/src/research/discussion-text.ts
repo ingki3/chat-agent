@@ -2,12 +2,17 @@ import fs from "node:fs";
 import path from "node:path";
 import {
   DISCUSSION_LIMITS,
-  discussionMinutes,
   DiscussionMode,
   DiscussionPeople,
   frameExternal,
+  movedText,
+  nameKey,
+  received,
   RESEARCH_LIMITS,
   sentenceSpans,
+  unanswered,
+  type DiscussionAnswer,
+  type DiscussionAsk,
   type DiscussionPlan,
   type DiscussionTurn,
 } from "@agentlee/shared";
@@ -18,11 +23,11 @@ import { firstJson, PROMPT_HEADER } from "./prompts.js";
 import { codeSpan, previewOf } from "./report.js";
 
 /**
- * 토론 (#665): its texts — the five step prompts (`instructions/discussion/`) and turns, what the server reads of the
+ * 토론 (#665): its texts — the six step prompts (`instructions/discussion/`) and turns, what the server reads of the
  * model's answers, and the record document. Functions of their input only; the job itself is in `discussion.ts`.
  */
 
-export const DISCUSSION_PROMPT_IDS = ["plan", "first", "argue", "revise", "close"] as const;
+export const DISCUSSION_PROMPT_IDS = ["plan", "first", "ask", "answer", "revise", "close"] as const;
 export type DiscussionPromptId = (typeof DISCUSSION_PROMPT_IDS)[number];
 export type DiscussionPrompts = Record<DiscussionPromptId, string>;
 
@@ -41,12 +46,12 @@ export function loadDiscussionPrompts(dir = path.join(INSTRUCTIONS_DIR, "discuss
 /** The first line of every turn: which step it is (the FakeRuntime's script matches it too). */
 export const DISCUSSION_MARK: Record<DiscussionPromptId, string> = {
   plan: "[토론 · 계획]",
-  first: "[토론 · 첫 생각]",
-  argue: "[토론 · 서로 따지기]",
+  first: "[토론 · 첫 의견]",
+  ask: "[토론 · 묻기]",
+  answer: "[토론 · 답하기]",
   revise: "[토론 · 고쳐 쓰기]",
   close: "[토론 · 정리]",
 };
-export const ROUND_PROMPT = { 1: "first", 2: "argue", 3: "revise" } as const;
 
 // ---- turns ----
 
@@ -67,63 +72,118 @@ export const discussionPlanTurn = (t: Topic, again = false) =>
   [DISCUSSION_MARK.plan, ...topicLines(t), ...(again ? [PLAN_AGAIN] : [])].join("\n\n");
 
 const MODE_LABEL: Record<DiscussionMode, string> = { create: "창작", analyze: "분석" };
-const ROUND_LABEL = { 1: "첫 생각", 2: "서로 따진 것", 3: "고쳐 쓴 생각" } as const;
+const STAGE_LABEL = { first: "첫 의견", ask: "묻기", answer: "답하기", revise: "고쳐 쓴 의견" } as const;
 /** What a card and the document say where a writer left no such line. */
 const NOT_WRITTEN = "적지 않았어요";
 
-/** The finished texts of these rounds: other people's words, so as external content, each with its writer's name. */
-function said(plan: DiscussionPlan, turns: readonly DiscussionTurn[], keep: (t: DiscussionTurn) => boolean) {
-  const nameOf = new Map(plan.people.map((p) => [p.id, p.name]));
-  return turns
-    .filter((t) => t.status === "done" && keep(t))
-    .map((t) =>
-      frameExternal({
-        source: "discussion",
-        content: [
-          `${nameOf.get(t.person)} — ${ROUND_LABEL[t.round]}`,
-          t.body,
-          ...(t.round === 3
-            ? [`바꾼 것: ${t.changed || NOT_WRITTEN}`, `남는 반대: ${t.objection || NOT_WRITTEN}`]
-            : []),
-        ].join("\n"),
-      }),
-    );
+/** What a discussion is made of, as it is saved. */
+export type Said = {
+  plan: DiscussionPlan;
+  turns: readonly DiscussionTurn[];
+  asks: readonly DiscussionAsk[];
+  answers: readonly DiscussionAnswer[];
+};
+const nameIn = (plan: DiscussionPlan) => (id: string) => plan.people.find((p) => p.id === id)?.name ?? id;
+const written = (turns: readonly DiscussionTurn[], round: DiscussionTurn["round"]) =>
+  turns.filter((t) => t.round === round && t.status === "done");
+
+/** Other people's words, each a frame of external content of its own with its writer's name. */
+const framed = (head: string, text: string) =>
+  frameExternal({ source: "discussion", content: `${head}\n${text}` });
+const opinions = (s: Said, turns: readonly DiscussionTurn[]) =>
+  turns.map((t) =>
+    framed(`${nameIn(s.plan)(t.person)} — ${STAGE_LABEL[t.round === 1 ? "first" : "revise"]}`, t.body),
+  );
+/** Every part of what was asked and answered, in the order written, a question and its answer by one number. */
+function talked(s: Said): string[] {
+  const name = nameIn(s.plan);
+  const numbers = new Map<string, number>();
+  const asked = s.asks.flatMap((a) =>
+    a.parts.map((p, i) => {
+      if (!p.to.length) return framed(`${name(a.person)} — 물을 때 한 말`, p.text);
+      numbers.set(`${a.person}-${i + 1}`, numbers.size + 1);
+      return framed(
+        `${name(a.person)} — 질문 ${numbers.size} (받은 사람: ${p.to.map(name).join(", ")})`,
+        p.text,
+      );
+    }),
+  );
+  const answered = s.answers.flatMap((a) =>
+    a.parts.map((p) =>
+      framed(`${name(a.person)} — ${p.q ? `질문 ${numbers.get(p.q)}의 답` : "답할 때 한 말"}`, p.text),
+    ),
+  );
+  return [...asked, ...answered];
 }
 
 /**
- * One person's turn: round 1 has nobody else's words (nor that there are others, by name); round 2 every first thought;
- * round 3 the writer's own first thought and every argument (C5).
+ * One person's turn (C5, #721 C1): the first opinion has nobody else's words (nor that there are others, by name);
+ * asking, every first opinion; answering, the own one and the questions one got; revising, the own one and everything
+ * asked and answered.
  */
-export function personTurn(
-  input: Topic & { plan: DiscussionPlan; turns: readonly DiscussionTurn[] },
-  person: string,
-  round: DiscussionTurn["round"],
-): string {
+export function personTurn(input: Topic & Said, person: string, stage: keyof typeof STAGE_LABEL): string {
   const me = input.plan.people.find((p) => p.id === person)!;
+  const firsts = written(input.turns, 1);
+  const own = opinions(
+    input,
+    firsts.filter((t) => t.person === person),
+  );
+  const given = {
+    first: () => [],
+    ask: () => [
+      [
+        "물을 수 있는 사람(이 꼴 그대로 줄을 시작한다):",
+        ...firsts.filter((t) => t.person !== person).map((t) => `- @${nameIn(input.plan)(t.person)}: `),
+      ].join("\n"),
+      ...opinions(input, firsts),
+    ],
+    answer: () => [
+      ...own,
+      ...received(input.asks, person).mine.map((q, i) =>
+        frameExternal({
+          source: "discussion",
+          content: `질문 ${i + 1} (${nameIn(input.plan)(q.from)}): ${q.text}`,
+        }),
+      ),
+    ],
+    revise: () => [...own, ...talked(input)],
+  };
   return [
-    DISCUSSION_MARK[ROUND_PROMPT[round]],
+    DISCUSSION_MARK[stage],
     ...topicLines(input),
     `종류: ${MODE_LABEL[input.plan.mode]}`,
     `너의 이름: ${me.name}`,
     `네가 중요하게 보는 것: ${me.care}`,
     ...(me.against ? ["너는 반대를 맡았다."] : []),
-    ...(round === 1
-      ? []
-      : said(
-          input.plan,
-          input.turns,
-          (t) => t.round === round - 1 || (round === 3 && t.round === 1 && t.person === me.id),
-        )),
+    ...given[stage](),
   ].join("\n\n");
 }
 
-export const closingTurn = (input: Topic & { plan: DiscussionPlan; turns: readonly DiscussionTurn[] }) =>
-  [
+/** Everything that was said, and last how each one moved: the first line and the one now, as they were saved (C7). */
+export function closingTurn(input: Topic & Said): string {
+  const now = new Map(written(input.turns, 3).map((t) => [t.person, t]));
+  return [
     DISCUSSION_MARK.close,
     ...topicLines(input),
     `종류: ${MODE_LABEL[input.plan.mode]}`,
-    ...said(input.plan, input.turns, () => true),
+    ...opinions(input, written(input.turns, 1)),
+    ...talked(input),
+    ...opinions(input, [...now.values()]),
+    ...written(input.turns, 1).map((t) => {
+      const last = now.get(t.person);
+      return framed(
+        `${nameIn(input.plan)(t.person)} — 처음과 지금`,
+        [
+          `처음: ${t.line}`,
+          `지금: ${last?.line ?? "쓰지 못했어요"}`,
+          ...(last
+            ? [`달라진 점: ${last.changed || NOT_WRITTEN}`, `남는 반대: ${last.objection || NOT_WRITTEN}`]
+            : []),
+        ].join("\n"),
+      );
+    }),
   ].join("\n\n");
+}
 
 // ---- reading the answers ----
 
@@ -166,7 +226,7 @@ export function planWith(title: string, mode: DiscussionMode, written: unknown):
     title,
     mode,
     people: people.data.map((p, i) => ({ id: `p${i + 1}`, name: p.name, care: p.care, against: p.against })),
-    estimateMinutes: discussionMinutes(people.data.length),
+    estimateMinutes: DISCUSSION_LIMITS.estimateMinutes,
   };
   const kept = storedJson(plan, { column: "research_jobs.plan" });
   return kept.ok && JSON.stringify(kept.value.people) === JSON.stringify(plan.people) ? plan : undefined;
@@ -188,7 +248,7 @@ export function cutText(text: string, limit: number): string {
  * space around its parts is of any kind (`GAP`) but a line's end.
  */
 const GAP = "[^\\S\\n\\v\\f\\r\\u2028\\u2029]";
-const LABEL = `(한 줄|바꾼 것|(?:끝까지 )?남는 반대)${GAP}*`;
+const LABEL = `(한 줄|달라진 점|바꾼 것|(?:끝까지 )?남는 반대)${GAP}*`;
 const LABELLED = new RegExp(
   `^${GAP}*(?:[-*]${GAP}+)?(?:${LABEL}[:：]|\\*\\*${LABEL}\\*\\*${GAP}*[:：]|\\*\\*${LABEL}[:：]\\*\\*)${GAP}*(.*)$`,
   "su",
@@ -199,8 +259,8 @@ const BARE = /^[\s`~*_=#>-]*$/;
 /**
  * A finished answer as it is kept: known secrets masked first, then the labelled lines read wherever they stand (also
  * past where the body is cut), then the body — the rest — cut. What it gives is what is saved. An answer of labelled
- * lines only, however often each, is its own body, whole. `바꾼 것` and `남는 반대` are read of round 3 only (before,
- * such a line is the writer's own words). Undefined: nothing was written.
+ * lines only, however often each, is its own body, whole. `달라진 점` (or `바꾼 것`) and `남는 반대` are read of round 3
+ * only (before, such a line is the writer's own words). Undefined: nothing was written.
  */
 export function readTurn(
   text: string,
@@ -211,7 +271,7 @@ export function readTurn(
   const lines = masked.split("\n").map((l) => {
     const m = LABELLED.exec(l);
     const label = m && (m[1] ?? m[2] ?? m[3]);
-    const key = label === "한 줄" ? "line" : label === "바꾼 것" ? "changed" : "objection";
+    const key = label === "한 줄" ? "line" : label?.endsWith("남는 반대") ? "objection" : "changed";
     return m && (key === "line" || round === 3) ? { l, key, says: m[4]!.trim() } : { l };
   });
   const said = (key: string) => lines.flatMap((x) => (x.key === key && x.says ? [x.says] : []));
@@ -236,6 +296,75 @@ export function readTurn(
   };
 }
 
+/** What one asked or answered as it is kept, before it is told apart: masked, cut, masked again. */
+export const readWords = (text: string): string | undefined =>
+  scrubKnown(cutText(scrubKnown(text), DISCUSSION_LIMITS.bodyChars)) || undefined;
+
+/** A line that asks: begun with `@` (a list mark or bold before it or not) — its names, and what follows the first colon. */
+function askingLine(line: string): { names: string[]; rest: string } | null {
+  const m = /^\s*(?:[-*]\s+|\d+[.)]\s+)?(?:\*\*)?@/.exec(line);
+  if (!m) return null;
+  const from = line.slice(m[0].length);
+  const colon = from.search(/[:：]/);
+  return colon < 0
+    ? { names: from.split("@"), rest: "" }
+    : { names: from.slice(0, colon).split("@"), rest: from.slice(colon + 1).replace(/^[\s*]+/, "") };
+}
+type Named = { id: string; name: string };
+/** The one person a written name is: with "에게", "께" or "님" after it or not. Nobody when it may be another, or none. */
+function named(raw: string, people: readonly Named[]): string | undefined {
+  const bare = raw.replace(/\*\*\s*,?\s*$/, "").replace(/[\s,]+$/, "");
+  const forms = new Set([raw, bare, bare.replace(/(?:님에게|님께|님|에게|께)$/, "")].map(nameKey));
+  const hit = people.filter((p) => forms.has(nameKey(p.name)));
+  return hit.length === 1 ? hit[0]!.id : undefined;
+}
+
+/**
+ * Who each part of what one wrote is asked of (#721 C2, C3): a line that asks begins a question, which goes on to the
+ * next such line. All of its names must each be one person's, or it is sent to nobody; nor is it to oneself, to who has
+ * no first opinion (`out`), or once three are. A line with two names is two questions. Done once, as it is saved.
+ */
+export function splitAsk(
+  text: string,
+  from: string,
+  people: readonly Named[],
+  out: ReadonlySet<string>,
+): DiscussionAsk["parts"] {
+  const cut: { asks: ReturnType<typeof askingLine>; lines: string[] }[] = [];
+  for (const l of text.split("\n")) {
+    const asks = askingLine(l);
+    if (asks || !cut.length) cut.push({ asks, lines: [l] });
+    else cut.at(-1)!.lines.push(l);
+  }
+  let left: number = DISCUSSION_LIMITS.asks;
+  return cut.map(({ asks, lines }) => {
+    const ids = asks?.names.map((n) => named(n, people)) ?? [];
+    const said = asks?.rest || lines.slice(1).join("").trim();
+    const to =
+      said && ids.every((id) => id !== undefined)
+        ? [...new Set(ids)].filter((id) => id !== from && !out.has(id)).slice(0, left)
+        : [];
+    left -= to.length;
+    return { to, text: lines.join("\n") };
+  });
+}
+
+/**
+ * Which question each part of an answer is for (#721 C4): a line `답 N:` begins the answer to the Nth of `ids`. Not told
+ * apart, all of it is the first one's. Done once, as it is saved.
+ */
+export function splitAnswer(text: string, ids: readonly string[]): DiscussionAnswer["parts"] {
+  const cut: { q: string | null; lines: string[] }[] = [];
+  for (const l of text.split("\n")) {
+    const m = /^\s*(?:[-*]\s+)?(?:\*\*)?답\s*(\d+)(?:\*\*)?\s*[:：]/u.exec(l);
+    if (m || !cut.length) cut.push({ q: (m && ids[Number(m[1]) - 1]) ?? null, lines: [l] });
+    else cut.at(-1)!.lines.push(l);
+  }
+  return cut.some((p) => p.q)
+    ? cut.map(({ q, lines }) => ({ q, text: lines.join("\n") }))
+    : [{ q: ids[0] ?? null, text }];
+}
+
 /** The closing as it is kept: no `[1]` (it cites nothing — the screen would draw one as a source), cut; or none. */
 export function readClosing(text: string): string | undefined {
   // Masked again once the numbers are out: taking one out can make a known value whole.
@@ -247,13 +376,12 @@ export function readClosing(text: string): string | undefined {
 
 export const CLOSING_MISSING = "정리를 쓰지 못했어요.";
 
-export type DiscussionRecord = Topic & {
-  plan: DiscussionPlan;
-  /** "2027-01-01" (Asia/Seoul). */
-  date: string;
-  turns: readonly DiscussionTurn[];
-  closing: string | undefined;
-};
+export type DiscussionRecord = Topic &
+  Said & {
+    /** "2027-01-01" (Asia/Seoul). */
+    date: string;
+    closing: string | undefined;
+  };
 
 /**
  * Someone's words, whole and as they were written — not a character put in, taken out or changed — in a fence longer
@@ -264,36 +392,76 @@ function boxed(text: string): string {
   return `${fence}글\n${text}\n${fence}`;
 }
 
-/** The whole discussion, nothing folded: the topic, the people, every finished text, the closing last as written. */
+/** The whole discussion, nothing folded, in the card's order: every finished text, the closing last as written. */
 export function renderDiscussion(r: DiscussionRecord): string {
-  const name = (id: string) => codeSpan(r.plan.people.find((p) => p.id === id)?.name ?? id);
-  const round = (n: DiscussionTurn["round"], status: DiscussionTurn["status"]) =>
-    r.turns.filter((t) => t.round === n && t.status === status);
-  const noFirst = new Set(round(1, "missing").map((t) => t.person));
+  const name = (id: string) => codeSpan(nameIn(r.plan)(id));
+  const missing = (list: readonly { person: string; status: string }[]) =>
+    list.filter((x) => x.status === "missing").map((x) => x.person);
+  const noFirst = new Set(missing(r.turns.filter((t) => t.round === 1)));
+  const lost = (list: readonly { person: string; status: string }[], what: string) =>
+    missing(list)
+      .filter((p) => !noFirst.has(p))
+      .map((p) => `- ${name(p)}: ‘${what}’${what.endsWith("기") ? "를" : "을"} 쓰지 못했어요.`);
   const gone = [
-    ...round(1, "missing").map((t) => `- ${name(t.person)}: 첫 생각을 쓰지 못해 뒤에서 빠졌어요.`),
-    ...([2, 3] as const).flatMap((n) =>
-      round(n, "missing")
-        .filter((t) => !noFirst.has(t.person))
-        .map((t) => `- ${name(t.person)}: ‘${ROUND_LABEL[n]}’을 쓰지 못했어요.`),
+    ...[...noFirst].map((p) => `- ${name(p)}: 첫 의견을 쓰지 못해 뒤에서 빠졌어요.`),
+    ...lost(r.asks, STAGE_LABEL.ask),
+    ...lost(r.answers, STAGE_LABEL.answer),
+    ...lost(
+      r.turns.filter((t) => t.round === 3),
+      STAGE_LABEL.revise,
     ),
   ];
-  const texts = ([1, 2, 3] as const).flatMap((n) => [
-    `## ${ROUND_LABEL[n]}`,
-    ...(round(n, "done").length ? [] : ["쓴 글이 없어요."]),
-    ...round(n, "done").flatMap((t) => [
+  const section = (title: string, texts: string[]) => [
+    `## ${title}`,
+    ...(texts.length ? texts : ["쓴 글이 없어요."]),
+  ];
+  const bodies = (round: 1 | 3) =>
+    written(r.turns, round).flatMap((t) => [`### ${name(t.person)}`, boxed(t.body)]);
+  const asked = r.asks
+    .filter((a) => a.status === "done")
+    .flatMap((a) => [
+      `### ${name(a.person)}`,
+      ...a.parts.flatMap((p) => [
+        ...(p.to.length ? [`**질문** → ${p.to.map(name).join(", ")}`] : []),
+        boxed(p.text),
+      ]),
+      ...(a.parts.some((p) => p.to.length) ? [] : ["아무에게도 묻지 않았어요"]),
+    ]);
+  const answered = r.answers
+    .filter((a) => !noFirst.has(a.person))
+    .flatMap((a) => {
+      const { mine, over } = received(r.asks, a.person);
+      const all = [...mine, ...over];
+      const question = (id: string) => {
+        const i = all.findIndex((q) => q.id === id);
+        return i < 0 ? [] : [`**질문 ${i + 1}** · ${name(all[i]!.from)}`, boxed(all[i]!.text)];
+      };
+      return [
+        `### ${name(a.person)}`,
+        ...(all.length ? [] : ["질문이 없었어요"]),
+        ...a.parts.flatMap((p) => [...(p.q ? [...question(p.q), "**답**"] : []), boxed(p.text)]),
+        ...unanswered(a, { mine, over }).flatMap(({ q, why }) => [...question(q.id), why]),
+      ];
+    });
+  const first = new Map(written(r.turns, 1).map((t) => [t.person, t]));
+  const changed = r.turns
+    .filter((t) => t.round === 3 && first.has(t.person))
+    .flatMap((t) => [
       `### ${name(t.person)}`,
-      boxed(t.body),
-      ...(n === 3
+      "**처음**",
+      boxed(first.get(t.person)!.line),
+      "**지금**",
+      ...(t.status === "done"
         ? [
-            "**바꾼 것**",
+            boxed(t.line),
+            "**달라진 점**",
             t.changed ? boxed(t.changed) : NOT_WRITTEN,
             "**끝까지 남는 반대**",
             t.objection ? boxed(t.objection) : NOT_WRITTEN,
           ]
-        : []),
-    ]),
-  ]);
+        : ["쓰지 못했어요"]),
+    ]);
+  const moved = movedText(r.turns);
   return [
     `# ${codeSpan(r.plan.title)}`,
     `토론 기록 · ${r.date} · ${MODE_LABEL[r.plan.mode]} · ${r.plan.people.length}명`,
@@ -306,7 +474,11 @@ export function renderDiscussion(r: DiscussionRecord): string {
     r.plan.people
       .map((p) => `- ${name(p.id)}: ${codeSpan(p.care)}${p.against ? " — 반대를 맡음" : ""}`)
       .join("\n"),
-    ...texts,
+    ...section(STAGE_LABEL.first, bodies(1)),
+    ...section(STAGE_LABEL.ask, asked),
+    ...section(STAGE_LABEL.answer, answered),
+    ...section(STAGE_LABEL.revise, bodies(3)),
+    ...section("달라진 점", [...(moved ? [moved] : []), ...changed]),
     "## 정리",
     r.closing ?? CLOSING_MISSING,
   ].join("\n\n");

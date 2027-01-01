@@ -7,6 +7,8 @@ import {
   type ResearchErrorCode,
   type ResearchJob,
   ResearchQuestionState,
+  type DiscussionAnswer,
+  type DiscussionAsk,
   type DiscussionPlan,
   type DiscussionTurn,
   type ResearchKind,
@@ -145,8 +147,17 @@ export type JobState = {
   outline?: StoredOutline | null | undefined;
 };
 
-/** A 토론's checkpoint (#665): every person's text of every round, and once done what came of its end. */
-export type DiscussionState = { turns: DiscussionTurn[]; closing: boolean; document: boolean };
+/**
+ * A 토론's checkpoint (#665): every person's text of every stage, and once done what came of its end. `asks` and
+ * `answers` (#721) are made when it is approved; null together in one approved before them.
+ */
+export type DiscussionState = {
+  turns: DiscussionTurn[];
+  asks: DiscussionAsk[] | null;
+  answers: DiscussionAnswer[] | null;
+  closing: boolean;
+  document: boolean;
+};
 
 export const emptyState = (): JobState => ({
   stage: "plan",
