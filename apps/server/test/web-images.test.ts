@@ -2529,17 +2529,53 @@ describe("#328: pictures unless the turn refuses them", () => {
     MANY_TURNS_MS,
   );
 
-  it("C3: both tool descriptions say when to add pictures (a–e) and, where the attach tool is, what to do when it could not (f)", () => {
-    for (const s of [
-      "when the user wants to see pictures", // (a)
-      "when one clearly helps the explanation", // (b)
-      "what something looks like: a place, a building, an artwork, a product, an animal or a plant",
-      "No decorative pictures and no two of the same thing", // (c)
-      "only as many as the explanation needs",
-      "None when the user said not to add pictures", // (d)
-      `at most ${WEB_IMAGE_LIMITS.perAnswer} per answer`, // (e)
-    ])
-      expect(WEB_IMAGE_WHEN, s).toContain(s);
+  it("C3: both tool descriptions say when to add pictures (a–e, and #657's order) and, where the attach tool is, what to do when it could not (f)", () => {
+    // #657: the order of `pictures@2` (instructions.test.ts) — a refusal, then the user's wish, then nobody asked. The
+    // limits on looking for a picture are in the last part only.
+    const parts = [
+      "Whether to add a picture, in this order: (1) ",
+      "(2) When the user wants to see pictures",
+      "(3) When nobody asked",
+      "In every case: ",
+    ].map((s) => WEB_IMAGE_WHEN.indexOf(s));
+    expect(parts[0]).toBe(0);
+    expect(parts).toEqual([...parts].sort((a, b) => a - b));
+    const [refused, wanted, unasked, always] = parts.map((at, i) => WEB_IMAGE_WHEN.slice(at, parts[i + 1]));
+    for (const [part, said] of [
+      // (d) The server refuses only a turn that says no to pictures, not one that wants text only.
+      [
+        refused,
+        [
+          'None, and no search for one, when the user said not to add pictures (e.g. "사진 없이", "no pictures": the server refuses them then)',
+          'or wants text only ("글로만")',
+        ],
+      ],
+      // (a)
+      [wanted, ["add them, in an answer that compares things too"]],
+      // (b)
+      [
+        unasked,
+        [
+          "add one, and only when what one single thing looks like is the point of the answer: a place, a building, an artwork, a product, an animal or a plant",
+          "None in an answer that compares two or more things, or whose point is a person's face, an opinion, numbers or steps",
+          "First use an imageHandle from a page already read in this answer",
+          "if none fits or it could not be added, make at most one image search in the answer",
+          "if that gives none or you cannot search, answer without a picture",
+          "Never read more pages to get one",
+        ],
+      ],
+      [
+        always,
+        [
+          "no decorative pictures and no two of the same thing", // (c)
+          "only as many as the explanation needs",
+          `at most ${WEB_IMAGE_LIMITS.perAnswer} per answer`, // (e)
+          "You cannot see the pictures: say only what a picture was found for, and state no details of it",
+        ],
+      ],
+    ] as [string, string[]][])
+      for (const s of said) expect(part, s).toContain(s);
+    expect(WEB_IMAGE_WHEN).not.toContain("clearly helps");
     expect(WEB_IMAGE_MISSED).toBe(
       "If the user wanted a picture and you could not add one, say so briefly in the answer.", // (f)
     );

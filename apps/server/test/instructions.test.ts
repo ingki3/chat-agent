@@ -634,16 +634,15 @@ describe("templates", () => {
   });
 
   // #328 (C3): when to add web pictures — the model's call; the section goes only into runs that have the tool.
-  it("pictures@1: wanted or clearly helpful, not decoration, not when refused, at most 3, say so when not added", () => {
+  it("pictures@2: wanted, not decoration, not when refused, at most 3, say so when not added — as at pictures@1", () => {
     const p = defaultTemplates().pictures;
-    expect(p.version).toBe(1);
+    expect(p.version).toBe(2);
     expect(p.body.startsWith(PICTURES_HEADING)).toBe(true);
     for (const s of [
       "`web_image_attach`",
       "그림을 넣을지는 네가 판단한다",
       "사용자가 그림을 보고 싶어 하면 넣는다", // (a)
-      "그림이 설명을 분명히 도울 때 넣는다", // (b)
-      "생김새·장소·건물·작품·제품·동식물",
+      "장소·건물·작품·제품·동식물", // (b): its new criteria are the next test's
       "장식용 그림이나 같은 내용의 그림은 넣지 않는다", // (c)
       "설명에 꼭 필요한 만큼만 넣는다",
       "사용자가 그림을 거절했으면", // (d)
@@ -652,9 +651,45 @@ describe("templates", () => {
       "답에서 짧게 말한다",
     ])
       expect(p.body, s).toContain(s);
+    // The old criterion of #328 is gone: it would let a picture into any answer it "helps".
+    expect(p.body).not.toContain("분명히 도울 때");
     // (f) lives in this section only (spec default): never in the common section every run gets.
     expect(defaultTemplates().common.body).not.toContain("넣지 못했으면");
     expect(defaultTemplates().common.body).not.toContain("web_image_attach");
+  });
+
+  // #657 (C2 of the second plan): a picture not asked for. The order comes first (a refusal, then the user's wish, then
+  // nobody asked), and the limits on looking for one are for the last case only. `WEB_IMAGE_WHEN` says the same to the
+  // tools (web-images.test.ts). Whether a real model follows the lines is not tested.
+  it("pictures@2: a picture not asked for — the order, one thing's looks, page pictures first, one search, no details", () => {
+    const lines = defaultTemplates().pictures.body.split("\n");
+    const first = lines.findIndex((l) => l.startsWith("- **그림을 넣는 때.**"));
+    // In the old line's place, between the user's wish and the rule on decoration.
+    expect(lines[first - 1]).toMatch(/^- 사용자가 그림을 보고 싶어 하면 넣는다\./);
+    expect(lines[first + 3]).toMatch(/^- 장식용 그림이나/);
+    const [order, look, blind] = lines.slice(first, first + 3) as [string, string, string];
+
+    const steps = order.slice(order.indexOf("이 순서로 정한다: ") + "이 순서로 정한다: ".length).split(" → ");
+    expect(steps).toHaveLength(3);
+    const [refused, wanted, unasked] = steps as [string, string, string];
+    expect(refused).toBe(
+      '그림을 거절했거나("사진 없이") 글로만 달라고 했으면("글로만") 넣지도 찾지도 않는다',
+    );
+    expect(wanted).toBe("사용자가 그림을 원하면 견주는 답에도 이 절의 다른 줄대로 넣는다");
+    expect(unasked).toBe(
+      "부탁이 없으면 한 가지의 생김새(장소·건물·작품·제품·동식물 등)를 아는 것이 답의 요점일 때만 한 장 넣는다. " +
+        "둘 이상을 견주는 답, 사람의 얼굴이 요점인 답, 의견·숫자·절차가 요점인 답에는 넣지 않는다.",
+    );
+
+    expect(look).toBe(
+      "  - 부탁이 없을 때는 이번 답에서 이미 읽은 페이지의 후보를 먼저 쓴다. " +
+        "알맞은 후보가 없거나 붙이지 못했으면 이미지 검색을 그 답에서 한 번까지만 한다. " +
+        "그래도 없거나 검색할 수 없으면(도구나 남은 횟수가 없음) 그림 없이 답한다. " +
+        "그림을 얻으려고 페이지를 더 읽지 않는다.",
+    );
+    expect(blind).toBe(
+      "  - 너는 그림을 직접 보지 못한다. 그림의 설명과 답에는 무엇을 찾은 그림인지만 쓰고, 그림 속 세부를 단정하지 않는다.",
+    );
   });
 
   it("the youth section names the crisis lines from the fixtures (109, 1388)", () => {
@@ -748,7 +783,7 @@ describe("assembly", () => {
         tools: ["echo_time", name],
         now: NOW,
       });
-      expect(r.versions).toEqual(["common@23", "pictures@1"]);
+      expect(r.versions).toEqual(["common@23", "pictures@2"]);
       expect(r.text).toContain(body);
       // Right after the common section; without it, the text and its hash are the plain run's.
       expect(r.text.replace(`\n\n${body}`, "")).toBe(plain.text);
@@ -1162,7 +1197,7 @@ describe("run manager assembles per run", () => {
   it("the pictures section follows the run's tools (#328)", async () => {
     const { f, claude, reply } = await family({ tools: ["echo_time", "web_image_attach"] });
     const { run } = await reply(f.users.owner.id);
-    expect(run.instructions).toBe("common@23,pictures@1");
+    expect(run.instructions).toBe("common@23,pictures@2");
     expect(claude.systemPrompts[0]).toContain(PICTURES_HEADING);
     const plain = await family({ tools: ["echo_time"] });
     expect((await plain.reply(plain.f.users.owner.id)).run.instructions).toBe("common@23");
