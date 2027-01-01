@@ -300,8 +300,11 @@ export function readTurn(
 export const readWords = (text: string): string | undefined =>
   scrubKnown(cutText(scrubKnown(text), DISCUSSION_LIMITS.bodyChars)) || undefined;
 
+/** An `@` with a list mark, a number or bold before it: no question, nor a part of the one above — nobody's. */
+const MARKED = /^\s*(?:(?:[-*+•]|\d+[.)])\s+|[*_]+)+@/u;
 /** A line that asks: begun with `@` — its names, as far as its first colon or its end, and what follows that. */
 function askingLine(line: string): { names: string[]; rest: string } | null {
+  if (MARKED.test(line)) return { names: [], rest: "" };
   const m = /^\s*@([^:：]*)[:：]?(.*)$/su.exec(line);
   return m && { names: m[1]!.split("@"), rest: m[2]! };
 }

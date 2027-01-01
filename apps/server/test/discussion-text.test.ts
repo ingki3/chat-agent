@@ -459,9 +459,9 @@ describe("a question goes to who it names, or to nobody (#721 C2, C3)", () => {
       [],
     ],
     [
-      "… after a question: part of it, and nobody else's",
-      ["@쉼을 보는 사람: 왜요?\n- @반대하는 사람: 두 번째"],
-      ["p2:왜요?\n- @반대하는 사람: 두 번째"],
+      "… after a question: no part of that question either, with what follows it",
+      ["@쉼을 보는 사람: 왜요?\n- @반대하는 사람: 두 번째\n더 알려 줘요.\n**@자리를 보는 사람:** 세 번째"],
+      ["p2:왜요?"],
     ],
     ["over two lines", ["@쉼을 보는 사람: 왜요?\n까닭도 알려 줘요."], ["p2:왜요?\n까닭도 알려 줘요."]],
     ["an @ inside a sentence", ["저는 @쉼을 보는 사람: 이 말이 맞다고 봐요."], []],
