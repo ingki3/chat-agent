@@ -22,7 +22,7 @@ function job(id: string, text = ci) {
 }
 
 /** How many shards the untagged vitest tests are split into (the `n-of-N` rows). */
-const SPLIT = 4;
+const SPLIT = 5;
 /** …and the e2e tests of desktop and mobile, without the @slow ones. */
 const E2E_SPLIT = 12;
 /** Loads only with the real Chrome Headless Shell: the untagged shards leave it out, `tagged` runs it. */
@@ -182,20 +182,20 @@ describe("ci.yml (#377)", () => {
     });
   it.each<[string, (text: string) => string, string]>([
     // The split (#362 review round 15).
-    ["no --shard at all", (t) => t.replace(/--shard=\d\/4 /g, ""), "1-of-4: shard: none"],
-    ["one row without --shard", inRow("3-of-4", "--shard=3/4 ", ""), "3-of-4: shard: none"],
-    ["a part twice, another never", inRow("2-of-4", "=2/4", "=1/4"), "2-of-4: shard: 1/4"],
+    ["no --shard at all", (t) => t.replace(/--shard=\d\/5 /g, ""), "1-of-5: shard: none"],
+    ["one row without --shard", inRow("3-of-5", "--shard=3/5 ", ""), "3-of-5: shard: none"],
+    ["a part twice, another never", inRow("2-of-5", "=2/5", "=1/5"), "2-of-5: shard: 1/5"],
     [
       "a part missing",
-      (t) => t.replace(/ {10}- id: 4-of-4\n.*\n/, ""),
-      "rows: 1-of-4 2-of-4 3-of-4 file-tools markdown tagged tagged-markdown tagged-secrets",
+      (t) => t.replace(/ {10}- id: 4-of-5\n.*\n/, ""),
+      "rows: 1-of-5 2-of-5 3-of-5 5-of-5 file-tools markdown tagged tagged-markdown tagged-secrets",
     ],
-    ["another denominator in one row", inRow("4-of-4", "=4/4", "=4/5"), "4-of-4: shard: 4/5"],
-    ["another denominator in every row", (t) => t.replace(/(--shard=\d)\/4/g, "$1/5"), "1-of-4: shard: 1/5"],
+    ["another denominator in one row", inRow("4-of-5", "=4/5", "=4/6"), "4-of-5: shard: 4/6"],
+    ["another denominator in every row", (t) => t.replace(/(--shard=\d)\/5/g, "$1/6"), "1-of-5: shard: 1/6"],
     [
       "ids and parts crossed",
-      (t) => inRow("1-of-4", "=1/4", "=2/4")(inRow("2-of-4", "=2/4", "=1/4")(t)),
-      "1-of-4: shard: 2/4",
+      (t) => inRow("1-of-5", "=1/5", "=2/5")(inRow("2-of-5", "=2/5", "=1/5")(t)),
+      "1-of-5: shard: 2/5",
     ],
     ["a row of its own split", inRow("tagged", /^"/, '"--shard=1/2 '), "tagged: shard: 1/2"],
     // The paths, read whole.
@@ -206,8 +206,8 @@ describe("ci.yml (#377)", () => {
     ],
     [
       "letters after a left-out file's name",
-      inRow("2-of-4", pieces, `${pieces}x`),
-      `2-of-4: no such test file: ${pieces}x`,
+      inRow("2-of-5", pieces, `${pieces}x`),
+      `2-of-5: no such test file: ${pieces}x`,
     ],
     [
       "a folder",
@@ -217,8 +217,8 @@ describe("ci.yml (#377)", () => {
     // A file with a row of its own.
     [
       "not left out of one split row",
-      inRow("3-of-4", ` --exclude ${combos}`, ""),
-      `3-of-4: leaves out: ${EXPORT_TEST} ${fileTools} ${pieces}`,
+      inRow("3-of-5", ` --exclude ${combos}`, ""),
+      `3-of-5: leaves out: ${EXPORT_TEST} ${fileTools} ${pieces}`,
     ],
     [
       "not left out of `tagged`",
@@ -234,7 +234,7 @@ describe("ci.yml (#377)", () => {
     [
       "gone from its row, still left out of the others",
       inRow("markdown", `${combos} `, ""),
-      `1-of-4: leaves out: ${EXPORT_TEST} ${fileTools} ${pieces} ${combos}`,
+      `1-of-5: leaves out: ${EXPORT_TEST} ${fileTools} ${pieces} ${combos}`,
     ],
     ["a row with no file left", inRow("file-tools", `${fileTools} `, ""), "file-tools: files: none"],
     ["in two rows", inRow("file-tools", /^"/, `"${pieces} `), `run twice: ${pieces}`],
@@ -246,9 +246,9 @@ describe("ci.yml (#377)", () => {
 
   it.each([
     ["an argument it does not know", inRow("markdown", /"$/, ' --bail 1"')],
-    ["--shard written another way", inRow("1-of-4", "--shard=1/4", "--shard 1/4")],
-    ["--exclude written another way", inRow("1-of-4", "--exclude ", "--exclude=")],
-    ["files and --shard in one row", inRow("1-of-4", "--shard=1/4", `--shard=1/4 ${pieces}`)],
+    ["--shard written another way", inRow("1-of-5", "--shard=1/5", "--shard 1/5")],
+    ["--exclude written another way", inRow("1-of-5", "--exclude ", "--exclude=")],
+    ["files and --shard in one row", inRow("1-of-5", "--shard=1/5", `--shard=1/5 ${pieces}`)],
     [
       "a key it does not know",
       (t: string) => t.replace("            browser: shell\n", "            shell: 1\n"),

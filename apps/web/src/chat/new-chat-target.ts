@@ -198,6 +198,15 @@ export class NewChatTarget {
   }
 
   /**
+   * Its conversation found deleted by what a 🔬 question was answered (#687): this screen's own from now on — the next
+   * press starts there, with nothing left to stop it for.
+   */
+  gone(): void {
+    this.isSent = false;
+    if (this.state.kind === "goesOn") this.leave(this.state.conversationId);
+  }
+
+  /**
    * Where a file of this screen goes (an upload, or the conversation a send is made in): decided once — the first time,
    * by a fresh read (one for every file picked meanwhile): still `goesOn` (pinned: files go there from now on), or this
    * screen's own conversation. Decided by that read itself, whether the screen is there or not (review 4: never by an
@@ -372,12 +381,14 @@ export class NewChatTarget {
     if (this.isSent || this.state.kind === "own") return;
     if (a.goesOn) {
       if (this.state.kind !== "goesOn") this.set({ kind: "goesOn", conversationId: c });
-    } else {
-      // No new chat goes on with it any more; this screen's files go to its own conversation from now on.
-      this.decided = { goesOn: false };
-      this.d.uploads.forgetNewChat(c);
-      this.set({ kind: "own" });
-    }
+    } else this.leave(c);
+  }
+
+  /** No new chat goes on with it any more; this screen's files go to its own conversation from now on. */
+  private leave(c: string): void {
+    this.decided = { goesOn: false };
+    this.d.uploads.forgetNewChat(c);
+    this.set({ kind: "own" });
   }
 
   private set(s: TargetState): void {
