@@ -750,6 +750,20 @@ describe.skipIf(!BROWSER)("a deck's files (real headless shell)", { timeout: 120
     expect(new Set(ink).size).toBe(14);
   });
 
+  it("PNG: thirteen short slides are all in the picture; of fourteen it says that it is cut (#706)", async () => {
+    // A slide is 450 CSS px and the picture twice that; the limit, 6,000, ends in the 14th.
+    for (const [count, height, cut] of [
+      [13, 11_700, false],
+      [14, 12_000, true],
+    ] as const) {
+      const slides = Array.from({ length: count }, (_, i) => `## ${i + 1}\n\nshort`);
+      const doc = exportDocument("html", "deck", deckHtml("deck", slides))!;
+      const r = await renderer.render({ format: "png", doc, scripts: true });
+      if (!r.ok) throw new Error(`${count} slides: ${r.code}`);
+      expect({ height: r.body.readUInt32BE(20), cut: r.cut }, String(count)).toEqual({ height, cut });
+    }
+  });
+
   it("a chart can be read in the picture, its letters as large as on a phone; its slide is no taller for it", async () => {
     const values = [310, 295, 330, 342, 351, 340];
     const labels = values.map((_, i) => `${i + 1}`);

@@ -1,5 +1,6 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import {
+  ARTIFACT_CUT_HEADER,
   ARTIFACT_HTML_DOWNLOAD,
   MyArtifactsQuery,
   RevertArtifactRequest,
@@ -336,10 +337,11 @@ export function registerArtifactRoutes(
             .send({ error: r.code });
         }
         done("export_ok");
+        if (r.cut) reply.header(ARTIFACT_CUT_HEADER, "1");
         return reply
           .headers(RAW_HEADERS)
           .header("Content-Security-Policy", artifactCsp([]))
-          .header("Content-Disposition", attachment(v.title, format))
+          .header("Content-Disposition", attachment(v.title, format, r.cut))
           .type(r.type)
           .send(r.body);
       },

@@ -1041,10 +1041,18 @@ const codeExt = (l: string | null) => {
  * `Content-Disposition` for a download: an ASCII fallback name and the title as RFC 5987 `filename*`. Characters
  * that file systems or headers do not take are replaced. A name that holds a known secret once it is complete (#292)
  * goes as the fixed `artifact.<ext>`, and without a name if that one holds one too: the file always goes.
+ * `cut` (#706): the file does not hold the whole document, and its name says so — before the title, whose end goes
+ * when it is long.
  */
-export function attachment(title: string, ext: string): string {
-  return namedAttachment(title, ext) ?? namedAttachment("artifact", ext) ?? "attachment";
+export function attachment(title: string, ext: string, cut = false): string {
+  return (
+    namedAttachment(cut ? `(일부) ${title}` : title, ext) ?? namedAttachment("artifact", ext) ?? "attachment"
+  );
 }
+
+/** Percent-encoded as RFC 5987 takes it: `encodeURIComponent` leaves `'`, `(`, `)` and `*` as they are. */
+const encoded = (name: string) =>
+  encodeURIComponent(name).replace(/['()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
 
 /** The header; undefined when a name in it — whole, ASCII, percent-encoded; not the header's own words — holds a known secret. */
 function namedAttachment(title: string, ext: string): string | undefined {
@@ -1057,7 +1065,7 @@ function namedAttachment(title: string, ext: string): string | undefined {
   const base = Array.from(clean).slice(0, 100).join("") || "artifact";
   const ascii = base.replace(/[^\x20-\x7e]/g, "_").replace(/[%;]/g, "_");
   const full = `${base}.${ext}`;
-  const names = [full, `${ascii}.${ext}`, encodeURIComponent(full)];
+  const names = [full, `${ascii}.${ext}`, encoded(full)];
   if (names.some((n) => scrubKnown(n, { tail: false }) !== n)) return undefined;
   return `attachment; filename="${names[1]}"; filename*=UTF-8''${names[2]}`;
 }

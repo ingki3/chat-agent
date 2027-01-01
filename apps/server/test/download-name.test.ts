@@ -39,6 +39,11 @@ describe("the name in Content-Disposition (#292)", () => {
     ["the whole name only (percent-encoded twice in the title)", "%2573ynthetic-key-1", "synthetic-key-1"],
     ["the ASCII fallback only", "synthetic%download;key", "synthetic_download_key"],
     ["the percent-encoded name only", "키-synthetic", "%ED%82%A4-synthetic"],
+    [
+      "the percent-encoded name only, as it is sent (RFC 5987)",
+      "synthetic(키)'",
+      "synthetic%28%ED%82%A4%29%27",
+    ],
     ["the name as it is cut (100 characters)", `${"가".repeat(80)}synthetic-cut-key-01!`, "cut-key-01.md"],
   ] as const)
     it(`${what} holds a registered secret: the fixed name`, () => {
@@ -55,6 +60,16 @@ describe("the name in Content-Disposition (#292)", () => {
     // Another extension's fixed name is not the registered one.
     expect(attachment("synthetic-download-key", "pdf")).toBe(FIXED("pdf"));
     expect(attachment("note", "md")).toBe(`attachment; filename="note.md"; filename*=UTF-8''note.md`);
+  });
+
+  it("RFC 5987: what `encodeURIComponent` leaves is percent-encoded too, and reads back as the same name (#706)", () => {
+    const sent = attachment("(가)'s !~-_. b", "md", true);
+    expect(sent).toBe(
+      `attachment; filename="(__) (_)'s !~-_. b.md"; filename*=UTF-8''%28%EC%9D%BC%EB%B6%80%29%20%28%EA%B0%80%29%27s%20!~-_.%20b.md`,
+    );
+    expect(decodeURIComponent(sent.split("UTF-8''")[1]!)).toBe("(일부) (가)'s !~-_. b.md");
+    // `*` is replaced in a title before this.
+    expect(attachment("a*b", "md")).toBe(`attachment; filename="a_b.md"; filename*=UTF-8''a_b.md`);
   });
 
   it("only a part of a secret in the name: as it is", () => {
@@ -92,7 +107,7 @@ describe("the name in Content-Disposition (#292)", () => {
       [
         'a/b\\c:"d"%;(e)\'\r\n.',
         "csv",
-        `attachment; filename="a_b_c_d___(e)'_..csv"; filename*=UTF-8''a_b_c_d_%25%3B(e)'_..csv`,
+        `attachment; filename="a_b_c_d___(e)'_..csv"; filename*=UTF-8''a_b_c_d_%25%3B%28e%29%27_..csv`,
       ],
       [
         "😀".repeat(101),
