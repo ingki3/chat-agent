@@ -144,6 +144,8 @@ export type ResearchEngineDeps = {
   memory?: { docSet(userId: string): DocSet } | undefined;
   /** A chat run is in progress in the conversation (a job is not started then). */
   activeRun?: ((conversationId: string) => boolean) | undefined;
+  /** The conversation has its next message (the job's question, #668). */
+  stopNext?: ((conversationId: string) => void) | undefined;
   notifications: () => ResearchNotify | undefined;
   usage?: { record(a: UsageAttempt, u: UsageReport): void } | undefined;
   forgetSession?: ((ref: SessionRef) => void) | undefined;
@@ -418,6 +420,7 @@ export class ResearchEngine {
         return { row, user: userMsg, card };
       })
       .immediate();
+    this.deps.stopNext?.(conv.id);
     logEvent(this.deps.log, "info", "research.started", { userId: input.userId, researchId: id });
     this.kick(id);
     return made;

@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import { sentWithActive } from "../files/store.js";
 import { EventEmitter } from "node:events";
-import { and, asc, eq, inArray, isNotNull, lt, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNotNull, lt, sql } from "drizzle-orm";
 import {
   MEMORY_TRIMMED_CODE,
   MEMORY_TRIMMED_TEXT,
@@ -79,6 +79,7 @@ import { OUR_TOOL_PREFIX } from "./lockdown.js";
 import { callShown, kindIn, readRecorded, takeCall } from "../artifacts/shown.js";
 import {
   assembleInstructions,
+  youthGuideline,
   defaultTemplates,
   type AssembledInstructions,
   type Templates,
@@ -90,6 +91,7 @@ import { CitationStore } from "../citations/store.js";
 import { ArtifactStore } from "../artifacts/store.js";
 import { FINANCE_CHART_TOOL } from "@agentlee/mcp-tools/finance";
 import { SummaryStore } from "../conversations/summaries.js";
+import { askNext, wantsNext, type NextAbout } from "../conversations/next.js";
 import { askTitle, wantsTitle } from "../conversations/title.js";
 import { MEETING_NOTE_MAX } from "../meetings/live.js";
 import {
@@ -428,6 +430,8 @@ export type RunManagerOptions = {
       info?: { resetsAt?: number; retryAfterMs?: number; modelFamily?: string },
     ): StreamEvent[];
     runSucceeded?(run: RunRow): void;
+    /** Until when the model is at a known usage limit on the connection, or null. */
+    limitedUntil?(connectionId: string, model: string): number | null;
   };
   /**
    * Start settings of a conversation that has none yet (#19, FR-12.6): the user's defaults with the fallback order.
@@ -520,11 +524,15 @@ export class RunManager {
   >();
   /** The same lifetimes per conversation (#54): a deleted conversation's sessions are forgotten once these are over. */
   private readonly workByConversation = new Map<string, Set<Promise<void>>>();
-  /** Titles being written (#557): they may outlive their run, so whatever stops a run's session stops them here. */
-  private readonly titles = new Set<{
+  /**
+   * What is written beside the chat in a session of its own — titles (#557), suggestions of what to do next (#668,
+   * `next`: for which answer): they may outlive their run, so whatever stops a run's session stops them here.
+   */
+  private readonly asides = new Set<{
     conversationId: string;
     userId: string;
     connectionId: string | null;
+    next: { messageId: string; items: Promise<string[]> } | null;
     abort: AbortController;
     work: Promise<unknown>;
   }>();
@@ -569,7 +577,7 @@ export class RunManager {
     // Deleting a conversation (its runs cascade) stops what is running there first.
     conversations.onDelete((conversationId) => {
       for (const [id, live] of this.live) if (live.conversationId === conversationId) this.drop(id, live);
-      this.stopTitles((t) => t.conversationId === conversationId);
+      this.stopAsides((t) => t.conversationId === conversationId);
     });
     // A deactivated user's runs stop (their streams are closed by watchAccess).
     events.on("user-access-changed", (e) => {
@@ -580,73 +588,153 @@ export class RunManager {
         .where(and(eq(runs.userId, e.userId), inArray(runs.status, ["queued", "running"])))
         .all())
         void this.interrupt(r.id);
-      this.stopTitles((t) => t.userId === e.userId);
+      this.stopAsides((t) => t.userId === e.userId);
     });
   }
 
-  /** Stops the titles being written that match; settles once their sessions are over (#557). */
-  private stopTitles(
+  /** Stops what is written beside the chat that matches; settles once their sessions are over (#557). */
+  private stopAsides(
     match: (t: { conversationId: string; userId: string; connectionId: string | null }) => boolean,
   ) {
-    const mine = [...this.titles].filter(match);
+    const mine = [...this.asides].filter(match);
     for (const t of mine) t.abort.abort();
     return Promise.all(mine.map((t) => t.work));
   }
 
+  /** The conversation has its next message: suggestions being written for the one before stop (#668) — titles go on. */
+  stopNext(conversationId: string): void {
+    for (const t of this.asides) if (t.next && t.conversationId === conversationId) t.abort.abort();
+  }
+
   /**
-   * A title from the conversation's first question (#557, FR-2.2), beside the answer: a session of its own with the
-   * summary's model on the run's connection. Never breaks, delays or fails the run; not made → the title stays. So all
-   * of it, from whether to ask on, is in the one chain below.
+   * Work beside the chat, in a session of its own on `run`'s connection. Never breaks, delays or fails anything: all of
+   * it, from whether to ask on, is in this one chain, and whatever goes wrong its result is undefined.
    */
-  private writeTitle(run: RunRow, live: Live, question: string): void {
+  private beside<T>(
+    run: RunRow,
+    nextFor: string | null,
+    ask: (signal: AbortSignal, deps: Parameters<typeof askTitle>[1]) => T | Promise<T>,
+  ): Promise<T | undefined> {
     const abort = new AbortController();
+    let closed: Promise<void> = Promise.resolve();
+    const result = Promise.resolve()
+      .then(() =>
+        ask(abort.signal, {
+          mcpTokens: this.mcpTokens,
+          usage: this.opts.usage,
+          forgetSession: this.opts.forgetSession,
+          log: this.opts.log,
+          track: (p) => (closed = p.catch(() => {})),
+        }),
+      )
+      // Stopped after it was written, its session still closing: none all the same.
+      .then((r) => (abort.signal.aborted ? undefined : r))
+      .catch(() => undefined);
     const entry = {
       conversationId: run.conversationId,
       userId: run.userId,
       connectionId: run.connectionId,
+      next: nextFor
+        ? { messageId: nextFor, items: result.then((r) => (r as string[] | undefined) ?? []) }
+        : null,
       abort,
       work: Promise.resolve() as Promise<unknown>,
     };
-    let closed: Promise<void> = Promise.resolve();
-    entry.work = Promise.resolve()
-      .then(() => {
-        // Looked at now, not when the run began: a stop asked for or a name given before the answer began wins.
-        const conv = this.conversations.get(run.conversationId);
-        if (live.interruptRequested || conv?.kind !== "normal" || conv.titleSource !== "auto")
-          return undefined;
-        // Only the conversation's first question, as it is first sent.
-        if (run.userMessageId !== this.conversations.firstUserMessageId(run.conversationId)) return undefined;
-        if (!wantsTitle(question)) return undefined;
-        const adapter = this.registry.get(run.runtime as RuntimeId)!;
-        return askTitle(
-          {
-            stepId: `title:${run.id}`,
-            userId: run.userId,
-            conversationId: run.conversationId,
-            adapter,
-            connectionId: run.connectionId,
-            connectionVersion: run.connectionVersion,
-            ...this.summaryModel(run, adapter),
-            question,
-            signal: abort.signal,
-          },
-          {
-            mcpTokens: this.mcpTokens,
-            usage: this.opts.usage,
-            forgetSession: this.opts.forgetSession,
-            log: this.opts.log,
-            track: (p) => (closed = p.catch(() => {})),
-          },
-        );
-      })
-      .then((title) => {
-        if (title && !abort.signal.aborted)
-          this.conversations.setAutoTitle(run.conversationId, run.userMessageId!, title);
-      })
-      .catch(() => {}) // no title rather than a broken reply
-      .then(() => closed)
-      .finally(() => this.titles.delete(entry));
-    this.titles.add(entry);
+    entry.work = result.then(() => closed).finally(() => this.asides.delete(entry));
+    this.asides.add(entry);
+    return result;
+  }
+
+  /**
+   * A title from the conversation's first question (#557, FR-2.2), beside the answer: a session of its own with the
+   * summary's model on the run's connection. Not made → the title stays.
+   */
+  private writeTitle(run: RunRow, live: Live, question: string): void {
+    void this.beside(run, null, async (signal, deps) => {
+      // Looked at now, not when the run began: a stop asked for or a name given before the answer began wins.
+      const conv = this.conversations.get(run.conversationId);
+      if (live.interruptRequested || conv?.kind !== "normal" || conv.titleSource !== "auto") return;
+      // Only the conversation's first question, as it is first sent.
+      if (run.userMessageId !== this.conversations.firstUserMessageId(run.conversationId)) return;
+      if (!wantsTitle(question)) return;
+      const adapter = this.registry.get(run.runtime as RuntimeId)!;
+      const title = await askTitle(
+        {
+          ...this.stepOf(run, adapter, `title:${run.id}`, signal),
+          ...this.summaryModel(run, adapter),
+          question,
+        },
+        deps,
+      );
+      if (title && !signal.aborted)
+        this.conversations.setAutoTitle(run.conversationId, run.userMessageId!, title);
+    });
+  }
+
+  private stepOf(run: RunRow, adapter: RuntimeAdapter, stepId: string, signal: AbortSignal) {
+    return {
+      stepId,
+      userId: run.userId,
+      conversationId: run.conversationId,
+      adapter,
+      connectionId: run.connectionId,
+      connectionVersion: run.connectionVersion,
+      signal,
+    };
+  }
+
+  /**
+   * 이어서 할 일 (#668): what the user could ask for after this answer — never stored, and none whenever anything is in
+   * the way (the answer is not the last said, a run is going, nothing cheap may be used, a failure, 15 s). Asked for
+   * twice at once, written once.
+   */
+  async nextSteps(conversationId: string, messageId: string): Promise<string[]> {
+    const about = this.nextAbout(conversationId, messageId);
+    if (!about) return [];
+    const going = [...this.asides].find((t) => t.next?.messageId === messageId && !t.abort.signal.aborted);
+    // (The next thing said meanwhile stops it: none.)
+    return going?.next?.items ?? this.writeNext(about.run, about);
+  }
+
+  private async writeNext(run: RunRow, about: NextAbout): Promise<string[]> {
+    const items = await this.beside(run, run.assistantMessageId, async (signal, deps) => {
+      const adapter = this.registry.get(run.runtime as RuntimeId);
+      // The cheap model only, as this user may use it now: never the answer's own instead.
+      const model = adapter && this.cheapModel(run, adapter);
+      if (!model) return [];
+      // Nor while it is known to be at its limit (a title or a summary is asked for all the same).
+      const { connectionId } = run;
+      if (connectionId && (this.opts.connections?.limitedUntil?.(connectionId, model.model) ?? null) !== null)
+        return [];
+      const user = this.db.select({ youth: users.youth }).from(users).where(eq(users.id, run.userId)).get();
+      const rules = youthGuideline({ youth: user?.youth === true }, this.templates).map((t) => t.body);
+      // A step of its own every time: each is a usage record.
+      const step = this.stepOf(run, adapter, `next:${crypto.randomUUID()}`, signal);
+      return askNext({ ...step, ...model, about, rules: rules[0] }, deps);
+    });
+    return items ?? [];
+  }
+
+  /** The answer to suggest something after, as things are now; undefined: nothing is asked. */
+  private nextAbout(conversationId: string, messageId: string): (NextAbout & { run: RunRow }) | undefined {
+    const kind = this.conversations.get(conversationId)?.kind;
+    if (this.stopping || (kind !== "normal" && kind !== "fork") || this.active(conversationId))
+      return undefined;
+    const said = this.conversations
+      .messages(conversationId, { limit: 20 })
+      .filter((m) => m.role !== "system");
+    const last = said.at(-1);
+    if (last?.id !== messageId || last.role !== "assistant" || last.status !== "complete") return undefined;
+    const answer = last.parts as MessagePart[];
+    const run = this.db
+      .select()
+      .from(runs)
+      .where(eq(runs.assistantMessageId, messageId))
+      .orderBy(desc(runs.createdAt))
+      .get();
+    if (run?.status !== "done" || !wantsNext(answer)) return undefined;
+    const asked = said.flatMap((m) => (m.role === "user" ? [m.parts as MessagePart[]] : []));
+    return { run, answer, asked: asked.slice(-3) };
   }
 
   get(id: string): RunRow | undefined {
@@ -919,6 +1007,7 @@ export class RunManager {
         return { run, user, assistant, reused: false, unusable };
       })
       .immediate();
+    if (!created.reused) this.stopNext(input.conversationId);
     // Nothing to run it with: failed right here, so the conversation is free again at once — after the commit (#280):
     // an end that cannot be written never takes the question with it, and is judged as any other.
     if (created.unusable)
@@ -1030,7 +1119,7 @@ export class RunManager {
     // Every session of this connection, including those of runs that have already ended while still opening.
     const mine = [...(this.sessionsByConnection.get(connectionId) ?? [])];
     for (const e of mine) e.abort.abort();
-    const titles = this.stopTitles((t) => t.connectionId === connectionId);
+    const asides = this.stopAsides((t) => t.connectionId === connectionId);
     for (const r of this.db
       .select()
       .from(runs)
@@ -1038,7 +1127,7 @@ export class RunManager {
       .all())
       void this.interrupt(r.id);
     await Promise.all(
-      [...mine.map((e) => e.work), titles].map((work) =>
+      [...mine.map((e) => e.work), asides].map((work) =>
         Promise.race([work, new Promise<void>((r) => setTimeout(r, ms).unref())]),
       ),
     );
@@ -1052,7 +1141,7 @@ export class RunManager {
   async quiet(conversationId: string, ms = 10_000): Promise<boolean> {
     const work: Promise<unknown>[] = [
       ...(this.workByConversation.get(conversationId) ?? []),
-      ...[...this.titles].filter((t) => t.conversationId === conversationId).map((t) => t.work),
+      ...[...this.asides].filter((t) => t.conversationId === conversationId).map((t) => t.work),
     ];
     if (!work.length) return true;
     let timer: NodeJS.Timeout | undefined;
@@ -1143,7 +1232,7 @@ export class RunManager {
     await Promise.all([
       ...lives.map((live) => closeSession(live)),
       // Bounded as `closeSession` is.
-      Promise.race([this.stopTitles(() => true), new Promise<void>((r) => setTimeout(r, 2000).unref())]),
+      Promise.race([this.stopAsides(() => true), new Promise<void>((r) => setTimeout(r, 2000).unref())]),
     ]);
   }
 
@@ -1997,25 +2086,33 @@ export class RunManager {
    * (RunAccess decides, as for a run), otherwise the run's model.
    */
   private summaryModel(run: RunRow, adapter: RuntimeAdapter): { model: string; effort: string | null } {
+    const cheap = this.cheapModel(run, adapter);
+    return cheap && cheap.model !== run.model ? cheap : { model: run.model, effort: run.effort };
+  }
+
+  /** The runtime's cheap model, when this user may use it now on the run's own connection. */
+  private cheapModel(
+    run: RunRow,
+    adapter: RuntimeAdapter,
+  ): { model: string; effort: string | null } | undefined {
     const caps = adapter.capabilities();
     const cheap = caps.models.find((m) => m.cheap);
-    if (cheap && cheap.id !== run.model) {
-      if (!this.opts.connections) return { model: cheap.id, effort: cheap.defaultEffort ?? null };
-      try {
-        const s = this.opts.connections.resolve({
-          userId: run.userId,
-          runtime: adapter.id,
-          capabilities: caps,
-          requested: { model: cheap.id, ...(run.connectionId ? { connectionId: run.connectionId } : {}) },
-          current: { model: null, effort: null },
-        });
-        if ((s.connectionId ?? null) === (run.connectionId ?? null))
-          return { model: s.model.id, effort: s.effort };
-      } catch {
-        // not allowed for this user (or not on this connection): the run's own model
-      }
+    if (!cheap) return undefined;
+    if (!this.opts.connections) return { model: cheap.id, effort: cheap.defaultEffort ?? null };
+    try {
+      const s = this.opts.connections.resolve({
+        userId: run.userId,
+        runtime: adapter.id,
+        capabilities: caps,
+        requested: { model: cheap.id, ...(run.connectionId ? { connectionId: run.connectionId } : {}) },
+        current: { model: null, effort: null },
+      });
+      if ((s.connectionId ?? null) === (run.connectionId ?? null))
+        return { model: s.model.id, effort: s.effort };
+    } catch {
+      // not allowed for this user (or not on this connection)
     }
-    return { model: run.model, effort: run.effort };
+    return undefined;
   }
 
   /**

@@ -47,6 +47,8 @@ export async function startContextApp(
     closers: (() => Promise<unknown> | unknown)[];
     /** The background rescrub's start delay (tests that must see what is sent before it runs). */
     rescrubDelayMs?: number;
+    /** The app's log lines go here. */
+    logStream?: NodeJS.WritableStream;
   },
 ) {
   const dataDir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "agentlee-context-"));
@@ -55,6 +57,7 @@ export async function startContextApp(
   const app = await buildApp(loadConfig({ NODE_ENV: "test", DATA_DIR: dataDir }), {
     db,
     logger: false,
+    ...(o.logStream ? { logStream: o.logStream } : {}),
     runtimes,
     runs: { flushMs: 0, ...(o.context ? { context: o.context } : {}) },
     ...(o.rescrubDelayMs !== undefined ? { rescrub: { delayMs: o.rescrubDelayMs } } : {}),

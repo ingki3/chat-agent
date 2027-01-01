@@ -329,6 +329,10 @@ export const EditMessageRequest = MessageRequest.extend({
 export const SendMessageRequest = MessageRequest.extend({
   fileIds: z.array(z.string().min(1).max(64)).max(FILE_LIMITS.perConversation).optional(),
 });
+/** 이어서 할 일 (#668): asks for what to do after an answer; `used`: one was sent (counted only). Never stored. */
+export const NextStepsRequest = z.object({ used: z.literal(true).optional() }).strict();
+export const NextStepsResponse = z.object({ items: z.array(z.string()) });
+export type NextStepsResponse = z.infer<typeof NextStepsResponse>;
 /** "다시 생성" may change the runtime, model, effort or connection too (e.g. continue on the shared one). */
 export const RegenerateRequest = RunChoice;
 

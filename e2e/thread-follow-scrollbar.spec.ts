@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { SON, useAccount } from "./helpers.js";
+import { SON, newConversation, useAccount } from "./helpers.js";
 import {
   box,
   dragScrollbarUp,
@@ -68,3 +68,44 @@ for (const when of ["before", "growing"] as const)
       await readUpThenBack(page, c.id, reply, place);
     },
   );
+
+test("#668: 스크롤바가 자리를 차지하는 좁은 화면에서, 이어서 할 일로 처음 넘치게 되어도 글이 움직이지 않는다", async ({
+  page,
+  baseURL,
+}, info) => {
+  test.skip(info.project.name !== "desktop", "classic scrollbars: the desktop project");
+  await page.setViewportSize({ width: 390, height: 700 });
+  await useAccount(page, SON);
+  const c = await newConversation(page.request, baseURL!, "스크롤바가 생길 때");
+  let go!: () => void;
+  const held = new Promise<void>((r) => (go = r));
+  await page.route(`**/api/conversations/${c.id}/messages/*/next`, async (route) => {
+    await held;
+    await route.fulfill({ json: { items: ["표로 정리해줘", "더 짧게 줄여줘", "영어로 옮겨줘"] } });
+  });
+  await page.goto(`/c/${c.id}`);
+  const asked = page.waitForRequest((r) => r.url().endsWith("/next"));
+  await box(page).fill("짧은 질문을 하나 합니다 ".repeat(4));
+  await box(page).press("Enter");
+  await asked;
+  // Just short of overflowing.
+  const height = await page.evaluate(() => {
+    const t = document.querySelector(".thread")!;
+    return window.innerHeight - (t.clientHeight - (t.querySelector(".col")!.clientHeight + 36));
+  });
+  await page.setViewportSize({ width: 390, height: Math.ceil(height) + 40 });
+  const place = () =>
+    page.evaluate(() => {
+      const t = document.querySelector(".thread")!;
+      const at = document.querySelector('[data-testid="assistant"]')!.getBoundingClientRect();
+      return { over: t.scrollHeight > t.clientHeight, at: [at.top, at.left, at.width].map(Math.round) };
+    });
+  // The thread has followed the new size before anything comes under it.
+  await still(page);
+  const before = await place();
+  go();
+  await expect(page.getByTestId("next-steps")).toBeVisible();
+  const after = await place();
+  expect([before.over, after.over]).toEqual([false, true]);
+  expect(after.at).toEqual(before.at);
+});

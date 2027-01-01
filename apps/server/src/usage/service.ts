@@ -36,6 +36,7 @@ export const PURPOSE_LABEL: Record<UsagePurpose, string> = {
   discussion: "토론",
   media: "미디어 생성",
   meeting_translation: "회의 번역",
+  next: "이어서 할 일",
 };
 const NO_CONNECTION = "연결 없음";
 const GONE_CONNECTION = "삭제된 연결";

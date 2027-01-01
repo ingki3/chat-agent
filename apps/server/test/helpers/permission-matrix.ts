@@ -567,6 +567,12 @@ export const APP_MATRIX: MatrixRow[] = [
     expect: OWNER_ONLY,
     fixture: withMessage("assistantMessageId"),
   },
+  // 이어서 할 일 (#668): for the owner only.
+  {
+    route: "POST /api/conversations/:id/messages/:messageId/next",
+    expect: OWNER_ONLY,
+    fixture: withMessage("assistantMessageId"),
+  },
   {
     route: "GET /api/conversations/:id/messages/:messageId/versions",
     expect: READ,
