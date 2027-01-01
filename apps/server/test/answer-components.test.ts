@@ -21,6 +21,7 @@ import { MAP_PLACES_DESCRIPTION, MAP_PLACES_SKILL, SKILL_CATALOGUE } from "@agen
 import { REPO_ROOT } from "../src/config.js";
 import { createTestDb } from "../src/db/client.js";
 import { fixtureImageDecoder, WebImages } from "../src/web/images.js";
+import { evidenceIn, evidenceProblem, unreadable } from "./helpers/code-evidence.js";
 
 /**
  * 답변 구성 요소 규약 (#367 v1, docs/decisions/answer-components.md) as code (#362 C12, C17): every component in the
@@ -261,10 +262,9 @@ describe("the registry (#367 F9 — C12)", () => {
     [ENTRIES.picture, 12],
     [ENTRIES.mermaid, 10],
   ])(
-    "the evidence of %s: every bound B1–B7 has its own, each `name` (`file:line`) a file of the repository whose lines hold that name",
+    "the evidence of %s: every bound B1–B7 has its own, each a name defined, or used, in the code it names (#690)",
     (title, least) => {
       const f6 = entryOf(title).find((l) => l.startsWith("| F6 "))!;
-      const REF = /`([A-Za-z_][A-Za-z0-9_.]*)` \(`([^`:]+):(\d+)(?:-(\d+))?`\)/g;
       // Its parts, each from its bold heading (`**B1**`, `**B1 예외**`) to the next bold one: a reference of its own,
       // or "해당 없음" with the reason in brackets.
       const parts = f6.split(/(?=\*\*(?:B\d|원칙))/).slice(1);
@@ -272,16 +272,16 @@ describe("the registry (#367 F9 — C12)", () => {
       expect(parts.map(bound).filter(Boolean)).toEqual(["B1", "B2", "B3", "B4", "B5", "B6", "B7"]);
       for (const part of parts.filter(bound))
         if (!/^\*\*B\d\*\* 해당 없음\([^()]{5,}\)/.test(part))
-          expect(part.match(REF)?.length ?? 0, `${title} ${bound(part)}`).toBeGreaterThan(0);
-      const refs = [...f6.matchAll(REF)];
+          expect(evidenceIn(part).length, `${title} ${bound(part)}`).toBeGreaterThan(0);
+      expect(unreadable(f6), "근거는 `이름` (`파일`) 또는 `이름` (`파일` `바깥 이름`)으로 적는다").toEqual(
+        [],
+      );
+      const refs = evidenceIn(f6);
       expect(refs.length).toBeGreaterThanOrEqual(least);
-      for (const [, name, file, from, to] of refs) {
-        const lines = read(file!).split("\n");
-        const a = Number(from);
-        const b = Number(to ?? from);
-        expect(b, `${file}:${from}`).toBeLessThanOrEqual(lines.length);
-        expect(lines.slice(a - 1, b).join("\n"), `${name} at ${file}:${from}`).toContain(name!);
-      }
+      const codeOf = (file: string) => (fs.existsSync(path.join(REPO_ROOT, file)) ? read(file) : undefined);
+      expect(refs.map((e) => evidenceProblem(e, codeOf(e.file))).filter(Boolean)).toEqual([]);
+      // #690 C1: lines added above change nothing.
+      expect(refs.map((e) => evidenceProblem(e, `\n\n${codeOf(e.file)}`)).filter(Boolean)).toEqual([]);
     },
   );
 

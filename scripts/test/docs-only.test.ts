@@ -56,6 +56,7 @@ describe("docs-only classifier (#219)", () => {
     [["docs/운영 안내.md", "안내.md"], "true"], // Korean paths are documentation like any other
     [["PRD.md"], "false"], // read by scripts/test/traceability.test.ts
     [["docs/traceability.md"], "false"], // likewise
+    [["docs/decisions/answer-components.md"], "false"], // read by apps/server/test/answer-components.test.ts (#690)
     [["docs/foo.sh"], "false"], // a script under docs/ is code
     [["docs/foo.md", "apps/server/src/index.ts"], "false"],
     [["apps/server/instructions/common.md"], "false"], // runtime prompts, not docs
