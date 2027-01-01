@@ -953,7 +953,7 @@ test.describe("the report style (C3)", () => {
         expect(cols.split(" ")).toHaveLength(view.width > 600 ? 2 : 1);
       });
 
-  for (const id of STYLES.filter((s) => LAYOUTS[s].framed))
+  for (const id of STYLES)
     for (const view of [VIEWS[0]!, VIEWS[1]!, PAPER])
       test(`every text stands out from what is behind it, ${id}, ${name(view)}`, async ({ page }) => {
         await show(page, deckHtml("발표", [...ALL, ...DECK_SLIDES, ...ON_COLOUR], id), view);
@@ -1423,6 +1423,8 @@ const EVERYWHERE = [
   ...["###", "####", "#####", "######"].map((h) => `${h} ${HOLDS}`),
   `${FENCE}js\nconst a = 1;\n${FENCE}`,
 ].join("\n\n");
+/** A block that cannot be drawn says why, in a colour of its own. */
+const NOT_DRAWN = `${FENCE}chart\n{"type":"line"}\n${FENCE}`;
 /** … and in every place that has a colour or a ground of its own around it. */
 const COLOURED = [
   ...["", "✓ ", "△ ", "✕ "].flatMap((m) => [`# ${m}${HOLDS}\n\n글`, `## ${m}${HOLDS}\n\n글`]),
@@ -1431,7 +1433,7 @@ const COLOURED = [
   `## 두 단\n\n### ${HOLDS}\n\n${HOLDS}\n\n### ✓ ${HOLDS}\n\n${EVERYWHERE.replace(/^### .*$/m, "")}`,
   `## 인용\n\n${quoted(EVERYWHERE)}\n>\n${quoted(quoted(HOLDS))}`,
   ...["NOTE", "TIP", "WARNING", "CAUTION", "IMPORTANT"].map(
-    (k) => `## 상자\n\n> [!${k}]\n${quoted(`${EVERYWHERE}\n\n${STEPS}\n\n${STATS}`)}`,
+    (k) => `## 상자\n\n> [!${k}]\n${quoted(`${EVERYWHERE}\n\n${STEPS}\n\n${STATS}\n\n${NOT_DRAWN}`)}`,
   ),
 ];
 
@@ -1545,17 +1547,18 @@ const outside = (page: Page) =>
     });
   });
 test.describe("whatever a slide holds, wherever it stands (C9)", () => {
-  for (const id of ["evidence", "bigword"] as const) {
+  for (const id of STYLES)
     for (const view of [...VIEWS, PAPER])
       test(`${id}: every text stands out from what is behind it, ${name(view)}`, async ({ page }) => {
         await show(page, deckHtml("발표", COLOURED, id), view);
         // What is looked at is there: code, a link and a bold word in cells of each verdict, in a box and out of one.
         for (const v of ["ok", "warn", "no"])
           for (const e of ["code", "a", "strong"])
-            for (const box of [".callout", ".bd > .tw"])
+            for (const box of LAYOUTS[id].framed ? [".callout", ".bd > .tw"] : [])
               expect(await page.locator(`${box} td.v-${v} ${e}`).count()).toBeGreaterThan(1);
         expect(await faint(page)).toEqual([]);
       });
+  for (const id of ["evidence", "bigword"] as const) {
     for (const view of [
       ...PLACES.map(([width, height]) => ({ ...VIEWS[0]!, width, height })),
       { ...VIEWS[0]!, width: 844, height: 390 },

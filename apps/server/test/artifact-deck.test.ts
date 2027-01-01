@@ -526,7 +526,7 @@ describe("a deck's style over the real MCP path (#591)", () => {
     const w = await world();
     const id = await w.make("발표", slides);
     const before = w.store.version(id, 1)!.content;
-    design("basic", 'link: "#2f6fb0"', 'link: "#112233"');
+    design("basic", 'link: "#2f5d8a"', 'link: "#112233"');
     expect((await w.call("artifact_update", { artifactId: id, slides })).output.version).toBe(2);
     expect(w.store.version(id, 2)!.content).toContain("--link:#112233");
     expect(w.store.version(id, 1)!.content).toBe(before);
