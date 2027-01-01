@@ -50,6 +50,7 @@ export function registerConnectionRoutes(
   users: UserStore,
   registry: RuntimeRegistry,
   logins?: SubscriptionLoginService,
+  opts: { discussion?: boolean } = {},
 ): void {
   const store = service.store;
   // With the usage limits in force (#19): the chip shows them.
@@ -229,9 +230,10 @@ export function registerConnectionRoutes(
     { config: { noResource: "the caller's own runtime choices" } },
     (req, reply) =>
       send(reply, 200, {
-        items: runtimeOptions(users.byId(req.ctx.user!.id)!).filter(
-          (o) => !o.needsConnection || o.connections.length > 0,
-        ),
+        items: runtimeOptions(users.byId(req.ctx.user!.id)!)
+          .filter((o) => !o.needsConnection || o.connections.length > 0)
+          // Whether a 토론 may be started (#665): the composer's button is on only once this says so.
+          .map((o) => (o.runtime === "claude-code" ? { ...o, discussion: opts.discussion === true } : o)),
       }),
   );
 
