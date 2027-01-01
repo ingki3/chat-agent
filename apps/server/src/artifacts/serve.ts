@@ -1041,9 +1041,13 @@ const codeExt = (l: string | null) => {
  * `Content-Disposition` for a download: an ASCII fallback name and the title as RFC 5987 `filename*`. Characters
  * that file systems or headers do not take are replaced. A name that holds a known secret once it is complete (#292)
  * goes as the fixed `artifact.<ext>`, and without a name if that one holds one too: the file always goes.
+ * `cut` (#706): the file does not hold the whole document, and its name says so — before the title, whose end goes
+ * when it is long.
  */
-export function attachment(title: string, ext: string): string {
-  return namedAttachment(title, ext) ?? namedAttachment("artifact", ext) ?? "attachment";
+export function attachment(title: string, ext: string, cut = false): string {
+  return (
+    namedAttachment(cut ? `(일부) ${title}` : title, ext) ?? namedAttachment("artifact", ext) ?? "attachment"
+  );
 }
 
 /** The header; undefined when a name in it — whole, ASCII, percent-encoded; not the header's own words — holds a known secret. */

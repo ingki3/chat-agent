@@ -321,6 +321,26 @@ describe.skipIf(!BROWSER)("isolated renderer (real headless shell)", SLOW, () =>
     expect(fs.readdirSync(out).sort()).toEqual(["chart.png", "document.pdf"]);
   }, 180_000); // six real renders: their own budget on a loaded machine (#207)
 
+  it("#706: a picture that ends at the height limit says so, the same picture as before; one as tall as the limit, or a PDF, does not", async () => {
+    const { r } = renderer();
+    const page = (height: number) =>
+      `<!doctype html><html><head><meta charset="utf-8"></head><body style="margin:0"><div style="height:${height}px">x</div></body></html>`;
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="800" height="7000"><rect width="800" height="7000" fill="#2f6fb0"/></svg>`;
+    const limit = RENDER_LIMITS.maxHeight;
+    for (const [what, kind, content, cut] of [
+      ["as tall as the limit", "html", page(limit), false],
+      ["a pixel taller", "html", page(limit + 1), true],
+      ["a tall SVG", "svg", svg, true],
+    ] as const) {
+      const result = await r.render(job(kind, content, "png"));
+      expect(pngSize(ok(result)), what).toEqual({ width: 1600, height: limit * 2 });
+      expect(result.ok && !!result.cut, what).toBe(cut);
+    }
+    const pdf = await r.render(job("html", page(limit * 2), "pdf"));
+    expect(isPdf(ok(pdf))).toBe(true);
+    expect(pdf.ok && !!pdf.cut).toBe(false);
+  }, 120_000); // four real renders: their own budget on a loaded machine (#207)
+
   it("#292: a registered value is not in the PDF; a document without one is drawn as before, its script too", async () => {
     const { r } = renderer();
     const value = syntheticSecret();
@@ -856,6 +876,97 @@ describe("export routes (#51)", { timeout: 30_000 }, () => {
           expect(handed === page.body, at).toBe(true);
         }
       }
+  });
+
+  it("#706: a cut PNG: a header and `(일부)` before the title for everyone who may have it, no more said; any other file as before", async () => {
+    let extra: { cut?: boolean } = {};
+    const { a, f, mk } = await setup(
+      async (j) => ({
+        ok: true,
+        body: Buffer.from("x"),
+        type: j.format === "png" ? "image/png" : "application/pdf",
+        ...extra,
+      }),
+      { PUBLIC_LINKS_ENABLED: "1" },
+    );
+    const headers = {
+      host: "localhost:3000",
+      origin: "http://localhost:3000",
+      [CSRF_HEADER]: "1",
+      cookie: f.cookies.owner,
+    };
+    const post = async (url: string, payload: object) => {
+      const r = await a.inject({ method: "POST", url, headers, payload });
+      expect(r.statusCode, r.body).toBe(201);
+      return r;
+    };
+    const named = (name: string) => `filename*=UTF-8''${encodeURIComponent(name)}`;
+    /** One file as the owner, a family member and a visitor of the public link get it. */
+    const everyone = async (kind: ArtifactKind, body: Record<string, unknown>) => {
+      const id = mk(kind, body);
+      const link = (await post(`/api/artifacts/${id}/public-links`, { version: 1 })).json<{ path: string }>();
+      await post(`/api/artifacts/${id}/shares`, {
+        target: { audience: "users", userIds: [f.users.shared.id] },
+        mode: "snapshot",
+      });
+      return async (format: "png" | "pdf") => {
+        const answers = [
+          await get(a, `/a/${id}/v/1/${format}`, f.cookies.owner),
+          await get(a, `/a/${id}/v/1/${format}`, f.cookies.shared),
+          await get(a, `${link.path}/download?format=${format}`),
+        ];
+        for (const r of answers) expect(r.statusCode, r.body).toBe(200);
+        return answers.map((r) => ({
+          name: String(r.headers["content-disposition"]).split("; ")[2],
+          header: r.headers["x-artifact-cut"],
+          headers: Object.keys(r.headers).sort(),
+        }));
+      };
+    };
+    const html = await everyone("html", { title: "긴 문서", content: "<p>x</p>" });
+    const before = await html("png");
+    for (const none of [{ cut: false }, {}]) {
+      extra = none;
+      for (const r of await html("png"))
+        expect(r).toMatchObject({ name: named("긴 문서.png"), header: undefined });
+    }
+    for (const r of await html("pdf"))
+      expect(r).toMatchObject({ name: named("긴 문서.pdf"), header: undefined });
+    const drawn = await everyone("chart", { title: "매출", chart: JSON.parse(chart) });
+    for (const r of await drawn("png"))
+      expect(r).toMatchObject({ name: named("매출.png"), header: undefined });
+
+    extra = { cut: true };
+    const now = await html("png");
+    expect(now.map((r) => r.name)).toEqual(Array(3).fill(named("(일부) 긴 문서.png")));
+    // The public page runs no script that could read one: its answer has no header for it.
+    expect(now.map((r) => r.header)).toEqual(["1", "1", undefined]);
+    expect(now.map((r) => r.headers.filter((h) => h !== "x-artifact-cut"))).toEqual(
+      before.map((r) => r.headers),
+    );
+
+    // The mark stays when a long title is cut.
+    const long = await everyone("svg", {
+      title: "가".repeat(130),
+      content: "<svg xmlns='http://www.w3.org/2000/svg'></svg>",
+    });
+    for (const r of await long("png")) expect(r.name).toBe(named(`(일부) ${"가".repeat(95)}.png`));
+
+    // The name is checked once it is complete (#292; a colon is replaced in it only). One that holds a registered value,
+    // in the title or reaching from the mark into it, goes as the fixed name, without the mark.
+    const id = crypto.randomUUID();
+    const secret = await everyone("html", { title: `synthetic:${id}`, content: "<p>x</p>" });
+    const marked = `(일부) synthetic_${id}.png`;
+    for (const r of await secret("png")) expect(r.name).toBe(named(marked));
+    for (const value of [`synthetic_${id}`, `부) synthetic_${id}`]) {
+      knownSecrets.add(value);
+      try {
+        for (const r of await secret("png"))
+          expect(r.name === named("artifact.png"), value.slice(0, 4)).toBe(true);
+      } finally {
+        knownSecrets.remove(value);
+      }
+    }
   });
 
   it("#183: the owner, a family member with the version and a public link get one document, its diagrams marked; another version: 403", async () => {

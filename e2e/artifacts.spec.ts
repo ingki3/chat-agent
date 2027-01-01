@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { expect, test, type APIRequestContext, type Frame, type Page } from "@playwright/test";
+import { expect, test, type APIRequestContext, type Frame, type Page, type Route } from "@playwright/test";
 import { MOM, SON, csrf, newConversation, useAccount } from "./helpers.js";
 
 /**
@@ -357,6 +357,7 @@ test("chart PNG: drawn in the browser first, the server's isolated renderer only
   expect(download.suggestedFilename()).toBe("매출 차트.png");
   expect((await head((await download.path())!, 8)).equals(PNG_MAGIC)).toBe(true);
   expect(serverCalls).toEqual([]);
+  await expect(page.getByTestId("artifact-export-cut")).toHaveCount(0);
 
   // 2) Capture fails (the SVG cannot be fetched): the server renders instead.
   await page.route(`**/a/${id}/v/1/download`, (route) => route.abort());
@@ -467,4 +468,115 @@ test("an expired gate or session never turns into a saved PNG/PDF (login page, r
   await page.context().clearCookies();
   await expectRefused("png");
   await expectRefused("pdf");
+});
+
+/** #706: the server's answer to a PNG/PDF button, a stand-in; `cut` as it marks a picture that ends at the limit. */
+const exported = (format: "png" | "pdf", title: string, cut = false) => ({
+  contentType: format === "png" ? "image/png" : "application/pdf",
+  headers: {
+    "content-disposition": `attachment; filename="artifact.${format}"; filename*=UTF-8''${encodeURIComponent(`${cut ? "(일부) " : ""}${title}.${format}`)}`,
+    ...(cut ? { "x-artifact-cut": "1" } : {}),
+  },
+  body: cut ? Buffer.concat([PNG_MAGIC, Buffer.from("cut")]) : PNG_MAGIC,
+});
+
+test.describe("a PNG that ends at the height limit (#706)", () => {
+  // Once it controls the page, its requests may go past `page.route`, to the server.
+  test.use({ serviceWorkers: "block" });
+
+  test("a PNG that did not take the whole document: said under the buttons once it is saved, until the next press", async ({
+    page,
+    baseURL,
+  }) => {
+    await useAccount(page, MOM);
+    const error = page.getByTestId("artifact-export-error");
+    const note = page.getByTestId("artifact-export-cut");
+    const save = async (format: "png" | "pdf") => {
+      const [download] = await Promise.all([
+        page.waitForEvent("download"),
+        page.getByTestId(`artifact-export-${format}`).click(),
+      ]);
+      await expect(page.getByTestId(`artifact-export-${format}`)).toBeEnabled();
+      return download.suggestedFilename();
+    };
+    for (const [kind, title, content, text] of [
+      ["html", "긴 문서", "<p>x</p>", "방금 받은 PNG에 다 들어가지 않았어요. PDF로 받아 보세요."],
+      [
+        "svg",
+        "긴 그림",
+        '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"></svg>',
+        "방금 받은 PNG에 다 들어가지 않았어요. 원본을 내려받아 보세요.",
+      ],
+    ] as const) {
+      const { id } = await makeArtifact(page, baseURL!, kind, title, content);
+      await page.goto(`/a/${id}`);
+      let cut = false;
+      await page.route(`**/a/${id}/v/1/png`, (r) => r.fulfill(exported("png", title, cut)));
+      expect(await save("png")).toBe(`${title}.png`);
+      await expect(note).toHaveCount(0);
+
+      cut = true;
+      expect(await save("png")).toBe(`(일부) ${title}.png`);
+      await expect(note).toHaveText(text);
+      await expect(note).toHaveRole("alert");
+      await expect(note).toBeInViewport({ ratio: 1 });
+      const box = (await note.boundingBox())!;
+      expect(box.x).toBeGreaterThanOrEqual(0);
+      expect(box.x + box.width).toBeLessThanOrEqual(page.viewportSize()!.width);
+
+      // Gone with the next press, before its answer: a PDF, or a PNG that cannot be made.
+      const pressed = async (format: "png" | "pdf", answer: Parameters<Route["fulfill"]>[0]) => {
+        let go = () => {};
+        const held = new Promise<void>((done) => (go = done));
+        await page.route(`**/a/${id}/v/1/${format}`, async (r) => {
+          await held;
+          await r.fulfill(answer);
+        });
+        await page.getByTestId(`artifact-export-${format}`).click();
+        await expect(page.getByTestId(`artifact-export-${format}`)).toHaveText("만드는 중…");
+        await expect(note).toHaveCount(0);
+        go();
+        await expect(page.getByTestId(`artifact-export-${format}`)).toBeEnabled();
+        await page.unroute(`**/a/${id}/v/1/${format}`);
+      };
+      if (kind === "html") {
+        const saved = page.waitForEvent("download");
+        await pressed("pdf", exported("pdf", title));
+        expect((await saved).suggestedFilename()).toBe(`${title}.pdf`);
+        await expect(note).toHaveCount(0);
+        await page.route(`**/a/${id}/v/1/png`, (r) => r.fulfill(exported("png", title, true)));
+        await save("png");
+        await expect(note).toBeVisible();
+      }
+      await pressed("png", { status: 503, json: { error: "export_busy" } });
+      await expect(error).toBeVisible();
+      await expect(note).toHaveCount(0);
+    }
+  });
+
+  test("a cut PNG whose page was left while it was made: saved with `(일부)` in its name, nothing said on coming back", async ({
+    page,
+    baseURL,
+  }) => {
+    await useAccount(page, MOM);
+    const { id, conversationId } = await makeArtifact(page, baseURL!, "html", "떠난 문서", "<p>x</p>");
+    await page.goto(`/a/${id}`);
+    let go = () => {};
+    const held = new Promise<void>((done) => (go = done));
+    await page.route(`**/a/${id}/v/1/png`, async (r) => {
+      await held;
+      await r.fulfill(exported("png", "떠난 문서", true));
+    });
+    const saved = page.waitForEvent("download");
+    await page.getByTestId("artifact-export-png").click();
+    await expect(page.getByTestId("artifact-export-png")).toHaveText("만드는 중…");
+    await page.getByTestId("artifact-back").click();
+    await expect(page).toHaveURL(new RegExp(`/c/${conversationId}$`));
+    await expect(page.getByTestId("artifact-export-png")).toHaveCount(0);
+    go();
+    expect((await saved).suggestedFilename()).toBe("(일부) 떠난 문서.png");
+    await page.goBack();
+    await expect(page.getByTestId("artifact-export-png")).toBeEnabled();
+    await expect(page.getByTestId("artifact-export-cut")).toHaveCount(0);
+  });
 });

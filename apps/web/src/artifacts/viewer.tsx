@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  ARTIFACT_CUT_HEADER,
   ARTIFACT_EXPORTS,
   ARTIFACT_HTML_DOWNLOAD,
   ARTIFACT_REDACTED_NOTICE,
@@ -10,6 +11,7 @@ import {
   artifactRawPath,
   type ArtifactDetail,
   type ArtifactExportFormat,
+  type ArtifactKind,
   SHARE_REVOKE_NOTICE,
 } from "@agentlee/shared";
 import { ApiError, artifacts, errorText, files, ResponseReadError, servedName } from "../api.js";
@@ -86,7 +88,7 @@ function saveBlob(blob: Blob, name: string) {
 }
 
 /** An exported file and the name it is saved under: the server's (#292) — never one made from the title here. */
-type Exported = { blob: Blob; name: string };
+type Exported = { blob: Blob; name: string; cut?: boolean };
 
 /**
  * Chart → PNG in the browser (#51): the chart's SVG (the server-drawn download, no script) is drawn on a canvas.
@@ -151,8 +153,18 @@ async function serverExport(id: string, version: number, format: ArtifactExportF
     redirect: "manual",
   });
   if (!isFile(res, EXPORT_TYPES[format])) throw new Error(`export ${res.status}`);
-  return { blob: await res.blob(), name: servedName(res) ?? `artifact.${format}` };
+  return {
+    blob: await res.blob(),
+    name: servedName(res) ?? `artifact.${format}`,
+    cut: res.headers.has(ARTIFACT_CUT_HEADER),
+  };
 }
+
+/** Said once the browser is given a cut PNG to save (#706): what to take instead (an SVG has no PDF). */
+const cutText = (kind: ArtifactKind) =>
+  `방금 받은 PNG에 다 들어가지 않았어요. ${
+    ARTIFACT_EXPORTS[kind].includes("pdf") ? "PDF로 받아" : "원본을 내려받아"
+  } 보세요.`;
 
 export type ArtifactViewer = ReturnType<typeof useArtifactViewer>;
 
@@ -263,6 +275,8 @@ export function useArtifactViewer(id: string, control?: VersionControl) {
   const missing = !!data && !!control?.pinned && chosen !== undefined && picked === undefined;
   const [exporting, setExporting] = useState<ArtifactExportFormat | undefined>();
   const [exportError, setExportError] = useState<string | undefined>();
+  /** The PNG just saved ends at the height limit (#706). */
+  const [exportCut, setExportCut] = useState(false);
   const revert = useMutation({
     mutationFn: (version: number) => artifacts.revert(id, version),
     onSuccess: (d) => {
@@ -308,12 +322,14 @@ export function useArtifactViewer(id: string, control?: VersionControl) {
     if (!data || version === undefined) return;
     setExporting(format);
     setExportError(undefined);
+    setExportCut(false);
     try {
       let file: Exported | undefined;
       if (format === "png" && data.kind === "chart")
         file = await captureChartPng(data.id, version).catch(() => undefined);
       file ??= await serverExport(data.id, version, format);
       saveBlob(file.blob, file.name);
+      setExportCut(!!file.cut);
     } catch {
       setExportError(`${format.toUpperCase()} 파일을 만들지 못했어요. 잠시 뒤 다시 해 보세요.`);
     } finally {
@@ -339,6 +355,7 @@ export function useArtifactViewer(id: string, control?: VersionControl) {
     revert,
     exporting,
     exportError,
+    exportCut,
     exportAs,
   };
 }
@@ -463,6 +480,11 @@ export function ArtifactToolbar({ v, framed }: { v: ArtifactViewer; framed: bool
       {v.exportError && (
         <p role="alert" className="small" data-testid="artifact-export-error">
           {v.exportError}
+        </p>
+      )}
+      {v.exportCut && (
+        <p role="alert" className="small" data-testid="artifact-export-cut">
+          {cutText(data.kind)}
         </p>
       )}
       {v.revert.isError && (

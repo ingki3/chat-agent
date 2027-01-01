@@ -387,6 +387,8 @@ export const ARTIFACT_EXPORTS: Record<ArtifactKind, readonly ArtifactExportForma
   // A generated file's own preview and conversion are #49/#22.
   document: [],
 };
+/** On a PNG export that ends at the height limit: what is below it is not in the picture (#706). */
+export const ARTIFACT_CUT_HEADER = "X-Artifact-Cut";
 /** Server-rendered export of one version (owner only, like the original). */
 export const artifactExportPath = (id: string, version: number, format: ArtifactExportFormat) =>
   `/a/${encodeURIComponent(id)}/v/${version}/${format}`;

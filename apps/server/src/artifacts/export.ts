@@ -136,7 +136,9 @@ export const RENDER_LIMITS = {
 
 export type RenderJob = { format: ExportFormat; doc: Served; scripts: boolean };
 export type RenderResult =
-  { ok: true; body: Buffer; type: string } | { ok: false; code: Exclude<ExportCode, "export_ok"> };
+  /** `cut`: a picture that ends at `maxHeight`, with more of the document below it (#706). */
+  | { ok: true; body: Buffer; type: string; cut?: boolean }
+  | { ok: false; code: Exclude<ExportCode, "export_ok"> };
 
 /** Tests only: switch one network layer off to check the others alone, and look inside after the load. */
 export type RenderTestHooks = {
@@ -525,11 +527,11 @@ export class Renderer {
             ...job,
             doc: await drawDiagrams(cdp, job.doc, { ...drawing, ...L, now: t.now, blocked: t.blocked }),
           };
-        const body = await this.drive(cdp, job);
+        const { body, cut } = await this.drive(cdp, job);
         result =
           body.length > L.maxFileBytes
             ? { ok: false, code: "export_limit" }
-            : { ok: true, body, type: job.format === "png" ? "image/png" : "application/pdf" };
+            : { ok: true, body, type: job.format === "png" ? "image/png" : "application/pdf", cut };
       } catch (e) {
         result = {
           ok: false,
@@ -570,7 +572,7 @@ export class Renderer {
   }
 
   /** Opens the document in a new page and captures it. */
-  private async drive(cdp: CdpPipe, job: RenderJob): Promise<Buffer> {
+  private async drive(cdp: CdpPipe, job: RenderJob): Promise<{ body: Buffer; cut: boolean }> {
     const t = this.o.test ?? {};
     const L = this.limits;
     const { targetId } = reply(TargetCreated, await cdp.send("Target.createTarget", { url: "about:blank" }));
@@ -670,11 +672,12 @@ export class Renderer {
             marginRight: 0.4,
           }),
         );
-        return await captured(data);
+        return { body: await captured(data), cut: false };
       }
       const metrics = reply(Metrics, await s.send("Page.getLayoutMetrics"));
       const width = Math.min(Math.ceil(metrics.cssContentSize.width), L.width * 2);
-      const height = Math.min(Math.ceil(metrics.cssContentSize.height), L.maxHeight);
+      const full = Math.ceil(metrics.cssContentSize.height);
+      const height = Math.min(full, L.maxHeight);
       const { data } = reply(
         Data,
         await s.send("Page.captureScreenshot", {
@@ -683,7 +686,7 @@ export class Renderer {
           clip: { x: 0, y: 0, width: Math.max(width, 1), height: Math.max(height, 1), scale: 1 },
         }),
       );
-      return await captured(data);
+      return { body: await captured(data), cut: full > height };
     } finally {
       off();
       offEvents?.();
