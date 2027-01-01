@@ -74,6 +74,7 @@ import {
   startSettleLoop,
   type Ending,
 } from "../chat/settle.js";
+import { LOCKED_TEXT, SAID, whyNot, type SendFacts } from "../chat/can-send.js";
 import { IDLE, enter, free, type Deferred, type Queued } from "../chat/deferred-send.js";
 import { DividerView, FileRef, Parts, RUNTIME_LABEL, textOf } from "../chat/Parts.js";
 import { RuntimeChip } from "../chat/RuntimeChip.js";
@@ -89,7 +90,6 @@ import { useRunStream, type LiveReply } from "../chat/stream.js";
 import { takeAfter, type AfterRun } from "../chat/after-run.js";
 import { askedAt, markFilesSent, messageIdOf, sendEntry, settleFromList, showChanged } from "../chat/send.js";
 import {
-  OFFLINE_TEXT,
   PreSendError,
   failureOf,
   firstOutcome,
@@ -145,7 +145,6 @@ const time = new Intl.DateTimeFormat("ko-KR", { hour: "numeric", minute: "2-digi
 const dotClass = (r: string | null) => (r === "codex" ? "codex" : r === "claude-code" ? "claude" : "none");
 
 const TALK_PAUSED = "화면을 떠나서 멈췄어요. 말한 것은 보내지 않았어요.";
-const LOCKED_TEXT = "로그인을 확인하는 중이에요. 잠시 뒤에 보내 주세요.";
 const CHECK_FILES_TEXT = "첨부 파일을 확인하지 못했어요. '입력창으로'를 눌러 다시 확인해 주세요.";
 const FULL_TEXT = "보내지 못한 메시지가 너무 많아요. 위의 메시지를 먼저 정리해 주세요.";
 
@@ -2241,6 +2240,33 @@ function Composer(props: {
       if (alive.current) setChecking(false);
     }
   };
+  /** What `whyNot` (chat/can-send.ts) asks of a send, or a question, as drawn. */
+  const factsOf = (kind: "send" | "research", q: Queued): SendFacts => ({
+    recording: talking,
+    maybeAsked: isMaybeAsked(q.text, q.fileIds),
+    locked: outbox.locked,
+    blocked: kind === "send" ? !!props.blocked : !props.research || !!props.research.disabled,
+    empty: !q.text.trim(),
+    sending,
+    checking,
+    busy: props.busy,
+    uploading: attach.uploading,
+    // (A send without the outbox is tried all the same.)
+    offline: !!out && !navigator.onLine,
+  });
+  /** At this very moment: whether it stops here — why, said, when nothing else on the screen does. */
+  const stops = (kind: "send" | "research", q: Queued): boolean => {
+    const why = whyNot({
+      ...factsOf(kind, q),
+      recording: voice.busy(),
+      sending: inFlight.current || waitingNow.current || ownSending(),
+      // (The one it waited for let it through.)
+      checking: false,
+    });
+    const said = why && SAID[why];
+    if (said) setError(said);
+    return !!why;
+  };
   const deliver = (q: Queued) => {
     const as = props.sendAs?.();
     if (props.target) return void gated(q.fileIds, (sent) => deliverNow(q, as, sent));
@@ -2248,15 +2274,8 @@ function Composer(props: {
   };
   /** `sent`: told once the message is queued (the new chat's first one: its pair fixed from then on). */
   const deliverNow = (q: Queued, as?: SendAs, sent?: () => void) => {
-    if (inFlight.current || voice.busy()) return;
-    // (Its notice beside the composer says why, with 복사·버리기.)
-    if (isMaybeAsked(q.text, q.fileIds)) return;
-    // The sign-in is being checked again: nothing new is decided until it is known — whichever way it would go.
-    if (outbox.locked) return setError(LOCKED_TEXT);
+    if (stops("send", q)) return;
     if (!out) return void sendAndWait(q);
-    if (ownSending()) return;
-    // Known to be offline: nothing could go — the text stays where it is.
-    if (!navigator.onLine) return setError(OFFLINE_TEXT);
     const fileIds = [...q.fileIds];
     const chips = sentChips(attach.items, fileIds);
     // Whose conversation it is not known yet: held in the account's outbox — nothing sent, nothing shown in the thread —
@@ -2416,8 +2435,8 @@ function Composer(props: {
   useEffect(() => () => outbox.setComposer(composerId, null), [outbox, composerId]);
   /** Sends the composer's text and files as a 깊이 조사 question (never queued: a plan card comes first). */
   const startResearch = async () => {
-    if (!props.research || !text.trim()) return;
-    if (isMaybeAsked(text, attach.ready)) return;
+    // (Asked at the press alone: what it waits for then — the target's check, the new chat made — goes on as it is.)
+    if (stops("research", { text, fileIds: attach.ready })) return;
     const as = props.sendAs?.();
     // The new chat's first question: its target checked first, as a send's (#376 review 3).
     if (props.target) {
@@ -2585,11 +2604,11 @@ function Composer(props: {
   };
   // What 깊이 조사 and 보내기 look like. While it is dictated into, others that only say why nothing is sent stand there,
   // looking the same (`GoingButton`): the ones that send are new once the words are in.
+  const asIs = { text, fileIds: attach.ready };
   const researchLook = props.research && {
     className: "small research-start",
     "data-testid": "research-start",
-    disabled:
-      !!props.research.disabled || !text.trim() || sending || checking || props.busy || attach.uploading,
+    disabled: !!whyNot(factsOf("research", asIs), true),
     title:
       props.research.disabled ??
       "입력한 질문을 깊이 조사해요: 계획을 먼저 보여 드리고, 승인하면 여러 출처를 찾아 검증한 보고서를 만들어요 (최대 30분)",
@@ -2603,7 +2622,7 @@ function Composer(props: {
   };
   const sendLook = {
     className: "primary",
-    disabled: !!props.blocked || !text.trim() || sending || checking || props.busy || attach.uploading,
+    disabled: !!whyNot(factsOf("send", asIs), true),
     title: props.blocked ?? (attach.uploading ? "파일을 다 올린 뒤에 보낼 수 있어요" : undefined),
     children: "보내기",
   };
