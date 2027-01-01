@@ -506,6 +506,7 @@ export const TEXT_COLUMNS: Record<string, ColumnRule> = {
   "research_jobs.message_id": ID,
   "research_jobs.status": ENUM,
   "research_jobs.backend": ENUM,
+  "research_jobs.kind": ENUM,
   "research_jobs.question": { write: "ResearchStore.create (scrubKnown)", rescrub: "text" },
   "research_jobs.file_ids": { exempt: "file ids (JSON array, checked against the conversation's files)" },
   "research_jobs.clarify_question": { write: "ResearchStore.update (scrubKnown)", rescrub: "text" },

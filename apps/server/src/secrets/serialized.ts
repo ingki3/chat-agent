@@ -3,6 +3,7 @@ import {
   FileLocator,
   INTERNAL_PART_TYPES,
   MessagePart,
+  DiscussionPlan,
   ResearchPlan,
   StreamEvent,
 } from "@agentlee/shared";
@@ -446,8 +447,12 @@ const SEGMENT = accepts(
   }),
 );
 
-/** A research checkpoint's body text (`JobState`): questions, notes' claims, quotes, titles and places, the outline. */
+/**
+ * A research checkpoint's body text (`JobState`): questions, notes' claims, quotes, titles and places, the outline. A
+ * 토론's (`DiscussionState`, #665): each text's four fields.
+ */
 const STATE_FREE: Free = {
+  turns: [{ line: "text", body: "text", changed: "text", objection: "text" }],
   questions: [
     {
       question: "text",
@@ -466,8 +471,8 @@ const COLUMN: Readonly<Record<string, ColumnSpec>> = {
   "messages.parts": { schema: arrayOf(PART), free: [PART_FREE] },
   "run_events.data": { schema: accepts(StreamEvent), free: EVENT_FREE },
   "research_jobs.plan": {
-    schema: accepts(ResearchPlan),
-    free: { title: "text", subQuestions: [{ question: "text" }] },
+    schema: accepts(z.union([ResearchPlan, DiscussionPlan])),
+    free: { title: "text", subQuestions: [{ question: "text" }], people: [{ name: "text", care: "text" }] },
   },
   "research_jobs.state": { free: STATE_FREE },
   "compose_jobs.timeline_json": { schema: accepts(ComposeTimeline), free: { subtitles: [{ text: "text" }] } },
