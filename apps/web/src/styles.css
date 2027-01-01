@@ -1442,11 +1442,14 @@ a.chip.fileref:hover {
   padding: 2px 6px;
 }
 .things.list li {
-  grid-template: "title meta from date menu" / minmax(0, 1fr) 150px minmax(0, 200px) 76px 30px;
-  column-gap: 10px;
+  grid-template: "title title date menu" "meta from from menu" / auto minmax(0, 1fr) auto 30px;
+  gap: 2px 10px;
   min-height: 42px;
   padding: 3px 6px;
   border-bottom: 1px solid var(--line);
+}
+.things.list .thing-meta {
+  padding-left: 26px;
 }
 .things.list li:hover {
   background: var(--chip);
@@ -1502,14 +1505,13 @@ a.chip.fileref:hover {
 .things.cards .menu-wrap {
   align-self: end;
 }
-/* By the page's own width, as the sidebar may be beside it: one line leaves a title with "새 결과" 186px or more. */
-@container (max-width: 779px) {
+/* One line by the page's own width, as the sidebar may be beside it: a title with "새 결과" has 186px or more left. */
+@container (min-width: 780px) {
   .things.list li {
-    grid-template: "title title date menu" "meta from from menu" / auto minmax(0, 1fr) auto 30px;
-    row-gap: 2px;
+    grid-template: "title meta from date menu" / minmax(0, 1fr) 150px minmax(0, 200px) 76px 30px;
   }
   .things.list .thing-meta {
-    padding-left: 26px;
+    padding-left: 0;
   }
 }
 @media (max-width: 600px) {
