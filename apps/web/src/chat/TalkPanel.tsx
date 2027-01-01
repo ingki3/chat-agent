@@ -1,8 +1,11 @@
-import { useSyncExternalStore, type ReactNode } from "react";
+import { useEffect, useEffectEvent, useSyncExternalStore, type ReactNode } from "react";
 import { recorder } from "../meeting/recorder.js";
 import { DICTATION_TEXT, type Dictation } from "./dictation.js";
 import type { TalkState } from "./talk.js";
 import { Elapsed, GoingButton } from "./VoiceInput.js";
+
+/** Its turn, and nothing pressed in the panel for so long (#707): the composer comes back. */
+const BACK_MS = 3000;
 
 /** The one round button of the panel: what a press of it does now is its name, under it. */
 function Mic(props: { name: string; icon: string; on?: boolean; onClick?: (() => void) | undefined }) {
@@ -28,6 +31,8 @@ function Mic(props: { name: string; icon: string; on?: boolean; onClick?: (() =>
  */
 export function TalkPanel(props: {
   state: TalkState;
+  /** Counts the presses and keys in its box: the time it stays is counted anew from each (#707). */
+  pressed: number;
   voice: Dictation;
   replying: boolean;
   /** When that reply's question was written, if that is known. */
@@ -42,6 +47,15 @@ export function TalkPanel(props: {
   const { state, voice } = props;
   const s = useSyncExternalStore(voice.subscribe, voice.snapshot);
   const meeting = useSyncExternalStore(recorder.subscribe, () => recorder.active());
+  const note = state.note ?? s.note?.text;
+  /** "말할 차례예요", with nothing else to be read there: it goes by itself. */
+  const over = state.heard === null && s.phase === "idle" && !props.replying && !note && !meeting;
+  const back = useEffectEvent(props.onClose);
+  useEffect(() => {
+    if (!over) return;
+    const t = setTimeout(back, BACK_MS);
+    return () => clearTimeout(t);
+  }, [over, props.pressed]);
   const cancel = (
     <GoingButton key="cancel" onClick={() => voice.cancel()}>
       취소
@@ -66,7 +80,6 @@ export function TalkPanel(props: {
       );
     mic = <Mic key="wait" name="답이 끝난 뒤에" icon="🎤" />;
   } else if (s.phase === "idle") {
-    const note = state.note ?? s.note?.text;
     wrong = !!s.note?.error;
     title = note ?? "말할 차례예요";
     hint = meeting
@@ -75,7 +88,7 @@ export function TalkPanel(props: {
         ? "다시 눌러 처음부터 말해 주세요."
         : note
           ? "보낸 것은 없어요."
-          : "아래 단추를 누르고 말하세요. 한 번에 2분까지예요.";
+          : "단추를 누르고 말하세요. 가만히 두면 글 입력으로 바뀌어요.";
     mic = (
       <Mic
         key="speak"

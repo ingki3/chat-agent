@@ -1,5 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
-import { SON, newConversation, useAccount } from "./helpers.js";
+import { SON, csrf, newConversation, useAccount } from "./helpers.js";
 import { speak, tracks, voiceMic } from "./voice-helpers.js";
 
 // One after another: the server works on one recording at a time.
@@ -37,17 +37,16 @@ async function open(page: Page, baseURL: string) {
   const c = await newConversation(page.request, baseURL, `말로 묻기 ${Date.now()}`);
   await page.goto(`/c/${c.id}`);
 }
-/** 말하기, the microphone, 다 말했어요. */
+/** 말하기, 다 말했어요. */
 async function say(page: Page) {
-  await button(page, "말하기").click();
   expect(await tracks(page)).toEqual([]);
+  await button(page, "말하기").click();
   await listen(page);
   await button(page, "다 말했어요").click();
 }
 async function listen(page: Page) {
-  await button(page, "눌러서 말하기").click();
   await expect(panel(page)).toContainText("듣는 중");
-  expect(await tracks(page)).toEqual(["live"]);
+  expect((await tracks(page)).at(-1)).toBe("live");
   // Longer than what is taken for a slip (half a second).
   await page.waitForTimeout(600);
 }
@@ -72,6 +71,14 @@ test("said and shown, nothing goes by itself; 보내기: sent once; its turn aga
   await expect(page.getByTestId("assistant").last()).toHaveAttribute("data-status", "complete");
   await expect(button(page, "눌러서 말하기")).toBeEnabled();
   expect(seen).toHaveLength(1);
+  // Nothing pressed for 3 s: the composer, no keyboard brought up, the microphone off; 말하기: listening at once.
+  await expect(box(page)).toBeVisible();
+  await expect(box(page)).not.toBeFocused();
+  expect(await tracks(page)).toEqual(["ended"]);
+  await page.waitForTimeout(600);
+  await button(page, "말하기").click();
+  await expect(panel(page)).toContainText("듣는 중");
+  expect(await tracks(page)).toEqual(["ended", "live"]);
 });
 
 test("3 s of quiet end it, a sound meanwhile does not; the button stays where it is; nothing goes by itself", async ({
@@ -128,6 +135,7 @@ test("a new chat's first words: the panel goes along to its conversation, and th
   await expect(button(page, "눌러서 말하기")).toBeEnabled();
   await expect(panel(page)).not.toContainText(/\d:\d\d/);
   expect(seen).toEqual([words]);
+  await expect(box(page)).toBeVisible();
 });
 
 for (const stage of ["listening", "shown"] as const)
@@ -219,6 +227,180 @@ for (const under of ["보내기", "깊이 조사"] as const)
     }
   });
 
+test.describe("a press right after (#707)", () => {
+  /** When 말하기, or 이어서 할 일, last came back on the screen (this page's clock). */
+  const watch = (page: Page) =>
+    page.evaluate(() => {
+      const w = Object.assign(window as unknown as { came: number }, { came: 0 });
+      let there = true;
+      new MutationObserver(() => {
+        const now = !!document.querySelector(".talk-open");
+        if (now && !there) w.came = performance.now();
+        there = now;
+      }).observe(document.body, { childList: true, subtree: true });
+    });
+  const came = (page: Page) => page.evaluate(() => (window as unknown as { came: number }).came);
+  /** Down `after` ms after that, as the browser dates it, however late it is heard of. */
+  async function pressAt(page: Page, name: string, after: number, by: "touch" | "mouse" | "pen") {
+    await expect.poll(() => came(page)).toBeGreaterThan(0);
+    const when = (await came(page)) + after;
+    await page.waitForFunction((t) => performance.now() > t, when + 20);
+    const b = (await button(page, name).boundingBox())!;
+    const at = { x: b.x + b.width / 2, y: b.y + b.height / 2 };
+    const timestamp = ((await page.evaluate(() => performance.timeOrigin)) + when) / 1000;
+    const cdp = await page.context().newCDPSession(page);
+    if (by === "touch") {
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [at], timestamp });
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [], timestamp });
+    } else {
+      const it = { ...at, button: "left", clickCount: 1, pointerType: by, timestamp } as const;
+      await cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", ...it });
+      await cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", ...it });
+    }
+    await page.waitForTimeout(400);
+  }
+  async function answered(page: Page, baseURL: string) {
+    await useAccount(page, SON);
+    await voiceMic(page);
+    const made = await page.request.post("/api/conversations", {
+      data: { title: `바로 누름 ${Date.now()}`, settings: { runtime: "codex", model: "fake-codex" } },
+      headers: csrf(baseURL),
+    });
+    await page.goto(`/c/${((await made.json()) as { id: string }).id}`);
+    const seen = await sends(page, true);
+    await watch(page);
+    await box(page).fill("안녕 (다음: 표로 정리해줘)");
+    await box(page).press("Enter");
+    return seen;
+  }
+  /** The panel opened and left, until it goes by itself. */
+  async function goes(page: Page) {
+    await page.evaluate(() => Object.assign(window, { came: 0 }));
+    await button(page, "말하기").click();
+    await button(page, "취소").click();
+    await expect.poll(() => came(page)).toBeGreaterThan(0);
+  }
+  const live = async (page: Page) => (await tracks(page)).includes("live");
+
+  for (const by of ["touch", "mouse", "pen"] as const)
+    test(`the panel gone by itself, ${by}: 0.3 s after nothing is sent nor listened to, 0.7 s after it is`, async ({
+      page,
+      baseURL,
+      isMobile,
+    }) => {
+      test.skip(isMobile !== (by === "touch"), "on the other project");
+      const seen = await answered(page, baseURL!);
+      await expect(button(page, "표로 정리해줘")).toBeVisible();
+      await goes(page);
+      for (const name of ["표로 정리해줘", "말하기"]) {
+        await pressAt(page, name, 300, by);
+        expect([seen.length, await live(page), await panel(page).count()], name).toEqual([1, false, 0]);
+      }
+      await pressAt(page, "말하기", 700, by);
+      await expect.poll(() => live(page)).toBe(true);
+      await page.evaluate(() => Object.assign(window, { came: 0 }));
+      await button(page, "✕ 말하기 끝내기").click();
+      await pressAt(page, "표로 정리해줘", 700, by);
+      await expect.poll(() => seen.length).toBe(2);
+    });
+
+  test("the panel gone by itself: by the keyboard 말하기 is taken at once", async ({ page, baseURL }) => {
+    await answered(page, baseURL!);
+    await expect(button(page, "표로 정리해줘")).toBeVisible();
+    await goes(page);
+    await button(page, "말하기").press("Enter");
+    await expect.poll(() => live(page)).toBe(true);
+  });
+
+  for (const [name, end] of [
+    ["말하기", "a reply's end"],
+    ["표로 정리해줘", "a reply's end"],
+    ["말하기", "🎤's 취소"],
+  ] as const)
+    test(`${end}, no panel: ${name} 0.3 s after is taken as ever`, async ({ page, baseURL, isMobile }) => {
+      test.skip(!isMobile, "a finger's rule");
+      const seen = await answered(page, baseURL!);
+      if (end === "🎤's 취소") {
+        await expect(button(page, "표로 정리해줘")).toBeVisible();
+        await button(page, "음성으로 입력").click();
+        await expect.poll(() => live(page)).toBe(true);
+        await page.evaluate(() => Object.assign(window, { came: 0 }));
+        await button(page, "취소").click();
+        await expect.poll(() => live(page)).toBe(false);
+      }
+      await pressAt(page, name, 300, "touch");
+      if (name === "말하기") await expect(panel(page)).toContainText("듣는 중");
+      else await expect.poll(() => seen.length).toBe(2);
+    });
+
+  test("in its box, a key on the box itself and a press on its edge: 3 s anew from each", async ({
+    page,
+    baseURL,
+  }) => {
+    await open(page, baseURL!);
+    await button(page, "말하기").click();
+    await listen(page);
+    await button(page, "취소").click();
+    await expect(panel(page)).toBeFocused();
+    await page.waitForTimeout(1700);
+    await page.keyboard.press("Shift");
+    await page.waitForTimeout(1700);
+    await expect(panel(page)).toContainText("말할 차례예요");
+    const b = (await panel(page).boundingBox())!;
+    await page.mouse.click(b.x + 4, b.y + 4);
+    await page.waitForTimeout(1700);
+    await expect(panel(page)).toContainText("말할 차례예요");
+    await expect(box(page)).toBeVisible({ timeout: 2000 });
+  });
+});
+
+test("its reply failed, the thread scrolled and pressed meanwhile: the composer after 3 s all the same, what is read where it was", async ({
+  page,
+  baseURL,
+}) => {
+  await useAccount(page, SON);
+  await voiceMic(page);
+  await madeUp(page, "/error");
+  const c = await newConversation(page.request, baseURL!, `실패한 답 ${Date.now()}`);
+  const long = Array.from({ length: 60 }, (_, i) => `${i + 1}번째 줄`).join("\n\n");
+  const r = await page.request.post(`/api/conversations/${c.id}/messages`, {
+    data: { text: long },
+    headers: csrf(baseURL!),
+  });
+  expect(r.ok()).toBe(true);
+  await page.goto(`/c/${c.id}`);
+  await expect(page.getByTestId("assistant").last()).toHaveAttribute("data-status", "complete");
+  await say(page);
+  await expect(panel(page)).toContainText("/error");
+  await button(page, "보내기").click();
+  await expect(page.getByTestId("assistant")).toHaveCount(2);
+  await expect(page.getByTestId("assistant").last()).toHaveAttribute("data-status", "error");
+  await expect(button(page, "눌러서 말하기")).toBeEnabled();
+  const turn = Date.now();
+  const thread = page.locator(".thread");
+  const t = (await thread.boundingBox())!;
+  const middle = { x: t.x + t.width / 2, y: t.y + t.height / 2 };
+  await page.mouse.move(middle.x, middle.y);
+  await page.mouse.wheel(0, -500);
+  await page.waitForTimeout(1500);
+  await page.mouse.click(middle.x, middle.y);
+  await page.waitForTimeout(700);
+  await expect(panel(page)).toContainText("말할 차례예요");
+  const at = () =>
+    page.evaluate(() => [
+      document.querySelector(".thread")!.scrollTop,
+      document.querySelector('[data-testid="user-message"]')!.getBoundingClientRect().top,
+    ]);
+  const before = await at();
+  await expect(box(page)).toBeVisible({ timeout: 2000 });
+  // (Counted anew from that press, it would be 4.5 s.)
+  expect(Date.now() - turn).toBeLessThan(4000);
+  await page.waitForTimeout(300);
+  expect(await at()).toEqual(before);
+  await expect(box(page)).not.toBeFocused();
+  expect(await tracks(page)).toEqual(["ended"]);
+});
+
 test("Enter twice on 고치기, in the new chat (its text takes the focus as it opens): nothing sent", async ({
   page,
 }) => {
@@ -261,6 +443,8 @@ test("by the keyboard: opened, said, Esc is 고치기; every button 44 px high, 
   await button(page, "말하기").focus();
   await page.keyboard.press("Enter");
   await expect(panel(page)).toBeFocused();
+  await expect(panel(page)).toContainText("듣는 중");
+  await button(page, "취소").press("Enter");
   await fits();
   await page.keyboard.press("Tab");
   await expect(button(page, "눌러서 말하기")).toBeFocused();

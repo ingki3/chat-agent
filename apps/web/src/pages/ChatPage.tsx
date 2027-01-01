@@ -1972,6 +1972,8 @@ function Composer(props: {
   /** 말하기 (#655): this composer's own; open already where the new chat's was. */
   const [talk] = useState(() => new Talk(props.initial?.talk));
   const panel = useSyncExternalStore(talk.subscribe, talk.snapshot);
+  /** Presses and keys in the panel's box (`TalkPanel`). */
+  const [pressed, setPressed] = useState(0);
   /** The panel was not opened here yet. */
   const [focusFirst, setFocusFirst] = useState(true);
   /** 🎤 (#477): this composer's own. While it is busy nothing is sent, and what is typed stays as it is. */
@@ -2535,7 +2537,7 @@ function Composer(props: {
     return () => document.removeEventListener("visibilitychange", away);
   }, [talk, voice]);
   const canTalk = useDictationAccess();
-  /** 말하기: the panel in the composer's place, its microphone off yet. */
+  /** 말하기: the panel in the composer's place, listening at once (#707) — or why not, or that a reply is waited for. */
   const openTalk = () => {
     if (outbox.locked) return setError(LOCKED_TEXT);
     setDeferred(IDLE);
@@ -2543,6 +2545,7 @@ function Composer(props: {
     voice.forget();
     setFocusFirst(false);
     talk.open();
+    if (!props.answering) startVoice();
   };
   const replying = sending || props.busy;
   // Free again: a queued Enter goes now, as it was — only if the composer still holds it.
@@ -2641,7 +2644,9 @@ function Composer(props: {
           aria-label="말로 묻기"
           tabIndex={-1}
           data-testid="talk"
+          onPointerDown={() => setPressed((n) => n + 1)}
           onKeyDown={(e) => {
+            setPressed((n) => n + 1);
             // 고치기, or 취소.
             if (e.key !== "Escape" || going) return;
             if (saidText) close();
@@ -2650,6 +2655,7 @@ function Composer(props: {
         >
           <TalkPanel
             state={panel}
+            pressed={pressed}
             voice={voice}
             replying={replying || !!props.answering}
             askedAt={props.askedAt}
@@ -2813,7 +2819,7 @@ function Composer(props: {
           ) : talking ? (
             <GoingButton key="held" {...sendLook} aria-disabled onClick={() => voice.refuses()} />
           ) : talkHere ? (
-            <GoingButton key="talk" className="primary talk-open" onClick={openTalk}>
+            <GoingButton key="talk" className="primary talk-open" data-after-panel onClick={openTalk}>
               말하기
             </GoingButton>
           ) : (

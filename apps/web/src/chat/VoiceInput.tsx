@@ -57,9 +57,11 @@ const SEEN_MS = 500;
  * button went meanwhile (■ 중지, the reply over). When it came down is the event's own time, and which one it was its
  * `pointerId`: a busy page hears of both later, and of two taps' clicks after the second came down. Every other button is
  * pressed as ever, and so are these by the mouse, a key and a screen reader. (A tap's click calls itself the mouse's in
- * Safari: not asked.) `mouse`: the mouse's press is one of these too — a double click on the talking panel's 고치기 (#655).
+ * Safari: not asked.) `panel`: the talking panel's going — the mouse's press is one of these too, a double click on its
+ * 고치기 (#655); and so are the presses on what comes back as it goes by itself (`data-after-panel`, #707): 말하기, which
+ * opens the microphone, and 이어서 할 일, which are sent as they stand.
  */
-export function useSendPresses(held: boolean, mouse = false) {
+export function useSendPresses(held: boolean, panel = false) {
   const over = useRef(-Infinity);
   // Over as the buttons that send are put there.
   useLayoutEffect(() => {
@@ -68,14 +70,15 @@ export function useSendPresses(held: boolean, mouse = false) {
   useEffect(() => {
     const fingers = new Map<number, PointerEvent>();
     const down = (e: PointerEvent) => {
-      if (mouse || e.pointerType !== "mouse") fingers.set(e.pointerId, e);
+      if (panel || e.pointerType !== "mouse") fingers.set(e.pointerId, e);
     };
     const gone = (e: PointerEvent) => void fingers.delete(e.pointerId);
     const click = (e: MouseEvent) => {
       const { pointerId } = e as PointerEvent;
       const by = fingers.get(pointerId);
       fingers.delete(pointerId);
-      if (!by || !(e.target as Element).closest("[data-sends]")) return;
+      const these = panel ? "[data-sends], [data-after-panel]" : "[data-sends]";
+      if (!by || !(e.target as Element).closest(these)) return;
       if (by.timeStamp >= over.current + SEEN_MS && (by.target as Node).isConnected) return;
       e.preventDefault();
       e.stopPropagation();
@@ -88,7 +91,7 @@ export function useSendPresses(held: boolean, mouse = false) {
       window.removeEventListener("pointercancel", gone, true);
       window.removeEventListener("click", click, true);
     };
-  }, [mouse]);
+  }, [panel]);
 }
 
 /** Whether this account can dictate here, in this browser. */
