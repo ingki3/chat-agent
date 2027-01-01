@@ -8,8 +8,9 @@ import {
   type ResearchPhase,
   type ResearchQuestionState,
   type ResearchScope,
+  type ResearchStatus,
 } from "@agentlee/shared";
-import { errorText, research } from "../api.js";
+import { errorText, research, type JobApi } from "../api.js";
 import "./research.css";
 import { onStreamOpen } from "../build-version.js";
 import { usePart } from "../closed.js";
@@ -41,6 +42,35 @@ export const newest = (old: ResearchJob | undefined, next: ResearchJob) => {
   const b = next.seq ?? 0;
   if (a > 0 || b > 0) return a > b ? old : next;
   return (old.lastActivityAt ?? 0) > (next.lastActivityAt ?? 0) ? old : next;
+};
+
+/** What the two kinds of job — 깊이 조사 and 토론 (#665) — share on their cards: how one is read, followed and acted on. */
+type AnyJob = {
+  id: string;
+  conversationId: string;
+  status: ResearchStatus;
+  clarify: { question: string } | null;
+};
+export type JobKind<J extends AnyJob> = {
+  /** In the parts' test ids. */
+  name: "research" | "discussion";
+  /**
+   * Reads the server again each time the app comes back to its card — and every 3 s while it goes on, where the page
+   * has no live stream at all. What a press answers is written only while the card holds something (#665).
+   */
+  always?: true;
+  api: JobApi<J>;
+  /** The live stream's job; one it cannot read is dropped. */
+  parse: (raw: unknown) => { success: true; data: J } | { success: false };
+  newest: (old: J | undefined, next: J) => J;
+  said: (e: unknown) => string;
+};
+const RESEARCH: JobKind<ResearchJob> = {
+  name: "research",
+  api: research,
+  parse: safeParseResearchJob,
+  newest,
+  said: errorText,
 };
 
 const STATUS_TEXT: Record<ResearchJob["status"], string> = {
@@ -115,23 +145,31 @@ const Q_STATUS_TEXT: Record<ResearchQuestionState["status"], string> = {
   failed: "실패",
 };
 
-const minutes = (ms: number) => {
+export const minutes = (ms: number) => {
   const s = Math.max(0, Math.round(ms / 1000));
   return `${Math.floor(s / 60)}분 ${String(s % 60).padStart(2, "0")}초`;
 };
 
-/** Follows the job live (server-sent events) while it can still change; a page that cannot falls back to polling. */
-function useResearch(id: string) {
+/**
+ * Follows the job live (server-sent events) while it can still change; a page that cannot falls back to polling.
+ * `fresh`: what is shown was read while this card was there, not kept from before.
+ */
+export function useJob<J extends AnyJob>(kind: JobKind<J>, id: string) {
   const qc = useQueryClient();
+  const [since] = useState(() => Date.now());
   const [polling, setPolling] = useState(false);
   const q = usePart({
     queryKey: key(id),
-    queryFn: () => research.get(id),
+    queryFn: (c) => kind.api.get(id, kind.always && c.signal),
     // A read that comes back older than what the stream already showed does not replace it.
-    structuralSharing: (old: unknown, next: unknown) =>
-      newest(old as ResearchJob | undefined, next as ResearchJob),
+    structuralSharing: (old: unknown, next: unknown) => kind.newest(old as J | undefined, next as J),
+    ...(kind.always ? { staleTime: 0 } : {}),
     refetchInterval: (query) =>
-      polling && query.state.data && !RESEARCH_ENDED.has(query.state.data.status) ? 3000 : false,
+      (polling || (kind.always && typeof EventSource === "undefined")) &&
+      query.state.data &&
+      !RESEARCH_ENDED.has(query.state.data.status)
+        ? 3000
+        : false,
   });
   const status = q.data?.status;
   const live = !!status && !RESEARCH_ENDED.has(status);
@@ -142,26 +180,26 @@ function useResearch(id: string) {
     es.addEventListener("open", onStreamOpen);
     es.addEventListener("job", (e) => {
       // A bad activity line is dropped, never the whole update (#232).
-      const parsed = safeParseResearchJob(JSON.parse((e as MessageEvent<string>).data));
-      if (parsed.success) qc.setQueryData<ResearchJob>(key(id), (old) => newest(old, parsed.data));
+      const parsed = kind.parse(JSON.parse((e as MessageEvent<string>).data));
+      if (parsed.success) qc.setQueryData<J>(key(id), (old) => kind.newest(old, parsed.data));
     });
     es.onerror = () => {
       es.close();
       setPolling(true);
     };
     return () => es.close();
-  }, [id, live, qc]);
+  }, [kind, id, live, qc]);
   // Ended: the card's message has its summary and report card now.
   const ended = !!status && RESEARCH_ENDED.has(status);
   const conversationId = q.data?.conversationId;
   useEffect(() => {
     if (ended && conversationId) void qc.invalidateQueries({ queryKey: ["messages", conversationId] });
   }, [ended, conversationId, qc]);
-  return q;
+  return { ...q, fresh: q.at >= since };
 }
 
 export function ResearchCard({ jobId }: { jobId: string }) {
-  const q = useResearch(jobId);
+  const q = useJob(RESEARCH, jobId);
   const job = q.data;
   if (q.isError)
     return (
@@ -197,11 +235,11 @@ function Body({ job }: { job: ResearchJob }) {
           <p className="small">
             「{job.question}」 — 하위 질문과 조사 범위를 정하고 있어요. 아직 아무것도 검색하지 않아요.
           </p>
-          {job.owned && <Actions job={job} cancel />}
+          {job.owned && <Actions kind={RESEARCH} job={job} cancel />}
         </>
       );
     case "clarifying":
-      return <Clarify job={job} />;
+      return <Clarify kind={RESEARCH} job={job} owned={job.owned} />;
     case "awaiting_approval":
       return <PlanReview job={job} />;
     case "researching":
@@ -228,20 +266,31 @@ function Body({ job }: { job: ResearchJob }) {
   }
 }
 
-function useAction<A>(job: ResearchJob, fn: (a: A) => Promise<ResearchJob>) {
+export function useAction<J extends AnyJob, A>(kind: JobKind<J>, job: J, fn: (a: A) => Promise<J>) {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: fn,
     // The live stream may have brought newer states before this answer arrived (an approval's first progress comes
-    // at once): the newest version wins.
-    onSuccess: (next) => qc.setQueryData<ResearchJob>(key(job.id), (old) => newest(old, next)),
+    // at once): the newest version wins. A 토론's is written only to a card already read (#665).
+    onSuccess: (next) =>
+      qc.setQueryData<J>(key(job.id), (old) => (kind.always && !old ? undefined : kind.newest(old, next))),
     onError: () => void qc.invalidateQueries({ queryKey: key(job.id) }),
   });
 }
 
-function Actions({ job, cancel, stop }: { job: ResearchJob; cancel?: boolean; stop?: boolean }) {
-  const c = useAction(job, () => research.cancel(job.id));
-  const s = useAction(job, () => research.stop(job.id));
+export function Actions<J extends AnyJob>({
+  kind,
+  job,
+  cancel,
+  stop,
+}: {
+  kind: JobKind<J>;
+  job: J;
+  cancel?: boolean;
+  stop?: boolean;
+}) {
+  const c = useAction(kind, job, () => kind.api.cancel(job.id));
+  const s = useAction(kind, job, () => kind.api.stop(job.id));
   return (
     <div className="research-actions">
       {cancel && (
@@ -250,7 +299,7 @@ function Actions({ job, cancel, stop }: { job: ResearchJob; cancel?: boolean; st
           className="ghost small"
           disabled={c.isPending}
           onClick={() => c.mutate(undefined)}
-          data-testid="research-cancel"
+          data-testid={`${kind.name}-cancel`}
         >
           취소
         </button>
@@ -261,47 +310,70 @@ function Actions({ job, cancel, stop }: { job: ResearchJob; cancel?: boolean; st
           className="small"
           disabled={s.isPending}
           onClick={() => s.mutate(undefined)}
-          data-testid="research-stop"
+          data-testid={`${kind.name}-stop`}
         >
           ■ 중지
         </button>
       )}
       {(c.isError || s.isError) && (
         <span className="error small" role="alert">
-          {errorText(c.error ?? s.error)}
+          {kind.said(c.error ?? s.error)}
         </span>
       )}
     </div>
   );
 }
 
-function Clarify({ job }: { job: ResearchJob }) {
+/** `off`: why it cannot be answered now — said in the button's place; what was typed is shown, to go on with once it can. */
+export function Clarify<J extends AnyJob>({
+  kind,
+  job,
+  owned,
+  off,
+}: {
+  kind: JobKind<J>;
+  job: J;
+  owned: boolean;
+  off?: string | undefined;
+}) {
   const [answer, setAnswer] = useState("");
-  const send = useAction(job, (a: string) => research.clarify(job.id, a));
+  const send = useAction(kind, job, (a: string) => kind.api.clarify(job.id, a));
+  const { reset } = send;
+  useEffect(() => {
+    if (off) reset();
+  }, [off, reset]);
   return (
     <>
       <p className="small">{job.clarify?.question}</p>
-      {job.owned && (
+      {owned && (
         <form
           className="research-clarify"
           onSubmit={(e) => {
             e.preventDefault();
-            if (answer.trim()) send.mutate(answer.trim());
+            if (answer.trim() && !off) send.mutate(answer.trim());
           }}
         >
-          <input
-            aria-label="확인 질문에 답하기"
-            value={answer}
-            maxLength={RESEARCH_LIMITS.clarifyChars}
-            onChange={(e) => setAnswer(e.target.value)}
-          />
-          <button type="submit" className="primary small" disabled={!answer.trim() || send.isPending}>
-            답하기
-          </button>
-          <Actions job={job} cancel />
-          {send.isError && (
+          {off ? (
+            answer && <span className="small">적던 답: {answer}</span>
+          ) : (
+            <input
+              aria-label="확인 질문에 답하기"
+              value={answer}
+              maxLength={RESEARCH_LIMITS.clarifyChars}
+              onChange={(e) => setAnswer(e.target.value)}
+            />
+          )}
+          {off ? (
+            <span className="small">{off}</span>
+          ) : (
+            <button type="submit" className="primary small" disabled={!answer.trim() || send.isPending}>
+              답하기
+            </button>
+          )}
+          <Actions kind={kind} job={job} cancel />
+          {send.isError && !off && (
             <span className="error small" role="alert">
-              {errorText(send.error)}
+              {kind.said(send.error)}
             </span>
           )}
         </form>
@@ -315,7 +387,7 @@ type Draft = { question: string; scope: ResearchScope }[];
 function PlanReview({ job }: { job: ResearchJob }) {
   const plan = job.plan!;
   const [draft, setDraft] = useState<Draft | null>(null);
-  const approve = useAction(job, (d: Draft | undefined) => research.approve(job.id, d));
+  const approve = useAction(RESEARCH, job, (d: Draft | undefined) => research.approve(job.id, d));
   const scopes: ResearchScope[] = job.files ? ["web", "files", "both"] : ["web"];
   const valid =
     !draft || (draft.length >= RESEARCH_LIMITS.minSubQuestions && draft.every((q) => q.question.trim()));
@@ -416,7 +488,7 @@ function PlanReview({ job }: { job: ResearchJob }) {
               고치기
             </button>
           )}
-          <Actions job={job} cancel />
+          <Actions kind={RESEARCH} job={job} cancel />
           {approve.isError && (
             <span className="error small" role="alert">
               {errorText(approve.error)}
@@ -479,7 +551,7 @@ export function Progress({ job }: { job: ResearchJob }) {
         ) : null}
       </p>
       <Questions job={job} />
-      {job.owned && <Actions job={job} stop />}
+      {job.owned && <Actions kind={RESEARCH} job={job} stop />}
     </>
   );
 }

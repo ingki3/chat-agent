@@ -3589,3 +3589,32 @@ Enter(또는 보내기)를 누르면 입력창이 **바로** 비고, 메시지�
 - **발표 자료가 통째로 거절될 때:** 한 장이 8,000자를 넘거나 60장을 넘으면 `Too big`, 만든 HTML이 512KiB를 넘으면 `artifact_too_large`다. 저장되는 것은 없고 앞 버전은 그대로다. 항목 20개에 글자를 모두 한도까지 채운 폭포 한 예는 자료 전체의 HTML에서 약 60KB였다(잰 값. 숫자가 길면 더 크다). 60항목에 글자를 모두 채운 덤벨 한 예는 약 190KB라 한 자료에 둘까지 들어갔다. 모델에게는 줄이거나 나눠 다시 만들라고 도구 설명이 알린다.
 - **앱이 하지 않는 것:** 모델이 자료에서 숫자를 잘못 옮겼는지, 자료의 끝 값과 합계가 같은지는 대조하지 않는다. 새 종류가 생기기 전에 열어 둔 탭은 코드와 "지원하지 않는 차트 종류"를 보이고, 새로 고치면 그린다.
 - **확인:** `pnpm vitest run packages/shared/test/visual-waterfall.test.ts packages/shared/test/visual-heatmap.test.ts packages/shared/test/visual-dumbbell.test.ts packages/shared/test/visual-golden.test.ts packages/shared/test/visual-unit.test.ts apps/server/test/visual-blocks-runs.test.ts apps/server/test/artifact-deck.test.ts`, `pnpm e2e e2e/visual.spec.ts --project desktop --project mobile`(두 프로젝트를 적지 않으면 다른 시험까지 함께 돈다). 앞의 아홉 종류나 폭포, 히트맵을 일부러 바꾸면 `visual-golden.test.ts`의 고정값도 함께 고친다.
+
+## 61. 토론 (#665)
+
+주제를 글로 적으면 네 사람(3~5명)이 따로 쓰고, 서로 따지고, 고쳐 쓴 뒤 진행자가 정리한다(PRD FR-18, 설계 `docs/decisions/discussion.md`). 깊이 조사(§50)와 같은 엔진, 권한, 알림을 쓴다. **처음에는 꺼져 있다.**
+
+### 61.1 켜기와 끄기
+
+**켜기** — 차례를 지킨다.
+1. 새 버전을 설치하고 `healthy`를 본다(§43).
+2. `~/.chat-agent/shared/.env`에 `DISCUSSION_ENABLED=1`을 넣는다. 설치하기 전에 미리 넣지 않는다.
+3. `cd ~/.chat-agent/current && pnpm -s release restart` → `healthy`. 열려 있던 화면은 새로 고치면 입력창의 "🗣️ 토론"이 눌린다.
+
+**끄기:** 그 값을 `0`으로 바꾸거나 줄을 지우고 `pnpm -s release restart`. 값은 `0`과 `1`만 받는다. 다른 값이면 재시작하기 전에 멈추고 돌던 서버는 그대로다.
+
+| 꺼져 있을 때 | |
+|---|---|
+| 새 토론, 되묻기에 답하기, 승인 | 409 `discussion_off`. 아무것도 바뀌지 않고, 쓰던 글은 화면에 남는다 |
+| 기다리던 카드 | 내용과 까닭이 보이고 취소만 된다. 다시 켜면 이어서 답하거나 승인한다 |
+| 승인한 토론 | 끝까지 돈다(길어야 15분). 멈추려면 카드의 중지 |
+| 저장된 토론, 기록 문서, 공유 | 그대로 읽힌다 |
+
+**토론을 쓴 뒤에는 토론이 없던 버전으로 되돌리지 않는다.** 문제가 생기면 위의 방법으로 토론만 끈다.
+
+### 61.2 한도와 재시작
+
+- 승인부터 15분, 글 하나 3분, 동시에 셋까지. 한 사람에게 깊이 조사와 합쳐 하나만 돈다. 네 사람이면 계획을 빼고 모델을 13번 부른다.
+- 서버가 다시 시작하면 저장된 글은 그대로 두고 쓰던 글부터 다시 쓴다. 꺼져 있던 시간도 15분에 든다.
+- 사용량은 관리자 → 사용량에 `토론`으로 따로 쌓인다. 알림은 설정 → 알림 → 깊이 조사 알림의 두 줄이 함께 정한다.
+- 확인: `pnpm vitest run apps/web/test/discussion-card.test.ts apps/server/test/discussion.test.ts`, `pnpm e2e e2e/discussion.spec.ts --project desktop --project mobile`(시험 서버는 켜고 띄운다. 모델은 가짜).

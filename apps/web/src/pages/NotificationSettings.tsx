@@ -349,8 +349,8 @@ function ResearchNotifications() {
       testId="research-notifications"
       title="깊이 조사 알림"
       items={[
-        ["researchDone", "깊이 조사 보고서가 완성됐을 때"],
-        ["researchFailed", "깊이 조사가 실패하거나 중지됐을 때"],
+        ["researchDone", "깊이 조사나 토론이 끝났을 때"],
+        ["researchFailed", "깊이 조사나 토론이 실패하거나 중지됐을 때"],
       ]}
       note="알림에는 주제 앞부분 한 줄만 적혀요. 보고서 내용과 출처는 눌러서 대화에서 봐요."
     />

@@ -32,6 +32,7 @@ import { markerNumbers } from "../citations/markdown.js";
 import { citationNoteOf, citationView } from "../citations/segments.js";
 import { ArtifactCard } from "../artifacts/ArtifactCard.js";
 import { FinanceTable } from "./FinanceChart.js";
+import { DiscussionCard } from "./DiscussionCard.js";
 import { ResearchCard } from "./ResearchCard.js";
 import { ScheduleCard } from "../schedules/ScheduleCard.js";
 import { proposalIds } from "../schedules/format.js";
@@ -304,8 +305,9 @@ const PartView = memo(function PartView({
       if (part.figure)
         return placed ? null : <WebFigure fig={{ fileId: part.fileId, figure: part.figure }} />;
       return <FileRef part={part} preview />;
-    // A 깊이 조사 job (#211): its plan, progress and end.
+    // A 깊이 조사 job (#211), or a 토론 (#665): its plan, progress and end.
     case "research":
+      if (part.kind === "discussion") return <DiscussionCard jobId={part.jobId} />;
       return <ResearchCard jobId={part.jobId} />;
     default:
       return null;

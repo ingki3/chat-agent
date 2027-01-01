@@ -88,13 +88,15 @@
   flex: 1 1 200px;
   min-width: 0;
 }
-/* The composer's button: the icon only on a narrow screen (its accessible name stays "깊이 조사"). */
-.research-start {
+/* The composer's buttons: the icon only on a narrow screen (the accessible name stays "깊이 조사", "토론"). */
+.research-start,
+.discussion-start {
   white-space: nowrap;
   flex: none;
 }
 @media (max-width: 640px) {
-  .research-start .research-label {
+  .research-start .research-label,
+  .discussion-start .research-label {
     display: none;
   }
 }

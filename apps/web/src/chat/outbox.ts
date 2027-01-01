@@ -1,5 +1,11 @@
 import { createContext, useContext } from "react";
-import { sendTagOfKey, type Message, type Run, type StartRunResponse } from "@agentlee/shared";
+import {
+  sendTagOfKey,
+  type Message,
+  type ResearchKind,
+  type Run,
+  type StartRunResponse,
+} from "@agentlee/shared";
 import { ApiError, errorCode, errorText } from "../api.js";
 import type { Attachment } from "./Attachments.js";
 import { kindName } from "./big-upload.js";
@@ -71,6 +77,8 @@ export type Outgoing = {
    * that question now — copied or thrown away only).
    */
   research: "pending" | "unknown" | null;
+  /** …asked as a 토론 (#665) instead. */
+  asked?: ResearchKind;
   /**
    * Its conversation is gone (deleted: its read or this send answered 404). Taken care of on the new-chat screen —
    * a refused one comes back there, an unknown one can be sent again from there (404 then gives it back).
@@ -484,8 +492,8 @@ export class Outbox {
   }
 
   /** A 깊이 조사 question took these (put back into its composer) and is on its way; `end`: how it went. */
-  researching(keys: readonly string[]) {
-    for (const k of keys) if (this.get(k)) this.patch(k, { research: "pending" });
+  researching(keys: readonly string[], asked: ResearchKind = "research") {
+    for (const k of keys) if (this.get(k)) this.patch(k, { research: "pending", asked });
   }
   researched(keys: readonly string[], how: "refused" | "unknown") {
     for (const k of keys)
