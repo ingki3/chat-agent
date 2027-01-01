@@ -37,11 +37,11 @@ export type ResearchPrompts = Record<ResearchPromptId, ResearchPrompt>;
 
 export const RESEARCH_PROMPTS_DIR = path.join(INSTRUCTIONS_DIR, "deep-research");
 
-const HEADER = /^---\nid: ([a-z]+)\nversion: ([1-9]\d*)\n---\n/;
+export const PROMPT_HEADER = /^---\nid: ([a-z]+)\nversion: ([1-9]\d*)\n---\n/;
 
 export function parseResearchPrompt(source: string, file = "prompt"): ResearchPrompt {
   const src = source.replace(/\r\n/g, "\n");
-  const m = HEADER.exec(src);
+  const m = PROMPT_HEADER.exec(src);
   if (!m) throw new Error(`deep-research: ${file} has no "---\\nid: …\\nversion: …\\n---" header`);
   const id = m[1] as ResearchPromptId;
   if (!RESEARCH_PROMPT_IDS.includes(id)) throw new Error(`deep-research: ${file} has an unknown id`);

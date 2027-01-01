@@ -16,6 +16,8 @@ export const USAGE_PURPOSES = [
   "dreaming",
   /** 깊이 조사 (#211): every step of a job (plan, sub-researchers, reflection, writer), on the owner's connection. */
   "research",
+  /** 토론 (#665): every step of a discussion, on the owner's connection. */
+  "discussion",
   /** 미디어 생성 (#238): one OpenRouter generation, with the cost OpenRouter reported (no tokens). */
   "media",
   /** 회의록 모드 실시간 번역 (#287): one translation batch (Haiku 5.5 on the meeting's own Claude connection). */

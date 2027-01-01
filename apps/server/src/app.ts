@@ -1698,7 +1698,7 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
       ...(opts.subscription?.maxActiveLogins ? { maxActive: opts.subscription.maxActiveLogins } : {}),
     });
     app.addHook("onClose", async () => logins.close());
-    registerConnectionRoutes(app, connections, users, runtimes, logins);
+    registerConnectionRoutes(app, connections, users, runtimes, logins, { discussion: config.discussion });
     // Admin screen (#35): accounts, defaults, skills, runtimes and system status.
     registerAccountSettings(app, users, {
       defaults,
@@ -1885,6 +1885,7 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
       notifications: () => app.notifications,
       usage,
       forgetSession: (ref) => deletion.orphan(ref),
+      discussion: config.discussion,
       log: app.log,
       ...opts.research,
     });

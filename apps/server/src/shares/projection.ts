@@ -226,6 +226,7 @@ export class SharePolicy {
       )
       .all(conversationId, ids) as { id: string }[]) {
       runIds.add(`research:${j.id}`);
+      runIds.add(`discussion:${j.id}`); // a 토론's record document (#665)
       for (const c of this.sql
         .prepare(`select distinct run_id as r from citations where conversation_id = ? and run_id like ?`)
         .all(conversationId, `research:${j.id}:%`) as { r: string }[])

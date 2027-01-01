@@ -1,0 +1,1468 @@
+import crypto from "node:crypto";
+import path from "node:path";
+import { Writable } from "node:stream";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  ARTIFACT_LIMITS,
+  CSRF_HEADER,
+  DISCUSSION_FAILURE_TEXT,
+  DiscussionJob,
+  RuntimeOption,
+  type DiscussionTurn,
+  type MessagePart,
+} from "@agentlee/shared";
+import { buildApp, type BuildOptions } from "../src/app.js";
+import { loadConfig } from "../src/config.js";
+import { createTestDb, type Db } from "../src/db/client.js";
+import { defaultTemplates } from "../src/instructions/assemble.js";
+import { compose } from "../src/notifications/compose.js";
+import { ManualClock } from "../src/research/clock.js";
+import { DISCUSSION_MARK, planWith, readClosing } from "../src/research/discussion-text.js";
+import { TURN_MARK } from "../src/research/prompts.js";
+import { ResearchStore } from "../src/research/store.js";
+import { RuntimeRegistry } from "../src/runtime/adapter.js";
+import { FakeRuntime, releaseGate, type FakeScript, type FakeStep } from "../src/runtime/fake.js";
+import { DISCUSSION_FIXTURE, fixtureText } from "../src/runtime/fake-discussion.js";
+import { KNOWN_PLACEHOLDER, knownSecrets } from "../src/secrets/known.js";
+import { createFamily, shareWithShared, type Family } from "./helpers/permission-matrix.js";
+import { closers, Counting, failingWrites, MIN, scripted, statusIs, tmp, until } from "./helpers/research.js";
+
+/**
+ * 토론 (#665) on a real server: started, answered, approved and read over HTTP, the model alone scripted
+ * (`runtime/fake-discussion.ts`). What the texts are made into: `discussion-text.test.ts`.
+ */
+
+const [COST, TIME, SPACE, AGAINST] = DISCUSSION_FIXTURE.people.map((p) => p.name) as [
+  string,
+  string,
+  string,
+  string,
+];
+const NAMES = [COST, TIME, SPACE, AGAINST];
+const MARK = { 1: DISCUSSION_MARK.first, 2: DISCUSSION_MARK.argue, 3: DISCUSSION_MARK.revise } as const;
+
+/** Short enough to be a name, a word after it too. */
+const nameValue = () => `name-${crypto.randomBytes(6).toString("hex")}`;
+const register = (v: string) => knownSecrets.add(v);
+// The process knows nothing of the tests before: the keys, sessions and tokens of every closed app stay registered
+// otherwise, and each text is looked through for all of them — every test slower than the one before it.
+beforeEach(() => knownSecrets.clear());
+afterEach(() => void vi.restoreAllMocks());
+
+async function start(
+  o: {
+    db?: Db;
+    on?: boolean | undefined;
+    clock?: ManualClock;
+    script?: FakeScript;
+    family?: Family;
+    dataDir?: string;
+    logStream?: NodeJS.WritableStream;
+    rescrub?: BuildOptions["rescrub"];
+  } = {},
+) {
+  const db = o.db ?? createTestDb();
+  const fake = new FakeRuntime({ runTools: true, script: o.script ?? scripted(() => undefined) });
+  const counting = new Counting(fake);
+  const runtimes = new RuntimeRegistry();
+  runtimes.register(counting);
+  runtimes.register(new FakeRuntime({ id: "codex", runTools: true }));
+  const on = o.on ?? true;
+  const app = await buildApp(
+    loadConfig({
+      NODE_ENV: "test",
+      ...(on ? { DISCUSSION_ENABLED: "1" } : {}),
+      ...(o.dataDir ? { DATA_DIR: o.dataDir } : {}),
+    }),
+    {
+      db,
+      logger: false,
+      ...(o.logStream ? { logStream: o.logStream } : {}),
+      runtimes,
+      runs: { flushMs: 0 },
+      research: o.clock ? { clock: o.clock } : {},
+      ...(o.rescrub ? { rescrub: o.rescrub } : {}),
+    },
+  );
+  closers.push(() => app.close());
+  await app.ready();
+  const f = o.family ?? (await createFamily(app));
+  const api = (cookie: string, method: "POST" | "GET" | "DELETE", url: string, payload?: unknown) =>
+    app.inject({
+      method,
+      url,
+      headers: {
+        host: "localhost:3000",
+        cookie,
+        origin: "http://localhost:3000",
+        [CSRF_HEADER]: "1",
+        ...(payload === undefined ? {} : { "content-type": "application/json" }),
+      },
+      ...(payload === undefined ? {} : { payload: payload as Record<string, unknown> }),
+    });
+  const owner = f.cookies.owner;
+  return {
+    app,
+    db,
+    fake,
+    counting,
+    f,
+    api,
+    owner,
+    act: (id: string, a: string, body: unknown = {}) => api(owner, "POST", `/api/research/${id}/${a}`, body),
+    view: async (id: string, cookie = owner) =>
+      DiscussionJob.parse((await api(cookie, "GET", `/api/research/${id}`)).json()),
+    /** The turns sent of one round, in order. */
+    sent: (round: 1 | 2 | 3) => counting.turns.filter((t) => t.startsWith(MARK[round])),
+  };
+}
+type T = Awaited<ReturnType<typeof start>>;
+
+const ask = (t: T, conversationId: string, text: string, extra: object = {}) =>
+  t.api(t.owner, "POST", `/api/conversations/${conversationId}/research`, {
+    text,
+    kind: "discussion",
+    ...extra,
+  });
+const newChat = (t: T) => t.app.conversations!.create(t.f.users.owner.id).id;
+async function begin(t: T, text = "작은 부엌을 어떻게 넓게 쓸까") {
+  const c = newChat(t);
+  const r = await ask(t, c, text);
+  expect(r.statusCode, r.body).toBe(201);
+  const { id, messageId } = DiscussionJob.parse(r.json().job);
+  return { c, id, messageId };
+}
+/** Begun and approved as planned. */
+async function approved(t: T, text?: string) {
+  const d = await begin(t, text);
+  await statusIs(t.app, d.id, "awaiting_approval");
+  const r = await t.act(d.id, "approve");
+  expect(r.statusCode, r.body).toBe(200);
+  return d;
+}
+const partsOf = (t: T, messageId: string) =>
+  t.app.conversations!.messageById(messageId)!.parts as MessagePart[];
+const textOf = (t: T, messageId: string) =>
+  partsOf(t, messageId).flatMap((p) => (p.type === "text" ? [p.text] : []));
+const docsOf = (t: T, c: string) => t.app.artifacts!.list(c);
+const docText = (t: T, c: string) => t.app.artifacts!.version(docsOf(t, c)[0]!.id, 1)!.content;
+const turnOf = (turns: DiscussionTurn[], name: string, round: 1 | 2 | 3) =>
+  turns.find((x) => x.round === round && x.person === `p${NAMES.indexOf(name) + 1}`)!;
+const statuses = (turns: DiscussionTurn[], round: 1 | 2 | 3) =>
+  turns.filter((t) => t.round === round).map((t) => t.status);
+/** The scripted answer, but what `over` gives for a person's text of a round (or the closing). */
+const talk = (over: (who: string, round: 1 | 2 | 3 | "close") => FakeStep[] | undefined) =>
+  scripted((x) => {
+    if (x.startsWith(DISCUSSION_MARK.close)) return over("", "close");
+    const round = ([1, 2, 3] as const).find((n) => x.startsWith(MARK[n]));
+    return round && over(/^너의 이름: (.+)$/m.exec(x)![1]!, round);
+  });
+/** Nothing of a discussion that did not end as done: no document, and its message is the card alone. */
+const expectCardOnly = (t: T, c: string, messageId: string) => {
+  expect(docsOf(t, c)).toEqual([]);
+  expect(partsOf(t, messageId).map((p) => p.type)).toEqual(["research"]);
+};
+
+describe("토론: starting (C1, C21)", () => {
+  it("without the setting none starts: refused with nothing written, and the composer is told", async () => {
+    const t = await start({ on: false });
+    const c = newChat(t);
+    const r = await ask(t, c, "주제");
+    expect([r.statusCode, r.json()]).toEqual([409, { error: "discussion_off" }]);
+    expect(t.app.conversations!.messages(c, { limit: 9 })).toEqual([]);
+    expect(t.app.research!.store.byConversation(c)).toEqual([]);
+    const options = async (x: T, url: string) =>
+      RuntimeOption.array()
+        .parse((await x.api(x.owner, "GET", url)).json().items)
+        .map((o) => [o.runtime, o.discussion]);
+    expect(await options(t, "/api/runtimes/usable")).toEqual([
+      ["claude-code", false],
+      ["codex", undefined],
+    ]);
+    expect(await options(t, "/api/runtimes")).toEqual([
+      ["claude-code", undefined],
+      ["codex", undefined],
+    ]);
+    expect(await options(await start(), "/api/runtimes/usable")).toContainEqual(["claude-code", true]);
+    // A 깊이 조사 starts as ever.
+    expect((await ask(t, c, "주제", { kind: undefined })).statusCode).toBe(201);
+  });
+
+  it("refused with nothing written: files, a long topic, a Codex conversation, a job or an answer going on", async () => {
+    const t = await start({
+      script: scripted((x) => (x.startsWith(TURN_MARK.plan) ? [{ gate: "d-busy" }] : undefined)),
+    });
+    const c = newChat(t);
+    const refused = async (status: number, error: string, text: string, extra?: object) => {
+      const r = await ask(t, c, text, extra);
+      expect([r.statusCode, r.json().error]).toEqual([status, error]);
+      expect(t.app.conversations!.messages(c, { limit: 9 })).toEqual([]);
+      expect(t.app.research!.store.byConversation(c)).toEqual([]);
+    };
+    await refused(400, "invalid_attachment", "주제", { fileIds: ["f1"] });
+    await refused(400, "invalid_request", "가".repeat(2001));
+    await refused(400, "invalid_request", "주제", { kind: "debate" });
+    const settings = { model: "fake-large", effort: null, useShared: false };
+    t.app.conversations!.setSettings(c, { runtime: "codex", ...settings });
+    await refused(409, "research_claude_only", "주제");
+    t.app.conversations!.setSettings(c, { runtime: "claude-code", ...settings });
+    // One job at a time, of either kind.
+    const other = (await ask(t, newChat(t), "조사", { kind: "research" })).json().job.id as string;
+    await refused(409, "research_busy", "주제");
+    await t.act(other, "cancel");
+    releaseGate("d-busy");
+    const answering = vi.spyOn(t.app.runs!, "active").mockReturnValue({} as never);
+    await refused(409, "run_in_progress", "주제");
+    answering.mockRestore();
+    expect((await ask(t, c, "가".repeat(2000))).statusCode).toBe(201);
+  });
+});
+
+describe("토론: the plan (C2, C3)", () => {
+  it("one question back, then a new plan that waits again; no text before the approval", async () => {
+    const t = await start();
+    const { c, id, messageId } = await begin(t, "모호한 주제");
+    await statusIs(t.app, id, "clarifying");
+    expect((await t.view(id)).clarify).toEqual({ question: "몇 사람이 쓰는 부엌인가요?", answer: null });
+    expect((await t.act(id, "clarify", { answer: "세 사람이요" })).statusCode).toBe(200);
+    await statusIs(t.app, id, "awaiting_approval");
+    const job = await t.view(id);
+    expect(job).toMatchObject({
+      kind: "discussion",
+      status: "awaiting_approval",
+      clarify: { answer: "세 사람이요" },
+      plan: { title: DISCUSSION_FIXTURE.title, mode: "analyze", estimateMinutes: 5 },
+      turns: [],
+      deadlineAt: null,
+      owned: true,
+      open: true,
+    });
+    expect(job.plan!.people).toEqual(DISCUSSION_FIXTURE.people.map((p, i) => ({ id: `p${i + 1}`, ...p })));
+    expect(t.counting.turns.every((x) => x.startsWith(DISCUSSION_MARK.plan))).toBe(true);
+    expect(t.counting.turns).toHaveLength(2);
+    expectCardOnly(t, c, messageId);
+    expect(partsOf(t, messageId)).toEqual([{ type: "research", jobId: id, kind: "discussion" }]);
+    expect((await t.act(id, "cancel")).json().status).toBe("cancelled");
+    expect((await t.act(id, "approve")).statusCode).toBe(409);
+  });
+
+  it("a second question back, or a plan the rule refuses, is a failed plan", async () => {
+    for (const answer of [
+      { clarify: "또요?" },
+      { title: "t", mode: "create", people: DISCUSSION_FIXTURE.people.slice(2) },
+    ]) {
+      const t = await start({
+        script: scripted((x) =>
+          x.startsWith(DISCUSSION_MARK.plan) && x.includes("사용자의 답:")
+            ? [{ text: JSON.stringify(answer) }]
+            : undefined,
+        ),
+      });
+      const { c, id, messageId } = await begin(t, "모호한 주제");
+      await statusIs(t.app, id, "clarifying");
+      await t.act(id, "clarify", { answer: "세 사람" });
+      expect((await statusIs(t.app, id, "failed")).errorCode).toBe("plan_failed");
+      expectCardOnly(t, c, messageId);
+      const [n] = t.app.notifications!.list(t.f.users.owner.id).items;
+      expect([n!.title, n!.body]).toEqual([
+        "토론",
+        "토론을 마치지 못했어요: 모호한 주제 — 계획을 세우지 못했어요",
+      ]);
+    }
+  });
+
+  it.each<[string, object, boolean]>([
+    ["a plan, out of time", DISCUSSION_FIXTURE, false],
+    ["a question back, out of time", { clarify: "누가 쓰나요?" }, false],
+    ["a plan, far too much after it", DISCUSSION_FIXTURE, true],
+  ])("what came of %s is no plan (C2, C15)", async (_, written, tooMuch) => {
+    const clock = new ManualClock();
+    const t = await start({
+      clock,
+      script: scripted((x) =>
+        x.startsWith(DISCUSSION_MARK.plan)
+          ? [
+              { text: JSON.stringify({ mode: "analyze", ...written }) },
+              tooMuch ? { text: "가".repeat(200_001) } : { gate: "d-plan" },
+              { gate: "d-plan" },
+            ]
+          : undefined,
+      ),
+    });
+    const { c, id, messageId } = await begin(t);
+    await until(() => t.counting.turns.length === 1, "planning");
+    await new Promise((r) => setTimeout(r, 20));
+    if (!tooMuch) clock.advance(10 * MIN);
+    const row = await statusIs(t.app, id, "failed", "awaiting_approval", "clarifying");
+    expect([row.status, row.errorCode, row.plan, row.clarifyQuestion]).toEqual([
+      "failed",
+      "plan_failed",
+      null,
+      null,
+    ]);
+    expect(t.counting.turns).toHaveLength(1); // not asked again: only an answer that ended is read
+    expectCardOnly(t, c, messageId);
+  });
+
+  /** The plan step alone scripted: `first`, then `again`, in turn — each a plan's fields or the steps themselves. */
+  const plans = (...answers: (object | FakeStep[])[]) => {
+    const left = [...answers];
+    return scripted((x) => {
+      if (!x.startsWith(DISCUSSION_MARK.plan)) return undefined;
+      const a = left.shift();
+      const usage: FakeStep = { usage: { inputTokens: 5, outputTokens: 1 } };
+      return !a || Array.isArray(a) ? a : [{ text: JSON.stringify(a) }, usage];
+    });
+  };
+  const planned = (...over: object[]) => ({
+    title: "t",
+    mode: "create",
+    people: DISCUSSION_FIXTURE.people.map((p, i) => ({ ...p, ...over[i] })),
+  });
+  const ONE_NAME = planned({ name: "이름 하나" }, { name: "이름 하나" });
+  const planRuns = (db: Db, id: string) =>
+    (
+      db.$client
+        .prepare("select run_id as run from usage_records where run_id like ? order by rowid")
+        .all(`discussion:${id}:%`) as { run: string }[]
+    ).map((u) => u.run.split(":")[2]);
+
+  it("a plan that cannot be used is made once more, told nothing of what was wrong; the second is the plan", async () => {
+    const value = nameValue();
+    const unkept = [planned({ name: value }), planned({}, { care: `보는 것 ${value}` })];
+    // Nothing else is wrong with these two.
+    for (const p of unkept) expect(planWith("t", "create", p.people)).toBeDefined();
+    register(value);
+    for (const [first, holds] of [
+      [ONE_NAME, "이름 하나"],
+      [unkept[0]!, value],
+      [unkept[1]!, value],
+      [{ ...planned(), people: DISCUSSION_FIXTURE.people.slice(2) }, COST],
+      [{ note: "계획이 없다" }, "계획이 없다"],
+    ] as const) {
+      const t = await start({ script: plans(first) });
+      const { id } = await begin(t);
+      const row = await statusIs(t.app, id, "awaiting_approval", "failed");
+      expect([row.status, row.errorCode]).toEqual(["awaiting_approval", null]);
+      expect((await t.view(id)).plan!.people.map((p) => p.name)).toEqual(NAMES);
+      const [one, two] = t.counting.turns;
+      expect(t.counting.turns).toHaveLength(2);
+      expect(two!.startsWith(`${one!}\n\n`)).toBe(true);
+      expect(two).toContain("이름을 다른 말로 다시");
+      expect(two).toContain("확인 질문은 하지 않는다");
+      for (const x of [holds, "[숨김]"]) expect(two).not.toContain(x);
+      // Each its own run: what the first one used stays counted.
+      expect(planRuns(t.db, id)).toEqual(["plan", "replan"]);
+    }
+  });
+
+  it("the second cannot be used either: a failed plan, and no third — after an answer too", async () => {
+    const t = await start({ script: plans(ONE_NAME, ONE_NAME) });
+    const { c, id, messageId } = await begin(t);
+    const row = await statusIs(t.app, id, "failed", "awaiting_approval");
+    expect([row.errorCode, row.plan]).toEqual(["plan_failed", null]);
+    expect(t.counting.turns).toHaveLength(2);
+    expectCardOnly(t, c, messageId);
+
+    // Nor does it ask anything: only the first plan may.
+    const back = await start({ script: plans(ONE_NAME, { clarify: "누가 쓰나요?" }) });
+    const other = await begin(back);
+    const ended = await statusIs(back.app, other.id, "failed", "awaiting_approval", "clarifying");
+    expect([ended.status, ended.errorCode, ended.clarifyQuestion]).toEqual(["failed", "plan_failed", null]);
+    expect(back.counting.turns).toHaveLength(2);
+
+    const asked = await start({ script: plans({ clarify: "누가 쓰나요?" }, { clarify: "또요?" }) });
+    const two = await begin(asked);
+    await statusIs(asked.app, two.id, "clarifying");
+    await asked.act(two.id, "clarify", { answer: "세 사람" });
+    await statusIs(asked.app, two.id, "awaiting_approval");
+    expect(asked.counting.turns).toHaveLength(3);
+    expect(asked.counting.turns[2]).toContain("사용자의 답: 세 사람");
+  });
+
+  it("an error of either is the failure, its own code, and nothing is asked after it", async () => {
+    for (const [answers, turns] of [
+      [[[{ limit: "한도" }]], 1],
+      [[ONE_NAME, [{ limit: "한도" }]], 2],
+    ] as const) {
+      const t = await start({ script: plans(...(answers as unknown as object[])) });
+      const { id } = await begin(t);
+      expect((await statusIs(t.app, id, "failed")).errorCode).toBe("usage_limit");
+      expect(t.counting.turns).toHaveLength(turns);
+    }
+  });
+
+  it("the two share the plan's one minute", async () => {
+    const clock = new ManualClock();
+    const bad: FakeStep[] = [{ gate: "d-first" }, { text: JSON.stringify(ONE_NAME) }];
+    const t = await start({ clock, script: plans(bad, [{ gate: "d-second" }]) });
+    const { id } = await begin(t);
+    await until(() => t.counting.turns.length === 1, "the first");
+    await new Promise((r) => setTimeout(r, 20));
+    clock.advance(40_000);
+    releaseGate("d-first");
+    await until(() => t.counting.turns.length === 2, "the second");
+    await new Promise((r) => setTimeout(r, 20));
+    clock.advance(19_999);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(t.app.research!.get(id)!.status).toBe("planning");
+    clock.advance(1);
+    expect((await statusIs(t.app, id, "failed")).errorCode).toBe("plan_failed");
+    expect(t.counting.turns).toHaveLength(2);
+  });
+
+  it("no time left once the first has ended: the second is not begun", async () => {
+    const clock = new ManualClock();
+    const t = await start({ clock, script: plans(ONE_NAME) });
+    const begun = t.counting.start.bind(t.counting);
+    vi.spyOn(t.counting, "start").mockImplementation(async (ctx) => {
+      const s = await begun(ctx);
+      const close = async () => {
+        clock.advance(MIN);
+        await s.close();
+      };
+      return { ...s, close };
+    });
+    const { c, id, messageId } = await begin(t);
+    expect((await statusIs(t.app, id, "failed", "awaiting_approval")).errorCode).toBe("plan_failed");
+    expect(t.counting.turns).toHaveLength(1);
+    expectCardOnly(t, c, messageId);
+  });
+
+  it.each([
+    ["stepCtx", "plan"],
+    ["stepCtx", "replan"],
+    ["systemFor", "plan"],
+    ["systemFor", "replan"],
+  ] as const)("the minute gone while %s makes the %s ready: it is not asked", async (ready, which) => {
+    for (const [ms, asked] of [
+      [MIN, false],
+      [MIN - 1, true],
+    ] as const) {
+      const clock = new ManualClock();
+      const before = which === "plan" ? 0 : 1;
+      const t = await start({ clock, script: plans(...(before ? [ONE_NAME] : []), planned()) });
+      const engine = t.app.research! as unknown as Record<typeof ready, (...a: unknown[]) => unknown>;
+      const as = engine[ready].bind(engine);
+      let calls = 0;
+      vi.spyOn(engine, ready).mockImplementation((...a) => {
+        if (calls++ === before) clock.advance(ms);
+        return as(...a);
+      });
+      const { id } = await begin(t);
+      const row = await statusIs(t.app, id, "failed", "awaiting_approval");
+      expect([row.status, row.errorCode]).toEqual(
+        asked ? ["awaiting_approval", null] : ["failed", "plan_failed"],
+      );
+      expect(t.counting.turns).toHaveLength(before + (asked ? 1 : 0));
+      // Known before its session is opened, none is.
+      if (ready === "stepCtx") expect(t.fake.contexts).toHaveLength(t.counting.turns.length);
+    }
+  });
+
+  it("cancelled before the second, or while it is written: nothing more is asked, nothing of it is kept", async () => {
+    for (const during of ["first", "second"] as const) {
+      const gate = `d-cancel-${during}`;
+      const held = (v: object): FakeStep[] => [{ gate }, { text: JSON.stringify(v) }];
+      const t = await start({
+        script: during === "first" ? plans(held(ONE_NAME)) : plans(ONE_NAME, held(planned())),
+      });
+      const { c, id, messageId } = await begin(t);
+      const turns = during === "first" ? 1 : 2;
+      await until(() => t.counting.turns.length === turns, during);
+      expect((await t.act(id, "cancel")).json().status).toBe("cancelled");
+      releaseGate(gate);
+      await new Promise((r) => setTimeout(r, 50));
+      const row = t.app.research!.get(id)!;
+      expect([row.status, row.plan, row.errorCode]).toEqual(["cancelled", null, null]);
+      expect(t.counting.turns).toHaveLength(turns);
+      expectCardOnly(t, c, messageId);
+    }
+  });
+
+  it("the conversation turned to Codex before the second: it is not asked", async () => {
+    const t = await start({ script: plans([{ gate: "d-turned" }, { text: JSON.stringify(ONE_NAME) }]) });
+    const { c, id } = await begin(t);
+    await until(() => t.counting.turns.length === 1, "the first");
+    t.app.conversations!.setSettings(c, {
+      runtime: "codex",
+      model: "fake-large",
+      effort: null,
+      useShared: false,
+    });
+    releaseGate("d-turned");
+    expect((await statusIs(t.app, id, "failed", "awaiting_approval")).errorCode).toBe("runtime_changed");
+    expect(t.counting.turns).toHaveLength(1);
+  });
+
+  it("a restart while the second is written: planned anew, what both used stays counted (C16, C19)", async () => {
+    const db = createTestDb();
+    const clock = new ManualClock();
+    const usage: FakeStep = { usage: { inputTokens: 7, outputTokens: 1 } };
+    const t1 = await start({ db, clock, script: plans(ONE_NAME, [usage, { gate: "d-replan" }]) });
+    const { id } = await begin(t1);
+    await until(() => planRuns(db, id).length === 2, "the second");
+    await t1.app.close();
+    expect(t1.app.research!.get(id)!.status).toBe("planning");
+    const t2 = await start({
+      db,
+      clock: new ManualClock(clock.now() + MIN),
+      family: t1.f,
+      script: plans(ONE_NAME),
+    });
+    await statusIs(t2.app, id, "awaiting_approval");
+    expect(t2.counting.turns).toHaveLength(2);
+    expect(t2.counting.turns[0]).not.toContain("다시");
+    expect(planRuns(db, id)).toEqual(["plan", "replan", "plan", "replan"]);
+  });
+
+  it("an edited name that would not be kept as written: refused as any other, all as it was, not a word of it", async () => {
+    const value = nameValue();
+    const edited = (over: object) => DISCUSSION_FIXTURE.people.map((p, i) => (i ? p : { ...p, ...over }));
+    const unkept = [{ name: value }, { name: `${value} 님` }, { care: `앞 ${value}` }].map(edited);
+    // Nothing else is wrong with them.
+    for (const people of unkept) expect(planWith("t", "create", people)).toBeDefined();
+    let log = "";
+    const logStream = new Writable({
+      write(chunk, _, done) {
+        log += String(chunk);
+        done();
+      },
+    });
+    const t = await start({ logStream, script: talk(() => [{ gate: "d-kept" }]) });
+    const { id } = await begin(t);
+    await statusIs(t.app, id, "awaiting_approval");
+    register(value);
+    const before = [await t.view(id), t.app.research!.get(id)];
+    for (const people of unkept) {
+      const r = await t.act(id, "approve", { mode: "create", people });
+      expect([r.statusCode, r.json()]).toEqual([400, { error: "invalid_request" }]);
+      expect([await t.view(id), t.app.research!.get(id)]).toEqual(before);
+    }
+    expect(t.sent(1)).toEqual([]);
+    expect(log).not.toContain(value);
+    expect(log).not.toContain("research.approved");
+    expect(
+      (await t.act(id, "approve", { mode: "create", people: edited({ name: "다른 이름" }) })).statusCode,
+    ).toBe(200);
+    expect((await t.view(id)).plan!.people[0]!.name).toBe("다른 이름");
+    await until(() => t.sent(1).length === 3, "the first thoughts");
+    expect(log).toContain("research.approved");
+  });
+
+  it.each([0, 600_000])(
+    "approved as it is or as edited: the same last check of the people",
+    async (delayMs) => {
+      const value = nameValue();
+      const first = planned({ name: value }, { name: KNOWN_PLACEHOLDER });
+      const t = await start({ rescrub: { delayMs }, script: plans(first) });
+      const { id } = await begin(t);
+      await statusIs(t.app, id, "awaiting_approval");
+      expect(t.counting.turns).toHaveLength(1);
+      register(value);
+      if (!delayMs) await t.app.storedRescrub!.idle();
+      const before = t.app.research!.get(id)!;
+      expect(before.plan!.includes(value)).toBe(delayMs > 0);
+      const shown = (await t.view(id)).plan!.people.map(({ name, care, against }) => ({
+        name,
+        care,
+        against,
+      }));
+      expect(shown.slice(0, 2).map((p) => p.name)).toEqual([KNOWN_PLACEHOLDER, KNOWN_PLACEHOLDER]);
+      for (const body of [{}, { mode: "create", people: shown }]) {
+        const r = await t.act(id, "approve", body);
+        expect([r.statusCode, r.json()]).toEqual([400, { error: "invalid_request" }]);
+        expect(t.app.research!.get(id)).toEqual(before);
+      }
+      expect(t.counting.turns).toHaveLength(1);
+      const people = shown.map((p, i) => (i ? p : { ...p, name: "다른 이름" }));
+      expect((await t.act(id, "approve", { mode: "create", people })).statusCode).toBe(200);
+      expect((await t.view(id)).plan!.people.map((p) => p.name)).toEqual(people.map((p) => p.name));
+    },
+  );
+
+  it("approved as edited: the server's ids, 15 minutes from now; a request the rule refuses changes nothing", async () => {
+    const clock = new ManualClock();
+    const t = await start({ clock, script: talk(() => [{ gate: "d-edit" }]) });
+    const { id } = await begin(t);
+    await statusIs(t.app, id, "awaiting_approval");
+    const before = await t.view(id);
+    const P = (name: string, against = false) => ({ name, care: `${name}의 것`, against });
+    for (const body of [
+      { mode: "create", people: [P("하나"), P("둘", true)] },
+      { mode: "create", people: [P("하나"), P("하나 "), P("셋", true)] },
+      { mode: "create", people: [P("하나\n둘"), P("하나 둘"), P("셋", true)] },
+      { mode: "create", people: [P("하나  둘"), P("하나 둘"), P("셋", true)] },
+      { mode: "create", people: [P("하나", true), P("둘"), P("셋", true)] },
+      { mode: "create", people: [P("하나"), P("둘"), P("셋")] },
+      {
+        subQuestions: [
+          { question: "q1", scope: "web" },
+          { question: "q2", scope: "web" },
+        ],
+      },
+      { mode: "create" },
+    ])
+      expect((await t.act(id, "approve", body)).statusCode, JSON.stringify(body)).toBe(400);
+    expect(await t.view(id)).toEqual(before);
+    clock.advance(20 * MIN); // the wait is not counted, nor the planning
+    const r = await t.act(id, "approve", { mode: "create", people: [P(" 하나 "), P("둘", true), P("셋")] });
+    const job = DiscussionJob.parse(r.json());
+    expect(job.plan).toEqual({
+      title: DISCUSSION_FIXTURE.title,
+      mode: "create",
+      people: [
+        { id: "p1", ...P("하나"), care: "하나 의 것" },
+        { id: "p2", ...P("둘", true) },
+        { id: "p3", ...P("셋") },
+      ],
+      estimateMinutes: 4,
+    });
+    expect(job.turns).toHaveLength(9);
+    expect(job.deadlineAt! - job.approvedAt!).toBe(15 * MIN);
+    expect(job.approvedAt).toBe(clock.now());
+    expect((await t.act(id, "stop")).json().status).toBe("stopped");
+    releaseGate("d-edit");
+    // … and the other way round: a 깊이 조사 takes no people.
+    const c = newChat(t);
+    const other = (await ask(t, c, "조사", { kind: "research" })).json().job.id as string;
+    await statusIs(t.app, other, "awaiting_approval").catch(() => clock.advance(1000));
+    expect(
+      (await t.act(other, "approve", { mode: "create", people: [P("하나"), P("둘", true), P("셋")] }))
+        .statusCode,
+    ).toBe(400);
+  });
+});
+
+describe("깊이 조사, beside 토론 (C19)", () => {
+  it("its planning time is from after the look at the connection until its step is back, the reading of the plan not in it", async () => {
+    const clock = new ManualClock();
+    const answer = JSON.stringify({
+      title: "t",
+      subQuestions: ["하나", "둘", "셋"].map((question) => ({ question, scope: "web" })),
+    });
+    const t = await start({
+      clock,
+      script: scripted((x) =>
+        x.startsWith(TURN_MARK.plan) ? [{ gate: "d-research" }, { text: answer }] : undefined,
+      ),
+    });
+    const engine = t.app.research! as unknown as { stepCtx(row: unknown): unknown };
+    const look = engine.stepCtx.bind(engine);
+    vi.spyOn(engine, "stepCtx").mockImplementation((row) => {
+      clock.advance(3000);
+      return look(row);
+    });
+    const parse = JSON.parse;
+    vi.spyOn(JSON, "parse").mockImplementation((text, reviver) => {
+      if (text === answer) clock.advance(5000);
+      return parse(text, reviver) as unknown;
+    });
+    const at = clock.now();
+    const r = await ask(t, newChat(t), "조사", { kind: "research" });
+    const id = r.json().job.id as string;
+    await until(() => t.counting.turns.length === 1, "planning");
+    await new Promise((x) => setTimeout(x, 20));
+    clock.advance(2000);
+    releaseGate("d-research");
+    const row = await statusIs(t.app, id, "awaiting_approval", "failed");
+    expect([row.status, clock.now() - at, row.activeMs]).toEqual(["awaiting_approval", 10_000, 2000]);
+  });
+});
+
+describe("토론: the course (C5–C7, C11, C12, C14, C18, C19)", () => {
+  it("three rounds and a closing: who is given what, no tool, the message, the document, the usage, the notice", async () => {
+    const t = await start();
+    t.app.memory!.save({ kind: "own", user: t.f.users.owner, doc: "user" } as never, "- 비밀스러운 취향", {
+      actorId: t.f.users.owner.id,
+    });
+    const { c, id, messageId } = await approved(t);
+    const row = await statusIs(t.app, id, "done");
+    expect(row.result).toBeNull();
+    // Each person once per round, a round only after the one before it, the closing last.
+    expect(t.counting.turns.map((x) => x.split("\n")[0])).toEqual([
+      DISCUSSION_MARK.plan,
+      ...Array<string>(4).fill(MARK[1]),
+      ...Array<string>(4).fill(MARK[2]),
+      ...Array<string>(4).fill(MARK[3]),
+      DISCUSSION_MARK.close,
+    ]);
+    const holds = (x: string) =>
+      ([1, 2, 3] as const).flatMap((n) =>
+        NAMES.filter((who) => x.includes(fixtureText(who, n))).map((w) => `${w}${n}`),
+      );
+    for (const n of [1, 2, 3] as const)
+      for (const [i, x] of t.sent(n).entries()) {
+        const me = NAMES[i]!;
+        expect(x).toContain(`너의 이름: ${me}\n`);
+        expect(x.includes("반대를 맡았다")).toBe(me === AGAINST);
+        expect(holds(x)).toEqual(
+          n === 1 ? [] : n === 2 ? NAMES.map((w) => `${w}1`) : [`${me}1`, ...NAMES.map((w) => `${w}2`)],
+        );
+        if (n === 1) for (const other of NAMES) expect(x.includes(other)).toBe(other === me);
+      }
+    expect(holds(t.counting.turns.at(-1)!)).toHaveLength(12);
+    // No tool at any step; the usual instructions without 자료 조사 모드's or the owner's own memory.
+    for (const ctx of t.fake.contexts) {
+      expect(ctx.tools).toEqual([]);
+      expect(ctx.mcp).toBeUndefined();
+      expect(ctx.history).toEqual([]);
+      expect(ctx.systemPrompt).not.toContain("비밀스러운 취향");
+      expect(ctx.systemPrompt).not.toContain(defaultTemplates().research.body);
+      expect(ctx.systemPrompt).toMatch(/# 토론: /);
+    }
+    // The card, the closing as a usual answer, the document.
+    const [doc] = docsOf(t, c);
+    expect(docsOf(t, c)).toHaveLength(1);
+    expect(partsOf(t, messageId)).toEqual([
+      { type: "research", jobId: id, kind: "discussion" },
+      { type: "text", text: readClosing(DISCUSSION_FIXTURE.closing) },
+      { type: "artifact_ref", artifactId: doc!.id, version: 1 },
+    ]);
+    const job = await t.view(id);
+    expect(job).toMatchObject({ status: "done", closing: true, document: true, errorCode: null });
+    expect(job.turns.every((x) => x.status === "done")).toBe(true);
+    expect(turnOf(job.turns, COST, 3)).toMatchObject({
+      changed: "",
+      objection: "",
+      line: `${COST}의 3번째 한 줄`,
+    });
+    expect(turnOf(job.turns, AGAINST, 3).objection).toBe(`${AGAINST}은 선반을 사는 데 반대해요.`);
+    expect(turnOf(job.turns, TIME, 1).body).toBe(fixtureText(TIME, 1));
+    // The document: a plain markdown one by its name — not a 깊이 조사 report — with every text, read and downloaded.
+    expect(doc!.title).toBe(`토론 기록 — ${DISCUSSION_FIXTURE.title}`);
+    const detail = (await t.api(t.owner, "GET", `/api/artifacts/${doc!.id}`)).json();
+    expect(detail.kind).toBe("markdown");
+    expect(detail.versions[0].report ?? false).toBe(false);
+    const md = (await t.api(t.owner, "GET", `/a/${doc!.id}/v/1/download`)).body;
+    const html = (await t.api(t.owner, "GET", `/a/${doc!.id}/v/1/download?format=html`)).body;
+    expect(html).toContain("<!doctype html>");
+    for (const file of [md, html])
+      for (const x of job.turns) {
+        expect(file).toContain(x.body);
+        expect(file).toContain(x.objection);
+      }
+    expect(md.trimEnd().endsWith(readClosing(DISCUSSION_FIXTURE.closing)!)).toBe(true);
+    // Its own usage, one run per step.
+    const usage = t.db.$client
+      .prepare("select run_id as run, purpose from usage_records where run_id like '%' || ? || '%'")
+      .all(id) as { run: string; purpose: string }[];
+    expect(new Set(usage.map((u) => u.purpose))).toEqual(new Set(["discussion"]));
+    expect(usage.map((u) => u.run.split(":").slice(0, -1).join(":")).sort()).toEqual(
+      [
+        `discussion:${id}:plan`,
+        `discussion:${id}:close`,
+        ...[1, 2, 3].flatMap((n) => [1, 2, 3, 4].map((p) => `discussion:${id}:${n}:p${p}`)),
+      ].sort(),
+    );
+    const notices = t.app.notifications!.list(t.f.users.owner.id).items;
+    expect(notices.map((n) => [n.kind, n.title, n.body])).toEqual([
+      ["research_done", "토론", `토론이 끝났어요: ${DISCUSSION_FIXTURE.title}`],
+    ]);
+  });
+
+  it("at most three write at once, and a youth account's guideline goes to every step", async () => {
+    const t = await start({ script: talk((_, n) => (n === 1 ? [{ gate: "d-three" }] : undefined)) });
+    t.app.users!.setYouth(t.f.users.owner.id, true);
+    const { id } = await approved(t);
+    await until(() => t.sent(1).length === 3, "three first thoughts");
+    await new Promise((r) => setTimeout(r, 30));
+    expect(t.sent(1)).toHaveLength(3);
+    expect(statuses((await t.view(id)).turns, 1)).toEqual(["running", "running", "running", "waiting"]);
+    releaseGate("d-three");
+    await until(() => t.sent(1).length === 4, "the fourth");
+    releaseGate("d-three");
+    // A gate alone writes nothing: nobody has a first thought.
+    expect((await statusIs(t.app, id, "failed")).errorCode).toBe("no_findings");
+    for (const ctx of t.fake.contexts) expect(ctx.systemPrompt).toContain(defaultTemplates().youth.body);
+  });
+
+  it("words alone (C1): a file sent with the topic is refused, one sent earlier is no part of it", async () => {
+    const t = await start({ dataDir: path.join(tmp(), "data") });
+    const c = newChat(t);
+    const upload = async () => {
+      const r = await t.app.inject({
+        method: "POST",
+        url: `/api/conversations/${c}/files`,
+        headers: {
+          host: "localhost:3000",
+          cookie: t.owner,
+          origin: "http://localhost:3000",
+          [CSRF_HEADER]: "1",
+          "x-upload-id": crypto.randomUUID(),
+          "x-file-name": encodeURIComponent("메모.txt"),
+          "content-type": "application/octet-stream",
+        },
+        payload: Buffer.from("앞서 붙인 글"),
+      });
+      expect(r.statusCode, r.body).toBe(201);
+      return r.json().id as string;
+    };
+    const fileId = await upload();
+    const refused = await ask(t, c, "주제", { fileIds: [fileId] });
+    expect([refused.statusCode, refused.json()]).toEqual([400, { error: "invalid_attachment" }]);
+    expect(t.app.conversations!.messages(c, { limit: 9 })).toEqual([]);
+    t.app.files!.attach(c, t.app.conversations!.append(c, { role: "user", parts: [] }).id, [fileId]);
+    const r = await ask(t, c, "주제");
+    const row = t.app.research!.get(DiscussionJob.parse(r.json().job).id)!;
+    expect([row.kind, row.fileIds]).toEqual(["discussion", "[]"]);
+  });
+
+  it("a tool the model names is not run", async () => {
+    const t = await start({
+      script: talk((who, n) =>
+        who === COST && n === 1
+          ? [{ tool: "mcp__agentlee__web_search", ms: 1, input: { query: "q" } }, { text: "찾아봤어요. 끝." }]
+          : undefined,
+      ),
+    });
+    const { c, id } = await approved(t);
+    await statusIs(t.app, id, "done", "failed");
+    expect(
+      t.db.$client.prepare("select count(*) as n from sources where conversation_id = ?").get(c),
+    ).toEqual({ n: 0 });
+    for (const ctx of t.fake.contexts) expect([ctx.tools, ctx.mcp]).toEqual([[], undefined]);
+  });
+
+  it("the card is told of a text only once it is saved; one that cannot be saved ends the job", async () => {
+    const t = await start({
+      script: talk((who, n) =>
+        n === 1 && who === AGAINST ? [{ gate: "d-save" }, { text: "끝." }] : undefined,
+      ),
+    });
+    const { c, id, messageId } = await approved(t);
+    await until(
+      () =>
+        statuses(
+          DiscussionJob.shape.turns.parse(JSON.parse(t.app.research!.get(id)!.state).turns),
+          1,
+        ).join() === "done,done,done,running",
+      "three saved",
+    );
+    const seen: string[] = [];
+    const off = t.app.research!.subscribe(id, () => seen.push(t.app.research!.get(id)!.state));
+    vi.spyOn(ResearchStore.prototype, "update").mockImplementationOnce(function (this: ResearchStore) {
+      throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" });
+    });
+    releaseGate("d-save");
+    const failed = await statusIs(t.app, id, "failed");
+    off();
+    expect(failed.errorCode).toBe("runtime_error");
+    // Told of the end alone, the three texts as they were; the fourth never.
+    expect(seen).toHaveLength(1);
+    expect(statuses((await t.view(id)).turns, 1)).toEqual(["done", "done", "done", "missing"]);
+    expect(t.sent(2)).toHaveLength(0);
+    expectCardOnly(t, c, messageId);
+  });
+});
+
+describe("토론: a text is not begun unless it is saved as begun (C12, C17)", () => {
+  it("the save refused: nobody is asked, and the job fails", async () => {
+    const t = await start();
+    const { c, id, messageId } = await begin(t);
+    await statusIs(t.app, id, "awaiting_approval");
+    const plain = ResearchStore.prototype.update;
+    let refused = 0;
+    vi.spyOn(ResearchStore.prototype, "update").mockImplementation(function (this: ResearchStore, ...a) {
+      if (!refused && JSON.stringify(a[1].state ?? "").includes('"running"')) {
+        refused++;
+        throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" });
+      }
+      return plain.apply(this, a);
+    });
+    await t.act(id, "approve");
+    expect((await statusIs(t.app, id, "failed", "done")).errorCode).toBe("runtime_error");
+    expect([refused, t.sent(1).length]).toEqual([1, 0]);
+    expect(statuses((await t.view(id)).turns, 1)).toEqual(Array(4).fill("missing"));
+    expectCardOnly(t, c, messageId);
+  });
+});
+
+describe("토론: what was cut off is not written (C15)", () => {
+  const cut = (how: FakeStep): FakeStep[] => [{ text: "여기까지 쓰다가." }, how];
+  const HOLD: FakeStep = { gate: "d-never" };
+  const ERROR: FakeStep = { fail: "boom" };
+
+  it.each([
+    ["a time limit", HOLD, "no_findings"],
+    ["an error", ERROR, "runtime_error"],
+  ])("one first thought finished and the others cut off by %s: failed", async (_, how, code) => {
+    const clock = new ManualClock();
+    const t = await start({
+      clock,
+      script: talk((who, n) => (n === 1 && who !== COST ? cut(how) : undefined)),
+    });
+    const { c, id, messageId } = await approved(t);
+    if (how === HOLD) {
+      await until(() => t.sent(1).length === 4, "all four");
+      await new Promise((r) => setTimeout(r, 20));
+      clock.advance(3 * MIN);
+    }
+    const row = await statusIs(t.app, id, "failed");
+    expect(row.errorCode).toBe(code);
+    const job = await t.view(id);
+    expect(statuses(job.turns, 1)).toEqual(["done", "missing", "missing", "missing"]);
+    expect(JSON.stringify(job)).not.toContain("여기까지 쓰다가");
+    expect(t.sent(2)).toHaveLength(0);
+    // What was written stays on the card; no document, no closing.
+    expectCardOnly(t, c, messageId);
+    const [n] = t.app.notifications!.list(t.f.users.owner.id).items;
+    expect([n!.kind, n!.title]).toEqual(["research_failed", "토론"]);
+  });
+
+  it("two finished and the others cut off: it goes on without them, and says who", async () => {
+    const t = await start({
+      script: talk((who, n) =>
+        (n === 1 && (who === SPACE || who === AGAINST)) || (n === 2 && who === TIME) ? cut(ERROR) : undefined,
+      ),
+    });
+    const { c, id } = await approved(t);
+    await statusIs(t.app, id, "done");
+    const { turns } = await t.view(id);
+    expect([1, 2, 3].map((n) => statuses(turns, n as 1))).toEqual([
+      ["done", "done", "missing", "missing"],
+      ["done", "missing", "missing", "missing"],
+      ["done", "done", "missing", "missing"],
+    ]);
+    expect([t.sent(2).length, t.sent(3).length]).toEqual([2, 2]);
+    const md = docText(t, c);
+    expect(md).toContain(`- \`${SPACE}\`: 첫 생각을 쓰지 못해 뒤에서 빠졌어요.`);
+    expect(md).toContain(`- \`${TIME}\`: ‘서로 따진 것’을 쓰지 못했어요.`);
+    expect(md).not.toContain("여기까지 쓰다가");
+  });
+
+  it("nobody finished: the error's own code, or that there were not two", async () => {
+    const t = await start({ script: talk(() => [{ limit: "한도" }]) });
+    const { id } = await approved(t);
+    expect((await statusIs(t.app, id, "failed")).errorCode).toBe("usage_limit");
+    const blank = await start({ script: talk((who) => (who === COST ? undefined : [{ text: " \n" }])) });
+    const two = await approved(blank);
+    expect((await statusIs(blank.app, two.id, "failed")).errorCode).toBe("no_findings");
+    expect(
+      compose({
+        kind: "research_failed",
+        topic: "주제",
+        reason: DISCUSSION_FAILURE_TEXT.no_findings,
+        url: "/c/x",
+        discussion: true,
+      }).body,
+    ).toBe("토론을 마치지 못했어요: 주제 — 첫 생각을 두 편 이상 쓰지 못했어요");
+  });
+
+  it("three minutes before the deadline what is being written stops, and it is summed up", async () => {
+    const clock = new ManualClock();
+    const t = await start({
+      clock,
+      script: talk((who, n) =>
+        n === 3
+          ? cut(HOLD)
+          : n === 1 && who === COST
+            ? [{ gate: "d-slow" }, { text: "늦게. 끝." }]
+            : undefined,
+      ),
+    });
+    const { id } = await approved(t);
+    await until(() => t.sent(1).length === 4, "all four");
+    await until(
+      () =>
+        statuses(JSON.parse(t.app.research!.get(id)!.state).turns, 1).filter((s) => s === "done").length ===
+        3,
+      "three",
+    );
+    // The server was away most of the time: 1 minute is left before the last three.
+    clock.shiftWall(11 * MIN);
+    releaseGate("d-slow");
+    await until(() => t.sent(3).length === 3, "three revising");
+    await new Promise((r) => setTimeout(r, 20));
+    clock.advance(MIN);
+    const row = await statusIs(t.app, id, "done");
+    expect(row.endedAt! - row.approvedAt!).toBeLessThanOrEqual(13 * MIN);
+    const job = await t.view(id);
+    // The fourth had no time to start.
+    expect(t.sent(3)).toHaveLength(3);
+    expect(statuses(job.turns, 3)).toEqual(Array(4).fill("missing"));
+    expect([job.closing, job.document]).toEqual([true, true]);
+  });
+
+  it.each<[string, FakeStep[]]>([
+    ["nothing written", [{ text: " " }]],
+    ["an error", cut(ERROR)],
+    ["the deadline", cut(HOLD)],
+  ])("no closing (%s): done with what was said", async (_, steps) => {
+    const clock = new ManualClock();
+    const t = await start({ clock, script: talk((__, n) => (n === "close" ? steps : undefined)) });
+    const { c, id, messageId } = await approved(t);
+    if (steps.includes(HOLD)) {
+      await until(() => t.counting.turns.at(-1)!.startsWith(DISCUSSION_MARK.close), "the closing");
+      await new Promise((r) => setTimeout(r, 20));
+      clock.advance(3 * MIN);
+    }
+    await statusIs(t.app, id, "done");
+    expect(await t.view(id)).toMatchObject({ closing: false, document: true });
+    expect(textOf(t, messageId)).toEqual([
+      "정리를 쓰지 못했어요. 오간 글은 카드와 토론 기록에서 읽을 수 있어요.",
+    ]);
+    expect(docText(t, c).endsWith("## 정리\n\n정리를 쓰지 못했어요.")).toBe(true);
+  });
+});
+
+describe("토론: the end is all of it or none (C14)", () => {
+  const fill = (t: T, c: string) => {
+    for (let i = 0; i < ARTIFACT_LIMITS.artifactsPerConversation; i++)
+      t.app.artifacts!.create(
+        { userId: t.f.users.owner.id, conversationId: c, runId: `r${i}` },
+        { kind: "markdown", title: `문서 ${i}`, content: "글" },
+      );
+  };
+
+  it.each([
+    ["with a closing", "작은 부엌", readClosing(DISCUSSION_FIXTURE.closing)!],
+    ["without one", "정리 없이", "정리를 쓰지 못했어요. 오간 글은 카드에서 읽을 수 있어요."],
+  ])("the conversation holds no more documents, %s: done without one", async (_, topic, text) => {
+    const t = await start();
+    const { c, id, messageId } = await begin(t, topic);
+    await statusIs(t.app, id, "awaiting_approval");
+    fill(t, c);
+    await t.act(id, "approve");
+    await statusIs(t.app, id, "done");
+    expect(await t.view(id)).toMatchObject({ document: false, closing: topic !== "정리 없이" });
+    expect(docsOf(t, c)).toHaveLength(ARTIFACT_LIMITS.artifactsPerConversation);
+    expect(partsOf(t, messageId).map((p) => p.type)).toEqual(["research", "text"]);
+    expect(textOf(t, messageId)).toEqual([text]);
+  });
+
+  it.each(["message", "job"])("the %s cannot be saved: failed, and no document", async (what) => {
+    const t = await start({
+      script: talk((_, n) => (n === "close" ? [{ gate: `d-end-${what}` }, { text: "정리." }] : undefined)),
+    });
+    const { c, id, messageId } = await approved(t);
+    await until(() => t.counting.turns.at(-1)!.startsWith(DISCUSSION_MARK.close), "the closing");
+    if (what === "message")
+      vi.spyOn(t.app.conversations!, "updateMessage").mockReturnValueOnce(undefined as never);
+    else
+      vi.spyOn(t.app.research!.store, "update").mockImplementationOnce(() => {
+        throw Object.assign(new Error("disk I/O error"), { code: "SQLITE_IOERR" });
+      });
+    releaseGate(`d-end-${what}`);
+    const row = await statusIs(t.app, id, "failed");
+    expect(row.errorCode).toBe("runtime_error");
+    expectCardOnly(t, c, messageId);
+    expect((await t.view(id)).turns.every((x) => x.status === "done")).toBe(true);
+  });
+
+  it.each(["runtime_changed", "not_allowed", "no_connection"] as const)(
+    "the closing may not be run (%s): failed with that, no document, the texts stay",
+    async (code) => {
+      const t = await start({
+        script: talk((who, n) =>
+          n === 3 && who === AGAINST ? [{ gate: `d-last-${code}` }, { text: "끝." }] : undefined,
+        ),
+      });
+      const { c, id, messageId } = await approved(t);
+      await until(() => t.sent(3).length === 4, "the last text");
+      if (code === "runtime_changed")
+        t.app.conversations!.setSettings(c, {
+          runtime: "codex",
+          model: "fake-large",
+          effort: null,
+          useShared: false,
+        });
+      else vi.spyOn(t.app.research! as unknown as { stepCtx(): string }, "stepCtx").mockReturnValue(code);
+      releaseGate(`d-last-${code}`);
+      const row = await statusIs(t.app, id, "failed", "done");
+      expect([row.status, row.errorCode]).toEqual(["failed", code]);
+      expect(t.counting.turns.filter((x) => x.startsWith(DISCUSSION_MARK.close))).toEqual([]);
+      expect((await t.view(id)).turns.every((x) => x.status === "done")).toBe(true);
+      expectCardOnly(t, c, messageId);
+    },
+  );
+
+  it("stopped while it is summed up: the texts stay on the card, no document, the owner told", async () => {
+    const t = await start({
+      script: talk((_, n) => (n === "close" ? [{ gate: "d-stop" }, { text: "정리." }] : undefined)),
+    });
+    const { c, id, messageId } = await approved(t);
+    await until(() => t.counting.turns.at(-1)!.startsWith(DISCUSSION_MARK.close), "the closing");
+    expect((await t.act(id, "stop")).statusCode).toBe(200);
+    releaseGate("d-stop");
+    await t.app.research!.idle();
+    const job = await t.view(id);
+    expect([job.status, job.document]).toEqual(["stopped", false]);
+    expect(job.turns.every((x) => x.status === "done" && x.body)).toBe(true);
+    expectCardOnly(t, c, messageId);
+    expect(t.app.notifications!.list(t.f.users.owner.id).items[0]!.body).toContain("중지했어요");
+  });
+});
+
+describe("토론: a restart (C16)", () => {
+  it("in the middle of a round: what is saved is not asked again, the deadline stays, its usage is added", async () => {
+    const db = createTestDb();
+    const clock = new ManualClock();
+    const t1 = await start({
+      db,
+      clock,
+      script: talk((who, n) =>
+        n === 2 && who !== COST
+          ? [{ text: "쓰던 글" }, { usage: { inputTokens: 7, outputTokens: 1 } }, { gate: "d-restart" }]
+          : undefined,
+      ),
+    });
+    const { c, id } = await approved(t1);
+    await until(() => t1.sent(2).length === 4, "the second round");
+    await until(
+      () => statuses(JSON.parse(t1.app.research!.get(id)!.state).turns, 2)[0] === "done",
+      "one saved",
+    );
+    await new Promise((r) => setTimeout(r, 30));
+    await t1.app.close();
+    const before = t1.app.research!.get(id)!;
+    expect(before.status).toBe("researching");
+    const clock2 = new ManualClock(clock.now() + 2 * MIN);
+    const t2 = await start({ db, clock: clock2, family: t1.f });
+    const after = await statusIs(t2.app, id, "done");
+    expect([t2.sent(1).length, t2.sent(2).length, t2.sent(3).length]).toEqual([0, 3, 4]);
+    expect([after.deadlineAt, after.approvedAt]).toEqual([before.deadlineAt, before.approvedAt]);
+    const saved = (row: typeof before) =>
+      (JSON.parse(row.state).turns as DiscussionTurn[]).filter(
+        (x) => x.round === 1 || (x.round === 2 && x.person === "p1"),
+      );
+    expect(saved(after)).toEqual(saved(before));
+    expect(after.state).not.toContain("쓰던 글");
+    expect(docsOf(t2, c)).toHaveLength(1);
+    const runs = db.$client
+      .prepare("select count(*) as n from usage_records where run_id like ?")
+      .get(`discussion:${id}:2:p2:%`) as { n: number };
+    expect(runs.n).toBe(2);
+  });
+
+  it("while it is summed up: the closing alone again, one document", async () => {
+    const db = createTestDb();
+    const t1 = await start({
+      db,
+      script: talk((_, n) => (n === "close" ? [{ text: "쓰던 정리" }, { gate: "d-restart-2" }] : undefined)),
+    });
+    const { c, id, messageId } = await approved(t1);
+    await until(() => t1.counting.turns.at(-1)!.startsWith(DISCUSSION_MARK.close), "the closing");
+    await t1.app.close();
+    expect(docsOf(t1, c)).toHaveLength(0);
+    const before = JSON.parse(t1.app.research!.get(id)!.state).turns;
+    const t2 = await start({ db, family: t1.f });
+    const after = await statusIs(t2.app, id, "done");
+    expect(t2.counting.turns.map((x) => x.split("\n")[0])).toEqual([DISCUSSION_MARK.close]);
+    expect(JSON.parse(after.state).turns).toEqual(before);
+    expect(textOf(t2, messageId)).toEqual([readClosing(DISCUSSION_FIXTURE.closing)]);
+    expect(docsOf(t2, c)).toHaveLength(1);
+  });
+
+  it("what a step is given is what was saved — to the letter, before a restart and after it", async () => {
+    const value = `zq9-${crypto.randomBytes(12).toString("hex")}`;
+    register(value);
+    const part = value.slice(0, 16);
+    const db = createTestDb();
+    const script = (hold: 2 | 3 | "close" | undefined) =>
+      talk((who, n) =>
+        n === hold
+          ? [{ gate: `d-same-${n}` }]
+          : n === "close"
+            ? undefined
+            : [
+                {
+                  text: `${who} 글 ${n}. ${part}\n${n === 3 ? `바꾼 것: ${part}\n남는 반대: 자리 ${part}\n` : ""}한 줄: 줄 ${part}`,
+                },
+              ],
+      );
+    const given = async (t: T, mark: string, count: number) => {
+      await until(() => t.counting.turns.filter((x) => x.startsWith(mark)).length >= count, mark);
+      return t.counting.turns.filter((x) => x.startsWith(mark)).slice(0, count);
+    };
+    let t = await start({ db, script: script(2) });
+    const { id } = await begin(t, `부엌 ${part}`);
+    await statusIs(t.app, id, "awaiting_approval");
+    await t.act(id, "approve");
+    for (const [mark, count, next] of [
+      [MARK[2], 3, 3],
+      [MARK[3], 3, "close"],
+      [DISCUSSION_MARK.close, 1, undefined],
+    ] as const) {
+      const before = await given(t, mark, count);
+      const saved = JSON.parse(t.app.research!.get(id)!.state).turns as DiscussionTurn[];
+      for (const x of saved.filter((y) => y.status === "done" && y.round === (mark === MARK[2] ? 1 : 2)))
+        for (const turn of before) expect(turn).toContain(`\n${x.body}\n`);
+      for (const turn of before) expect(turn).not.toContain(part);
+      await t.app.close();
+      t = await start({ db, script: script(next), family: t.f });
+      expect(await given(t, mark, count)).toEqual(before);
+    }
+    await statusIs(t.app, id, "done");
+  });
+
+  it("a value registered while a round is written is in nothing the next one is given", async () => {
+    const late = `late-${crypto.randomBytes(12).toString("hex")}`;
+    const t = await start({
+      script: talk((who, n) =>
+        n === 1 && who === AGAINST ? [{ gate: "d-late" }, { text: "끝." }] : undefined,
+      ),
+    });
+    const { id } = await begin(t);
+    await statusIs(t.app, id, "awaiting_approval");
+    const people = DISCUSSION_FIXTURE.people.map((p) => ({ ...p, care: `${p.care} ${late} 뒤` }));
+    await t.act(id, "approve", { mode: "analyze", people });
+    await until(() => t.sent(1).length === 4, "the last first thought");
+    register(late);
+    releaseGate("d-late");
+    await statusIs(t.app, id, "done");
+    expect(statuses((await t.view(id)).turns, 2)).toEqual(Array(4).fill("done"));
+    for (const turn of [...t.sent(2), ...t.sent(3)]) expect(turn).not.toContain(late);
+  });
+
+  it("not even the failure could be saved: the next start goes on from what was", async () => {
+    const db = createTestDb();
+    const t1 = await start({
+      db,
+      script: talk((_, n) => (n === 2 ? [{ gate: "d-db" }, { text: "글." }] : undefined)),
+    });
+    const { id } = await approved(t1);
+    await until(() => t1.sent(2).length === 3, "the second round");
+    const writes = failingWrites();
+    writes.on = true;
+    releaseGate("d-db");
+    await t1.app.research!.idle();
+    expect(writes.refused).toBeGreaterThan(0);
+    await t1.app.close();
+    writes.on = false;
+    const t2 = await start({ db, family: t1.f });
+    await statusIs(t2.app, id, "done");
+    expect([t2.sent(1).length, t2.sent(2).length]).toEqual([0, 4]);
+  });
+});
+
+describe("토론: who sees what (C17)", () => {
+  const JOB = [
+    "approvedAt", "clarify", "closing", "conversationId", "createdAt", "deadlineAt", "document", "endedAt",
+    "errorCode", "id", "kind", "messageId", "owned", "plan", "question", "status", "turns", "version",
+  ]; // prettier-ignore
+  const TURN = ["body", "changed", "line", "objection", "person", "round", "status"];
+
+  it("the owner, and who it is shared with until it is taken back: one list of fields everywhere, and the document", async () => {
+    const t = await start();
+    const { c, id } = await approved(t);
+    await statusIs(t.app, id, "done");
+    const share = shareWithShared(t.f, c);
+    const doc = docsOf(t, c)[0]!;
+    // A field of a later version, or one put there by mistake, goes to nobody.
+    const state = JSON.parse(t.app.research!.get(id)!.state);
+    state.extra = "x";
+    state.turns[0].model = "fake-large";
+    t.db.$client.prepare("update research_jobs set state = ? where id = ?").run(JSON.stringify(state), id);
+    const address = await t.app.listen({ port: 0, host: "127.0.0.1" });
+    const streamed = async (cookie: string) => {
+      const res = await fetch(`${address}/api/research/${id}/events`, {
+        headers: { cookie, host: "localhost:3000" },
+      });
+      return [...(await res.text()).matchAll(/^data: (.*)$/gm)].map((m) => JSON.parse(m[1]!) as object);
+    };
+    const keys = (j: object) => Object.keys(j).sort();
+    for (const who of ["owner", "shared"] as const) {
+      const job = (await t.api(t.f.cookies[who], "GET", `/api/research/${id}`)).json();
+      const live = await streamed(t.f.cookies[who]);
+      expect(live).toEqual([job]);
+      expect(keys(job)).toEqual(who === "owner" ? [...JOB, "open"].sort() : JOB);
+      expect(job.owned).toBe(who === "owner");
+      for (const x of job.turns) expect(keys(x)).toEqual(TURN);
+      expect(job.turns[0].body).toBe(fixtureText(COST, 1));
+      expect(keys(job.plan)).toEqual(["estimateMinutes", "mode", "people", "title"]);
+      for (const p of job.plan.people) expect(keys(p)).toEqual(["against", "care", "id", "name"]);
+      expect((await t.api(t.f.cookies[who], "GET", `/api/artifacts/${doc.id}/versions/1`)).statusCode).toBe(
+        200,
+      );
+    }
+    for (const a of ["approve", "clarify", "cancel", "stop"])
+      expect(
+        (
+          await t.api(
+            t.f.cookies.shared,
+            "POST",
+            `/api/research/${id}/${a}`,
+            a === "clarify" ? { answer: "x" } : {},
+          )
+        ).statusCode,
+      ).toBe(403);
+    t.app.sharing!.store.revoke(share.id);
+    for (const url of [
+      `/api/research/${id}`,
+      `/api/research/${id}/events`,
+      `/api/artifacts/${doc.id}/versions/1`,
+    ])
+      expect((await t.api(t.f.cookies.shared, "GET", url)).statusCode).toBe(403);
+    expect((await t.api(t.f.cookies.stranger, "GET", `/api/research/${id}`)).statusCode).toBe(403);
+  });
+
+  it("an open stream closes when the sharing is taken back", async () => {
+    const t = await start();
+    const { c, id } = await begin(t);
+    await statusIs(t.app, id, "awaiting_approval");
+    const share = shareWithShared(t.f, c);
+    const address = await t.app.listen({ port: 0, host: "127.0.0.1" });
+    const res = await fetch(`${address}/api/research/${id}/events`, {
+      headers: { cookie: t.f.cookies.shared, host: "localhost:3000" },
+    });
+    const body = res.text();
+    expect((await t.api(t.owner, "DELETE", `/api/shares/${share.id}`)).statusCode).toBe(200);
+    await t.act(id, "cancel");
+    expect(await body).not.toContain('"cancelled"');
+  });
+
+  it("a known value is not kept; one registered later leaves the card, the message and the document, the rest stays", async () => {
+    const early = `early-${crypto.randomBytes(12).toString("hex")}`;
+    const late = `late-${crypto.randomBytes(12).toString("hex")}`;
+    register(early);
+    const note = (x: string) => `앞말 ${x} 뒷말`;
+    const t = await start({
+      script: talk((who, n) =>
+        who === COST && n === 3
+          ? [
+              {
+                text: `본문 ${note(late)} ${early}.\n바꾼 것: ${note(late)}\n남는 반대: ${note(late)}\n한 줄: ${note(late)}`,
+              },
+            ]
+          : n === "close"
+            ? [{ text: `## 모인 곳\n\n${note(late)} ${early}` }]
+            : undefined,
+      ),
+    });
+    const { c, id, messageId } = await begin(t);
+    await statusIs(t.app, id, "awaiting_approval");
+    const people = DISCUSSION_FIXTURE.people.map((p, i) => (i === 1 ? { ...p, care: note(late) } : p));
+    await t.act(id, "approve", { mode: "analyze", people });
+    await statusIs(t.app, id, "done");
+    const places = async () => ({
+      card: JSON.stringify(await t.view(id)),
+      message: JSON.stringify(partsOf(t, messageId)),
+      document: docText(t, c),
+      page: (await t.api(t.owner, "GET", `/a/${docsOf(t, c)[0]!.id}/v/1/download?format=html`)).body,
+    });
+    for (const [where, text] of Object.entries(await places())) {
+      expect(text, where).not.toContain(early);
+      expect(text, where).toContain(late);
+    }
+    const before = await t.view(id);
+    register(late);
+    await t.app.storedRescrub!.idle();
+    for (const [where, text] of Object.entries(await places())) {
+      expect(text, where).not.toContain(late);
+      expect(text, where).toContain("앞말");
+      expect(text, where).toContain("뒷말");
+    }
+    const after = await t.view(id);
+    expect(after.turns.filter((x) => !(x.round === 3 && x.person === "p1"))).toEqual(
+      before.turns.filter((x) => !(x.round === 3 && x.person === "p1")),
+    );
+    expect(after.status).toBe("done");
+  });
+});
+
+describe("토론: a value registered after the end (C14, C17)", () => {
+  it("leaves the card and the document in its place alone — for the owner and who it is shared with", async () => {
+    const rnd = () => crypto.randomBytes(8).toString("hex");
+    const values = [`zq9$${rnd()}$&<x>`, `zq9 ${rnd()}\n  *${rnd()}*\n\n${rnd()} x`];
+    const body = `앞말 ${values[0]} 사이 ${values[1]} 뒷말.`;
+    const t = await start({
+      script: talk((who, n) => (who === COST && n === 1 ? [{ text: body }] : undefined)),
+    });
+    const { c, id } = await approved(t);
+    await statusIs(t.app, id, "done");
+    shareWithShared(t.f, c);
+    const doc = docsOf(t, c)[0]!.id;
+    const plain = (s: string) => s.replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&");
+    const read = async () =>
+      Promise.all(
+        (["owner", "shared"] as const).flatMap((who) => {
+          const get = async (url: string) => {
+            const r = await t.api(t.f.cookies[who], "GET", url);
+            expect(r.statusCode, url).toBe(200);
+            return r;
+          };
+          return [
+            get(`/api/artifacts/${doc}/versions/1`)
+              .then((r) => JSON.stringify(r.json()))
+              .then((s) => s.replaceAll("\\n", "\n")),
+            get(`/a/${doc}/v/1/download`).then((r) => r.body),
+            get(`/a/${doc}/v/1/download?format=html`).then((r) => plain(r.body)),
+          ];
+        }),
+      );
+    for (const text of await read()) expect(text).toContain(body);
+    for (const v of values) register(v);
+    await t.app.storedRescrub!.idle();
+    const masked = "앞말 [숨김] 사이 [숨김] 뒷말.";
+    for (const who of ["owner", "shared"] as const)
+      expect(turnOf((await t.view(id, t.f.cookies[who])).turns, COST, 1).body).toBe(masked);
+    for (const text of await read()) {
+      expect(text).toContain(masked);
+      expect(text).toContain(fixtureText(TIME, 1).split("\n")[0]!);
+    }
+  });
+});
+
+describe("토론: turned off (C21)", () => {
+  it("none starts, is answered or approved; what waits stays, what runs ends, what is done is read — and on again", async () => {
+    const db = createTestDb();
+    const t1 = await start({ db, script: talk((_, n) => (n === 2 ? [{ gate: "d-off" }] : undefined)) });
+    const done = await approved(t1, "끝난 주제").then(async (d) => {
+      await until(() => t1.sent(2).length === 3, "round two");
+      releaseGate("d-off");
+      await until(() => t1.sent(2).length === 4, "the fourth");
+      releaseGate("d-off");
+      await statusIs(t1.app, d.id, "done");
+      return d;
+    });
+    const waiting = await begin(t1);
+    await statusIs(t1.app, waiting.id, "awaiting_approval");
+    const asked = await begin(t1, "모호한 주제");
+    await statusIs(t1.app, asked.id, "clarifying");
+    const other = await begin(t1);
+    await statusIs(t1.app, other.id, "awaiting_approval");
+    const running = await approved(t1, "도는 주제");
+    await until(() => t1.sent(2).length === 7, "its round two");
+    await t1.app.close();
+
+    const t2 = await start({ db, on: false, family: t1.f });
+    await statusIs(t2.app, running.id, "done");
+    for (const [id, a, body] of [
+      [waiting.id, "approve", {}],
+      [asked.id, "clarify", { answer: "세 사람" }],
+    ] as const) {
+      const before = await t2.view(id);
+      expect(before.open).toBe(false);
+      const r = await t2.act(id, a, body);
+      expect([r.statusCode, r.json()]).toEqual([409, { error: "discussion_off" }]);
+      expect(await t2.view(id)).toEqual(before);
+    }
+    expect((await t2.act(other.id, "cancel")).json().status).toBe("cancelled");
+    const read = await t2.view(done.id);
+    expect([read.status, read.turns.length]).toEqual(["done", 12]);
+    expect(
+      (await t2.api(t2.owner, "GET", `/api/artifacts/${docsOf(t2, done.c)[0]!.id}/versions/1`)).statusCode,
+    ).toBe(200);
+    await t2.app.close();
+
+    const t3 = await start({ db, family: t1.f });
+    expect((await t3.act(waiting.id, "approve")).statusCode).toBe(200);
+    await statusIs(t3.app, waiting.id, "done");
+    expect((await t3.act(asked.id, "clarify", { answer: "세 사람" })).statusCode).toBe(200);
+    await statusIs(t3.app, asked.id, "awaiting_approval");
+  });
+
+  it("a row from before the column is a 깊이 조사", async () => {
+    const t = await start({ on: false });
+    const c = newChat(t);
+    t.db.$client
+      .prepare(
+        "insert into research_jobs (id, conversation_id, owner_id, message_id, status, question, created_at, updated_at) values ('old', ?, ?, 'm', 'done', '질문', 0, 0)",
+      )
+      .run(c, t.f.users.owner.id);
+    const job = (await t.api(t.owner, "GET", "/api/research/old")).json();
+    expect(job).toMatchObject({ stage: "plan", questions: [] });
+    expect(job).not.toHaveProperty("kind");
+  });
+});

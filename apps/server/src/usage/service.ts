@@ -33,6 +33,7 @@ export const PURPOSE_LABEL: Record<UsagePurpose, string> = {
   connection_test: "연결 테스트",
   dreaming: "기억 정리",
   research: "깊이 조사",
+  discussion: "토론",
   media: "미디어 생성",
   meeting_translation: "회의 번역",
   next: "이어서 할 일",

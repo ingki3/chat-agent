@@ -74,9 +74,17 @@ export type PublishInput =
    * 깊이 조사 (#211): the job's report is ready. Its title line only ("깊이 조사가 끝났어요: <주제 앞부분>") — the report's
    * content and sources never go on a lock screen.
    */
-  | { kind: "research_done"; topic: string; url: string; ref?: ResourceRefInput }
+  | { kind: "research_done"; topic: string; url: string; ref?: ResourceRefInput; discussion?: boolean }
   /** 깊이 조사 failed, was stopped, or found nothing verified: the topic line with a fixed reason. */
-  | { kind: "research_failed"; topic: string; reason: string; url: string; ref?: ResourceRefInput }
+  | {
+      kind: "research_failed";
+      topic: string;
+      reason: string;
+      url: string;
+      ref?: ResourceRefInput;
+      /** Of a 토론 (#665), here and above: its own words. */
+      discussion?: boolean;
+    }
   /**
    * 영상 생성 (#238 stage 3): the job's video is in its card. Fixed words only — never the prompt (a lock screen
    * shows it to anyone nearby).
@@ -279,16 +287,19 @@ export function compose(input: PublishInput): Composed {
     case "research_done":
       return {
         kind: input.kind,
-        title: "깊이 조사",
-        body: oneLine(`깊이 조사가 끝났어요: ${oneLine(input.topic, 30)}`, LINE_MAX),
+        title: input.discussion ? "토론" : "깊이 조사",
+        body: oneLine(
+          `${input.discussion ? "토론이" : "깊이 조사가"} 끝났어요: ${oneLine(input.topic, 30)}`,
+          LINE_MAX,
+        ),
         url: safePath(input.url),
       };
     case "research_failed":
       return {
         kind: input.kind,
-        title: "깊이 조사",
+        title: input.discussion ? "토론" : "깊이 조사",
         body: oneLine(
-          `깊이 조사를 마치지 못했어요: ${oneLine(input.topic, 24)} — ${oneLine(input.reason, 40)}`,
+          `${input.discussion ? "토론을" : "깊이 조사를"} 마치지 못했어요: ${oneLine(input.topic, 24)} — ${oneLine(input.reason, 40)}`,
           LINE_MAX,
         ),
         url: safePath(input.url),
