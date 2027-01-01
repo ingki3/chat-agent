@@ -107,13 +107,19 @@ const importedRunners = (source: ts.SourceFile): string[] =>
     return names.elements.filter((e) => !e.propertyName).map((e) => e.name.text);
   });
 
-/** `it` of `it(…)` and of `it.each(table)(…)`; undefined of any other call. */
-function runnerOf(callee: ts.Expression): string | undefined {
-  if (ts.isIdentifier(callee)) return callee.text;
-  const each = ts.isCallExpression(callee) ? callee.expression : undefined;
-  return each && ts.isPropertyAccessExpression(each) && each.name.text === "each"
-    ? each.expression.getText()
-    : undefined;
+/** A test or a group, of one shape: `it("name", () => { … })` or `it.each(table)("name", () => { … })`, a time limit last. */
+function runIn(s: ts.Statement) {
+  if (!ts.isExpressionStatement(s) || !ts.isCallExpression(s.expression)) return undefined;
+  const callee = s.expression.expression;
+  const table = ts.isCallExpression(callee) ? callee : undefined;
+  const one = table?.arguments.length === 1 && !ts.isSpreadElement(table.arguments[0]!);
+  const runner = table ? one && /^(\w+)\.each$/.exec(table.expression.getText())?.[1] : callee.getText();
+  const [name, run, limit, ...more] = s.expression.arguments;
+  if (!runner || !name || !run || (limit && !ts.isNumericLiteral(limit)) || more.length > 0) return undefined;
+  if (!ts.isStringLiteralLike(name) && !ts.isTemplateExpression(name)) return undefined;
+  if (!(ts.isArrowFunction(run) || ts.isFunctionExpression(run)) || !ts.isBlock(run.body)) return undefined;
+  const text = ts.isTemplateExpression(name) ? name.getText().slice(1, -1) : name.text;
+  return { runner, name: text, statements: run.body.statements };
 }
 
 /**
@@ -139,16 +145,9 @@ export function testNames(file: string, code: string): string[] {
   const runners = RUNNERS.filter((name) => importedRunners(source).includes(name));
   const testsIn = (statements: readonly ts.Statement[]): string[] =>
     statements.flatMap((s) => {
-      if (!ts.isExpressionStatement(s) || !ts.isCallExpression(s.expression)) return [];
-      const runner = runnerOf(s.expression.expression);
-      const [name, run, limit, ...more] = s.expression.arguments;
-      if (!runner || !runners.includes(runner) || !name || !run || more.length > 0) return [];
-      if (limit && !ts.isNumericLiteral(limit)) return [];
-      if (!(ts.isArrowFunction(run) || ts.isFunctionExpression(run)) || !ts.isBlock(run.body)) return [];
-      if (runner === "describe") return testsIn(run.body.statements);
-      if (run.body.statements.length === 0) return [];
-      if (ts.isStringLiteralLike(name)) return [name.text];
-      return ts.isTemplateExpression(name) ? [name.getText().slice(1, -1)] : [];
+      const found = runIn(s);
+      if (!found || !runners.includes(found.runner) || found.statements.length === 0) return [];
+      return found.runner === "describe" ? testsIn(found.statements) : [found.name];
     });
   return testsIn(source.statements);
 }

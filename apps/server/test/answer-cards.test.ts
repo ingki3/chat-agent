@@ -102,10 +102,21 @@ describe("the cards (#725)", () => {
       `${VITEST}it("gone"); it("gone", () => {}); it("gone", () => { /* run(); */ }); it("gone", f);`,
     ],
     ["with options", `${VITEST}it("gone", { skip: true }, ${BODY}); it("gone", { todo: true }, ${BODY});`],
-    ["with options last", `${VITEST}it("gone", ${BODY}, { skip: true });`],
-    ...["skip", "todo", "only", "skipIf(x)", "runIf(x)", "for([1])", "skip.each([1])", "each([1]).skip"].map(
-      (m): [string, string] => [`it.${m}`, `${VITEST}it.${m}("gone", ${BODY});`],
-    ),
+    [
+      "with options last",
+      `${VITEST}it("gone", ${BODY}, { skip: true }); it("gone", ${BODY}, 5, { skip: true });`,
+    ],
+    ...[
+      "skip",
+      "todo",
+      "only",
+      "skipIf(x)",
+      "runIf(x)",
+      "for([1])",
+      "skip.each([1])",
+      "each([1]).skip",
+      "each([1]).skip([1])",
+    ].map((m): [string, string] => [`it.${m}`, `${VITEST}it.${m}("gone", ${BODY});`]),
     ["test.fixme", `${PLAYWRIGHT}test.fixme("gone", ${BODY});`],
     ["under a condition", `${VITEST}if (x) { it("gone", ${BODY}); }\nx && it("gone", ${BODY});`],
     ["in a loop", `${VITEST}for (const x of xs) { it("gone", ${BODY}); }`],
@@ -117,6 +128,15 @@ describe("the cards (#725)", () => {
       (g): [string, string] => [`in ${g}`, `${VITEST}${g}("g", () => { it("gone", ${BODY}); });`],
     ),
     ["in a group with options", `${VITEST}describe("g", { skip: true }, () => { it("gone", ${BODY}); });`],
+    ...["...group", "...group, 5", "NAME", "Store"].map((g): [string, string] => [
+      `in a group called with (${g})`,
+      `${VITEST}describe(${g}, () => { it("gone", ${BODY}); });`,
+    ]),
+    [
+      "with its arguments spread",
+      `${VITEST}it(...gone, ${BODY}); it("gone", ...rest); it("gone", ${BODY}, ...rest);`,
+    ],
+    ["with its table spread", `${VITEST}it.each(...tables)("gone", ${BODY}); it.each()("gone", ${BODY});`],
   ])("C3: only the shapes agreed on are tests: not one %s", (_, code) => {
     expect(testNames("a.test.ts", code)).toEqual([]);
   });
