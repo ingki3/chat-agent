@@ -137,7 +137,7 @@ export function answerMeetingTool(
   const to = input.toSec;
   if (to !== undefined && to <= from) return BAD;
   const ranged = input.fromSec !== undefined || input.toSec !== undefined;
-  const all = meetingLines(transcript);
+  const all = meetingLines(transcript, view.names);
   const inRange = (l: MeetingLine) =>
     l.kind === "speech" && l.startMs >= from * 1000 && (to === undefined || l.startMs < to * 1000);
   const status = meetingStatus(view, all);
@@ -256,7 +256,7 @@ function keepEnd(t: string, keep: number): string {
  * go, then the last one is shortened.
  */
 export function meetingNote(view: MeetingView, transcript: MeetingTranscript): string {
-  const lines = meetingLines(transcript);
+  const lines = meetingLines(transcript, view.names);
   const recent: string[] = [];
   let units = 0;
   for (const l of [...lines].reverse().slice(0, NOTE_LINES)) {

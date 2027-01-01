@@ -349,6 +349,19 @@ export const APP_MATRIX: MatrixRow[] = [
       stranger: "forbidden",
     },
   },
+  // #660: a speaker's name — the owner only; the fixture's transcript has no speaker, so the owner is refused by that.
+  {
+    route: "PUT /api/meetings/:id/names",
+    expect: { ...OWNER_ONLY, owner: 400 },
+    fixture: meeting,
+    body: { speaker: 0, name: "홍길동", version: 0 },
+    errors: {
+      owner: "meeting_name_invalid",
+      shared: "forbidden",
+      admin: "forbidden",
+      stranger: "forbidden",
+    },
+  },
   {
     route: "POST /api/meetings/:id/finish",
     expect: { ...OWNER_ONLY, owner: 403 },

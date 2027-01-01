@@ -316,6 +316,19 @@ test(
     await page.waitForTimeout(2500);
     expect(streams.length).toBe(after);
     expect(reads).toEqual([]);
+    // #660: a speaker's name written now — its stream is opened again and every line of that speaker's has it.
+    const who = panel.locator(".meeting-line .meeting-speaker");
+    const speaker = await who.first().innerText();
+    const named = await who.getByText(speaker, { exact: true }).count();
+    await panel.getByRole("button", { name: "이름 고치기", exact: true }).click();
+    const row = panel.getByTestId("meeting-names").getByRole("listitem").filter({ hasText: speaker });
+    await row.getByRole("button", { name: "이름 적기" }).click();
+    await panel.getByLabel(`${speaker}의 이름`).fill("홍길동");
+    await panel.getByLabel(`${speaker}의 이름`).press("Enter");
+    await expect(who.getByText("홍길동", { exact: true })).toHaveCount(named);
+    expect(streams.length).toBe(after + 1);
+    expect(reads).toEqual([]);
+    await panel.getByRole("button", { name: "이름 고치기 닫기" }).click();
     // Never shared; another account is refused the stream as it is the transcript.
     const share = await page.request.post(`/api/conversations/${id}/shares`, {
       data: { target: { audience: "family" }, mode: "live" },
@@ -420,6 +433,8 @@ test(
     expect(n.said).toBe(n.returned);
     await narrow.getByTestId("meeting-fold").click();
     await expect(narrow.getByTestId("meeting-line").first()).toContainText("[00:00]");
+    // #660: the name written on the wide screen, still there.
+    await expect(narrow.locator(".meeting-line .meeting-speaker").first()).toHaveText("홍길동");
     // A long answer to its end below the panel (#279 spec v2 C2e): ①–④ on its own answer.
     await settled(page, id);
     const box3 = page.getByLabel("메시지 입력");
