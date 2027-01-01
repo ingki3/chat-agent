@@ -633,6 +633,20 @@ describe("the panel (#655)", () => {
     await t.tick();
     expect(now(t)).toBe("its turn");
   });
+  it("…or whether it runs not read while that is checked: waited for until the next check", async () => {
+    const t = await unfinished();
+    const runs = vi.mocked(conversations.activeRun);
+    runs.mockClear();
+    runs.mockRejectedValueOnce(new ApiError(500, "x"));
+    expect(await shows(t)).toBe("waiting");
+    expect(runs).toHaveBeenCalledTimes(1);
+    await expect(runs.mock.results[0]!.value).rejects.toThrow();
+    expect(now(t)).toBe("waiting");
+    ended(t);
+    await wait(2100);
+    await t.tick();
+    expect(now(t)).toBe("its turn");
+  });
   it("whether one is being made cannot be read, or the list any more: not waited for", async () => {
     const t = await unfinished({ runFails: true });
     expect(await shows(t)).toBe("its turn");
