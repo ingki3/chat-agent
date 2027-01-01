@@ -361,9 +361,19 @@ describe("the earlier components' instructions are unchanged (#367 C8, #362 C17)
     expect(sha(lines.join("\n"))).toBe("d718c2f7f0e7b3b1ece47cf06369e082e716cdcb5b51a7f5e31aaa34de3a25ae");
   });
 
-  it("pictures.md: the whole file, its front matter too (answer pictures) — pictures@1", () => {
+  it("pictures.md: the whole file, its front matter too (answer pictures) — as at pictures@1, but for the one line pictures@2 replaces", () => {
     const t = read("apps/server/instructions/pictures.md");
-    expect(versionOf(t)).toBe("1");
-    expect(sha(t)).toBe("23a39d75bc306dbec22d9da612b2880cd9a27c47153586764e2c6fc837cb0a24");
+    // pictures@2 (#657) puts three lines (when a picture goes in, not asked for too) where one was: with that line back
+    // and the version as it was, the file is pictures@1's, so its pin stays. The lines are checked in instructions.test.ts.
+    expect(versionOf(t)).toBe("2");
+    const lines = t.replace("\nversion: 2\n", "\nversion: 1\n").split("\n");
+    const added = lines.findIndex((l) => l.startsWith("- **그림을 넣는 때.**"));
+    expect(added).toBeGreaterThan(-1);
+    lines.splice(
+      added,
+      3,
+      "- 그림이 설명을 분명히 도울 때 넣는다. 생김새·장소·건물·작품·제품·동식물처럼 보면 이해가 쉬운 것이다.",
+    );
+    expect(sha(lines.join("\n"))).toBe("23a39d75bc306dbec22d9da612b2880cd9a27c47153586764e2c6fc837cb0a24");
   });
 });

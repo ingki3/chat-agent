@@ -471,11 +471,11 @@ export const SERPER_IMAGES_MAX = 100;
 const SERPER_HITS_MAX = 30;
 
 /**
- * When to add a web picture to an answer (#328, C3 a–e) — the model's call; the server refuses only a turn whose
+ * When to add a web picture to an answer (#328, #657: as `pictures@2`) — the model's call; the server refuses only a turn whose
  * user message says no (`refusesPictures`). One text for both tools that add or find pictures: `web_image_attach`
  * (web.ts) and search-google's images (listed in runs without the picture tool too, where its image search is refused).
  */
-export const WEB_IMAGE_WHEN = `Add a picture when the user wants to see pictures, or when one clearly helps the explanation — what something looks like: a place, a building, an artwork, a product, an animal or a plant. No decorative pictures and no two of the same thing: only as many as the explanation needs, at most ${WEB_IMAGE_LIMITS.perAnswer} per answer. None when the user said not to add pictures (e.g. "사진 없이", "no pictures"): the server refuses them then.`;
+export const WEB_IMAGE_WHEN = `Whether to add a picture, in this order: (1) None, and no search for one, when the user said not to add pictures (e.g. "사진 없이", "no pictures": the server refuses them then) or wants text only ("글로만"). (2) When the user wants to see pictures, add them, in an answer that compares things too. (3) When nobody asked, add one, and only when what one single thing looks like is the point of the answer: a place, a building, an artwork, a product, an animal or a plant. None in an answer that compares two or more things, or whose point is a person's face, an opinion, numbers or steps. First use an imageHandle from a page already read in this answer; if none fits or it could not be added, make at most one image search in the answer; if that gives none or you cannot search, answer without a picture. Never read more pages to get one. In every case: no decorative pictures and no two of the same thing, only as many as the explanation needs, at most ${WEB_IMAGE_LIMITS.perAnswer} per answer. You cannot see the pictures: say only what a picture was found for, and state no details of it.`;
 /**
  * What to say when a wanted picture could not be added (#328, C3 f) — only in a run that has `web_image_attach`: its
  * description, search-google's `pictureDescription` and the `pictures` instructions.
