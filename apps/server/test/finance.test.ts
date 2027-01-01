@@ -153,6 +153,37 @@ describe("market calendars (#30)", () => {
     expect(sessionDayOf("KRX", T("2026-11-16T08:30:00+09:00"))).toBe("2026-11-13");
   });
 
+  it("the 2027 substitute days and the 2028 table", () => {
+    // 노동절 and 제헌절 are public holidays since 2026: both fall on a Saturday in 2027 and get a substitute day.
+    for (const d of ["2027-05-03", "2027-07-19"]) expect(isTradingDay("KRX", d)).toBe(false);
+    // 추석 2028-10-03 falls on 개천절: the substitute day is the Thursday after the three days.
+    expect(latestTradingDay("KRX", T("2028-10-05T12:00:00+09:00"))).toBe("2028-09-29");
+    expect(isTradingDay("KRX", "2028-10-06")).toBe(true);
+    // 2028-12-31 is a Sunday: the year-end closing day is the Friday before it.
+    expect(latestTradingDay("KRX", T("2028-12-30T10:00:00+09:00"))).toBe("2028-12-28");
+    // New Year's Day 2028 is a Saturday: NYSE trades on the Friday before and the Monday after.
+    expect(isTradingDay("US", "2027-12-31")).toBe(true);
+    expect(isTradingDay("US", "2028-01-03")).toBe(true);
+    expect(isTradingDay("US", "2028-04-14")).toBe(false); // Good Friday
+    expect(isoLocal(closeInstant("US", "2028-07-03"), "America/New_York")).toBe("2028-07-03T13:00:00-04:00");
+  });
+
+  it("each covered year has its holidays in the table", () => {
+    for (const market of ["KRX", "US"] as const)
+      for (const year of CALENDAR_YEARS) {
+        const closed = Array.from({ length: 366 }, (_, i) =>
+          new Date(Date.UTC(year, 0, 1 + i)).toISOString().slice(0, 10),
+        ).filter(
+          (d) =>
+            d.startsWith(String(year)) &&
+            ![0, 6].includes(new Date(d + "T00:00:00Z").getUTCDay()) &&
+            !isTradingDay(market, d),
+        );
+        // A year named in CALENDAR_YEARS without its dates would have none.
+        expect(closed.length, `${market} ${year}`).toBeGreaterThanOrEqual(9);
+      }
+  });
+
   it("covers the years around today", () => {
     const year = new Date().getUTCFullYear();
     expect(CALENDAR_YEARS).toContain(year);

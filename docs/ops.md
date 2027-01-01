@@ -890,7 +890,7 @@ pnpm skills:status                        # 설치 상태·python·설정된 비
   - **리뷰 2차 보강:** 미국 시세가 보는 "최근 거래일 봉"은 이력의 행처럼 올바른 시각과 가격이 있는 봉이다 — 날짜만 있고 가격이 없는 빈 봉은 그날의 봉이 아니어서, 원천이 늦으면 시세는 자기 체결 시각(`stale`)과 등락을 지킨다. 환율 `previous`와 일별 행의 지난 봉은 그 하루(그 날짜 뉴욕 17:00)가 조회 시각에 끝난 봉만 종가로 찍는다 — 끝나지 않았으면 `previous`는 `asOf: null`(경고), 행은 빠진다(조회 시각을 종가 시각으로 쓰지 않는다). 한국 이력이 쓰는 시세 응답은 시세 도구와 같은 검사(`naverQuote` — 주식·ETF 응답, 가격 있음)를 통과해야 하고, 아니면 그 행은 조회 기준이다.
   - 최근 거래일이 아닌 행은 **거래일이고 그날 마감이 조회 시각에 지났을 때만** 그날의 종가다(`calendar.ts` `isClosedDay` — 위 #363의 전일 종가와 같은 판단). 주말·휴장일 날짜의 행과 아직 마감하지 않은 날의 행(개장 전 오늘 행)은 가격만 남기고 `asOf: null`(경고)이며, 그 행의 출처 라벨은 없다(#369·#379). `kind`에는 `close`가 남으므로 지침과 도구 설명이 `asOf`가 없으면 종가라고 하지 말라고 적는다. `finance_chart`의 표·그림·지표 계산에서는 그 종목의 그날 값이 빠진다(비교 차트의 날짜는 다른 종목 때문에 남을 수 있다). 쓸 수 있는 행이 하나도 없으면 `finance_not_found`다. 주간·월간 행은 **다음 봉의 시작으로만** 그 기간의 끝을 정한다(그 전 거래일의 마감): 다음 봉의 시각이 없거나, 이 봉의 시작보다 뒤가 아니거나, 조회 시각보다 뒤면 끝을 모르므로 `asOf: null`(경고)이고, 더 뒤 봉의 경계나 최신 값의 시각을 가져오지 않는다(리뷰 2차). 진행 중인 기간은 마지막 봉 하나다.
 - 결과 끝에는 `sources`(서로 다른 출처·기준 시각과 라벨, 예: `네이버 증권 · 2026-11-13 15:30 KST 종가`), `warnings`, `disclaimer`가 붙는다. `disclaimer`는 투자용 금융 도구의 결과에만 있다 — 환율 `fx_usdkrw`의 결과에는 없다(#256, `finalize`가 출처 주석과 같은 규칙 `isInvestmentTool`로 정함). 표시가 빠진 값이 있으면 그 값에 `metaMissing`이, 결과에 `finance_meta_missing` 경고가 붙는다.
-- 휴장일 표: `apps/server/src/finance/calendar.ts`의 `KRX_HOLIDAYS`·`US_HOLIDAYS`·`US_EARLY_CLOSE`(2025–2027). 표 밖의 해는 주말만 쉬는 날로 본다.
+- 휴장일 표: `apps/server/src/finance/calendar.ts`의 `KRX_HOLIDAYS`·`US_HOLIDAYS`·`US_EARLY_CLOSE`(2025–2028). 표 밖의 해는 주말만 쉬는 날로 본다. 2028년 KRX는 2027년 1월 현재의 공휴일 규칙으로 넣었다 — 정부의 2028년 월력요항이 나오면(보통 6월) 대조한다.
 
 ### 19.3 공통 금융 출력기 (출처 주석의 금융 부분)
 - 금융 결과는 출처의 한 종류다(#185, 22.0절, `docs/decisions/sources.md`). **이 답변이 금융 도구를 불렀을 때만**(실패한 호출도 부른 것이다) — 모든 사용자, 두 런타임, 중지된 답변, **예약 실행**(#33 — 같은 실행 관리자를 거친다), **서버 재시작으로 복구한 부분 답변** — 서버가 `finance_note` 부분을 붙인다(`apps/server/src/finance/checker.ts`, `runs.ts`의 `attachNoteTo` — `settle`과 `recover` 둘 다). 어느 도구가 금융 출처인지는 `apps/server/src/sources/provenance.ts` 한 곳이 정한다.
@@ -908,7 +908,7 @@ pnpm skills:status                        # 설치 상태·python·설정된 비
 - 청소년 계정(`users.youth = 1`, 14.2절)은 스킬 권한이 기본값 `"all"`이어도 **금융 스킬 네 개와 그 도구가 숨겨진다**(목록에 없고, 불러도 `finance_not_allowed`).
 - 켜려면 목록으로 이름을 적는다: `PUT /api/admin/users/<id>/skills {"skills": ["google-news-search-skill", "kr-stock-skill"]}` — `kr-stock-skill`의 도구(`kr_*`, `fx_usdkrw`)만 켜진다.
 - 어른 계정도 목록에서 금융 스킬을 빼면 그 도구가 빠진다. 실행 중에도 다음 호출부터 적용된다.
-- 매년 12월: 다음 해 KRX 휴장일(거래소 공지)과 NYSE 휴장·조기 폐장일을 `calendar.ts`에 넣고 `CALENDAR_YEARS`를 늘린다. 시험(`finance.test.ts` "covers the years around today")이 올해와 내년이 표에 없으면 실패한다.
+- 매년 12월: 다음 해의 KRX 휴장일을 거래소 공지와 대조하고, **다다음 해**의 KRX 휴장일(공지가 없으면 지금의 공휴일 규칙으로)과 NYSE 휴장·조기 폐장일을 `calendar.ts`에 넣고 `CALENDAR_YEARS`를 늘린다. 시험(`finance.test.ts` "covers the years around today")은 올해와 내년이 표에 없으면 실패하므로, 다음 해까지만 넣어 두면 1월 1일(UTC)에 모든 PR이 막힌다(2027-01-01에 실제로 있었다, #675).
 
 ### 19.5 녹화와 스냅샷 시험
 - 시험은 네트워크를 쓰지 않는다. `apps/server/test/fixtures/finance/<이름>.json`(도구, 입력, 물은 시각 `now`, URL별 응답)을 재생하고(`helpers/finance-replay.ts`), 결과를 `__snapshots__/finance/<이름>.json`과 비교한다. 출처 합치기(#400)는 합성 6개월 일봉(127거래일 — `sixMonthHistory`)으로 `finance.test.ts`·`finance-runs.test.ts`가 보고, 화면은 가짜 런타임의 `/finance history`(같은 127일, 네트워크 없음)로 `e2e/finance.spec.ts`가 본다.

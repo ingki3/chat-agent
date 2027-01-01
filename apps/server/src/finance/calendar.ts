@@ -13,7 +13,7 @@ import { localDate, localParts, offsetMinutes } from "@agentlee/shared";
  * Saturday request; when Friday is a holiday it is the latest trading day before it — further back over a run of
  * holidays (KRX: Saturday 2026-09-26 → Wednesday 09-23, Saturday 2027-01-02 → Wednesday 2026-12-30).
  *
- * Holidays are a maintained table (docs/ops.md §19.4: add next year's dates each December). A year outside the
+ * Holidays are a maintained table (docs/ops.md §19.4: each December, add the year after next). A year outside the
  * table falls back to weekends only, and the value's own trading date from the source still decides the label.
  */
 
@@ -31,11 +31,13 @@ export const SESSIONS: Record<"KRX" | "US", Session> = {
 export const FX_TIME_ZONE = "America/New_York";
 
 /** Years the holiday tables cover. */
-export const CALENDAR_YEARS = [2025, 2026, 2027] as const;
+export const CALENDAR_YEARS = [2025, 2026, 2027, 2028] as const;
 
 /**
  * KRX closed days on weekdays (KRX 휴장일 — public holidays, substitute holidays, election days, 근로자의 날 and
- * the year-end closing day).
+ * the year-end closing day: 12-31, or the last weekday before it when that is a weekend).
+ * 2028 follows the holiday rules as they stand on 2027-01-01; check it against the official calendar once that is
+ * out (docs/ops.md §19.2, §19.4).
  */
 const KRX_HOLIDAYS = new Set([
   // 2025
@@ -68,6 +70,8 @@ const KRX_HOLIDAYS = new Set([
   "2026-05-05",
   "2026-05-25",
   "2026-06-03",
+  // 2026-07-17 (제헌절) was closed too. It is past, no source has a bar for it, and the synthetic charts recorded for
+  // #402 hold that day: left out.
   "2026-08-17",
   "2026-09-24",
   "2026-09-25",
@@ -80,8 +84,10 @@ const KRX_HOLIDAYS = new Set([
   "2027-02-08",
   "2027-02-09",
   "2027-03-01",
+  "2027-05-03",
   "2027-05-05",
   "2027-05-13",
+  "2027-07-19",
   "2027-08-16",
   "2027-09-14",
   "2027-09-15",
@@ -90,6 +96,25 @@ const KRX_HOLIDAYS = new Set([
   "2027-10-11",
   "2027-12-27",
   "2027-12-31",
+  // 2028
+  "2028-01-26",
+  "2028-01-27",
+  "2028-01-28",
+  "2028-03-01",
+  "2028-04-12",
+  "2028-05-01",
+  "2028-05-02",
+  "2028-05-05",
+  "2028-06-06",
+  "2028-07-17",
+  "2028-08-15",
+  "2028-10-02",
+  "2028-10-03",
+  "2028-10-04",
+  "2028-10-05",
+  "2028-10-09",
+  "2028-12-25",
+  "2028-12-29",
 ]);
 
 /** NYSE/Nasdaq full closures on weekdays. */
@@ -128,6 +153,16 @@ const US_HOLIDAYS = new Set([
   "2027-09-06",
   "2027-11-25",
   "2027-12-24",
+  // 2028 (New Year's Day is a Saturday: not observed)
+  "2028-01-17",
+  "2028-02-21",
+  "2028-04-14",
+  "2028-05-29",
+  "2028-06-19",
+  "2028-07-04",
+  "2028-09-04",
+  "2028-11-23",
+  "2028-12-25",
 ]);
 
 /** NYSE early closes (13:00 ET). */
@@ -138,6 +173,8 @@ const US_EARLY_CLOSE = new Map([
   ["2026-11-27", "13:00"],
   ["2026-12-24", "13:00"],
   ["2027-11-26", "13:00"],
+  ["2028-07-03", "13:00"],
+  ["2028-11-24", "13:00"],
 ]);
 
 const HOLIDAYS: Record<"KRX" | "US", ReadonlySet<string>> = { KRX: KRX_HOLIDAYS, US: US_HOLIDAYS };
