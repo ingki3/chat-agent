@@ -35,6 +35,15 @@ async function start(page: Page, topic: string, status = "awaiting_approval") {
   await at(card, status);
   return card;
 }
+/**
+ * Presses a button at the end of the card, with the thread read to its end first. Playwright scrolls one just into view,
+ * where "↓ 맨 아래로" comes over it a moment after: a press then is down on the one and up on the other, no click.
+ */
+async function pressAtEnd(page: Page, button: Locator) {
+  await page.locator(".thread").evaluate((el) => el.scrollTo({ top: el.scrollHeight }));
+  await expect(page.getByRole("button", { name: "맨 아래로" })).toHaveCount(0);
+  await button.click();
+}
 /** The composer's buttons, its 보내기 (or 말하기) too, on one row. */
 const oneRow = async (page: Page) => {
   const mid = async (b: Locator) => {
@@ -77,7 +86,7 @@ test("from the topic to the record: the plan edited and approved, each text as i
   await expect(card.getByRole("button", { name: "3번째 사람 빼기" })).toBeDisabled(); // (the one who objects)
   await expect(card).toContainText("예상 4분");
   const approved = page.waitForRequest((r) => r.method() === "POST" && /\/approve$/.test(r.url()));
-  await card.getByRole("button", { name: "고친 계획으로 승인" }).click();
+  await pressAtEnd(page, card.getByRole("button", { name: "고친 계획으로 승인" }));
   expect((await approved).postDataJSON()).toEqual({
     mode: "create",
     people: [
@@ -218,7 +227,7 @@ test("asked back once, the answer makes a new plan; an edit undone; people who c
   await name(5).fill("새 사람");
   await card.getByRole("textbox", { name: "5번째 사람이 중요하게 보는 것" }).fill("빛");
   await expect(approve).toBeEnabled();
-  await card.getByTestId("discussion-cancel").click();
+  await pressAtEnd(page, card.getByTestId("discussion-cancel"));
   await at(card, "cancelled");
   await expect(card.getByTestId("discussion-ended")).toHaveText("취소했어요.");
 });
@@ -240,7 +249,7 @@ test("approved as it is and refused (400): the card stays, asks for the people a
   const first = card.getByRole("textbox", { name: "1번째 사람의 이름" });
   await expect(first).toHaveValue(NAMES[0]!);
   await first.fill("다시 적은 이름");
-  await card.getByTestId("discussion-approve").click();
+  await pressAtEnd(page, card.getByTestId("discussion-approve"));
   await at(card, "done");
   await expect(card).toContainText("다시 적은 이름");
 });
@@ -388,11 +397,11 @@ test("turned off since this page was loaded: refused with the text kept; a card 
     const response = await route.fetch();
     await route.fulfill({ response, json: { ...((await response.json()) as object), open: false } });
   });
-  await card.getByTestId("discussion-approve").click();
+  await pressAtEnd(page, card.getByTestId("discussion-approve"));
   await expect(card).toContainText(OFF);
   await expect(card.getByTestId("discussion-approve")).toHaveCount(0);
   await expect(card.getByRole("textbox", { name: "1번째 사람의 이름" })).toHaveValue("고친 이름");
-  await card.getByTestId("discussion-cancel").click();
+  await pressAtEnd(page, card.getByTestId("discussion-cancel"));
   await at(card, "cancelled");
 });
 
@@ -456,7 +465,7 @@ test("a new chat starts with a 토론; 390 and 1280 px wide, nothing is wider th
   await card.getByRole("textbox", { name: "1번째 사람의 이름" }).fill("W".repeat(20));
   await card.getByRole("textbox", { name: "1번째 사람이 중요하게 보는 것" }).fill("W".repeat(200));
   await look("3-edit");
-  await card.getByTestId("discussion-approve").click();
+  await pressAtEnd(page, card.getByTestId("discussion-approve"));
   await expect(textsOf(card, "running").first()).toBeVisible();
   await look("4-going");
   await at(card, "done", 20_000);
