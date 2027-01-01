@@ -1,6 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
 import { SON, newConversation, useAccount } from "./helpers.js";
-import { tracks, voiceMic } from "./voice-helpers.js";
+import { speak, tracks, voiceMic } from "./voice-helpers.js";
 
 // One after another: the server works on one recording at a time.
 test.describe.configure({ mode: "default" });
@@ -72,6 +72,36 @@ test("said and shown, nothing goes by itself; 보내기: sent once; its turn aga
   await expect(page.getByTestId("assistant").last()).toHaveAttribute("data-status", "complete");
   await expect(button(page, "눌러서 말하기")).toBeEnabled();
   expect(seen).toHaveLength(1);
+});
+
+test("3 s of quiet end it, a sound meanwhile does not; the button stays where it is; nothing goes by itself", async ({
+  page,
+  baseURL,
+}) => {
+  await page.setViewportSize({ width: 360, height: 740 });
+  await useAccount(page, SON);
+  await voiceMic(page, true);
+  await madeUp(page);
+  const seen = await sends(page);
+  const c = await newConversation(page.request, baseURL!, `조용하면 끝 ${Date.now()}`);
+  await page.goto(`/c/${c.id}`);
+  await button(page, "말하기").click();
+  await listen(page);
+  const at = () => button(page, "다 말했어요").boundingBox();
+  const before = await at();
+  await speak(page, 1000);
+  await expect(panel(page)).toContainText("초 뒤에 끝내요");
+  expect(await at()).toEqual(before);
+  const stopped = await speak(page, 800);
+  await expect(panel(page)).not.toContainText("초 뒤에 끝내요");
+  expect(await tracks(page)).toEqual(["live"]);
+  await expect(panel(page)).toContainText("이렇게 들었어요");
+  expect((await page.evaluate(() => Date.now())) - stopped).toBeGreaterThan(2500);
+  expect(await tracks(page)).toEqual(["ended"]);
+  await page.waitForTimeout(2500);
+  expect(seen).toEqual([]);
+  await button(page, "보내기").click();
+  await expect.poll(() => seen).toEqual([WORDS]);
 });
 
 test("a new chat's first words: the panel goes along to its conversation, and the time of its reply", async ({

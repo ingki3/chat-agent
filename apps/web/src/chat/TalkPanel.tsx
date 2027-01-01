@@ -48,7 +48,7 @@ export function TalkPanel(props: {
     </GoingButton>
   );
   let title: ReactNode;
-  let hint: string;
+  let hint: ReactNode;
   let left: ReactNode = null;
   let mic: ReactNode = null;
   let wrong = false;
@@ -93,9 +93,30 @@ export function TalkPanel(props: {
         듣는 중 <Elapsed since={s.startedAt} />
       </>
     );
-    hint = "다 말했으면 한 번 더 눌러 주세요.";
+    const counted = typeof s.hush === "number";
+    // The count is not read out: the microphone would hear it. Nor is what stands there read anew after it.
+    hint = (
+      <>
+        {counted && <span aria-hidden>{s.hush}초 뒤에 끝내요. 이어서 말해도 돼요.</span>}
+        <span className={counted ? "sr-only" : undefined}>
+          {s.hush === "unheard"
+            ? "말소리가 잘 들리지 않아요. 다 말했으면 단추를 눌러 주세요."
+            : s.hush === "blind"
+              ? "여기서는 저절로 끝나지 않아요. 다 말했으면 단추를 눌러 주세요."
+              : "말을 멈추면 3초 뒤에 끝나요. 누르면 바로 끝나요."}
+        </span>
+      </>
+    );
     left = cancel;
-    mic = <Mic key="done" name="다 말했어요" icon="✓" on onClick={() => voice.finish()} />;
+    mic = (
+      <Mic
+        key="done"
+        name="다 말했어요"
+        icon={counted ? `${s.hush}` : "✓"}
+        on
+        onClick={() => voice.finish()}
+      />
+    );
   } else {
     const asking = s.phase === "asking";
     title = asking ? "마이크를 여는 중…" : "글로 바꾸는 중…";

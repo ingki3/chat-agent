@@ -1,6 +1,7 @@
 import { DICTATION_LIMITS, MEETING_MIME } from "@agentlee/shared";
 import { errorCode } from "../api.js";
 import { CAPTURE_FAILURE_TEXT, openSource } from "../meeting/capture.js";
+import { watchQuiet, type Hush } from "./quiet.js";
 
 /**
  * Speech into the composer (#477): one recorder per composer, outside React, so what blocks a send (`busy`) is read
@@ -20,8 +21,10 @@ export type DictationState = {
   note: DictationNote | null;
   /** A send was asked for meanwhile: said beside the composer. */
   held: boolean;
-  /** Another recording was being worked on: this one is asked for again (`start`'s `again`). */
+  /** Another recording was being worked on: this one is asked for again (`start`'s `panel`). */
   waiting: boolean;
+  /** The panel's (#655), while it listens: the seconds of quiet left until it ends by itself. */
+  hush: Hush;
 };
 
 export const DICTATION_TEXT = {
@@ -52,11 +55,19 @@ type Run = {
   timer: ReturnType<typeof setTimeout> | undefined;
   request: AbortController;
   capped: boolean;
-  /** Another recording being worked on: asked again for a while (the talking panel's, #655). */
-  again: boolean;
+  /** The talking panel's (#655): quiet ends it, and it is asked again while another recording is worked on. */
+  panel: boolean;
+  unwatch?: () => void;
 };
 
-const IDLE: DictationState = { phase: "idle", startedAt: 0, note: null, held: false, waiting: false };
+const IDLE: DictationState = {
+  phase: "idle",
+  startedAt: 0,
+  note: null,
+  held: false,
+  waiting: false,
+  hush: null,
+};
 const failure = (text: string): DictationNote => ({ text, error: true });
 
 export class Dictation {
@@ -102,8 +113,8 @@ export class Dictation {
     if (this.#state.note) this.#set({ note: null });
   }
 
-  /** `again`: while another recording is being worked on, this one is asked for again for a while (#655). */
-  start(account: string | undefined, again = false): void {
+  /** `panel`: 3 s of quiet end it, and while another recording is worked on it is asked for again for a while (#655). */
+  start(account: string | undefined, panel = false): void {
     if (this.#run) return;
     const run: Run = {
       account,
@@ -113,7 +124,7 @@ export class Dictation {
       timer: undefined,
       request: new AbortController(),
       capped: false,
-      again,
+      panel,
     };
     this.#run = run;
     this.#set({ ...IDLE, phase: "asking" });
@@ -165,6 +176,12 @@ export class Dictation {
       this.finish();
     }, DICTATION_LIMITS.maxSeconds * 1000);
     this.#set({ phase: "listening", startedAt: Date.now() });
+    if (run.panel)
+      run.unwatch = watchQuiet(stream, (hush) => {
+        if (this.#run !== run || this.#state.phase !== "listening") return;
+        if (hush === 0) this.finish();
+        else if (hush !== this.#state.hush) this.#set({ hush });
+      });
   }
 
   /** 끝내기 (or two minutes): the microphone closes now; the recorder's last data is waited for, briefly. */
@@ -174,8 +191,9 @@ export class Dictation {
     if (Date.now() - this.#state.startedAt < DICTATION_LIMITS.minMs)
       return this.#end(run, failure(DICTATION_TEXT.short));
     clearTimeout(run.timer);
+    run.unwatch?.();
     run.timer = setTimeout(() => this.#end(run, failure(DICTATION_TEXT.failed)), DICTATION_LIMITS.lastDataMs);
-    this.#set({ phase: "closing" });
+    this.#set({ phase: "closing", hush: null });
     try {
       run.rec?.stop();
     } catch {
@@ -201,7 +219,7 @@ export class Dictation {
         break;
       } catch (e) {
         const code = errorCode(e);
-        if (code === "dictation_busy" && run.again && this.#run === run) {
+        if (code === "dictation_busy" && run.panel && this.#run === run) {
           until = Math.min(until, Date.now() + DICTATION_LIMITS.busyMs);
           this.#set({ waiting: true });
           await new Promise((r) => setTimeout(r, DICTATION_LIMITS.busyEveryMs));
@@ -239,11 +257,12 @@ export class Dictation {
     this.#run = null;
     this.#release(run);
     run.request.abort();
-    this.#set({ phase: "idle", note, held: false });
+    this.#set({ phase: "idle", note, held: false, hush: null });
   }
 
   #release(run: Run): void {
     clearTimeout(run.timer);
+    run.unwatch?.();
     run.parts = [];
     try {
       if (run.rec && run.rec.state !== "inactive") run.rec.stop();
