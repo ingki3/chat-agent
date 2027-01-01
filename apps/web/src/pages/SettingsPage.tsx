@@ -9,6 +9,7 @@ import {
   resetFigureSize,
   setFigureSize,
 } from "../figure-size.js";
+import { nextStepsOn, setNextStepsOn } from "../chat/next-steps.js";
 import { TopBar } from "../Shell.js";
 import { getTheme, setTheme, type ThemeChoice } from "../theme.js";
 import { DefaultsPanel } from "./DefaultsPanel.js";
@@ -58,6 +59,7 @@ export function SettingsPage({
             ))}
           </div>
           <FigureSizeForm />
+          <NextStepsSwitch />
         </section>
         <section className="panel" aria-labelledby="instructions-h">
           <h2 id="instructions-h">내 지침</h2>
@@ -89,6 +91,39 @@ export function SettingsPage({
         )}
       </div>
     </>
+  );
+}
+
+/** 이어서 할 일 (#668): this browser's — it moves only once it is kept. */
+function NextStepsSwitch() {
+  const [on, setOn] = useState(nextStepsOn);
+  const [failed, setFailed] = useState(false);
+  return (
+    <div data-testid="next-steps-setting">
+      <h3>이어서 할 일</h3>
+      <label className="row">
+        <input
+          type="checkbox"
+          checked={on}
+          onChange={(e) => {
+            const want = e.target.checked;
+            const kept = setNextStepsOn(want);
+            setFailed(!kept);
+            if (kept) setOn(want);
+          }}
+        />{" "}
+        답 아래에 이어서 할 일 추천 보기
+      </label>
+      <p className="muted small">
+        답이 끝나면 이어서 부탁할 만한 일을 단추로 보여 줘요. 누르면 단추에 적힌 글이 그대로 보내져요. 끄면
+        다음 답부터 만들지 않고, 이 브라우저에만 저장돼요.
+      </p>
+      {failed && (
+        <p className="error small" role="alert">
+          이 브라우저에 저장하지 못했어요.
+        </p>
+      )}
+    </div>
   );
 }
 

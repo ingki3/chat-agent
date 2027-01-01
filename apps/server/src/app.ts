@@ -756,7 +756,8 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
           new FakeRuntime({
             id: "codex",
             runTools: true,
-            models: [{ id: "fake-codex", label: "Fake Codex", efforts: [] }],
+            // (Its one model is its cheap one too: what is written beside the chat stays on it, #668.)
+            models: [{ id: "fake-codex", label: "Fake Codex", efforts: [], cheap: true }],
           }),
         );
     } else if (!opts.runtimes) {
@@ -1357,6 +1358,7 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
         resolve: (input) => connections.access.resolve(input),
         runFailed: (run, code, info) => connections.runFailed(run, code, info),
         runSucceeded: (run) => connections.runSucceeded(run),
+        limitedUntil: (id, model) => connections.access.connectionLimitedUntil(id, model),
       },
       log: app.log,
       ...(errors ? { errors } : {}),
@@ -1879,6 +1881,7 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
       fileTools,
       memory,
       activeRun: (conversationId) => !!runManager.active(conversationId),
+      stopNext: (conversationId) => runManager.stopNext(conversationId),
       notifications: () => app.notifications,
       usage,
       forgetSession: (ref) => deletion.orphan(ref),

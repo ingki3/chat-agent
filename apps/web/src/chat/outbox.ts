@@ -145,6 +145,11 @@ export type ComposerSlot = {
   writable: boolean;
   /** Puts the entry's text (and its files, when they fit) into the composer; false when it cannot now. */
   take: (e: Outgoing) => Promise<boolean>;
+  /**
+   * Sends these words as its own, now (#668) — true once the outbox has them; kept out, it says why beside it. Null
+   * while something is in the composer, or it is spoken into.
+   */
+  say?: ((text: string) => boolean) | null;
 };
 
 /** Whether the list already shows this entry's message. */
@@ -505,6 +510,11 @@ export class Outbox {
 
   composerSlot(id: string | null): ComposerSlot | undefined {
     return id ? this.#composers.get(id) : undefined;
+  }
+
+  /** The composer on screen that sends to this conversation. */
+  composerOf(target: string): ComposerSlot | undefined {
+    return [...this.#composers.values()].find((c) => c.target === target);
   }
 
   hasComposer(id: string | null): boolean {

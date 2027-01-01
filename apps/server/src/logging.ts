@@ -262,6 +262,9 @@ export const LOG_EVENTS = [
   "conversation.sessions_retired",
   "conversation.forget_failed",
   "schedule.proposed",
+  // 이어서 할 일 (#668): suggestions given under an answer (how many), one of them pressed — IDs only, never a word of one.
+  "next.given",
+  "next.used",
   // 내 지침 deletion linkage (#144): how many items went and how many sessions are to be forgotten — never the text.
   "memory.items_unlinked",
   "memory.sessions_reclaimed",

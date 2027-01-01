@@ -575,6 +575,7 @@ export const usageRecords = sqliteTable(
         "research",
         "media",
         "meeting_translation",
+        "next",
       ],
     }).notNull(),
     /** All input tokens, cached ones included (as the adapter contract reports them). */
