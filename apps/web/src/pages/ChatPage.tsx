@@ -1258,28 +1258,46 @@ export function NewChatPage() {
     void defaults.refetch();
     throw new ApiError(0, chipNow.current.why);
   };
-  const go = async (key: string, as?: SendAs) => {
-    // A first message queued: this new chat is the account's no longer — the next one starts afresh (#376 U3).
+  /**
+   * All a first message and a first 🔬 question do before their own request (#687): the chip's choice, the
+   * conversation, its settings. `known`: told the conversation as soon as it is known, before its settings.
+   */
+  const prepare = async (as?: SendAs, known?: (id: string) => void): Promise<string> => {
+    // Something queued or asked: this new chat is the account's no longer — the next one starts afresh (#376 U3).
     big?.releaseChat(slot);
-    let id: string;
     try {
-      // Waits for a preview still on its way; a failed one stops the send (its error shows under the composer).
+      // Waits for a preview still on its way; a failed one stops it (its error shows under the composer).
       const sent = await settled(as);
       const made = await make(undefined, sent);
       await stillHere();
-      id = made.id;
-      // Its conversation, as soon as it is known: refused after this (its settings), it comes back with its files
-      // there (listed in the sidebar from now on).
-      outbox.patch(key, { target: id });
-      void qc.invalidateQueries({ queryKey: CONVERSATIONS_KEY });
+      known?.(made.id);
       await fit(made, sent);
+      return made.id;
+    } catch (err) {
+      // Nothing of it reached the server: the next one of a new chat going on is checked again (#376 review 4).
+      if (!outbox.closed) target.sendRefused();
+      throw err;
+    }
+  };
+  /** Moves to its conversation — only the screen that sent it, still on view and where it was (a link clicked wins). */
+  const moveThere = (id: string, handover: Handover) => {
+    if (alive.current && window.location.pathname === "/")
+      navigate(`/c/${id}`, { state: { handover } satisfies HandoverState });
+  };
+  const go = async (key: string, as?: SendAs) => {
+    let id: string;
+    try {
+      id = await prepare(as, (made) => {
+        // Its conversation, as soon as it is known: refused after this (its settings), it comes back with its files
+        // there (listed in the sidebar from now on).
+        outbox.patch(key, { target: made });
+        void qc.invalidateQueries({ queryKey: CONVERSATIONS_KEY });
+      });
     } catch (err) {
       if (outbox.closed) return;
       // Its conversation was deleted meanwhile (the server says so): the next send makes a new one.
       const gone = isGone(err);
       if (gone) dropCreated(slot);
-      // Nothing of it reached the server: the next send of a new chat going on is checked again (#376 review 4).
-      target.sendRefused();
       // Nothing was sent: back to the composer — here; with this screen gone, in its conversation (its files are
       // there), or on the next new-chat screen when it has none.
       outbox.fail(key, "refused", errorText(err), errorCode(err), gone);
@@ -1300,9 +1318,7 @@ export function NewChatPage() {
     // Sent to it: the next new chat starts a conversation of its own (#376).
     big?.forgetNewChat(id);
     void qc.invalidateQueries({ queryKey: CONVERSATIONS_KEY });
-    // Only the screen that sent it, still on view, and still where it was (a link clicked meanwhile wins).
-    if (alive.current && window.location.pathname === "/")
-      navigate(`/c/${id}`, { state: { handover: held.current } satisfies HandoverState });
+    moveThere(id, held.current);
     await sendEntry(qc, outbox, key);
   };
   // A conversation made here and found deleted: the next send makes a new one.
@@ -1318,19 +1334,9 @@ export function NewChatPage() {
   const startResearch = async (text: string, fileIds: string[], as?: SendAs) => {
     // Before its request (the chip choice, the conversation, its settings): nothing was asked — a `PreSendError`, so a
     // message it took is refused as it was, never "maybe asked" (r12).
-    // A first question asked: this new chat is the account's no longer (#376 U3).
-    big?.releaseChat(slot);
-    let id: string;
-    try {
-      const sent = await settled(as);
-      const made = await make(undefined, sent);
-      id = made.id;
-      await fit(made, sent);
-    } catch (e) {
-      // Nothing was asked: the next question (or send) of a new chat going on is checked again (#376 review 4).
-      target.sendRefused();
+    const id = await prepare(as).catch((e: unknown) => {
       throw new PreSendError(e);
-    }
+    });
     try {
       const r = await research.start(id, text, fileIds);
       // Its files went with the question (#376 U3): sent in the account's list — an older read never brings them back.
