@@ -2150,8 +2150,8 @@ export const meetingPieces = sqliteTable(
 );
 
 /**
- * #660: the names a meeting's owner wrote for its speaker numbers, once the numbers no longer change ("": this number
- * stays a number).
+ * #660: a meeting's names for its speaker numbers, once the numbers no longer change: written by its owner ("": this
+ * number stays a number), or found by the minutes run — then `line` is the transcript line (`seq.index`) it is in.
  */
 export const meetingSpeakerNames = sqliteTable(
   "meeting_speaker_names",
@@ -2161,6 +2161,7 @@ export const meetingSpeakerNames = sqliteTable(
       .references(() => meetings.conversationId, { onDelete: "cascade" }),
     speaker: integer("speaker").notNull(),
     name: text("name").notNull(),
+    line: text("line"),
     updatedAt: integer("updated_at").notNull(),
   },
   (t) => [primaryKey({ columns: [t.meetingId, t.speaker] })],

@@ -6,6 +6,7 @@ import {
   ARTIFACT_READ_TOOL,
   ARTIFACT_UPDATE_TOOL,
 } from "@agentlee/mcp-tools/artifacts";
+import { MEETING_NAMES_TOOL } from "@agentlee/mcp-tools/meeting";
 import type { Db } from "../db/client.js";
 import { artifacts, conversations } from "../db/schema.js";
 import { readHtml, type HtmlSink } from "../public-links/html-links.js";
@@ -89,6 +90,21 @@ const textShowsKnown = (kind: ArtifactKind | undefined, content: string): boolea
 
 const READ_KINDS: readonly ArtifactKind[] = ["html", "svg", "markdown"];
 
+/** A tool's name without our prefix (a runtime reports it either way). */
+const bare = (name: string) => (name.startsWith(OUR_TOOL_PREFIX) ? name.slice(OUR_TOOL_PREFIX.length) : name);
+
+/**
+ * `meeting_speaker_names` (#660) is recorded as how many speakers it named, and one fixed line in place of every answer
+ * — also of a call refused or in another shape: a name that did not hold, and why it was offered, stay nowhere.
+ */
+function namesCall(input: unknown): { speakers: number } {
+  const given = (input as { speakers?: unknown } | null)?.speakers;
+  // (A recorded call, read again: its number.)
+  const n = Array.isArray(given) ? given.length : given;
+  return { speakers: typeof n === "number" && Number.isInteger(n) && n >= 0 && n <= 1000 ? n : 0 };
+}
+const NAMES_ANSWER = "이름은 대본에서 볼 수 있어요. 이 기록에는 남기지 않아요.";
+
 /** The kind (it never changes) of an artifact of this conversation, its owner's own; of any other id, none (#543). */
 export const kindIn =
   (db: Db, conversationId: string) =>
@@ -115,7 +131,8 @@ export function callShown(
   input: unknown,
   kindOf: (artifactId: string) => ArtifactKind | undefined,
 ): unknown {
-  const tool = name.startsWith(OUR_TOOL_PREFIX) ? name.slice(OUR_TOOL_PREFIX.length) : name;
+  const tool = bare(name);
+  if (tool === MEETING_NAMES_TOOL.name) return namesCall(input);
   const makes = tool === ARTIFACT_CREATE_TOOL.name;
   if (!makes && tool !== ARTIFACT_UPDATE_TOOL.name) return input; // these two names, no other tool's
   if (!input || typeof input !== "object" || !knownSecrets.size()) return input;
@@ -152,6 +169,7 @@ const READ_FIELDS = new Set(
  */
 export function readRecorded(name: string | undefined, output: unknown): unknown {
   if (name === undefined) return null;
+  if (bare(name) === MEETING_NAMES_TOOL.name) return NAMES_ANSWER;
   const tool = ARTIFACT_READ_TOOL.name;
   if (name !== tool && name !== `${OUR_TOOL_PREFIX}${tool}`) return output; // these two names, no other tool's
   if (!output || typeof output !== "object" || Array.isArray(output)) return null;

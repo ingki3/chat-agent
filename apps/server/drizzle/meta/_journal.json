@@ -330,6 +330,13 @@
       "when": 1798732072943,
       "tag": "0046_meeting_speaker_names",
       "breakpoints": true
+    },
+    {
+      "idx": 47,
+      "version": "6",
+      "when": 1798773319364,
+      "tag": "0047_meeting_found_names",
+      "breakpoints": true
     }
   ]
 }

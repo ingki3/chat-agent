@@ -26,7 +26,6 @@ import {
   MEETING_TRANSLATION_TEXT,
   meetingLineText,
   meetingLines,
-  meetingSpeaker,
   meetingStamp,
   type ChangeSettingsRequest,
   type ChatSettings,
@@ -58,7 +57,7 @@ import {
   type Source,
   type SourceMode,
 } from "./capture.js";
-import { SpeakerNames, type Naming } from "./SpeakerNames.js";
+import { SpeakerNames, speakerShown, type Naming } from "./SpeakerNames.js";
 import { MeetingFollow, viewCheck, type MeetingFollowState } from "./stream.js";
 
 /**
@@ -447,7 +446,7 @@ export function meetingStatusText(v: Pick<MeetingView, "status" | "finalPass" | 
 /** The transcript's header (stage ④): provisional while recording; final, or kept provisional, once it is over. */
 export function transcriptHead(v: Pick<MeetingView, "status" | "finalPass"> | undefined): string {
   if (v?.finalPass === "final")
-    return "받아쓰기 · 화자 구분을 마쳤어요(전체 녹음 기준). 이름은 회의록에서 추정해요.";
+    return "받아쓰기 · 화자 구분을 마쳤어요(전체 녹음 기준). 이름은 회의록을 만들 때 대화에서 찾아요.";
   if (v?.finalPass === "kept") return "받아쓰기 · 화자 번호는 임시예요(최종 정리를 하지 못했어요).";
   if (v?.status === "stopped" || v?.status === "ended") return "받아쓰기 · 화자 번호는 임시예요.";
   return "받아쓰기 · 화자 번호는 임시예요(회의가 끝난 뒤 다시 정리해요).";
@@ -957,7 +956,7 @@ export function MeetingPanel({
   };
   // What the transcript list shows: the words from the shared cache, each translation from this panel's source only.
   const shown = shownTranscript(transcript.data, tr.source, withTranslations);
-  // #660: a written name is a number's in the transcript of its own state only: a newer state beside older words (a
+  // #660: a name is a number's in the transcript of its own state only: a newer state beside older words (a
   // stop answered by a meeting already over) waits for the stream's next snapshot — no names, nothing to write.
   const sameVersion = !!v && shown?.version === v.version;
   const shownLines = shown ? meetingLines(shown, sameVersion ? v.names : undefined) : [];
@@ -1322,9 +1321,7 @@ export function Transcript({
             l.kind === "speech" ? (
               <p key={l.id} className="meeting-line" data-testid="meeting-line">
                 <span className="meeting-time">[{meetingStamp(l.startMs)}]</span>{" "}
-                {l.speaker !== null && (
-                  <span className="meeting-speaker">{l.name ?? meetingSpeaker(l.speaker)}</span>
-                )}{" "}
+                {l.speaker !== null && <span className="meeting-speaker">{speakerShown(l)}</span>}{" "}
                 <span data-testid="meeting-line-text">{l.text}</span>
                 {/* #287: the translation under the original (which stays as it is) — muted; hidden by choice. */}
                 {l.translation && !hideTranslation && (

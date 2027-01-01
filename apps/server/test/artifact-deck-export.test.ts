@@ -147,6 +147,141 @@ describe.skipIf(!BROWSER)("a deck's files (real headless shell)", { timeout: 120
       expect(ink.slice(n * 900 + 20, (n + 1) * 900 - 4).some((dark) => dark > 0)).toBe(true);
   });
 
+  it("PDF: the report style's first block goes on to the next page when it has no room under the heading; no page has the number alone (#621)", async () => {
+    const fence = (lang: string, spec: unknown) => `\`\`\`${lang}\n${JSON.stringify(spec)}\n\`\`\``;
+    const more = "the visitors of both days are counted and the hours of the month after are set";
+    const timeline = (n: number, detail: boolean) =>
+      fence("timeline", {
+        title: "plan",
+        events: Array.from({ length: n }, (_, i) => ({
+          date: `d${i + 1}z`,
+          title: `t${i + 1}z`,
+          ...(detail ? { detail: `${more} m${i + 1}z` } : {}),
+        })),
+      });
+    const note = `> [!NOTE]\n${Array.from({ length: 20 }, (_, i) => `> d${i + 1}z t${i + 1}z\n>`).join("\n")}`;
+    const chart = fence("chart", {
+      type: "bar",
+      source: "whence",
+      labels: ["left", "right"],
+      series: [{ name: "n", values: [1, 2] }],
+    });
+    // Items of several lines, the first and the last marked, under a heading that leaves them less room than they need.
+    const box = (...paragraphs: string[][]) =>
+      `> [!NOTE]\n${paragraphs.map((lines) => lines.map((l) => `> ${l}`).join("\n")).join("\n>\n")}`;
+    const lines = (k: number, n: number) =>
+      Array.from({ length: n }, (_, i) => (i === 0 ? `d${k}z\\` : i < n - 1 ? "line\\" : `t${k}z`));
+    const long = (k: number, n: number) => `d${k}z ${"word ".repeat(n)}t${k}z`;
+    const low = (words: number, block: string) => `## head ${"word ".repeat(words)}\n\n${block}`;
+    const cards = [1, 2, 3, 4, 5, 6].map((k) => ({
+      label: `d${k}z`,
+      value: "12",
+      delta: "3",
+      note: `${"word ".repeat(28)}t${k}z`,
+    }));
+    const foot = {
+      title: "t",
+      source: `d7z ${"가나다 ".repeat(46)}t7z`,
+      note: `d8z ${"가나다 ".repeat(72)}t8z`,
+    };
+    const columns = [1, 2].map((k) => ({
+      title: `c${k}`,
+      summary: long(k, 56),
+      pros: ["word ".repeat(28), "word ".repeat(28)],
+      note: "n",
+    }));
+    const names = [1, 2, 3].map((k) => ({ title: `d${k}z ${"가나다 ".repeat(22)}t${k}z`, pros: ["p"] }));
+    // Each slide, and on how many pages it is. What fits under the heading is on one, as before.
+    const slides: [markdown: string, pages: number, items: number][] = [
+      [`## head\n\n${timeline(4, true)}`, 1, 4],
+      [`## head\n\n${timeline(8, true)}`, 2, 8],
+      [`## head\n\n${timeline(6, false)}`, 1, 6],
+      [`## head\n\n${timeline(10, false)}`, 2, 10],
+      [`topic\n\n## head\n\n${timeline(8, true)}`, 2, 8],
+      [timeline(10, true), 2, 10],
+      [`## head\n\n${note}`, 2, 20],
+      // Not right under the heading: it begins on the next page, as before.
+      [`## head\n\nunder\n\n${timeline(10, true)}`, 3, 10],
+      [`## head\n\n${box(lines(1, 10), lines(2, 10))}`, 2, 2],
+      [
+        `## head\n\n${box(lines(1, 9), ["```", "d2z", ...Array<string>(8).fill("line"), "t2z", "```"])}`,
+        2,
+        2,
+      ],
+      [`## head\n\n${box(lines(1, 14), [`### ${long(2, 50)}`])}`, 2, 2],
+      [low(60, fence("stats", { title: "t", items: cards, source: long(7, 36), note: long(8, 56) })), 2, 8],
+      [
+        low(85, fence("stats", { items: cards.map(({ label, value }) => ({ label, value })), ...foot })),
+        2,
+        8,
+      ],
+      [low(96, fence("compare", { columns })), 2, 2],
+      [low(122, fence("compare", { columns: names })), 2, 3],
+    ];
+    const pdf = await render(
+      "pdf",
+      slides.map(([markdown]) => markdown),
+      "conclusion",
+    );
+    const all = (await readPdf(pdf)).pages.map((p) => p.replace(/\s+/g, ""));
+    for (const p of all) expect(p).not.toMatch(/^\d*(topic)?$/);
+    // A slide's first page begins with its number.
+    const starts = slides.map((_, i) =>
+      all.findIndex((p) => new RegExp(`^${i + 1}(topic)?(head|plan)`).test(p)),
+    );
+    for (const [i, [markdown, count, items]] of slides.entries()) {
+      expect(starts[i], `slide ${i}`).toBeGreaterThanOrEqual(0);
+      const pages = all.slice(starts[i], starts[i + 1]);
+      expect(pages, `slide ${i}`).toHaveLength(count);
+      // Everything once and in its order, as it was written; every item whole on its page.
+      const marks = (text: string) => text.match(/[dtm]\d+z/g) ?? [];
+      expect(pages.flatMap(marks), `slide ${i}`).toEqual(marks(markdown));
+      const where = Array.from({ length: items }, (_, k) =>
+        pages.flatMap((p, n) => (marks(p).some((m) => m.slice(1) === `${k + 1}z`) ? [n] : [])),
+      );
+      expect(
+        where.filter((on) => on.length !== 1),
+        `slide ${i}`,
+      ).toEqual([]);
+      if (markdown.includes("under")) expect(where[0]).toEqual([1]);
+    }
+    // Only an item longer than a page is cut, between its lines: none is lost, and the number is not alone.
+    const tall = Array.from({ length: 40 }, (_, i) => `d${i + 1}z${i < 39 ? "\\" : ""}`);
+    const cut = (await readPdf(await render("pdf", [`## head\n\n${box(tall)}`], "conclusion"))).pages;
+    expect(cut.flatMap((p) => p.match(/d\d+z/g) ?? [])).toEqual(tall.map((l) => l.replace("\\", "")));
+    for (const p of cut) expect(p).not.toMatch(/^\s*\d*\s*$/);
+    // No letter over the edge of its page.
+    for (const { str, y } of (await readPdfItems(pdf)).filter((t) => t.str.trim()))
+      expect(y > 5 && y < 530, str).toBe(true);
+    // A chart is never cut from its source: under a heading of any length the two are on one page, the heading on the first.
+    const charts = Array.from({ length: 10 }, (_, k) => `## head ${"word ".repeat(1 + k * 9)}\n\n${chart}`);
+    const drawn = (await readPdf(await render("pdf", charts, "conclusion"))).pages.map((p) =>
+      p.replace(/\s+/g, ""),
+    );
+    for (const p of drawn) {
+      expect(p).not.toMatch(/^\d*$/);
+      expect(p.includes("left")).toBe(p.includes("whence"));
+    }
+    expect(drawn.filter((p) => p.includes("whence"))).toHaveLength(10);
+    expect(drawn.length).toBeGreaterThan(10);
+    // The other styles leave no such page, and are as they were.
+    const other = await readPdf(await render("pdf", [`## head\n\n${note}`], "evidence"));
+    expect(other.pages[0]!.trim()).toBe("head");
+    // Of every height around a page's: none leaves a page empty, before it or, by the space under it, after it.
+    const heights = [6, 7, 8].flatMap((n) =>
+      Array.from({ length: n + 1 }, (_, k) => {
+        const events = Array.from({ length: n }, (_, i) => ({
+          date: "2026",
+          title: `t${i + 1}z`,
+          ...(i < k ? { detail: "counted" } : {}),
+        }));
+        return `## head\n\n${fence("timeline", { events })}`;
+      }),
+    );
+    const { pages } = await readPdf(await render("pdf", heights, "conclusion"));
+    expect(pages.filter((p) => /^\s*\d*\s*$/.test(p))).toEqual([]);
+  });
+
   it.each(["evidence", "bigword"] as const)(
     "%s: everything of a slide is in the PDF once, however much; no page is empty; the first slide fills its part of the picture (#591 C9)",
     async (style) => {
