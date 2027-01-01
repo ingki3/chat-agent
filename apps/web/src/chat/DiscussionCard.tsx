@@ -23,7 +23,6 @@ import "./discussion.css";
  */
 const DISCUSSION: JobKind<DiscussionJob> = {
   name: "discussion",
-  always: true,
   api: discussion,
   parse: (raw) => DiscussionJob.safeParse(raw),
   // Of the same version, the one arriving now: only whether it is open can differ (a restart).
