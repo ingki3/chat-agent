@@ -30,6 +30,7 @@ import { guideCommand } from "./fake-guides.js";
 import { readReferences, switchSteps, type ReadReferences } from "./fake-switch.js";
 import { memorySteps } from "./fake-memory.js";
 import { dreamingSteps } from "./fake-dreaming.js";
+import { discussionSteps } from "./fake-discussion.js";
 import { researchSteps } from "./fake-research.js";
 import { translationSteps } from "./fake-translate.js";
 import {
@@ -676,6 +677,8 @@ export const defaultScript: FakeScript = (input, memory, lastChart) => {
   if (dreaming) return dreaming;
   const research = researchSteps(t);
   if (research) return research;
+  const discussion = discussionSteps(t);
+  if (discussion) return discussion;
   const switched = switchSteps(t);
   if (switched) return switched;
   const remembered = memorySteps(t);

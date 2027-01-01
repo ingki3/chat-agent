@@ -1,12 +1,16 @@
 import crypto from "node:crypto";
 import { EventEmitter } from "node:events";
 import {
+  DISCUSSION_FAILURE_TEXT,
+  DISCUSSION_LIMITS,
   locatorLabel,
   RESEARCH_LIMITS,
   ResearchBackendId,
+  type ApproveDiscussionRequest,
   type FileLocator,
   type MessagePart,
   ResearchErrorCode,
+  type ResearchKind,
   type ResearchPhase,
   type ResearchPlan,
   type ResearchScope,
@@ -40,6 +44,16 @@ import type { SourceStore } from "../web/sources.js";
 import { activityOf, type LiveActivity } from "./activity.js";
 import { ResearchBackends } from "./backend.js";
 import { realClock, type Clock } from "./clock.js";
+import { anySignal, pool } from "./concurrency.js";
+import { Discussion, discussionPlanOf, firstState } from "./discussion.js";
+import {
+  discussionPlanTurn,
+  loadDiscussionPrompts,
+  parseDiscussionPlan,
+  planWith,
+  type DiscussionPromptId,
+  type DiscussionPrompts,
+} from "./discussion-text.js";
 import {
   defaultResearchPrompts,
   maskOutline,
@@ -135,6 +149,8 @@ export type ResearchEngineDeps = {
   notifications: () => ResearchNotify | undefined;
   usage?: { record(a: UsageAttempt, u: UsageReport): void } | undefined;
   forgetSession?: ((ref: SessionRef) => void) | undefined;
+  /** 토론 (#665) may be started, answered and approved (`DISCUSSION_ENABLED`); without it: none. */
+  discussion?: boolean | undefined;
   log?: EventLogger | undefined;
   clock?: Clock | undefined;
   prompts?: ResearchPrompts | undefined;
@@ -153,6 +169,7 @@ export type ResearchErrorKind =
   | "backend_unavailable"
   | "invalid_attachment"
   | "forbidden"
+  | "discussion_off"
   | "shutting_down";
 
 /** A request the engine refuses (nothing was changed). */
@@ -184,7 +201,7 @@ export const RESEARCH_FAILURE_TEXT: Record<ResearchErrorCode | "stopped", string
 /** The card message's line under a summary preview that left sentences out (#242): the report card is right below. */
 export const SUMMARY_MORE_TEXT = "요약 전체는 아래 보고서에서 볼 수 있어요.";
 
-type Live = {
+export type Live = {
   conversationId: string;
   /** The owner's stop, the conversation's deletion, shutdown: every step ends. */
   abort: AbortController;
@@ -193,7 +210,7 @@ type Live = {
   cancelCap?: (() => void) | undefined;
 };
 
-type RunCtx = {
+export type RunCtx = {
   adapter: RuntimeAdapter;
   model: string;
   effort: string | null;
@@ -235,27 +252,6 @@ type Progress = LiveProgress & {
   cancelEmit?: (() => void) | undefined;
 };
 
-function anySignal(...signals: AbortSignal[]): AbortSignal {
-  const c = new AbortController();
-  for (const s of signals) {
-    if (s.aborted) {
-      c.abort();
-      break;
-    }
-    s.addEventListener("abort", () => c.abort(), { once: true });
-  }
-  return c.signal;
-}
-
-/** Runs `fn` over `items`, at most `n` at once. */
-async function pool<T>(items: readonly T[], n: number, fn: (x: T) => Promise<void>): Promise<void> {
-  let next = 0;
-  const worker = async () => {
-    while (next < items.length) await fn(items[next++]!);
-  };
-  await Promise.all(Array.from({ length: Math.min(n, items.length) }, worker));
-}
-
 export class ResearchEngine {
   private readonly live = new Map<string, Live>();
   private readonly events = new EventEmitter();
@@ -263,6 +259,9 @@ export class ResearchEngine {
   private readonly limits: Limits;
   private readonly prompts: ResearchPrompts;
   private readonly backends: ResearchBackends;
+  /** 토론 (#665): the stages of a job of that kind after its approval. */
+  private readonly discussion: Discussion;
+  private readonly discussionPrompts: DiscussionPrompts = loadDiscussionPrompts();
   private stopping = false;
   /** Progress streams to end at shutdown; sessions still closing after their step (bounded wait at shutdown). */
   private readonly streams = new Set<() => void>();
@@ -286,6 +285,20 @@ export class ResearchEngine {
     this.prompts = deps.prompts ?? defaultResearchPrompts();
     this.backends = deps.backends ?? new ResearchBackends();
     this.events.setMaxListeners(0);
+    this.discussion = new Discussion({
+      db: deps.db,
+      clock: this.clock,
+      store: deps.store,
+      conversations: deps.conversations,
+      artifacts: deps.artifacts,
+      stepCtx: (row) => this.stepCtx(row),
+      step: (row, ctx, s) => this.step(row, ctx, { ...s, tools: [] }),
+      save: (id, patch, from, live) => this.save(id, patch, from, live),
+      fail: (id, code, live) => this.fail(id, code, live),
+      current: (id, live) => this.live.get(id) === live && !live.abort.signal.aborted,
+      cardHolds: (messageId, jobId) => this.cardHolds(messageId, jobId),
+      finished: (row, title) => this.discussionDone(row, title),
+    });
     // A deleted conversation's jobs stop at once (their rows go with it).
     deps.conversations.onDelete((conversationId) => {
       for (const l of this.live.values()) if (l.conversationId === conversationId) l.abort.abort();
@@ -345,8 +358,15 @@ export class ResearchEngine {
     fileIds?: readonly string[] | undefined;
     /** Any text: what is not an available backend is `backend_unavailable` (400). */
     backend?: string | undefined;
+    /** A 토론 (#665): of its words alone — files are refused, and the conversation's earlier ones are no part of it. */
+    kind?: ResearchKind | undefined;
   }): { row: ResearchJobRow; user: MessageRow; card: MessageRow } {
     if (this.stopping) throw new ResearchError("shutting_down", 503);
+    const kind = input.kind ?? "research";
+    if (kind === "discussion") {
+      this.discussionOn();
+      if (input.fileIds?.length) throw new ResearchError("invalid_attachment", 400);
+    }
     const { conversations, store, files } = this.deps;
     const user = this.deps.users.byId(input.userId);
     const known = ResearchBackendId.safeParse(input.backend ?? "claude");
@@ -374,7 +394,7 @@ export class ResearchEngine {
         files?.attach(conv.id, userMsg.id, fileIds);
         const card = conversations.append(conv.id, {
           role: "assistant",
-          parts: [{ type: "research", jobId: id }],
+          parts: [{ type: "research", jobId: id, ...(kind === "discussion" ? { kind } : {}) }],
           runtime: "claude-code",
         });
         // #297 (PR #346 r3): the card must hold the job as it was asked — its approve and cancel are on it. Replaced by
@@ -391,8 +411,9 @@ export class ResearchEngine {
           ownerId: input.userId,
           messageId: card.id,
           question: input.text,
-          fileIds: [...fileIds, ...earlier].slice(0, 20),
+          fileIds: kind === "discussion" ? [] : [...fileIds, ...earlier].slice(0, 20),
           backend: backend.id,
+          kind,
         });
         return { row, user: userMsg, card };
       })
@@ -405,6 +426,7 @@ export class ResearchEngine {
   /** The owner's answer to the clarifying question: planning again, with it (no second question). */
   clarify(id: string, userId: string, answer: string): ResearchJobRow {
     const row = this.owned(id, userId);
+    if (row.kind === "discussion") this.discussionOn();
     if (row.status !== "clarifying") throw new ResearchError("research_state", 409);
     this.stillClaude(row);
     if (this.busy(userId)) throw new ResearchError("research_busy", 409);
@@ -471,6 +493,48 @@ export class ResearchEngine {
     });
     this.kick(id);
     return this.get(id)!;
+  }
+
+  /**
+   * A 토론's 승인 (#665), with the card's edits if any: the plan, the texts to write and the deadline — from now, the
+   * planning not taken off — in one save, and the first round starts.
+   */
+  approveDiscussion(id: string, userId: string, edits: ApproveDiscussionRequest): ResearchJobRow {
+    const row = this.owned(id, userId);
+    this.discussionOn();
+    const plan = row.kind === "discussion" ? discussionPlanOf(row) : null;
+    if (row.status !== "awaiting_approval" || !plan) throw new ResearchError("research_state", 409);
+    this.stillClaude(row);
+    if (this.busy(userId)) throw new ResearchError("research_busy", 409);
+    const approved = "people" in edits ? planWith(plan.title, edits.mode, edits.people) : plan;
+    const now = this.clock.now();
+    this.saveOwned(
+      id,
+      {
+        status: "researching",
+        plan: approved,
+        state: firstState(approved),
+        approvedAt: now,
+        deadlineAt: now + DISCUSSION_LIMITS.totalMs,
+      },
+      ["awaiting_approval"],
+    );
+    logEvent(this.deps.log, "info", "research.approved", {
+      userId,
+      researchId: id,
+      count: approved.people.length,
+    });
+    this.kick(id);
+    return this.get(id)!;
+  }
+
+  /** Whether a 토론 may be started, answered and approved now (`DISCUSSION_ENABLED`, C21). */
+  get discussionOpen(): boolean {
+    return this.deps.discussion === true;
+  }
+
+  private discussionOn(): void {
+    if (!this.discussionOpen) throw new ResearchError("discussion_off", 409);
   }
 
   /** 취소 at the plan card (or the clarifying question, or while planning): nothing more happens. */
@@ -754,7 +818,9 @@ export class ResearchEngine {
       if (row.status === "planning") await this.plan(row, live);
       else if (row.status === "researching" || row.status === "writing") {
         this.armCap(row, live);
-        if (row.status === "researching") {
+        if (row.kind === "discussion")
+          await this.discussion[row.status === "researching" ? "talk" : "close"](row, live);
+        else if (row.status === "researching") {
           if (await this.research(row, live)) recovered = false;
         } else await this.write(row, live, { recovered: recovered === true });
       } else return;
@@ -824,7 +890,12 @@ export class ResearchEngine {
     }
   }
 
-  private systemFor(userId: string, tools: readonly string[], prompt: ResearchPromptId): string {
+  private systemFor(
+    userId: string,
+    tools: readonly string[],
+    kind: ResearchKind,
+    prompt: ResearchPromptId | DiscussionPromptId,
+  ): string {
     const u = this.deps.users.byId(userId);
     let docs: DocSet | undefined;
     try {
@@ -834,13 +905,17 @@ export class ResearchEngine {
     }
     const base = assembleInstructions({
       user: { youth: u?.youth === true },
-      mode: "research",
+      mode: kind === "discussion" ? "normal" : "research",
       tools,
       now: new Date(this.clock.now()),
       ...(this.deps.templates ? { templates: this.deps.templates } : {}),
       docs: { agentCommon: docs?.agentCommon?.text ?? null, agentAccount: docs?.agentAccount?.text ?? null },
     });
-    return `${base.text}\n\n${stepPrompt(this.prompts, prompt)}`;
+    const step =
+      kind === "discussion"
+        ? this.discussionPrompts[prompt as DiscussionPromptId]
+        : stepPrompt(this.prompts, prompt as ResearchPromptId);
+    return `${base.text}\n\n${step}`;
   }
 
   /** Of `wanted`, the tools the owner's runs get now (permissions, the server's allow-list). */
@@ -877,7 +952,8 @@ export class ResearchEngine {
     ctx: RunCtx,
     s: Pick<StepSpec, "text" | "tools" | "ms" | "toolCalls" | "signal"> & {
       name: string;
-      prompt: ResearchPromptId;
+      /** A step of the job's own kind. */
+      prompt: ResearchPromptId | DiscussionPromptId;
       /** Live progress (#232): the job's execution, and the sub-question whose line its tool calls make. */
       live?: Live | undefined;
       question?: string | undefined;
@@ -885,7 +961,8 @@ export class ResearchEngine {
   ): Promise<StepResult> {
     return runStep(
       {
-        stepId: `research:${row.id}:${s.name}`,
+        stepId: `${row.kind}:${row.id}:${s.name}`,
+        purpose: row.kind,
         userId: row.ownerId,
         conversationId: row.conversationId,
         adapter: ctx.adapter,
@@ -893,7 +970,7 @@ export class ResearchEngine {
         connectionVersion: ctx.connectionVersion,
         model: ctx.model,
         effort: ctx.effort,
-        systemPrompt: this.systemFor(row.ownerId, s.tools, s.prompt),
+        systemPrompt: this.systemFor(row.ownerId, s.tools, row.kind, s.prompt),
         text: s.text,
         tools: s.tools,
         ms: Math.max(1, s.ms),
@@ -923,26 +1000,31 @@ export class ResearchEngine {
     if (typeof ctx === "string") return void this.fail(row.id, ctx, live);
     const t0 = this.clock.now();
     const files = this.files(row);
+    const talk = row.kind === "discussion";
+    const topic = {
+      question: row.question,
+      clarify:
+        row.clarifyQuestion && row.clarifyAnswer
+          ? { question: row.clarifyQuestion, answer: row.clarifyAnswer }
+          : null,
+    };
     const r = await this.step(row, ctx, {
       name: `plan:${t0}`,
       prompt: "plan",
-      text: planTurn({
-        question: row.question,
-        files,
-        clarify:
-          row.clarifyQuestion && row.clarifyAnswer
-            ? { question: row.clarifyQuestion, answer: row.clarifyAnswer }
-            : null,
-      }),
+      text: talk ? discussionPlanTurn(topic) : planTurn({ ...topic, files }),
       tools: [],
       ms: this.limits.planMs,
       signal: live.abort.signal,
-      live,
+      // A 토론 shows what is saved, no live progress.
+      live: talk ? undefined : live,
     });
     if (live.abort.signal.aborted) return;
     const activeMs = row.activeMs + (this.clock.now() - t0);
     if (r.ended === "failed") return void this.fail(row.id, r.error ?? "runtime_error", live);
-    const parsed = parsePlan(r.text, { hasFiles: files.length > 0, mayClarify: !row.clarifyQuestion });
+    const mayClarify = !row.clarifyQuestion;
+    const parsed = talk
+      ? parseDiscussionPlan(r.text, { mayClarify })
+      : parsePlan(r.text, { hasFiles: files.length > 0, mayClarify });
     if (!parsed) return void this.fail(row.id, "plan_failed", live);
     if (parsed.kind === "clarify")
       this.save(
@@ -1625,6 +1707,25 @@ export class ResearchEngine {
       );
   }
 
+  /** A 토론 saved as done (#665): its card, the log and the owner's notice. */
+  private discussionDone(row: ResearchJobRow, title: string): void {
+    this.changed(row.id);
+    logEvent(this.deps.log, "info", "research.done", { userId: row.ownerId, researchId: row.id });
+    const n = this.deps.notifications();
+    if (n && (n.wants?.(row.ownerId, "research_done") ?? true))
+      n.publish(
+        row.ownerId,
+        {
+          kind: "research_done",
+          topic: title,
+          url: `/c/${row.conversationId}#m-${row.messageId}`,
+          ref: { kind: "conversation", id: row.conversationId },
+          discussion: true,
+        },
+        { dedupeKey: `research:${row.id}:end` },
+      );
+  }
+
   /**
    * #297 (PR #346 r2): a job whose plan or checkpoint could not be stored (`save`): failed from whatever open state it
    * is in — `plan_failed` while its plan is made or awaits approval, `runtime_error` after — its live work stopped.
@@ -1703,8 +1804,13 @@ export class ResearchEngine {
       row.ownerId,
       {
         kind: "research_failed",
-        topic: planOf(row)?.title ?? row.question,
-        reason: RESEARCH_FAILURE_TEXT[code],
+        ...(row.kind === "discussion"
+          ? {
+              topic: discussionPlanOf(row)?.title ?? row.question,
+              reason: DISCUSSION_FAILURE_TEXT[code],
+              discussion: true,
+            }
+          : { topic: planOf(row)?.title ?? row.question, reason: RESEARCH_FAILURE_TEXT[code] }),
         url: `/c/${row.conversationId}#m-${row.messageId}`,
         ref: { kind: "conversation", id: row.conversationId },
       },

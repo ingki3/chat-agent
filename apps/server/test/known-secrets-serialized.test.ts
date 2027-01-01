@@ -19,6 +19,8 @@ import {
   MessagePart,
   placeTablePart,
   ResearchPlan,
+  type DiscussionPlan,
+  type DiscussionTurn,
   type Run,
   type StreamEvent,
 } from "@agentlee/shared";
@@ -36,9 +38,16 @@ import { forgetCitedTextHashes, scrubFile, type Mark } from "../src/files/scrub.
 import { FileTools } from "../src/files/text.js";
 import { maskTranslationTexts } from "../src/meetings/translate.js";
 import { realClock } from "../src/research/clock.js";
+import { discussionPlanOf, discussionStateOf } from "../src/research/discussion.js";
 import { notesBlock } from "../src/research/prompts.js";
 import { runStep } from "../src/research/step.js";
-import { planOf, ResearchStore, stateOf, type JobState } from "../src/research/store.js";
+import {
+  planOf,
+  ResearchStore,
+  stateOf,
+  type DiscussionState,
+  type JobState,
+} from "../src/research/store.js";
 import { RuntimeRegistry } from "../src/runtime/adapter.js";
 import {
   defaultScript,
@@ -404,6 +413,61 @@ describe("hand-serialized JSON columns, held to their structure (C1, C6, P1-1)",
     const state = stateOf(row);
     expect(state.questions[0]!.found[0]).toMatchObject({ id: "n1", page: 3 });
     expect(state.questions[0]!.found[0]!.claim).toContain("뒷말");
+  });
+
+  it("a 토론's plan and checkpoint (#665): the names, what they care about and each text's four fields masked, by a write and by the clean-up alike", async () => {
+    const texts = {
+      line: `줄 ${RAWS}`,
+      body: `글 ${RAWS}`,
+      changed: `바꾼 ${RAWS}`,
+      objection: `남는 ${RAWS}`,
+    };
+    const plan: DiscussionPlan = {
+      title: `제목 ${RAWS}`,
+      mode: "analyze",
+      people: [
+        { id: "p1", name: `이름 ${RAWS}`, care: `보는 것 ${RAWS}`, against: false },
+        { id: "p2", name: "둘", care: "그대로인 글", against: true },
+      ],
+      estimateMinutes: 4,
+    };
+    const turn: DiscussionTurn = { person: "p1", round: 1, status: "done", ...texts };
+    const other: DiscussionTurn = {
+      ...turn,
+      person: "p2",
+      line: "줄",
+      body: "그대로인 글",
+      changed: "",
+      objection: "",
+    };
+    const state: DiscussionState = { turns: [turn, other], closing: true, document: true };
+    const { app, store, id, read } = await job();
+    const masked = () => {
+      const row = read();
+      expect(holds(row.plan!)).toBe(false);
+      expect(holds(row.state)).toBe(false);
+      const p = discussionPlanOf(row)!;
+      expect(p.people.map((x) => [x.id, x.against])).toEqual([
+        ["p1", false],
+        ["p2", true],
+      ]);
+      expect(p.people[1]).toEqual(plan.people[1]);
+      for (const x of [p.title, p.people[0]!.name, p.people[0]!.care]) expect(x).toContain(KNOWN_PLACEHOLDER);
+      const s = discussionStateOf(row);
+      expect([s.turns[1], s.closing, s.document]).toEqual([other, true, true]);
+      expect(s.turns[0]).toMatchObject({ person: "p1", round: 1, status: "done" });
+      for (const k of ["line", "body", "changed", "objection"] as const) {
+        expect(s.turns[0]![k]).toContain(KNOWN_PLACEHOLDER);
+        expect(s.turns[0]![k].slice(0, 2)).toBe(texts[k].slice(0, 2));
+      }
+    };
+    // Stored before the values are known, then masked where it is.
+    store.update(id, { plan, state });
+    register(...VALUES);
+    await app.storedRescrub!.idle();
+    masked();
+    store.update(id, { plan, state });
+    masked();
   });
 
   it("a fixed key or a structural number holding a value: never rewritten — the write is refused, the row as it was", async () => {
