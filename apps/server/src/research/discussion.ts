@@ -137,18 +137,25 @@ export class Discussion {
         ? { question: row.clarifyQuestion, answer: row.clarifyAnswer }
         : null;
     for (const again of [false, true]) {
-      const ms = end - clock.monotonic();
-      if (ms <= 0) break;
       const ctx = this.h.stepCtx(row);
       if (typeof ctx === "string") return this.h.fail(row.id, ctx, live);
+      const ms = end - clock.monotonic();
+      if (ms <= 0) break;
+      let late = false;
       const r = await this.h.step(row, ctx, {
         name: `${again ? "replan" : "plan"}:${t0}`,
         prompt: "plan",
-        text: () => discussionPlanTurn({ question: row.question, clarify }, again),
+        // Called when all is ready, right before the model is asked: not once the time is gone.
+        text: () => {
+          late = clock.monotonic() >= end;
+          if (late) throw new Error("no time left for the plan");
+          return discussionPlanTurn({ question: row.question, clarify }, again);
+        },
         ms,
         signal: live.abort.signal,
       });
       if (live.abort.signal.aborted) return;
+      if (late) break;
       if (r.ended === "failed") return this.h.fail(row.id, r.error ?? "runtime_error", live);
       // Only an answer its model finished is read (C15), as of its texts.
       if (r.ended !== "done") break;

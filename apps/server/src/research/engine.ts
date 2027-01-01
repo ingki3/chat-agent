@@ -258,7 +258,7 @@ export class ResearchEngine {
   private readonly limits: Limits;
   private readonly prompts: ResearchPrompts;
   private readonly backends: ResearchBackends;
-  /** 토론 (#665): the stages of a job of that kind after its approval. */
+  /** 토론 (#665): the stages of a job of that kind, its plan and what comes after the approval. */
   private readonly discussion: Discussion;
   private readonly discussionPrompts: DiscussionPrompts = loadDiscussionPrompts();
   private stopping = false;

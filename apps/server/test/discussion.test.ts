@@ -433,6 +433,37 @@ describe("토론: the plan (C2, C3)", () => {
     expectCardOnly(t, c, messageId);
   });
 
+  it.each([
+    ["stepCtx", "plan"],
+    ["stepCtx", "replan"],
+    ["systemFor", "plan"],
+    ["systemFor", "replan"],
+  ] as const)("the minute gone while %s makes the %s ready: it is not asked", async (ready, which) => {
+    for (const [ms, asked] of [
+      [MIN, false],
+      [MIN - 1, true],
+    ] as const) {
+      const clock = new ManualClock();
+      const before = which === "plan" ? 0 : 1;
+      const t = await start({ clock, script: plans(...(before ? [ONE_NAME] : []), planned()) });
+      const engine = t.app.research! as unknown as Record<typeof ready, (...a: unknown[]) => unknown>;
+      const as = engine[ready].bind(engine);
+      let calls = 0;
+      vi.spyOn(engine, ready).mockImplementation((...a) => {
+        if (calls++ === before) clock.advance(ms);
+        return as(...a);
+      });
+      const { id } = await begin(t);
+      const row = await statusIs(t.app, id, "failed", "awaiting_approval");
+      expect([row.status, row.errorCode]).toEqual(
+        asked ? ["awaiting_approval", null] : ["failed", "plan_failed"],
+      );
+      expect(t.counting.turns).toHaveLength(before + (asked ? 1 : 0));
+      // Known before its session is opened, none is.
+      if (ready === "stepCtx") expect(t.fake.contexts).toHaveLength(t.counting.turns.length);
+    }
+  });
+
   it("cancelled before the second, or while it is written: nothing more is asked, nothing of it is kept", async () => {
     for (const during of ["first", "second"] as const) {
       const gate = `d-cancel-${during}`;
@@ -608,7 +639,7 @@ describe("토론: the plan (C2, C3)", () => {
 });
 
 describe("깊이 조사, beside 토론 (C19)", () => {
-  it("its planning time is its model's alone: neither the look at the connection before it nor the reading after", async () => {
+  it("its planning time is from after the look at the connection until its step is back, the reading of the plan not in it", async () => {
     const clock = new ManualClock();
     const answer = JSON.stringify({
       title: "t",
