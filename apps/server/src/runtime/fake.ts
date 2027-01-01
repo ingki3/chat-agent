@@ -118,7 +118,8 @@ import {
  *   "기억해줘: …", "나에 대해 기억해줘: …", "기억 <n>번 잊어줘", "기억 <n>번 고쳐줘: …", /memory-inject, /memory-raw <json>
  *                     real calls of our `memory_list` / `memory_propose` (#145, `fake-memory.ts`)
  *   "회의가 끝났어요. 회의록을 작성해 주세요." (the server's minutes request, #273 stage ④)   real calls of our
- *                     `meeting_transcript` page by page (`next.cursor`) to the last page, then one `artifact_create`
+ *                     `meeting_transcript` page by page (`next.cursor`) to the last page, `meeting_speaker_names`
+ *                     when a speaker says "제 이름은 …입니다" (#660), then one `artifact_create`
  *                     (markdown: the six headings of meeting@2, with the first and the last line it read)
  *   /ref-file-cite, /ref-cite, /ref-refetch-cite, /ref-artifact-update   after a runtime switch (#53): real calls
  *                     with the ids this session read from its start context's conversation references
@@ -1133,6 +1134,27 @@ export class FakeRuntime implements RuntimeAdapter {
                 yield { type: "text_delta", text };
                 continue;
               }
+              // #660: a speaker who says "제 이름은 …입니다" is named by a real call; the last answer's names are used.
+              const intros = lines.flatMap((l) => {
+                const m = /^\[([\d:]+)\] 화자 (\d+).*제 이름은 ([가-힣]{2,4})입니다/.exec(l);
+                return m ? [{ speaker: Number(m[2]), name: m[3]!, at: [m[1]!], why: "자기소개" }] : [];
+              });
+              if (intros.length) {
+                const callId = `call-${++seq}`;
+                const input = { speakers: intros };
+                yield { type: "tool_start", callId, name: `${OUR_TOOL_PREFIX}meeting_speaker_names`, input };
+                const r = await callOurTool(state.mcp, "meeting_speaker_names", input);
+                outputs.push(r.output);
+                if (ctrl.signal.aborted) return;
+                yield { type: "tool_end", callId, output: r.output, ...(r.isError ? { isError: true } : {}) };
+              }
+              const named = outputs
+                .map((o) => (o as { names?: unknown } | undefined)?.names)
+                .findLast((n) => typeof n === "string");
+              const attendees = named?.split("\n").filter((l) => l.startsWith("화자 ")) ?? [
+                "화자 1",
+                "화자 2",
+              ];
               const first = lines[0] ?? "(받아쓴 내용 없음)";
               const last = lines.at(-1) ?? "(받아쓴 내용 없음)";
               const stamp = /^\[[^\]]*\]/.exec(last)?.[0] ?? "[--:--]";
@@ -1143,8 +1165,7 @@ export class FakeRuntime implements RuntimeAdapter {
                 `가짜 회의록이에요 — 대본 ${pages}쪽 ${lines.length}줄을 읽었어요. ${stamp}`,
                 "",
                 "## 참석자",
-                "- 화자 1",
-                "- 화자 2",
+                ...attendees.map((a) => `- ${a}`),
                 "",
                 "## 주요 논의",
                 `- 처음: ${first}`,

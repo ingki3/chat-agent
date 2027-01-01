@@ -302,6 +302,8 @@ export const LOG_EVENTS = [
   // Stage ③: a `meeting_transcript` call (tool, fixed status and code, duration, how many lines or matches) and a turn
   // whose note could not be read — never the query, a word of the meeting or a fingerprint.
   "meeting.transcript_read",
+  // #660: a `meeting_speaker_names` call — how many names were kept; never a name, why, or how one failed.
+  "meeting.names",
   "meeting.context_failed",
   // Stage ④: the final speaker pass written (`final`, or `kept` with `meeting_final_failed`) and the minutes — begun
   // (its run, the attempt as `count`) or ended (a fixed code when it failed). IDs, numbers and codes only.

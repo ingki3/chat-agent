@@ -104,7 +104,7 @@ it("the transcript's header: provisional while recording, final or kept once the
     "받아쓰기 · 화자 번호는 임시예요(회의가 끝난 뒤 다시 정리해요).",
   );
   expect(transcriptHead(view({ finalPass: "final" }))).toBe(
-    "받아쓰기 · 화자 구분을 마쳤어요(전체 녹음 기준). 이름은 회의록에서 추정해요.",
+    "받아쓰기 · 화자 구분을 마쳤어요(전체 녹음 기준). 이름은 회의록을 만들 때 대화에서 찾아요.",
   );
   expect(transcriptHead(view({ status: "done", finalPass: "kept" }))).toBe(
     "받아쓰기 · 화자 번호는 임시예요(최종 정리를 하지 못했어요).",

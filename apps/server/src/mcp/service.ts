@@ -47,7 +47,7 @@ import {
 } from "@agentlee/mcp-tools/artifacts";
 import { SCHEDULE_CREATE_TOOL } from "@agentlee/mcp-tools/schedules";
 import { MEMORY_LIST_TOOL, MEMORY_PROPOSE_TOOL, MEMORY_TOOLS } from "@agentlee/mcp-tools/memory";
-import { MEETING_TOOLS, MEETING_TRANSCRIPT_TOOL } from "@agentlee/mcp-tools/meeting";
+import { MEETING_NAMES_TOOL, MEETING_TOOLS, MEETING_TRANSCRIPT_TOOL } from "@agentlee/mcp-tools/meeting";
 import { MEDIA_TOOL_HINTS, MemoryProposeInput, placeAsOf, SKILL_REDACTED } from "@agentlee/shared";
 import { PlaceLists } from "../places/lists.js";
 import type { MemoryProposals } from "../memory/proposals.js";
@@ -778,6 +778,11 @@ export type MeetingTranscriptReader = {
     r: { userId: string; conversationId: string; skills?: readonly string[] | undefined },
     input: Record<string, unknown>,
   ): { ok: true; output: unknown; count: number } | { ok: false; code: string };
+  /** `meeting_speaker_names` (#660): only the meeting's current minutes run's. */
+  nameTool(
+    r: { userId: string; conversationId: string; skills?: readonly string[] | undefined; runId: string },
+    input: Record<string, unknown>,
+  ): { ok: true; output: unknown; count: number } | { ok: false; code: string };
 };
 
 export type WebOptions = {
@@ -1390,25 +1395,31 @@ export class McpService {
         }
         // Anything else may bring outside content into the run (web pages, files, tool output).
         this.markExternal(scope.runId);
-        if (name === MEETING_TRANSCRIPT_TOOL.name) {
+        if (name === MEETING_TRANSCRIPT_TOOL.name || name === MEETING_NAMES_TOOL.name) {
+          const names = name === MEETING_NAMES_TOOL.name;
           // The run's own meeting only (its token's conversation), checked again at the call (review R4, R6).
           const m = this.opts.meetings?.();
-          const r = m
-            ? m.readTool(
-                { userId: scope.userId, conversationId: scope.conversationId, skills: scope.skills },
-                input,
-              )
-            : ({ ok: false, code: "meeting_not_available" } as const);
-          logEvent(this.opts.log, r.ok ? "info" : "warn", "meeting.transcript_read", {
-            userId: scope.userId,
-            conversationId: scope.conversationId,
-            runId: scope.runId,
-            tool: name,
-            status: r.ok ? "ok" : "error",
-            durationMs: now() - t0,
-            // How many lines or matches; never the query, a word or a cursor.
-            ...(r.ok ? { count: r.count } : { meetingCode: r.code }),
-          });
+          const reader = { userId: scope.userId, conversationId: scope.conversationId, skills: scope.skills };
+          const r = !m
+            ? ({ ok: false, code: "meeting_not_available" } as const)
+            : names
+              ? m.nameTool({ ...reader, runId: scope.runId }, input)
+              : m.readTool(reader, input);
+          logEvent(
+            this.opts.log,
+            r.ok ? "info" : "warn",
+            names ? "meeting.names" : "meeting.transcript_read",
+            {
+              userId: scope.userId,
+              conversationId: scope.conversationId,
+              runId: scope.runId,
+              tool: name,
+              status: r.ok ? "ok" : "error",
+              durationMs: now() - t0,
+              // How many lines, matches or names; never the query, a word, a name or a cursor.
+              ...(r.ok ? { count: r.count } : { meetingCode: r.code }),
+            },
+          );
           return r.ok ? { ok: true, output: r.output } : { ok: false, code: r.code };
         }
         const composed = composedByName.get(name);
