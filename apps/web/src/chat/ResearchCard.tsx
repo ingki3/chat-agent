@@ -271,7 +271,7 @@ export function useAction<J extends AnyJob, A>(kind: JobKind<J>, job: J, fn: (a:
   return useMutation({
     mutationFn: fn,
     // The live stream may have brought newer states before this answer arrived (an approval's first progress comes
-    // at once): the newest version wins. A 토론's is written only to a card that is open (#665).
+    // at once): the newest version wins. A 토론's is written only to a card already read (#665).
     onSuccess: (next) =>
       qc.setQueryData<J>(key(job.id), (old) => (kind.always && !old ? undefined : kind.newest(old, next))),
     onError: () => void qc.invalidateQueries({ queryKey: key(job.id) }),

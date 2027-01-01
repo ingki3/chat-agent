@@ -553,7 +553,7 @@ describe("the card as it is used", () => {
       expect(sent).toHaveLength(1);
     });
 
-    describe("누른 일의 답은 카드가 열려 있을 때만 카드에 쓴다", () => {
+    describe("누른 일의 답은 이미 읽어 둔 카드에만 쓴다", () => {
       it("토론", async () => {
         const sent = requests();
         const t = await show();
@@ -574,9 +574,9 @@ describe("the card as it is used", () => {
       });
       it.each([
         ["승인", waiting, "approve", "토론하는 중이에요"],
-        ["답하기", { ...waiting, ...ASKING }, "clarify", "토론하는 중이에요"],
+        ["답하기", { ...waiting, ...ASKING }, "clarify", "계획을 세우는 중이에요"],
         ["■ 중지", { status: "researching", endedAt: null }, "stop", "중지했어요"],
-      ] as const)("열려 있으면 바로 쓴다: %s", async (name, from, id, said) => {
+      ] as const)("읽어 둔 카드에는 바로 쓴다: %s", async (name, from, id, said) => {
         const sent = requests();
         const t = await show();
         sent[0]!.answer(job(from));
@@ -587,7 +587,12 @@ describe("the card as it is used", () => {
         } else await t.press(name);
         expect(sent.map((s) => s.id)).toEqual(["j1", id]);
         expect(t.text()).not.toContain(said);
-        sent[1]!.answer(going(2, id === "stop" ? { status: "stopped" } : {}));
+        // What the server answers each with: an answered question goes back to the plan.
+        const next =
+          id === "clarify"
+            ? job({ ...waiting, status: "planning", plan: null, version: 9 })
+            : going(2, id === "stop" ? { status: "stopped" } : {});
+        sent[1]!.answer(next);
         await t.tick();
         expect(t.text()).toContain(said);
       });
