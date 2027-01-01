@@ -471,7 +471,7 @@ export const VISUAL_STYLE =
  * and its HTML is stored. Not for the screen only: a printed page has the rows too.
  */
 export const STAT_ROWS_STYLE =
-  ".vz-stat-grid{display:block;box-sizing:border-box;max-width:560px;padding:2px 14px 8px}" +
+  ".vz-stats{box-sizing:border-box;max-width:560px}.vz-stat-grid{display:flow-root;padding:2px 14px 8px}" +
   ".vz-stat{display:grid;grid-template-columns:minmax(0,1fr) fit-content(55%);column-gap:12px;align-items:baseline;padding:7px 0;border-radius:0;background:none;overflow-wrap:anywhere}" +
   ".vz-stat+.vz-stat{border-top:1px solid var(--vc-line)}.vz-stat dt{font-size:14px;color:inherit}" +
   ".vz-stat-value{grid-area:1/2;margin-top:0!important;font-size:17px;letter-spacing:-.01em;text-align:right}" +

@@ -464,7 +464,8 @@ async function thinRows(card: Locator, what: string) {
     const grid = el.querySelector(".vz-stat-grid")!;
     const box = (b: DOMRect) => ({ l: b.left, r: b.right, t: b.top, b: b.bottom });
     return {
-      width: grid.getBoundingClientRect().width,
+      // The whole card, its border and title too.
+      width: el.getBoundingClientRect().width,
       overflow: el.scrollWidth - el.clientWidth,
       rows: [...grid.querySelectorAll(".vz-stat")].map((row) => ({
         ...box(row.getBoundingClientRect()),
@@ -489,6 +490,7 @@ async function thinRows(card: Locator, what: string) {
     if (i) {
       expect(row.t, `${at}: under the one before`).toBeGreaterThanOrEqual(r.rows[i - 1]!.b - 0.5);
       expect(Math.abs(row.l - r.rows[0]!.l), `${at}: same left`).toBeLessThan(1);
+      expect(Math.abs(row.r - r.rows[0]!.r), `${at}: same right`).toBeLessThan(1);
     }
     const near = (a: number, b: number, side: string) =>
       expect(Math.abs(a - b), `${at}: ${side}`).toBeLessThan(3);
@@ -523,7 +525,7 @@ test("number cards are thin rows: 1 to 6 numbers and the longest texts, 320, 390
   page,
   baseURL,
 }) => {
-  const all = [BUS, ...COUNTS, LONGEST];
+  const all = [BUS, ...COUNTS, LONGEST, { title: undefined, items: COUNTS[2]!.items }];
   const { reply } = await answered(page, baseURL!, all.map((s) => fence("stats", s)).join("\n\n"));
   const cards = reply.locator(".vz-stats");
   await expect(cards).toHaveCount(all.length);
@@ -537,6 +539,15 @@ test("number cards are thin rows: 1 to 6 numbers and the longest texts, 320, 390
       // 492px as cards, 281px in the sample the shape was chosen from.
       if (width === 390) expect((await cards.first().boundingBox())!.height).toBeLessThan(320);
     }
+  // A mark at the corner of a card without a title (`Badge`): every row makes room for it, not the first alone.
+  await cards.last().evaluate((el) => {
+    const mark = document.createElement("span");
+    mark.className = "vz-badge";
+    mark.textContent = "⚠️";
+    el.prepend(mark);
+  });
+  await expect(cards.last().locator(".vz-badge")).toHaveCSS("float", "right");
+  expect(await thinRows(cards.last(), "no title, marked")).toBe(3);
 });
 
 test("hover shows the value with its unit; 표로 보기 by keyboard; SVG, PNG and CSV in the theme's colours", async ({

@@ -178,8 +178,12 @@
 /* Number cards: thin rows like a table's (#663) — the name and the note at the left, the value and the change at the
    right. The right side takes what its text needs, at most 55%; both wrap inside their side. The server's documents
    have the same rules (`STAT_ROWS_STYLE`, apps/server/src/artifacts/visual.ts). */
-.vz-stat-grid {
+.vz-stats {
   max-width: 560px;
+}
+.vz-stat-grid {
+  /* All rows beside the mark at the corner of a card without a title, not the first alone. */
+  display: flow-root;
   margin: 0;
   padding: 2px 14px 8px;
 }
