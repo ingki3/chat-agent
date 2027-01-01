@@ -61,24 +61,27 @@ export function ItemList(p: { items: readonly ListItem[]; testid: string }) {
   );
 }
 
+type Pages = {
+  fetchStatus: FetchStatus;
+  fetchNextPage: (options: { cancelRefetch: boolean }) => unknown;
+};
+/** Reads the next page, unless the list is being read: never cuts that off, also begun since this was last drawn. */
+export const readOn = ({ fetchStatus, fetchNextPage }: Pages) => {
+  if (fetchStatus === "idle") void fetchNextPage({ cancelRefetch: false });
+};
+
 /**
  * "더 보기" under a list read in pages: nothing once all of it was read. It waits for any read under way, which it would
  * cut off, or held offline — still there to hold the focus.
  */
-export function MoreButton(p: {
-  hasNextPage: boolean;
-  isFetchingNextPage: boolean;
-  fetchStatus: FetchStatus;
-  fetchNextPage: () => unknown;
-}) {
+export function MoreButton(p: Pages & { hasNextPage: boolean; isFetchingNextPage: boolean }) {
   if (!p.hasNextPage) return null;
-  const busy = p.fetchStatus !== "idle";
   return (
     <button
       type="button"
       className="ghost small more"
-      aria-disabled={busy || undefined}
-      onClick={() => !busy && void p.fetchNextPage()}
+      aria-disabled={p.fetchStatus !== "idle" || undefined}
+      onClick={() => readOn(p)}
     >
       {p.isFetchingNextPage ? "불러오는 중…" : "더 보기"}
     </button>

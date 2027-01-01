@@ -4,6 +4,7 @@ import type { Conversation } from "@agentlee/shared";
 import { conversations } from "../api.js";
 import { notRead, onceEach } from "../conversation-list.js";
 import { ItemList, MoreButton, type ListItem } from "../ItemList.js";
+import { useShareWindow, type OpenShare } from "../shares/share-window.js";
 import { TopBar } from "../Shell.js";
 import { CONVERSATIONS_KEY, ConvMenu, RUNTIME_LABEL } from "../Sidebar.js";
 
@@ -14,7 +15,7 @@ const KIND = {
   fork: ["↪️", "이어받은 대화"],
 } as const;
 
-const item = (c: Conversation): ListItem => ({
+const item = (c: Conversation, onShare: OpenShare): ListItem => ({
   id: c.id,
   to: `/c/${c.id}`,
   icon: KIND[c.kind][0],
@@ -23,7 +24,7 @@ const item = (c: Conversation): ListItem => ({
   pinned: c.pinned,
   meta: [KIND[c.kind][1], c.lastRuntime && RUNTIME_LABEL[c.lastRuntime]].filter(Boolean).join(" · "),
   badge: c.newResult ? "새 결과" : undefined,
-  menu: <ConvMenu c={c} />,
+  menu: <ConvMenu c={c} onShare={onShare} />,
 });
 
 /** `/conversations` (#712): every conversation of mine, by date, with its own search and the sidebar's ⋯ menu. */
@@ -37,7 +38,8 @@ export function ConversationsPage() {
     initialPageParam: undefined as string | undefined,
     getNextPageParam: (last) => last.nextCursor ?? undefined,
   });
-  const items = list.data && onceEach(list.data.pages.flatMap((p) => p.items)).map(item);
+  const [openShare, shareWindow] = useShareWindow();
+  const items = list.data && onceEach(list.data.pages.flatMap((p) => p.items)).map((c) => item(c, openShare));
   const why = notRead(list);
   return (
     <>
@@ -61,6 +63,7 @@ export function ConversationsPage() {
         {items?.length === 0 && (
           <div className="empty muted">{query ? "찾는 대화가 없어요." : "아직 대화가 없어요."}</div>
         )}
+        {shareWindow}
         {items && <ItemList items={items} testid="all-conv" />}
         <MoreButton {...list} />
       </div>

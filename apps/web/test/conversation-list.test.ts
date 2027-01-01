@@ -1,6 +1,8 @@
 import type { Conversation } from "@agentlee/shared";
+import { InfiniteQueryObserver, QueryClient } from "@tanstack/react-query";
 import { describe, expect, it } from "vitest";
 import { onceEach, sidebarLists } from "../src/conversation-list.js";
+import { MoreButton } from "../src/ItemList.js";
 import { byDate } from "../src/list-view.js";
 
 /** #712: what the sidebar shows of the conversations read, and how `/conversations` bundles them by date. */
@@ -74,6 +76,47 @@ describe("the sidebar's lists (C1, C2)", () => {
   it("one that moved between two pages' reads is there once, as the later read says", () => {
     const pages = [c("a", 9, { pinned: true }), c("b", 8), c("a", 7)];
     expect(onceEach(pages)).toEqual([pages[1], pages[2]]);
+  });
+});
+
+describe("더 보기 (C3, C4)", () => {
+  /** A list of two pages, its first one read: as drawn then, and its reads. */
+  async function drawn() {
+    const reads: { page: number; signal: AbortSignal; answer: () => void }[] = [];
+    const list = new InfiniteQueryObserver(new QueryClient(), {
+      queryKey: ["list"],
+      queryFn: ({ pageParam, signal }) =>
+        new Promise<number>((done) => reads.push({ page: pageParam, signal, answer: () => done(pageParam) })),
+      initialPageParam: 1,
+      getNextPageParam: (last) => (last === 1 ? 2 : undefined),
+    });
+    list.subscribe(() => {});
+    reads[0]!.answer();
+    await expect.poll(() => list.getCurrentResult().fetchStatus).toBe("idle");
+    const button = MoreButton(list.getCurrentResult())!;
+    return { list, reads, press: (button.props as { onClick: () => void }).onClick };
+  }
+
+  it("reads the next page", async () => {
+    const { list, reads, press } = await drawn();
+    press();
+    await expect.poll(() => reads.map((r) => r.page)).toEqual([1, 2]);
+    reads[1]!.answer();
+    await expect.poll(() => list.getCurrentResult().data?.pages).toEqual([1, 2]);
+  });
+
+  it("pressed just as the list is read again, before that shows: that read is not cut off", async () => {
+    const { list, reads, press } = await drawn();
+    const again = list.refetch();
+    press();
+    await expect.poll(() => reads.length).toBe(2);
+    expect(reads.map((r) => [r.page, r.signal.aborted])).toEqual([
+      [1, false],
+      [1, false],
+    ]);
+    reads[1]!.answer();
+    expect((await again).data?.pages).toEqual([1]);
+    expect(reads).toHaveLength(2);
   });
 });
 

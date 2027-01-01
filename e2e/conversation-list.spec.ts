@@ -55,7 +55,71 @@ const changed = (page: Page, change: (c: Conv) => object) =>
     });
   });
 
+/** What the sharing tests share with, and one conversation with a question in it. */
+async function toShare(page: Page, baseURL: string, label: string) {
+  const family = await newMember(page.context().browser()!, baseURL, `${label}-family`);
+  await ownAccount(page, baseURL, label);
+  const [conv] = (await make(page, baseURL, 1, "나눌 대화")) as [Conv];
+  const sent = await page.request.post(`/api/conversations/${conv.id}/messages`, {
+    data: { text: "첫 질문" },
+    headers: csrf(baseURL),
+  });
+  expect(sent.status()).toBe(201);
+  return { family, conv };
+}
+/** The share window filled in — how far, and who — and not sent yet. */
+async function fillShare(page: Page, name: string) {
+  const dialog = page.getByTestId("share-dialog");
+  await dialog.getByRole("radio", { name: "이 메시지까지" }).check();
+  await dialog.getByLabel("경계 메시지").selectOption({ label: "나: 첫 질문" });
+  await dialog.getByTestId("share-targets").getByLabel(name, { exact: true }).check();
+}
+/** What was filled in is still there; sent as it is, it is saved for that conversation. */
+async function sendsIt(page: Page, { family, conv }: Awaited<ReturnType<typeof toShare>>) {
+  const dialog = page.getByTestId("share-dialog");
+  await expect(dialog).toContainText(conv.title);
+  await expect(dialog.getByRole("radio", { name: "이 메시지까지" })).toBeChecked();
+  await expect(dialog.getByLabel("경계 메시지").locator("option:checked")).toHaveText("나: 첫 질문");
+  const who = dialog.getByTestId("share-targets").getByLabel(family.name, { exact: true });
+  await expect(who).toBeChecked();
+  await dialog.getByRole("button", { name: "공유하기" }).click();
+  await expect(dialog.getByTestId("share-status")).toContainText(`공유 중 — ${family.name}`);
+  const read = async (what: string) =>
+    ((await (await page.request.get(`/api/conversations/${conv.id}/${what}`)).json()) as { items: unknown[] })
+      .items;
+  const [first] = (await read("messages")) as { id: string }[];
+  expect(await read("shares")).toMatchObject([
+    { mode: "snapshot", boundaryMessageId: first!.id, targets: [{ id: family.id }] },
+  ]);
+  await dialog.getByRole("button", { name: "닫기" }).click();
+  await expect(dialog).toHaveCount(0);
+}
+
 test.describe("the sidebar", () => {
+  test("a share being written stays when its conversation is no longer one of the ten (C3)", async ({
+    page,
+    baseURL,
+    isMobile,
+  }) => {
+    const it = await toShare(page, baseURL!, "list-share");
+    await page.goto("/settings");
+    await openSide(page, isMobile);
+    await side(page).getByRole("button", { name: "나눌 대화 0 메뉴" }).click();
+    await side(page).getByRole("menuitem", { name: "가족에게 공유" }).click();
+    await fillShare(page, it.family.name);
+    await make(page, baseURL!, 10);
+    await page.waitForTimeout(5_500);
+    await refocus(page);
+    await expect.poll(() => sideTitles(page)).toEqual(TEN.map((i) => `대화 ${i}`));
+    // By keyboard, still in the window.
+    for (let i = 0; i < 3; i++) await page.keyboard.press("Tab");
+    await expect(page.getByTestId("share-dialog").locator(":focus")).toHaveCount(1);
+    await sendsIt(page, it);
+    // Its row is gone: on from there, still in the sidebar (on a phone: the open drawer).
+    await page.keyboard.press("Tab");
+    await expect(side(page).getByRole("link", { name: "👪 공유받은 항목" })).toBeFocused();
+  });
+
   test("ten of forty; an old one shows while on screen, and comes up once written to (C1, C2, C5)", async ({
     page,
     baseURL,
@@ -329,6 +393,7 @@ test.describe("모든 대화", () => {
     await expect(dialog.getByTestId("share-targets").getByLabel(family.name, { exact: true })).toBeVisible();
     await dialog.getByRole("button", { name: "닫기" }).first().click();
     await expect(dialog).toHaveCount(0);
+    await expect(rows(page).getByRole("button", { name: "대화 1 메뉴" })).toBeFocused();
 
     // Deleting: thought better of, done, and done with its answer lost.
     page.once("dialog", (d) => void d.dismiss());
@@ -467,6 +532,27 @@ test.describe("모든 대화", () => {
     const week = page.getByRole("list", { name: "지난 7일" });
     await expect(week.getByTestId("all-conv")).toHaveCount(1);
     await expect(week.locator("time")).not.toContainText("오후");
+    await page.unrouteAll({ behavior: "ignoreErrors" });
+  });
+
+  test("a share being written stays when midnight moves its conversation to another date (C3)", async ({
+    page,
+    baseURL,
+  }) => {
+    const it = await toShare(page, baseURL!, "list-night");
+    const late = new Date().setHours(23, 50, 0, 0);
+    await page.clock.install({ time: late });
+    await changed(page, () => ({ updatedAt: late - 60_000 }));
+    await page.goto("/conversations");
+    await expect(page.getByRole("list", { name: "오늘" }).getByTestId("all-conv")).toHaveCount(1);
+    await menu(page, "나눌 대화 0", "가족에게 공유");
+    await fillShare(page, it.family.name);
+    await page.clock.runFor(11 * 60_000);
+    // (Under the window nothing is reached by its role.)
+    await expect(page.locator("main .things h2")).toHaveText("지난 7일");
+    await sendsIt(page, it);
+    await page.keyboard.press("Tab");
+    await expect(rows(page).getByRole("link", { name: it.conv.title })).toBeFocused();
     await page.unrouteAll({ behavior: "ignoreErrors" });
   });
 });

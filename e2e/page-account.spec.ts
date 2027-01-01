@@ -233,7 +233,10 @@ test.describe("the conversation lists go through the account check (#712)", () =
       headers: csrf(baseURL!),
     });
     expect(shared.status()).toBe(201);
+    // Its own first read of what is shared with it is over before the switch: the next one is the one looked at.
+    const first = a.page.waitForResponse((r) => new URL(r.url()).pathname === "/api/shared-with-me");
     await a.page.goto("/settings");
+    await (await first).finished();
     await expect(a.page.getByTestId("sidebar").getByTestId("conv")).toHaveCount(1);
     await a.page.evaluate((name) => {
       const seen = window as unknown as { leaked: boolean };

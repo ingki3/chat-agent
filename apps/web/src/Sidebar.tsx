@@ -2,6 +2,7 @@ import {
   useCallback,
   useDeferredValue,
   useEffect,
+  useRef,
   useState,
   useSyncExternalStore,
   type RefObject,
@@ -28,13 +29,14 @@ import {
   MEMORY_PROPOSALS_KEY,
   signOutOfAccess,
 } from "./api.js";
-import { ShareDialog, when } from "./shares/ShareDialog.js";
+import { useShareWindow, type OpenShare } from "./shares/share-window.js";
+import { when } from "./shares/ShareDialog.js";
 import { unsubscribeOnSignOut } from "./push.js";
 import { usageLine } from "./usage-format.js";
 import { takeAfter } from "./chat/after-run.js";
 import { useOutbox } from "./chat/outbox.js";
 import { notRead, onceEach, RECENT_SHOWN, sidebarLists } from "./conversation-list.js";
-import { MoreButton } from "./ItemList.js";
+import { MoreButton, readOn } from "./ItemList.js";
 
 export const CONVERSATIONS_KEY = ["conversations"] as const;
 
@@ -75,9 +77,10 @@ export function Sidebar({
   const { hasNextPage, fetchStatus, isError, fetchNextPage } = list;
   const short = !query && hasNextPage && found.length < RECENT_SHOWN;
   useEffect(() => {
-    if (short && fetchStatus === "idle" && !isError) void fetchNextPage();
+    if (short && !isError) readOn({ fetchStatus, fetchNextPage });
   }, [short, fetchStatus, isError, fetchNextPage]);
   const why = notRead(list);
+  const [openShare, shareWindow] = useShareWindow();
   // Unread badge (FR-13.3): refreshed on focus, every minute, and at once when a push arrives (Shell).
   const unread = useQuery({
     queryKey: [...NOTIFICATIONS_KEY, "unread"],
@@ -144,19 +147,20 @@ export function Sidebar({
         {why && <p className="error small">{why}</p>}
         {pinned.length > 0 && <div className="grp">고정</div>}
         {pinned.map((c) => (
-          <ConvItem key={c.id} c={c} />
+          <ConvItem key={c.id} c={c} onShare={openShare} />
         ))}
         <div className="grp row">
           <span className="grow">{query ? "검색 결과" : "최근"}</span>
           {!query && <Link to="/conversations">모든 대화 보기</Link>}
         </div>
         {recent.map((c) => (
-          <ConvItem key={c.id} c={c} />
+          <ConvItem key={c.id} c={c} onShare={openShare} />
         ))}
         {query && <MoreButton {...list} />}
         {items && pinned.length + recent.length === 0 && (
           <p className="muted small pad">{query ? "찾는 대화가 없어요." : "아직 대화가 없어요."}</p>
         )}
+        {shareWindow}
         <SharedWithMe />
       </div>
       <div className="grp">바로가기</div>
@@ -251,7 +255,7 @@ function SharedItem({ s }: { s: IncomingShare }) {
   );
 }
 
-function ConvItem({ c }: { c: Conversation }) {
+function ConvItem({ c, onShare }: { c: Conversation; onShare: OpenShare }) {
   const active = useMatch(`/c/${c.id}`);
   const runtime = c.lastRuntime ? RUNTIME_LABEL[c.lastRuntime] : undefined;
   return (
@@ -270,7 +274,7 @@ function ConvItem({ c }: { c: Conversation }) {
           </span>
         )}
       </Link>
-      <ConvMenu c={c} />
+      <ConvMenu c={c} onShare={onShare} />
     </div>
   );
 }
@@ -278,10 +282,10 @@ function ConvItem({ c }: { c: Conversation }) {
 /** Inside a list that scrolls, an opened menu is brought wholly into view. */
 const showWhole = (menu: HTMLElement | null) => menu?.scrollIntoView({ block: "nearest" });
 
-/** ⋯ menu: rename, pin, delete (with a confirmation that says what goes). */
-export function ConvMenu({ c }: { c: Conversation }) {
+/** ⋯ menu: rename, pin, share (in the screen's own window), delete (with a confirmation that says what goes). */
+export function ConvMenu({ c, onShare }: { c: Conversation; onShare: OpenShare }) {
   const [open, setOpen] = useState(false);
-  const [sharing, setSharing] = useState(false);
+  const dots = useRef<HTMLButtonElement>(null);
   const qc = useQueryClient();
   const outbox = useOutbox();
   const navigate = useNavigate();
@@ -318,6 +322,7 @@ export function ConvMenu({ c }: { c: Conversation }) {
   return (
     <div className="menu-wrap">
       <button
+        ref={dots}
         type="button"
         className="ghost dots"
         aria-label={`${c.title} 메뉴`}
@@ -341,7 +346,7 @@ export function ConvMenu({ c }: { c: Conversation }) {
               role="menuitem"
               onClick={() => {
                 setOpen(false);
-                setSharing(true);
+                onShare(c, dots.current);
               }}
             >
               가족에게 공유
@@ -351,12 +356,6 @@ export function ConvMenu({ c }: { c: Conversation }) {
             삭제
           </button>
         </div>
-      )}
-      {sharing && c.owned === true && (
-        <ShareDialog
-          item={{ kind: "conversation", id: c.id, title: c.title }}
-          onClose={() => setSharing(false)}
-        />
       )}
     </div>
   );
