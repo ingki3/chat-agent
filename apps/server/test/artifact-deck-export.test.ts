@@ -434,12 +434,15 @@ describe.skipIf(!BROWSER)("a deck's files (real headless shell)", { timeout: 120
             ["a", long, "b"],
             ["c", text, gap],
           ];
-          const slides = [rows(letters, "`"), beside, column].map((t) => `## wide\n\n${table(t)}`);
+          // Two words with a full-width space between them are two.
+          const apart = [["name"], [`${long}\u3000${text}`]];
+          const slides = [rows(letters, "`"), beside, apart, column].map((t) => `## wide\n\n${table(t)}`);
           await render(format, slides, style);
           const plain = (cells: string[][]) => cells.map((r) => r.map((c) => c.replaceAll("`", "")));
-          const [alone, one, ...parts] = fitted.splice(0);
+          const [alone, one, two, ...parts] = fitted.splice(0);
           expect([alone], at).toMatchObject([{ touched: true, rows: rows(letters), out: [], broken: [] }]);
           expect([one], at).toMatchObject([{ rows: plain(beside), out: [], broken: [long] }]);
+          expect([two], at).toMatchObject([{ rows: plain(apart), out: [], broken: [long] }]);
           fitted.push(...parts);
           expect(joined(plain(column)), at).toEqual(plain(column));
           expect([parts.flatMap((t) => t.out), parts.flatMap((t) => t.broken)], at).toEqual([[], [long]]);
@@ -448,7 +451,7 @@ describe.skipIf(!BROWSER)("a deck's files (real headless shell)", { timeout: 120
           for (const g of gaps) expect(g, at).toBeGreaterThan(0.5);
           // As large as fits, not the smallest; but from 14.4px, whose letters may be as wide a pixel smaller (Linux rounds it).
           if (own > least + 3) expect(alone!.px, at).toBeGreaterThan(least);
-          for (const t of [alone!, one!, ...parts]) expect(t.px, at).toBeGreaterThanOrEqual(least);
+          for (const t of [alone!, one!, two!, ...parts]) expect(t.px, at).toBeGreaterThanOrEqual(least);
         }
     },
   );

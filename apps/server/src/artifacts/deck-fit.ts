@@ -31,7 +31,7 @@ export const fitTables = (height: number): string => `(() => {
   const wrap = (cells, overflowWrap, wordBreak) => { for (const c of cells) for (const e of [c, ...c.querySelectorAll("code")]) Object.assign(e.style, { overflowWrap, wordBreak }); };
   // The words of a cell (not of a formula in it), each as its pieces of text: one may go on past a tag.
   const words = (c) => { const all = [], w = document.createTreeWalker(c, 4); let on = false;
-    for (let n; (n = w.nextNode()); ) for (const m of n.data.matchAll(/[ \\t\\n]+|[^ \\t\\n]+/g)) {
+    for (let n; (n = w.nextNode()); ) for (const m of n.data.matchAll(/[ \\t\\n\\u3000]+|[^ \\t\\n\\u3000]+/g)) {
       const p = new Range(); p.setStart(n, m.index); p.setEnd(n, m.index + m[0].length);
       if (!m[0].trim() || !(n.parentElement instanceof HTMLElement)) on = false;
       else { if (on) all.at(-1).push(p); else all.push([p]); on = true; } }
