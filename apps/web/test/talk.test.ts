@@ -495,9 +495,9 @@ describe("the panel (#655)", () => {
     await kept(t);
   });
   /** A question and the reply written with it, as the list has them. */
-  const pair = (n: number, at: number, o: object = {}, tag: string | null = null) => {
+  const pair = (n: number, at: number, o: object = {}, tag: string | null = null, conversationId = "CA") => {
     const row = {
-      conversationId: "CA",
+      conversationId,
       runtime: null,
       model: null,
       effort: null,
@@ -528,45 +528,54 @@ describe("the panel (#655)", () => {
     ];
   };
   const reply = (n: number) => ({ ...live(), runId: `R${n}`, messageId: `A${n}` });
+  /** The panel as it is: the time it shows, "waiting" without one — no microphone in either — or "its turn". */
+  const now = (t: T) => {
+    const waits = /답을 만드는 중( \d+:\d\d)?/.exec(t.said());
+    expect([!!t.button("눌러서 말하기"), !!t.button("답이 끝난 뒤에")]).toEqual([!waits, !!waits]);
+    return waits ? (waits[1]?.trim() ?? "waiting") : "its turn";
+  };
+  /** …with the list read again. */
   const shows = async (t: T, id = "CA") => {
     await t.qc.refetchQueries({ queryKey: ["messages", id] });
     await t.tick();
-    return /답을 만드는 중( \d+:\d\d)?/.exec(t.said())?.[1]?.trim() ?? "none";
+    return now(t);
   };
+  /** Whether a reply is being made there: asked from now on, not answered yet. */
+  const unanswered = () => vi.mocked(conversations.activeRun).mockImplementation(() => new Promise(() => {}));
   it("the time shown is from the question that reply was written for; not known to be one's: no time", async () => {
     const t = await scene();
     t.press("말하기");
-    const now = Date.now();
+    const at = Date.now();
     // Its question not in the list yet, however long its run took to be read.
     run.live = reply(2);
     await redraw(t);
-    t.rows.push(...pair(1, now - 600_000, { status: "complete" }));
-    expect(await shows(t)).toBe("none");
-    t.rows.push(...pair(2, now - 65_000));
+    t.rows.push(...pair(1, at - 600_000, { status: "complete" }));
+    expect(await shows(t)).toBe("waiting");
+    t.rows.push(...pair(2, at - 65_000));
     expect(await shows(t)).toMatch(/^1:0[5-7]$/);
     // Another one right after it, begun elsewhere: its own.
     run.live = reply(3);
     await redraw(t);
-    expect(await shows(t)).toBe("none");
-    t.rows.push(...pair(3, now - 5_000));
+    expect(await shows(t)).toBe("waiting");
+    t.rows.push(...pair(3, at - 5_000));
     expect(await shows(t)).toMatch(/^0:0[5-7]$/);
     // The one before made again, its first version not in the list any more: still from its own question.
-    t.rows.splice(1, 1, { ...pair(1, now)[1], id: "A1b", status: "complete", replaces: "A1" });
+    t.rows.splice(1, 1, { ...pair(1, at)[1], id: "A1b", status: "complete", replaces: "A1" });
     expect(await shows(t)).toMatch(/^0:0[5-7]$/);
     // Made again: no question was written for it.
-    t.rows.splice(0, 9, ...pair(1, now - 600_000), { ...pair(2, now)[1], replaces: "A1" });
+    t.rows.splice(0, 9, ...pair(1, at - 600_000), { ...pair(2, at)[1], replaces: "A1" });
     run.live = reply(2);
     await redraw(t);
-    expect(await shows(t)).toBe("none");
-    expect(t.said()).toContain("답을 만드는 중");
+    expect(await shows(t)).toBe("waiting");
   });
   it("sent from the panel: timed once its message and the reply are in the list, whichever came first", async () => {
     for (const first of ["list", "run"]) {
       const t = await scene();
       await talk(t, "shown");
+      unanswered();
       t.press("보내기");
       await t.tick();
-      expect(await shows(t)).toBe("none");
+      expect(await shows(t)).toBe("waiting");
       // As the server lists it: with the tag of this very send, its answer not here yet.
       const tag = t.outbox.snapshot()[0]!.tag!;
       expect(tag).toMatch(/^.{16,}$/);
@@ -577,10 +586,12 @@ describe("the panel (#655)", () => {
       };
       if (first === "list") list();
       else await began();
-      expect(await shows(t)).toBe("none");
+      // The list ended its entry; which answer is being made is not known yet: waited for all the same.
+      expect(await shows(t)).toBe("waiting");
       if (first === "list") {
         expect(taken(t)).toEqual([]);
         await wait(1100);
+        expect(now(t)).toBe("waiting");
         await began();
       } else list();
       expect(await shows(t)).toMatch(/^0:0[2-5]$/);
@@ -589,6 +600,67 @@ describe("the panel (#655)", () => {
       page!.unmount();
       run.live = null;
     }
+  });
+  /** The panel open, over a list whose last answer is not finished. */
+  const unfinished = async (o: Parameters<typeof scene>[1] = {}) => {
+    const t = await scene("/c/CA", o);
+    t.press("말하기");
+    t.rows.push(...pair(1, Date.now() - 2_000));
+    return t;
+  };
+  const ended = (t: T) => t.rows.splice(0, 9, ...pair(1, Date.now(), { status: "complete" }));
+  it("no run, the list from before its end: its turn again by itself, as the list is read after it", async () => {
+    const t = await unfinished();
+    let read!: () => void;
+    const before = [...t.rows];
+    vi.mocked(conversations.messages)
+      .mockResolvedValueOnce({ items: before, nextBefore: null } as never)
+      .mockImplementationOnce(
+        () => new Promise((ok) => (read = () => ok({ items: [...t.rows], nextBefore: null } as never))),
+      );
+    expect(await shows(t)).toBe("waiting");
+    // Ended meanwhile (stopped in another tab, say). Nothing here reads the list but the page itself.
+    ended(t);
+    read();
+    await t.tick();
+    expect(now(t)).toBe("its turn");
+  });
+  it("…still unfinished in that read: read again two seconds later", async () => {
+    const t = await unfinished();
+    expect(await shows(t)).toBe("waiting");
+    ended(t);
+    await wait(2100);
+    await t.tick();
+    expect(now(t)).toBe("its turn");
+  });
+  it("whether one is being made cannot be read, or the list any more: not waited for", async () => {
+    const t = await unfinished({ runFails: true });
+    expect(await shows(t)).toBe("its turn");
+    page!.unmount();
+    const t2 = await unfinished();
+    expect(await shows(t2)).toBe("waiting");
+    vi.mocked(conversations.messages).mockRejectedValue(new ApiError(500, "x"));
+    expect(await shows(t2)).toBe("its turn");
+  });
+  it("its stream given up on: its turn, the answer unfinished in the list as it is", async () => {
+    const t = await unfinished();
+    run.live = reply(1);
+    expect(await shows(t)).toMatch(/^0:0\d$/);
+    run.live = { ...reply(1), lost: true };
+    await redraw(t);
+    expect(now(t)).toBe("its turn");
+  });
+  it("only the panel waits: closed, what is typed goes as ever", async () => {
+    const t = await unfinished();
+    unanswered();
+    expect(await shows(t)).toBe("waiting");
+    t.press("✕ 말하기 끝내기");
+    await t.tick();
+    expect(t.button("말하기")).toBeDefined();
+    await t.type("손으로");
+    t.enter();
+    await wait(LATER);
+    expect(texts(t)).toEqual(["손으로"]);
   });
   it.each([...STAGES, "turn"] as const)(
     "a file its list brings back while %s: the panel and the recording go",
@@ -830,19 +902,21 @@ describe("the panel (#655)", () => {
       t.press("보내기");
       for (let i = 0; i < 6; i++) await t.tick();
       expect(t.sent.mock.calls.map((c) => c.slice(0, 2))).toEqual([["CN", "내일 날씨"]]);
-      expect([t.area(), await shows(t, "CN")]).toEqual([undefined, "none"]);
+      expect([t.area(), await shows(t, "CN")]).toEqual([undefined, "waiting"]);
       if (first) {
-        t.rows.push(...pair(1, Date.now() - 7_000, {}, t.outbox.snapshot()[0]!.tag!));
+        unanswered();
+        t.rows.push(...pair(1, Date.now() - 7_000, {}, t.outbox.snapshot()[0]!.tag!, "CN"));
         // The list ended its entry; which answer is being made is not known yet.
-        expect([await shows(t, "CN"), taken(t)]).toEqual(["none", []]);
+        expect([await shows(t, "CN"), taken(t)]).toEqual(["waiting", []]);
         await wait(1100);
+        expect(now(t)).toBe("waiting");
         run.live = reply(1);
         t.qc.setQueryData(["conversation", "CN"], (c: object) => ({ ...c, title: "둘" }));
         expect(await shows(t, "CN")).toMatch(/^0:(?:0[89]|1[0-2])$/);
         expect([taken(t), t.sent.mock.calls.length]).toEqual([[], 1]);
         return;
       }
-      t.rows.push(...pair(1, Date.now() - 7_000));
+      t.rows.push(...pair(1, Date.now() - 7_000, {}, null, "CN"));
       run.live = reply(1);
       t.qc.setQueryData(["conversation", "CN"], (c: object) => ({ ...c, title: "둘" }));
       expect(await shows(t, "CN")).toMatch(/^0:0[7-9]$/);
@@ -853,7 +927,7 @@ describe("the panel (#655)", () => {
       for (let i = 0; i < 3; i++) await t.tick();
       await wait(LATER);
       expect([taken(t), t.sent.mock.calls.length]).toEqual([[["내일 날씨", "refused"]], 1]);
-      expect(t.button("눌러서 말하기")).toBeDefined();
+      expect(await shows(t, "CN")).toBe("its turn");
     },
   );
   it("whatever comes, in any order: nothing is sent unless 보내기 was pressed — then once", async () => {

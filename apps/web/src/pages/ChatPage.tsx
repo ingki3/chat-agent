@@ -285,10 +285,8 @@ export function ChatPage() {
   // the list is read again (#570) — the server refuses to make the answer before it again (#600).
   const lastSaid = list?.findLast((m) => m.role !== "system");
   const noRun = active.isSuccess && !active.isFetching && (!active.data || active.data.endedAt !== null);
-  const unfinishedId =
-    noRun && (lastAssistant?.status === "pending" || lastAssistant?.status === "streaming")
-      ? lastAssistant.id
-      : null;
+  const unfinished = lastAssistant?.status === "pending" || lastAssistant?.status === "streaming";
+  const unfinishedId = noRun && unfinished ? lastAssistant.id : null;
   // Recorded once (while rendering, as derived state): its attempt then runs to its end — a status that changes
   // meanwhile (the read after it) never cancels the attempt that found a run (another tab's) before applying it.
   const [seenUnfinished, setSeenUnfinished] = useState<string | null>(null);
@@ -348,6 +346,9 @@ export function ChatPage() {
   const sendingHere = outgoing.some((e) => e.target === id && e.state === "sending" && !e.confirmed);
   // A lost stream does not keep the conversation busy: edit, regenerate and send are available again.
   const busy = (!!live && !lost) || starting || sendingHere;
+  // The list shows an answer being made, its run not followed yet (#655): the talking panel waits for it. One over by
+  // then is settled as above (the list read again); neither read failing, nor a stream given up on, keeps it waiting.
+  const answering = unfinished && !live && !active.isError && !messages.isError;
   // 🔬 asked here (#344): like a send, it shows the list at once (#358).
   const [researchAsked, setResearchAsked] = useState(false);
   // The list as shown (#358): on a page whose Markdown renderer has not come yet, the first display waits for it (at
@@ -884,6 +885,7 @@ export function ChatPage() {
         initial={handedOver}
         onInitialTaken={tookHandover}
         onStop={lost ? undefined : stop}
+        answering={answering}
         askedAt={live && list ? askedAt(live.messageId, list) : undefined}
         chip={
           <RuntimeChip
@@ -1824,6 +1826,8 @@ function Composer(props: {
   initial?: Handover | undefined;
   onInitialTaken?: () => void;
   onStop?: (() => void) | undefined;
+  /** The list shows an answer being made, known of no run yet: for the talking panel alone (#655). */
+  answering?: boolean;
   /** When the question of the reply being made was written (`askedAt`): the talking panel's time (#655). */
   askedAt?: number | undefined;
   autoFocus?: boolean;
@@ -2516,7 +2520,7 @@ function Composer(props: {
           <TalkPanel
             state={panel}
             voice={voice}
-            replying={replying}
+            replying={replying || !!props.answering}
             askedAt={props.askedAt}
             onStop={stop}
             onSpeak={startVoice}
