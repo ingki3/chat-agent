@@ -13,7 +13,7 @@ import { Transcript } from "../src/meeting/Meeting.js";
 
 vi.mock("../src/Sidebar.js", () => ({ CONVERSATIONS_KEY: ["conversations"] }));
 
-/** #660: the names a meeting's owner wrote for its speaker numbers. Every name here is invented. */
+/** #660: the names of a meeting's speaker numbers, written by its owner or found. Every name here is invented. */
 const made = (said: [number | null, string][]): MeetingTranscript => ({
   version: 1,
   pieces: [
@@ -79,6 +79,21 @@ it("C9: the panel shows a written name, which number it is and where that speake
   );
   expect(some).toContain('<span class="meeting-speaker">화자 2</span>');
   expect(html(said)).not.toContain("meeting-names");
+});
+
+it("C1, C6: a found name is on every line with (추정), its time that of the line it is in; written over: no mark", () => {
+  const said: [number | null, string][] = [
+    [0, "소리 잘 들리시나요?"],
+    [1, "관장님, 잘 들려요."],
+    [0, "네, 시작하죠."],
+  ];
+  const found = html(said, [{ speaker: 0, name: "관장", foundMs: 5000 }], async () => {});
+  expect(found).toContain(
+    '<span class="meeting-speaker">관장(추정)</span> · 화자 1 <span class="meeting-time">[00:05]',
+  );
+  expect(found.match(/관장\(추정\)/g)).toHaveLength(3);
+  expect(found).toContain("(추정)은 대화에서 찾은 이름이에요.");
+  expect(html(said, [{ speaker: 0, name: "관장" }], async () => {})).not.toContain("추정");
 });
 
 it.each([
