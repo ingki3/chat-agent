@@ -218,8 +218,11 @@ const Navigated = z.object({ loaderId: LoaderId, errorText: z.undefined().option
 const FrameTree = z.object({
   frameTree: z.object({ frame: z.object({ loaderId: LoaderId, unreachableUrl: z.undefined().optional() }) }),
 });
-/** What `fitTables` says; an error in the page has no such value. */
-const Fitted = z.object({ result: z.object({ value: z.enum(["ok", "tall"]) }) });
+/** What `fitTables` says; an error in the page has no such value, or says so beside one. */
+const Fitted = z.object({
+  result: z.object({ value: z.enum(["ok", "tall"]) }),
+  exceptionDetails: z.undefined().optional(),
+});
 const RequestPaused = z.object({
   requestId: z.string().min(1).max(200),
   request: z.object({ url: z.string().max(1_000_000) }),

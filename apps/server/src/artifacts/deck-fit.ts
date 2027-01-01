@@ -12,8 +12,8 @@ export const maybeDeck = (html: string): boolean => new RegExp(DECK).test(html);
  * A deck's wide tables in its PNG and PDF (#621). On screen such a table scrolls; a picture and paper cannot. Run in the
  * page right before it is captured, so a deck stored earlier has it too. A table whose words fit the slide is left as it
  * is. A wider one goes on in as few tables as the smallest letters that can be read allow, one under the other and each
- * with the first column again, in the largest letters that need no more of them. Cells are only copied whole: no text
- * of its own. When that would push out of the picture (`height`, CSS px) a slide or a row of such a table that was
+ * with the first column again, in the largest letters that need no more of them and cut no word. Cells are only copied
+ * whole: no text of its own. When that would push out of the picture (`height`, CSS px) a slide or a row of such a table that was
  * whole in it, all of them get the smallest letters; it says "ok", or "tall" when even so one is pushed out. A page
  * whose own `main`, as the browser read it, is not a deck's is not touched.
  */
@@ -27,7 +27,19 @@ export const fitTables = (height: number): string => `(() => {
   const kept = () => [...slides, ...made.flatMap((p) => [...p.rows])].every((e) => !("shown" in e.dataset) || shown(e));
   // The window of the export is not the page: measured as wide as the paper.
   if (print) main.style.width = "1280px";
-  const set = (cells, style) => { for (const c of cells) for (const e of [c, ...c.querySelectorAll("code")]) Object.assign(e.style, style); };
+  // Code has rules of its own for where a word is cut; it keeps its spaces.
+  const wrap = (cells, overflowWrap, wordBreak) => { for (const c of cells) for (const e of [c, ...c.querySelectorAll("code")]) Object.assign(e.style, { overflowWrap, wordBreak }); };
+  // The words of a cell (not of a formula in it), each as its pieces of text: one may go on past a tag.
+  const words = (c) => { const all = [], w = document.createTreeWalker(c, 4); let on = false;
+    for (let n; (n = w.nextNode()); ) for (const m of n.data.matchAll(/[ \\t\\n]+|[^ \\t\\n]+/g)) {
+      const p = new Range(); p.setStart(n, m.index); p.setEnd(n, m.index + m[0].length);
+      if (!m[0].trim() || !(n.parentElement instanceof HTMLElement)) on = false;
+      else { if (on) all.at(-1).push(p); else all.push([p]); on = true; } }
+    return all; };
+  // How wide the longest part of a word on one line is.
+  const long = (word) => { let from = Infinity, last = Infinity, most = 0;
+    for (const p of word) for (const q of p.getClientRects()) { if (q.left <= last) from = q.left; last = q.left; most = Math.max(most, q.right - from); }
+    return most; };
   const inside = (e) => { const c = getComputedStyle(e); return e.clientWidth - parseFloat(c.paddingLeft) - parseFloat(c.paddingRight); };
   for (const t of main.querySelectorAll("section.md table")) {
     // A chart's own, closed.
@@ -36,10 +48,10 @@ export const fitTables = (height: number): string => `(() => {
     // One of two columns grows with its table: never past the slide.
     const room = (x) => Math.min(inside(x.parentElement), inside(x.closest(".in")));
     const fits = (x) => Math.max(x.scrollWidth, x.offsetWidth) <= room(x) + 1;
-    set(cells, { overflowWrap: "break-word", wordBreak: "keep-all" });
-    if (fits(t)) { set(cells, { overflowWrap: "", wordBreak: "" }); continue; }
+    wrap(cells, "break-word", "keep-all");
+    if (fits(t)) { wrap(cells, "", ""); continue; }
     // A style's least width of a cell is for a table of few columns: the parts would have it only once they are apart.
-    set(cells, { minWidth: "0" });
+    for (const c of cells) c.style.minWidth = "0";
     // Less than there is by the lines around the cells.
     const wide = room(t) - 2, px = Math.floor(parseFloat(getComputedStyle(t).fontSize)), half = Math.floor(wide / Math.min(2, head.length));
     // Every column as narrow as its longest word, in letters of this size.
@@ -48,10 +60,20 @@ export const fitTables = (height: number): string => `(() => {
     const plan = (s) => { const [first, ...w] = widths(s), all = [[]]; let x = first; if (first > wide) return;
       for (const [i, v] of w.entries()) { if (first + v > wide) return; if (x + v > wide) { all.push([]); x = first; } all.at(-1).push(i + 1); x += v; }
       return all; };
-    const w = widths(least);
-    // Too wide even alone beside the first: the one wider than half the slide gets at least that half (a table of one column, all of it), and only a word longer than its line is cut.
-    for (let i = 0; i < w.length; i++) if (w[i] + (i ? w[0] : 0) > wide) for (const k of new Set([0, i])) if (w[k] > half)
-      set([...t.rows].map((r) => r.cells[k]), { overflowWrap: "anywhere", whiteSpace: "normal", boxSizing: "border-box", minWidth: half + "px" });
+    // Too wide even alone beside the first: the one wider than half the slide gets at least that half (a table of one column, all of it), and its longest words may be cut, one by one until the two fit: no other word is, in larger letters neither.
+    const left = {};
+    for (let i = 0, w = widths(least); i < w.length; i++) while (w[i] + (i ? w[0] : 0) > wide) {
+      const k = w[i] > w[0] ? i : 0, column = [...t.rows].map((r) => r.cells[k]);
+      if (!left[k]) {
+        for (const c of column) Object.assign(c.style, { whiteSpace: "normal", boxSizing: "border-box", minWidth: half + "px" });
+        left[k] = column.flatMap(words).map((x) => [long(x), x]).sort((a, b) => a[0] - b[0]);
+      } else {
+        const next = left[k].pop();
+        if (!next) throw new Error("too wide");
+        for (const p of next[1]) { const e = document.createElement("span"); e.style.overflowWrap = "anywhere"; p.surroundContents(e); }
+      }
+      w = widths(least);
+    }
     let s = least, best = plan(s);
     if (!best) throw new Error("too wide");
     for (let next; s < px && (next = plan(s + 1))?.length === best.length; s++) best = next;

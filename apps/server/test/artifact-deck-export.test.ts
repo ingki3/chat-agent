@@ -20,7 +20,7 @@ const BROWSER = findBrowser();
 if (process.env.CI) it("CI has the headless shell", () => expect(BROWSER).toBeDefined());
 /** Each render's charts as they are laid out when it is captured, CSS px: how high, and how high its smallest letters. */
 const measured: { chart: number; letters: number }[] = [];
-/** Each table of the last render, as wide as its paper: its letters and width, those of its code (the first's width), whether it was changed, its rows, and what of it is past the slide or cut inside a word. A chart's own only when changed. */
+/** Each table of the last render, as wide as its paper: its letters and width, those of its code (the first's width), whether it was changed, its rows, and what of it is past the slide or cut inside a word. `least`: the narrowest cell with a cut word, of the slide's inside. `gaps`: how wide each of some spaces in a row is drawn, of its letters' size. A chart's own only when changed. */
 const fitted: {
   px: number;
   width: number;
@@ -30,15 +30,18 @@ const fitted: {
   rows: string[][];
   out: string[];
   broken: string[];
+  least: number;
+  gaps: number[];
 }[] = [];
 /** Each slide of the last render: where in it each element that shows stands, how large, and its letters' size. */
 const placed: number[][] = [];
 const PLACES = `JSON.stringify([...document.querySelectorAll("main > section")].map((s) => { const o = s.getBoundingClientRect(); return [...s.querySelectorAll("*")].flatMap((e) => { const r = e.getBoundingClientRect(); return !r.width && !r.height ? [0, 0, 0, 0, 0] : [r.left - o.left, r.top - o.top, r.width, r.height, parseFloat(getComputedStyle(e).fontSize)]; }); }))`;
 const TABLES = `(() => { const main = document.querySelector("main") ?? document.body; if (matchMedia("print").matches) main.style.width = "1280px"; const g = document.createRange();
-  const lines = () => [...g.getClientRects()], r = [...document.querySelectorAll("table")].filter((t) => !t.closest(".vz") || t.style.fontSize).map((t) => { const edge = t.closest("section").getBoundingClientRect().right, out = [], broken = [];
+  const lines = () => [...g.getClientRects()], r = [...document.querySelectorAll("table")].filter((t) => !t.closest(".vz") || t.style.fontSize).map((t) => { const edge = t.closest("section").getBoundingClientRect().right, out = [], broken = [], gaps = [], i = t.closest(".in"), pad = i && getComputedStyle(i); let least = 1;
     for (const c of t.querySelectorAll("th,td")) { g.selectNodeContents(c); if (lines().some((x) => x.right > edge)) out.push(c.textContent);
-      const w = document.createTreeWalker(c, 4); while (w.nextNode()) for (const m of w.currentNode.data.matchAll(/\\S+/g)) { g.setStart(w.currentNode, m.index); g.setEnd(w.currentNode, m.index + m[0].length); if (new Set(lines().map((x) => Math.round(x.top))).size > 1) broken.push(m[0]); } }
-    const size = (e) => parseFloat(getComputedStyle(e).fontSize); return { px: Math.min(...[...t.querySelectorAll("td")].map(size)), width: t.offsetWidth, codeWidth: t.querySelector("td code")?.getBoundingClientRect().width ?? 0, code: [...t.querySelectorAll("td code")].map(size), touched: !!t.style.fontSize, rows: [...t.rows].map((x) => [...x.cells].map((c) => c.textContent)), out, broken }; });
+      const w = document.createTreeWalker(c, 4); while (w.nextNode()) for (const m of w.currentNode.data.matchAll(/\\S+/g)) { g.setStart(w.currentNode, m.index); g.setEnd(w.currentNode, m.index + m[0].length); if (new Set(lines().map((x) => Math.round(x.top))).size > 1) { broken.push(m[0]); if (i) least = Math.min(least, c.offsetWidth / (i.clientWidth - parseFloat(pad.paddingLeft) - parseFloat(pad.paddingRight))); } } }
+    for (const c of t.querySelectorAll("td code")) { const w = document.createTreeWalker(c, 4); while (w.nextNode()) for (const m of w.currentNode.data.matchAll(/ {2,}/g)) { g.setStart(w.currentNode, m.index); g.setEnd(w.currentNode, m.index + m[0].length); gaps.push(g.getBoundingClientRect().width / m[0].length / parseFloat(getComputedStyle(c).fontSize)); } }
+    const size = (e) => parseFloat(getComputedStyle(e).fontSize); return { px: Math.min(...[...t.querySelectorAll("td")].map(size)), width: t.offsetWidth, codeWidth: t.querySelector("td code")?.getBoundingClientRect().width ?? 0, code: [...t.querySelectorAll("td code")].map(size), touched: !!t.style.fontSize, rows: [...t.rows].map((x) => [...x.cells].map((c) => c.textContent)), out, broken, least, gaps }; });
   main.style.width = ""; return JSON.stringify(r); })()`;
 const MEASURE = `JSON.stringify([...document.querySelectorAll(".vz-n svg")].map((s) => ({
   chart: Math.round(s.getBoundingClientRect().height),
@@ -228,7 +231,11 @@ describe.skipIf(!BROWSER)("a deck's files (real headless shell)", { timeout: 120
       const again = [`w${first20}z`, `v${first20}z`];
       expect(bodies.filter((w) => !again.includes(w) && text.split(w).length !== 2)).toEqual([]);
       // The first of twenty columns goes with each table they are parted into, where the device's font is wide (#621).
-      expect(again.filter((w) => !text.includes(w))).toEqual([]);
+      for (const w of again) {
+        const parts = fitted.filter((t) => t.rows[1]![0] === w).length;
+        expect(parts, w).toBeGreaterThan(0);
+        expect(text.split(w).length - 1, w).toBe(parts);
+      }
       // A heading may be there more often: again on each page its table goes on to.
       const headings = Array.from({ length: heads }, (_, i) => [`h${i + 1}z`, `g${i + 1}z`]).flat();
       expect(headings.filter((w) => !text.includes(w))).toEqual([]);
@@ -390,12 +397,15 @@ describe.skipIf(!BROWSER)("a deck's files (real headless shell)", { timeout: 120
             expect(new Set(fitted.flatMap((t) => t.broken))).toEqual(
               new Set(rows.flat().filter((c) => c.length > 80)),
             );
+            // All of the slide for one column, half of it for each of two: less the lines around the cells.
+            for (const t of fitted)
+              expect(t.least, `${style} ${format}`).toBeGreaterThan(rows[0]!.length > 1 ? 0.48 : 0.97);
           }
     },
   );
 
   it(
-    "one column too wide in its own letters, not in smaller ones: smaller letters, no word cut (#621)",
+    "one column too wide in its own letters, not in smaller ones: smaller letters, no word cut, nor beside one that must be (#621)",
     slow,
     async () => {
       for (const style of ["basic", "conclusion"] as const)
@@ -411,11 +421,30 @@ describe.skipIf(!BROWSER)("a deck's files (real headless shell)", { timeout: 120
           expect(fitted, at).toMatchObject([{ touched: false }]);
           const own = fitted[0]!.px;
           const letters = Math.ceil((40 * fitted[0]!.width) / fitted[0]!.codeWidth);
-          await render(format, [`## wide\n\n${table(rows(letters, "`"))}`], style);
-          expect(fitted, at).toMatchObject([{ touched: true, rows: rows(letters), out: [], broken: [] }]);
+          // The same word with one that no letters make fit: in its cell and another, and in one of more columns. What is
+          // in code keeps its spaces.
+          const [code, long, gap] = [`\`${"a".repeat(letters)}\``, "W".repeat(250), "`a    b`"];
+          const beside = [["name"], [`${long} ${code}`], [code], [gap]];
+          const column = [
+            ["n", "x", "y"],
+            ["a", long, "b"],
+            ["c", code, gap],
+          ];
+          const slides = [rows(letters, "`"), beside, column].map((t) => `## wide\n\n${table(t)}`);
+          await render(format, slides, style);
+          const plain = (cells: string[][]) => cells.map((r) => r.map((c) => c.replaceAll("`", "")));
+          const [alone, one, ...parts] = fitted.splice(0);
+          expect([alone], at).toMatchObject([{ touched: true, rows: rows(letters), out: [], broken: [] }]);
+          expect([one], at).toMatchObject([{ rows: plain(beside), out: [], broken: [long] }]);
+          fitted.push(...parts);
+          expect(joined(plain(column)), at).toEqual(plain(column));
+          expect([parts.flatMap((t) => t.out), parts.flatMap((t) => t.broken)], at).toEqual([[], [long]]);
+          const gaps = [one!, ...parts].flatMap((t) => t.gaps);
+          expect(gaps, at).toHaveLength(2);
+          for (const g of gaps) expect(g, at).toBeGreaterThan(0.5);
           // As large as fits, not the smallest; but from 14.4px, whose letters may be as wide a pixel smaller (Linux rounds it).
-          if (own > least + 3) expect(fitted[0]!.px, at).toBeGreaterThan(least);
-          else expect(fitted[0]!.px, at).toBeGreaterThanOrEqual(least);
+          if (own > least + 3) expect(alone!.px, at).toBeGreaterThan(least);
+          for (const t of [alone!, one!, ...parts]) expect(t.px, at).toBeGreaterThanOrEqual(least);
         }
     },
   );
