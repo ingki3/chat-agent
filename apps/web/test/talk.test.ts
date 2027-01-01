@@ -85,6 +85,10 @@ afterEach(() => {
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
+const hush = vi.hoisted(() => ({ tell: undefined as undefined | ((h: unknown) => void), stopped: 0 }));
+vi.mock("../src/chat/quiet.js", () => ({
+  watchQuiet: (_s: unknown, tell: (h: unknown) => void) => ((hush.tell = tell), () => void hush.stopped++),
+}));
 const wait = (ms = 5) => new Promise((r) => setTimeout(r, ms));
 
 /** `runFails`: whether a reply is being made there cannot be read. */
@@ -1057,5 +1061,141 @@ describe("C3: another recording being worked on (#655)", () => {
     t.sent[0]!.no(e);
     await t.turn();
     expect([t.voice.busy(), t.voice.snapshot().note!.text]).toEqual([false, text]);
+  });
+});
+
+describe("quiet ends it (#655)", () => {
+  const later = (ms: number, then: () => void) => {
+    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + ms);
+    then();
+    clock.mockRestore();
+  };
+  /** A hint a screen reader does not say. */
+  const silent = (words: string) => {
+    const all = (n: Node): Node[] => [n, ...n.kids.flatMap(all)];
+    const textOf = (n: Node): string => (n.nodeValue ?? n.textContent) + n.kids.map(textOf).join("");
+    return all(page!.box as unknown as Node).some(
+      (n) => n.attrs.get("aria-hidden") === "true" && textOf(n).includes(words),
+    );
+  };
+  beforeEach(() => {
+    hush.tell = undefined;
+    hush.stopped = 0;
+  });
+  it("counted, a sound again, then over: written and shown, for 보내기 — the microphone and the meter off", async () => {
+    const t = await scene();
+    await talk(t, "listening");
+    expect(t.said()).toContain("말을 멈추면 3초 뒤에 끝나요");
+    hush.tell!(2);
+    await t.tick();
+    expect([t.said().includes("2"), t.said().includes("초 뒤에 끝내요")]).toEqual([true, true]);
+    // What stood there stays for a screen reader: coming back, it would be read anew.
+    expect([silent("초 뒤에 끝내요"), silent("말을 멈추면"), !!t.button("다 말했어요")]).toEqual([
+      true,
+      false,
+      true,
+    ]);
+    expect(t.said()).toContain("말을 멈추면 3초 뒤에 끝나요");
+    hush.tell!(null);
+    await t.tick();
+    expect(t.said()).not.toContain("초 뒤에 끝내요");
+    later(5000, () => hush.tell!(0));
+    await t.tick();
+    expect([mic.closed(), hush.stopped > 0, t.said().includes("글로 바꾸는 중")]).toEqual([true, true, true]);
+    await on(t, "writing");
+    await on(t, "shown");
+    expect(t.said()).toContain("확인하고 보내기를 누르세요.");
+    await wait(LATER);
+    expect(texts(t)).toEqual([]);
+    t.press("보내기");
+    await t.tick();
+    expect(texts(t)).toEqual(["내일 날씨"]);
+  });
+  it.each([
+    ["unheard", "말소리가 잘 들리지 않아요"],
+    ["blind", "여기서는 저절로 끝나지 않아요"],
+  ])("%s: said, and 다 말했어요 ends it", async (how, words) => {
+    const t = await scene();
+    await talk(t, "listening");
+    hush.tell!(how);
+    await t.tick();
+    expect([t.said().includes(words), silent(words), mic.closed()]).toEqual([true, false, false]);
+    await on(t, "closing");
+    await on(t, "writing");
+    await on(t, "shown");
+    expect(t.said()).toContain("내일 날씨");
+  });
+  it.each(["silent", "failed"] as const)(
+    "over by itself, %s: nothing sent, said, its turn again",
+    async (how) => {
+      const t = await scene();
+      await talk(t, "listening");
+      later(5000, () => hush.tell!(0));
+      await on(t, "writing");
+      if (how === "silent") t.written[0]!.ok("");
+      else t.written[0]!.no(new ApiError(500, "dictation_failed"));
+      await t.tick();
+      expect([t.said().includes(DICTATION_TEXT[how]), !!t.button("눌러서 말하기"), texts(t)]).toEqual([
+        true,
+        true,
+        [],
+      ]);
+    },
+  );
+  it("취소, and its late word: nothing more; the meter off", async () => {
+    const t = await scene();
+    await talk(t, "listening");
+    t.press("취소");
+    later(5000, () => hush.tell!(0));
+    await t.tick();
+    expect([hush.stopped > 0, mic.closed(), t.written.length, !!t.button("눌러서 말하기")]).toEqual([
+      true,
+      true,
+      0,
+      true,
+    ]);
+  });
+  it("another conversation opened while it is counted: the microphone and the meter off, nothing of it there", async () => {
+    const t = await scene();
+    await talk(t, "listening");
+    hush.tell!(1);
+    await t.nav("/c/CB");
+    expect([hush.stopped > 0, mic.closed()]).toEqual([true, true]);
+    later(5000, () => hush.tell!(0));
+    await t.tick();
+    expect([t.written.length, texts(t), t.area()!.value]).toEqual([0, [], ""]);
+  });
+  it.each(["two minutes", "the microphone lost"])(
+    "%s: the meter off, a late word does nothing",
+    async (how) => {
+      vi.useFakeTimers();
+      try {
+        const put = vi.fn();
+        const voice = new Dictation({ send: async () => "말", put, locked: () => false });
+        voice.start("me", true);
+        const track = mic.asked.at(-1)!.grant();
+        await vi.advanceTimersByTimeAsync(1000);
+        hush.tell!("unheard");
+        expect([voice.snapshot().hush, hush.stopped]).toEqual(["unheard", 0]);
+        if (how === "two minutes") await vi.advanceTimersByTimeAsync(DICTATION_LIMITS.maxSeconds * 1000);
+        else track.dispatchEvent(new Event("ended"));
+        expect([hush.stopped > 0, mic.closed(), voice.snapshot().hush]).toEqual([true, true, null]);
+        const phase = voice.snapshot().phase;
+        for (const h of [1, 0]) hush.tell!(h);
+        expect([voice.snapshot().phase, voice.snapshot().hush]).toEqual([phase, null]);
+        if (how !== "two minutes") return;
+        mic.recorder().deliver();
+        await vi.advanceTimersByTimeAsync(0);
+        // Cut at two minutes: into the composer, as ever.
+        expect(put.mock.calls).toEqual([["말", true]]);
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+  it("🎤 as ever: not watched", async () => {
+    const t = await scene();
+    await t.speak("listening");
+    expect(hush.tell).toBeUndefined();
   });
 });
