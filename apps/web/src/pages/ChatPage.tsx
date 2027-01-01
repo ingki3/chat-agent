@@ -1274,8 +1274,11 @@ export function NewChatPage() {
       await fit(made, sent);
       return made.id;
     } catch (err) {
+      if (outbox.closed) throw err;
+      // Its conversation was deleted meanwhile (the server says so): the next one makes a new one.
+      if (isGone(err)) dropCreated(slot);
       // Nothing of it reached the server: the next one of a new chat going on is checked again (#376 review 4).
-      if (!outbox.closed) target.sendRefused();
+      target.sendRefused();
       throw err;
     }
   };
@@ -1295,12 +1298,9 @@ export function NewChatPage() {
       });
     } catch (err) {
       if (outbox.closed) return;
-      // Its conversation was deleted meanwhile (the server says so): the next send makes a new one.
-      const gone = isGone(err);
-      if (gone) dropCreated(slot);
       // Nothing was sent: back to the composer — here; with this screen gone, in its conversation (its files are
       // there), or on the next new-chat screen when it has none.
-      outbox.fail(key, "refused", errorText(err), errorCode(err), gone);
+      outbox.fail(key, "refused", errorText(err), errorCode(err), isGone(err));
       return;
     }
     const now = outbox.get(key);
@@ -1345,12 +1345,22 @@ export function NewChatPage() {
     } catch (e) {
       // Refused: nothing of it was written — checked again as well.
       if (firstOutcome(e) === "refused") target.sendRefused();
+      // Deleted right before it: as in `prepare`.
+      if (isGone(e)) dropCreated(slot);
       throw e;
     }
     // Something went to it: the next new chat starts a conversation of its own (#376).
     big?.forgetNewChat(id);
     await qc.invalidateQueries({ queryKey: CONVERSATIONS_KEY });
-    navigate(`/c/${id}`);
+    // What its composer holds since goes along, as a send's (#687) — not the question, its files and what was put back
+    // into it: they went with it.
+    const now = held.current;
+    moveThere(id, {
+      ...now,
+      text: now.text.trim() === text ? "" : now.text,
+      chips: now.chips.filter((a) => !fileIds.includes(a.file!.id)),
+      restored: [],
+    });
   };
   // The server computes the choice (the same rules as the conversation is created with, limits included). Made
   // before anything was known (#312): it goes into the queue at once with no base — the server computes it on the
@@ -2344,7 +2354,13 @@ function Composer(props: {
       const how = firstOutcome(e) === "refused" ? "refused" : "unknown";
       outbox.researched(took, how);
       if (how === "unknown") setMaybeAsked({ text: asked.trim(), fileIds, keys: took });
-      setError(errorText(failureOf(e)));
+      // The new chat's conversation found deleted (#687): its files fit nowhere else — named, as a send's coming back.
+      const lost =
+        props.fromNewChat && isGone(failureOf(e))
+          ? attachRef.current.items.filter((a) => a.status === "done" && !!a.file)
+          : [];
+      attachRef.current.drop(lost.map((a) => a.file!.id));
+      setError(errorText(failureOf(e)), lost.length ? [fileNote("다시 붙일 수 없는 파일", lost)] : []);
     } finally {
       setWaiting(false);
     }

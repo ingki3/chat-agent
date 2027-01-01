@@ -1,9 +1,9 @@
-import { createElement as h } from "react";
-import { MemoryRouter, Route, Routes } from "react-router";
+import { createElement as h, Fragment, useLayoutEffect } from "react";
+import { MemoryRouter, Route, Routes, useLocation, useNavigate } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { UploadedFile } from "@agentlee/shared";
-import { ChatPage, NewChatPage, TARGET_EDITED_TEXT } from "../src/pages/ChatPage.js";
+import { ChatPage, NewChatPage, TARGET_CHANGED_TEXT, TARGET_EDITED_TEXT } from "../src/pages/ChatPage.js";
 import { Outbox, OutboxContext } from "../src/chat/outbox.js";
 import { BigUploads, BigUploadsContext } from "../src/chat/big-upload.js";
 import { ChipChoice } from "../src/chat/chip.js";
@@ -79,16 +79,27 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-/** The screen, its conversation CA (one unsent file of the new chat's upload UA), the API's fakes. */
-async function scene(o: { strict?: boolean; first?: Promise<UploadedFile[]>; chat?: string } = {}) {
+/**
+ * The screen, its conversation CA (one unsent file of the new chat's upload UA), the API's fakes. `own`: no CA to go on
+ * with. `routes`: with the conversations' pages, the address as the router has it (`at`, `to`).
+ */
+async function scene(
+  o: {
+    strict?: boolean;
+    first?: Promise<UploadedFile[]>;
+    chat?: string;
+    own?: boolean;
+    routes?: boolean;
+  } = {},
+) {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: 1, staleTime: 5000 } } });
   const outbox = new Outbox("account");
   // The account's uploads keep the account's lists in its cache (#376 U3): given as the page gives them.
   const deps = { window: undefined, cache: qc };
   const b = new BigUploads("account", deps);
   opened.push(b);
-  (b as unknown as { track(c: string, u: string): void }).track("CA", "UA");
-  const db = { list: [FA] as UploadedFile[], used: false };
+  if (!o.own) (b as unknown as { track(c: string, u: string): void }).track("CA", "UA");
+  const db = { list: (o.own ? [] : [FA]) as UploadedFile[], used: false };
   vi.spyOn(settings, "defaults").mockResolvedValue({} as never);
   vi.spyOn(settings, "usableRuntimes").mockResolvedValue([] as never);
   vi.spyOn(files, "extract").mockResolvedValue({ status: "ok", code: null } as never);
@@ -115,6 +126,17 @@ async function scene(o: { strict?: boolean; first?: Promise<UploadedFile[]>; cha
   Object.defineProperty(navigator, "onLine", { value: true, configurable: true });
   (FakeElement.prototype as unknown as { focus: () => void }).focus = () => {};
   let show = true;
+  let to!: (path: string) => void;
+  const Address = () => {
+    const { pathname } = useLocation();
+    const navigate = useNavigate();
+    useLayoutEffect(() => {
+      to = (path) => void navigate(path);
+    });
+    useLayoutEffect(() => void Object.assign(page!.win, { location: { pathname } }), [pathname]);
+    return null;
+  };
+  const chatRoute = h(Route, { path: "/c/:id", element: h(ChatPage) });
   page = stage(
     () =>
       !show
@@ -131,9 +153,16 @@ async function scene(o: { strict?: boolean; first?: Promise<UploadedFile[]>; cha
                 h(
                   BigUploadsContext.Provider,
                   { value: b },
-                  o.chat
-                    ? h(Routes, null, h(Route, { path: "/c/:id", element: h(ChatPage) }))
-                    : h(NewChatPage),
+                  o.routes
+                    ? h(
+                        Fragment,
+                        null,
+                        h(Address),
+                        h(Routes, null, chatRoute, h(Route, { path: "*", element: h(NewChatPage) })),
+                      )
+                    : o.chat
+                      ? h(Routes, null, chatRoute)
+                      : h(NewChatPage),
                 ),
               ),
             ),
@@ -213,6 +242,11 @@ async function scene(o: { strict?: boolean; first?: Promise<UploadedFile[]>; cha
     route,
     outbox,
     b,
+    at: () => window.location.pathname,
+    to: async (path: string) => {
+      to(path);
+      await tick();
+    },
   };
 }
 const sentTo = (sent: { mock: { calls: unknown[][] } }) => sent.mock.calls.map((c) => [c[0], c[3]]);
@@ -1795,4 +1829,149 @@ describe("#480: going on with a new chat's conversation, set to the chip before 
       expect([went, t.props("TEXTAREA").value]).toEqual([all, left]);
     },
   );
+});
+
+describe("#687: the first 🔬 question goes the way of a first send", () => {
+  /** Asked (with its file), the answer on its way: `answer` lets it come. `put`: how its text got there, no file. */
+  const asked = async (put?: (t: Awaited<ReturnType<typeof scene>>) => Promise<void>) => {
+    const t = await scene({ routes: true, own: !!put });
+    const answer = held<void>();
+    const start = vi.spyOn(research, "start").mockImplementation(async () => {
+      await answer.promise;
+      t.db.list = t.db.list.map((f) => (f.id === "FA" ? { ...f, messageId: "MQ" } : f));
+      return { job: {}, message: { id: "MQ" }, assistant: {} } as never;
+    });
+    await (put ? put(t) : t.edit("조사해 줘"));
+    await t.ask();
+    expect(start.mock.calls).toEqual([put ? ["CB", "조사해 줘", []] : ["CA", "조사해 줘", ["FA"]]]);
+    return {
+      t,
+      start,
+      answer: async () => {
+        answer.resolve();
+        await t.tick();
+      },
+    };
+  };
+
+  it.each([
+    ["another conversation opened", ["/c/CX"], "/c/CX"],
+    ["another conversation opened, then a new chat again", ["/c/CX", "/"], "/"],
+  ] as const)("C1 %s before its answer: stays there, asked once", async (_how, path, at) => {
+    const { t, start, answer } = await asked();
+    for (const p of path) await t.to(p);
+    if (at === "/") await t.edit("다른 질문");
+    await answer();
+    expect([t.at(), start.mock.calls.length]).toEqual([at, 1]);
+    if (at === "/") expect(t.props("TEXTAREA").value).toBe("다른 질문");
+  });
+
+  it("C1 a link clicked, its screen not drawn yet as the answer comes: the link wins", async () => {
+    const { t, answer } = await asked();
+    Object.assign(page!.win, { location: { pathname: "/c/CX" } });
+    await answer();
+    expect(t.at()).toBe("/c/CX");
+  });
+
+  it("C2 still there: it moves to the conversation, with nothing of the question in the composer", async () => {
+    const { t, answer } = await asked();
+    await answer();
+    expect([t.at(), t.props("TEXTAREA").value, t.chips().length]).toEqual(["/c/CA", "", 0]);
+  });
+
+  it("C2 a text written and a file put in meanwhile: they are in the composer it moves to, the question's are not", async () => {
+    const { t, answer } = await asked();
+    await t.edit("그다음 질문");
+    await t.pick();
+    await answer();
+    expect([t.at(), t.props("TEXTAREA").value]).toEqual(["/c/CA", "그다음 질문"]);
+    expect(t.chips().map((c) => c.attrs.get("title"))).toEqual(["b.txt"]);
+  });
+
+  it("C2 asked with a message put back from the tray: it is done with, not put back again there", async () => {
+    const { t, answer } = await asked(async (t) => {
+      const text = "조사해 줘";
+      t.outbox.add({
+        key: "K",
+        target: "CX",
+        draft: null,
+        text,
+        input: text,
+        fileIds: [],
+        attachments: [],
+      });
+      t.outbox.fail("K", "refused", "", null);
+      await t.tick();
+      expect(await t.outbox.usableComposer()!.take(t.outbox.get("K")!)).toBe(true);
+      await t.tick();
+    });
+    await answer();
+    expect([t.at(), t.props("TEXTAREA").value, t.outbox.get("K")]).toEqual(["/c/CB", "", undefined]);
+  });
+
+  it.each(["its settings are looked at", "it is asked"] as const)(
+    "C3 the conversation its file made, deleted in another tab, found as %s: said, and the next press starts a new one — without that file",
+    async (when) => {
+      const t = await scene({ own: true });
+      const make = vi.mocked(conversations.create);
+      const start = vi.spyOn(research, "start").mockImplementation(() => new Promise(() => {}));
+      await t.pick();
+      const file = (await t.uploaded.mock.results[0]!.value) as UploadedFile;
+      t.db.list = [file];
+      await t.edit("조사해 줘");
+      expect([make.mock.calls.length, t.chips().length]).toEqual([1, 1]);
+      const gone = new ApiError(404, "not_found");
+      if (when === "it is asked") start.mockRejectedValueOnce(gone);
+      else {
+        const get = vi.mocked(conversations.get);
+        const was = get.getMockImplementation()!;
+        get.mockImplementation(async (id) => (id === "CB" ? Promise.reject(gone) : was(id)));
+      }
+      await t.ask();
+      expect(t.text()).toContain("찾을 수 없어요. (다시 붙일 수 없는 파일");
+      expect([t.props("TEXTAREA").value, t.chips().length]).toEqual(["조사해 줘", 0]);
+      start.mockClear();
+      make.mockResolvedValue({
+        id: "CC",
+        settings: { runtime: "claude-code", model: "a", effort: "low", useShared: false },
+      } as never);
+      await t.ask();
+      expect(make).toHaveBeenCalledTimes(2);
+      expect(start.mock.calls).toEqual([["CC", "조사해 줘", []]]);
+    },
+  );
+
+  it("C3 the same for the conversation of a big upload it goes on with: its file goes from the composer, named; then, as a send, one stop as it is read again — and a new one", async () => {
+    const t = await scene();
+    const start = vi.spyOn(research, "start").mockImplementation(() => new Promise(() => {}));
+    const gone = new ApiError(404, "not_found");
+    vi.mocked(conversations.get).mockRejectedValueOnce(gone);
+    await t.edit("조사해 줘");
+    await t.ask();
+    expect(t.text()).toContain("찾을 수 없어요. (다시 붙일 수 없는 파일");
+    expect([t.props("TEXTAREA").value, t.chips().length]).toEqual(["조사해 줘", 0]);
+    t.list.mockRejectedValue(gone);
+    await t.ask();
+    expect([t.text().includes(TARGET_CHANGED_TEXT), start.mock.calls.length]).toEqual([true, 0]);
+    await t.ask();
+    expect(start.mock.calls).toEqual([["CB", "조사해 줘", []]]);
+  });
+
+  it("control: a first send belongs to its conversation before its settings are looked at; deleted — it waits apart, and the next one starts a new one", async () => {
+    const t = await scene({ own: true });
+    vi.spyOn(files, "cancelUpload").mockResolvedValue(undefined as never);
+    await t.pick();
+    await t.removeLast();
+    const look = held<never>();
+    vi.mocked(conversations.get).mockImplementationOnce(() => look.promise);
+    await t.edit("hello");
+    await t.enter();
+    expect(t.outbox.snapshot().map((e) => [e.target, e.state, e.gone])).toEqual([["CB", "sending", false]]);
+    look.reject(new ApiError(404, "not_found"));
+    await t.tick();
+    expect(t.outbox.snapshot().map((e) => [e.target, e.state, e.gone])).toEqual([["CB", "refused", true]]);
+    await t.edit("hello again");
+    await t.enter();
+    expect(conversations.create).toHaveBeenCalledTimes(2);
+  });
 });
