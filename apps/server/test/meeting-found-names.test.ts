@@ -111,6 +111,25 @@ describe("checkNames (C2, C3)", () => {
     expect(checkNames(made(read), [offer(1, "박도윤", "00:15", "00:20")], new Set())).toEqual([]);
   });
 
+  it("the line right after a masked one is no evidence, whole as it may be (a known limit): another line is", () => {
+    const registry = new KnownSecrets();
+    registry.add("SYNTH660 가나 다라마바");
+    const texts = [
+      "번호는 SYNTH660 가나 다라마바",
+      "저는 이하늘입니다",
+      "저는 박도윤입니다",
+      "네, 이하늘이요",
+    ];
+    const stored = maskMeeting(texts, undefined, registry).stored;
+    expect(stored[0]).not.toBe(texts[0]);
+    expect(stored.slice(1)).toEqual(texts.slice(1));
+    const lines = made([0, 1, 2, 1].map((speaker, i): Said => [speaker, stored[i]!, i * 5000]));
+    const names = (...o: ReturnType<typeof offer>[]) =>
+      checkNames(lines, o, new Set()).map((n) => `${n.speaker}:${n.name}`);
+    expect(names(offer(1, "이하늘", "00:05"), offer(2, "박도윤", "00:10"))).toEqual(["2:박도윤"]);
+    expect(names(offer(1, "이하늘", "00:05", "00:15"))).toEqual(["1:이하늘"]);
+  });
+
   it("one name for two numbers, its spaces apart: both stay numbers — also when one of them would fail anyway", () => {
     const said: Said[] = [
       [0, "저는 홍길동입니다", 10_000],
