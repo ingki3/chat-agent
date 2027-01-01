@@ -21,6 +21,7 @@ import { MAP_PLACES_DESCRIPTION, MAP_PLACES_SKILL, SKILL_CATALOGUE } from "@agen
 import { REPO_ROOT } from "../src/config.js";
 import { createTestDb } from "../src/db/client.js";
 import { fixtureImageDecoder, WebImages } from "../src/web/images.js";
+import { evidenceIn, evidenceProblem, unreadable } from "./helpers/code-evidence.js";
 
 /**
  * 답변 구성 요소 규약 (#367 v1, docs/decisions/answer-components.md) as code (#362 C12, C17): every component in the
@@ -261,10 +262,9 @@ describe("the registry (#367 F9 — C12)", () => {
     [ENTRIES.picture, 12],
     [ENTRIES.mermaid, 10],
   ])(
-    "the evidence of %s: every bound B1–B7 has its own, each `name` (`file:line`) a file of the repository whose lines hold that name",
+    "the evidence of %s: every bound B1–B7 has its own, each a name defined, or used, in the code it names (#690)",
     (title, least) => {
       const f6 = entryOf(title).find((l) => l.startsWith("| F6 "))!;
-      const REF = /`([A-Za-z_][A-Za-z0-9_.]*)` \(`([^`:]+):(\d+)(?:-(\d+))?`\)/g;
       // Its parts, each from its bold heading (`**B1**`, `**B1 예외**`) to the next bold one: a reference of its own,
       // or "해당 없음" with the reason in brackets.
       const parts = f6.split(/(?=\*\*(?:B\d|원칙))/).slice(1);
@@ -272,16 +272,43 @@ describe("the registry (#367 F9 — C12)", () => {
       expect(parts.map(bound).filter(Boolean)).toEqual(["B1", "B2", "B3", "B4", "B5", "B6", "B7"]);
       for (const part of parts.filter(bound))
         if (!/^\*\*B\d\*\* 해당 없음\([^()]{5,}\)/.test(part))
-          expect(part.match(REF)?.length ?? 0, `${title} ${bound(part)}`).toBeGreaterThan(0);
-      const refs = [...f6.matchAll(REF)];
+          expect(evidenceIn(part).length, `${title} ${bound(part)}`).toBeGreaterThan(0);
+      expect(unreadable(f6), "근거는 `이름` (`파일`) 또는 `이름` (`파일` `바깥 이름`)으로 적는다").toEqual(
+        [],
+      );
+      const refs = evidenceIn(f6);
       expect(refs.length).toBeGreaterThanOrEqual(least);
-      for (const [, name, file, from, to] of refs) {
-        const lines = read(file!).split("\n");
-        const a = Number(from);
-        const b = Number(to ?? from);
-        expect(b, `${file}:${from}`).toBeLessThanOrEqual(lines.length);
-        expect(lines.slice(a - 1, b).join("\n"), `${name} at ${file}:${from}`).toContain(name!);
-      }
+      const codeOf = (file: string) => (fs.existsSync(path.join(REPO_ROOT, file)) ? read(file) : undefined);
+      expect(refs.map((e) => evidenceProblem(e, codeOf(e.file))).filter(Boolean)).toEqual([]);
+      // #690 C1: lines added above change nothing.
+      expect(refs.map((e) => evidenceProblem(e, `\n\n${codeOf(e.file)}`)).filter(Boolean)).toEqual([]);
+    },
+  );
+
+  // #690: in the code these two name, the name has another use in the same function. Their form in the document tells the
+  // uses apart — shown on made-up code, so that no comment or line added to the real files touches this.
+  const figure = (src: string) =>
+    `function WebFigure() { return <a href={files.url(id)}><img src={${src}} /></a>; }`;
+  const config = (level: string) =>
+    `function mermaidConfig() { return { securityLevel: "${level}", secure: ["securityLevel", "strict"] }; }`;
+  it.each([
+    [
+      ENTRIES.picture,
+      "files.url",
+      "apps/web/src/chat/WebFigure.tsx",
+      figure("files.url(id)"),
+      figure("page"),
+    ],
+    [ENTRIES.mermaid, "strict", "apps/web/src/chat/mermaid-config.ts", config("strict"), config("loose")],
+  ])(
+    "the evidence of %s, `%s` (`%s`), fails when only another use is left",
+    (title, name, file, code, other) => {
+      const refs = evidenceIn(entryOf(title).find((l) => l.startsWith("| F6 "))!).filter(
+        (e) => e.name === name && e.file === file,
+      );
+      expect(refs).toHaveLength(1);
+      expect(evidenceProblem(refs[0]!, code)).toBeUndefined();
+      expect(evidenceProblem(refs[0]!, other)).toEqual(expect.stringContaining("쓰지 않는다"));
     },
   );
 
@@ -320,7 +347,7 @@ function lineStarting(t: string, start: string): string {
 }
 
 describe("the earlier components' instructions are unchanged (#367 C8, #362 C17)", () => {
-  it("common.md: '다이어그램' and '시각 요소' (mermaid, visual blocks) — the section as at common@21, but for the lines of common@22 and common@23", () => {
+  it("common.md: '다이어그램' and '시각 요소' (mermaid, visual blocks) — the section as at common@21, but for the lines of common@22 to common@24", () => {
     const t = read("apps/server/instructions/common.md");
     // common@14 (#383) and common@15 (#386) changed the '출처' and '아티팩트' sections only; common@16 (#391, on dev)
     // added one line to '시각 요소' (a report's notes in a `[!NOTE]` box) — dev's, not this PR's: pinned as dev has it.
@@ -331,11 +358,12 @@ describe("the earlier components' instructions are unchanged (#367 C8, #362 C17)
     // common@22 (#657) adds three lines to '시각 요소' (a chart not asked for) and changes no other: without
     // them the section is common@21's, so its pin stays. The lines themselves are checked in instructions.test.ts.
     // common@23 (#657) adds two lines to '다이어그램' (a diagram not asked for) in the same way.
-    expect(versionOf(t)).toBe("23");
+    // common@24 (#663) adds one line to those of common@22 (number cards not asked for) and names the cards in the first.
+    expect(versionOf(t)).toBe("24");
     const lines = section(t, "## 다이어그램", "## 출처").split("\n");
     const added = lines.findIndex((l) => l.startsWith("- **일반 답변에 말하지 않아도"));
     expect(added).toBeGreaterThan(-1);
-    lines.splice(added, 3);
+    lines.splice(added, 4);
     const diagram = lines.findIndex((l) => l.startsWith("- **일반 답변에 다이어그램을 넣는 때.**"));
     expect(diagram).toBeGreaterThan(-1);
     lines.splice(diagram, 2);
