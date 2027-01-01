@@ -1284,7 +1284,10 @@ export function NewChatPage() {
     try {
       // Waits for a preview still on its way; a failed one stops it (its error shows under the composer).
       const sent = await settled(as);
-      if (its.some((a) => outbox.isDeleted(a.file!.conversationId))) throw new ApiError(404, "not_found");
+      const lost = its.map((a) => a.file!.conversationId).filter((c) => outbox.isDeleted(c));
+      // (Its places no longer count for a file put in next.)
+      for (const c of lost) dropCreated(slot, c);
+      if (lost.length) throw new ApiError(404, "not_found");
       const made = await make(undefined, sent);
       await stillHere();
       id = made.id;

@@ -2149,18 +2149,24 @@ describe("#687: the first 🔬 question goes the way of a first send", () => {
     expect([start.mock.calls.at(-1), make.mock.calls.length]).toEqual([["CC", "hello", ["FC"]], 2]);
   });
 
-  it("C3 asked, answered that its conversation — full — is gone: a file put in then is counted for a new one", async () => {
-    const { t, another } = await filed();
-    t.db.list = twenty().map((f) => ({ ...f, conversationId: "CB" }));
-    await t.qc.invalidateQueries({ queryKey: ["files", "CB"] });
-    await t.tick();
-    expect(t.chips()).toHaveLength(21);
-    vi.spyOn(research, "start").mockRejectedValueOnce(new ApiError(404, "not_found"));
-    await t.ask();
-    expect(t.chips()).toHaveLength(0);
-    await another();
-    expect([names(t), t.text().includes(TOO_MANY_FILES_TEXT)]).toEqual([["c.txt"], false]);
-  });
+  it.each(["found by its answer", "from this tab's menu before the press"] as const)(
+    "C3 asked, its conversation — full — deleted, %s: a file put in then is counted for a new one",
+    async (how) => {
+      const { t, another } = await filed();
+      t.db.list = twenty().map((f) => ({ ...f, conversationId: "CB" }));
+      await t.qc.invalidateQueries({ queryKey: ["files", "CB"] });
+      await t.tick();
+      expect(t.chips()).toHaveLength(21);
+      const start = vi.spyOn(research, "start").mockRejectedValueOnce(new ApiError(404, "not_found"));
+      const menu = how !== "found by its answer";
+      if (menu) t.outbox.targetGone("CB");
+      await t.tick();
+      await t.ask();
+      expect([start.mock.calls.length, t.chips().length]).toEqual([menu ? 0 : 1, 0]);
+      await another();
+      expect([names(t), t.text().includes(TOO_MANY_FILES_TEXT)]).toEqual([["c.txt"], false]);
+    },
+  );
 
   it.each(["gone", "its settings, read before"] as const)(
     "C3 the same for a first send, answered %s: the next one goes to the new one, with its file",
