@@ -219,7 +219,8 @@ const COMMON_CSS =
   `.md{${PAINT};font-family:var(--bf);font-weight:var(--bw)}` +
   ".md a{color:var(--link)}.md th{background:var(--table-head)}.md :is(th,td){border-color:var(--line)!important}.vz{border-radius:var(--r)}" +
   // The boxes in a block (`--ri`, a style's own proportion of the corners), a callout's two at its stripe, and code's.
-  ".vz-stat,.vz-col{border-radius:var(--ri)}.callout{border-radius:calc(var(--ri)*.4) var(--ri) var(--ri) calc(var(--ri)*.4)}.md pre{border-radius:calc(var(--ri)*.8)}" +
+  // A see-through quote is too faint for these colours.
+  ".md blockquote{opacity:1}.vz-stat,.vz-col{border-radius:var(--ri)}.callout{border-radius:calc(var(--ri)*.4) var(--ri) var(--ri) calc(var(--ri)*.4)}.md pre{border-radius:calc(var(--ri)*.8)}" +
   // Code has the body's weight and line height, a headline's (`--hc`) the headline's: only its font is its own.
   ".md code{border-radius:calc(var(--ri)*.4);font-weight:var(--bw);line-height:var(--hc,var(--bh))}.vz-stat-value{line-height:calc(var(--bh)*.8)}";
 
@@ -256,8 +257,8 @@ const FRAME_CSS =
   "@media (min-width:561px){.st .vz-stat-grid{grid-template-columns:repeat(auto-fit,minmax(8.5em,1fr))}}" +
   ".st .vz-col{padding:.68em}.st .vz-list{margin-top:.56em}.st .vz-list li{padding-left:1.02em}" +
   ".st .vz-tl{padding:.68em .79em .23em 1.92em}.st .vz-tl::before{left:1.02em;top:1.13em;bottom:.79em}.st .vz-tl li{padding-bottom:.68em}.st .vz-tl-dot{left:-1.13em;top:.28em;width:.565em;height:.565em}.st .vz-tl-date{font-size:.678em}.st :is(.vz-tl-detail,.callout-title){font-size:.763em}" +
-  // A see-through quote and the shared violet are too faint for these colours.
-  ".st .callout{margin:.68em 0;padding:.56em .79em}.st .callout-important{--c:var(--primary);--cw:var(--primary-soft)}.st blockquote{opacity:1}" +
+  // The shared violet is too faint for these colours; on a box's own, and in a verdict's, so is code on its grey.
+  ".st .callout{margin:.68em 0;padding:.56em .79em}.st .callout-important{--c:var(--primary);--cw:var(--primary-soft)}:is(.st-conclusion,.st-evidence) :is(.callout,td[class^=v-]) code{background:none}" +
   "@media screen and (min-width:601px) and (min-height:620px){.st .cols svg{--c:37vh}}" +
   // Steps from left to right.
   ".st .vz-steps{border:0;background:none;overflow:visible}.st .vz-step-list{display:grid;grid-auto-flow:column;grid-auto-columns:1fr;gap:1.6em;padding:.2em 0!important}" +
@@ -307,7 +308,8 @@ export const LAYOUTS: Record<DeckStyle, Layout> = {
     like: 0,
     // The sizes of before (1.9em of 1.45em, …) as proportions of the file's; `h5` and `h6` keep the browser's.
     css:
-      "section.md{--ri:calc(var(--r)*5/6);line-height:var(--bh)}.in{padding:var(--pad) var(--pad) calc(var(--pad)*.42858)}" +
+      // The shared violet is too faint for a small text on a dark device: the box keeps it, its title does not.
+      ".callout-important>.callout-title{color:inherit}section.md{--ri:calc(var(--r)*5/6);line-height:var(--bh)}.in{padding:var(--pad) var(--pad) calc(var(--pad)*.42858)}" +
       ".md :is(h1,h2){font-family:var(--hf);font-weight:var(--hw);--hc:calc(var(--hh)*1.153847)}.md h1{font-size:calc(var(--hs)*1.310345);line-height:calc(var(--hh)*.96154)}.md h2{font-size:var(--hs);line-height:var(--hh)}.md h3{font-size:1.1em}" +
       ".in>:not(h1,h2,h3,h5,h6){font-size:var(--bs)}.in>h3{font-size:calc(var(--bs)*1.1)}.in>h5{font-size:calc(var(--bs)*.83)}.in>h6{font-size:calc(var(--bs)*.67)}" +
       // The drawn blocks' small letters (`VISUAL_STYLE`'s px) grow with the body too.
@@ -324,7 +326,9 @@ export const LAYOUTS: Record<DeckStyle, Layout> = {
     like: 0,
     css:
       `${C} .in{border-top:.28em solid var(--muted);padding-top:calc(var(--pad)*.6875)}${C} .in[data-topic="1"]{border-top-color:var(--topic-1)}${C} .in[data-topic="2"]{border-top-color:var(--topic-2)}${C} .in[data-topic="3"]{border-top-color:var(--topic-3)}` +
-      `${C} .qa{margin:0 0 .9em}${C} .qa h3{color:var(--on-surface);font-size:1.05em;margin:0 0 .2em}${C} .qa h3::before{content:"Q";color:var(--primary);background:var(--primary-soft);border-radius:.35em;padding:.05em .5em;margin-right:.6em;font-size:.85em}${C} .qa h3+p{color:var(--primary);font-weight:600;margin:0 0 .2em 2.2em}${C} .qa ul{margin:0 0 0 2.2em;color:var(--muted);font-size:.92em}`,
+      `${C} .qa{margin:0 0 .9em}${C} .qa h3{color:var(--on-surface);font-size:1.05em;margin:0 0 .2em}${C} .qa h3::before{content:"Q";color:var(--primary);background:var(--primary-soft);border-radius:.35em;padding:.05em .5em;margin-right:.6em;font-size:.85em}${C} .qa h3+p{color:var(--primary);font-weight:600;margin:0 0 .2em 2.2em}${C} .qa ul{margin:0 0 0 2.2em;color:var(--muted);font-size:.92em}` +
+      // The muted colour of an answer's list is too faint for a block of code on a box's own colour.
+      `${C} .callout pre{color:var(--on-surface)}`,
     phone: `${C}{--kb:calc(1/.72);--kl:calc(.8/.58);--kp:calc(1.2/1.6)}`,
   },
   evidence: {
@@ -334,8 +338,8 @@ export const LAYOUTS: Record<DeckStyle, Layout> = {
     css:
       `${V} header :is(h1,h2){border-left:.133333em solid var(--primary);padding-left:.484848em}${corner(V, "right", 0.555556)}` +
       `${V} .bd{display:flex;flex-direction:column}${V} .bd:has(>:is(.vz,.tw)){justify-content:center}${V} .bd>.vz{border:0;flex:none}${V} .bd>.tw{margin:0}${V} .bd>p{color:var(--muted);margin:.3em 0 0}` +
-      // On a box's own colour, and in a verdict's, the file's fainter colours and code's grey are too much together.
-      `${V} :is(.callout,td[class^=v-]) code{background:none}${V} .callout :is(h3,td[class^=v-],.vz-steps *){color:inherit}` +
+      // On a box's own colour the file's fainter colours are too much.
+      `${V} .callout :is(h3,td[class^=v-],.vz-steps *){color:inherit}` +
       // The chart fills what the sentence and the line under it leave, down to where its letters are 10px: then the slide scrolls.
       `@media print,screen and (min-width:601px) and (min-height:161px) and (orientation:landscape){${V} .bd>.vz-chart,${V} .bd>.vz-chart>.vz-n{display:flex;flex-direction:column;flex:1 1 auto}` +
       `${V} .bd>.vz-chart svg{--c:100vh;flex:1 1 max(36vh,min(var(--h)*.9,1800px));min-height:0}}${wholePage(V)}${within(V)}`,
