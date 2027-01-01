@@ -3375,12 +3375,12 @@ Enter(또는 보내기)를 누르면 입력창이 **바로** 비고, 메시지�
 | `lint` | 지금과 같음 |
 | `typecheck` | `pnpm typecheck`. 제품 코드와 함께 서버 시험과 도우미(`apps/server/test`, 하위 폴더 포함)도 `apps/server/tsconfig.test.json`으로, 공용 패키지의 시험(`packages/shared/test`)도 루트 `tsconfig.json`으로 검사한다(#349). 서버 시험의 설정에는 `exclude`를 두지 않는다 — 타입 오류가 있는 시험은 빼지 않고 고친다(`ci-rules.test.ts`가 확인한다). 이름이 점으로 시작하는 파일·폴더와 외부 패키지용 폴더(`node_modules` 등)는 검사하지 않는다. 파일 이름에 `.d.`가 든 시험(예: `scenario.d.test.ts`)은 TypeScript가 선언 파일로 읽어 검사를 건너뛰므로, `ci-rules.test.ts`가 두 시험 폴더와 `scripts/test`·`e2e`에서 그런 이름을 거절하고 이름을 바꾸라고 알린다 |
 | `build` | `pnpm build` 한 번. 산출물 `e2e-build`(30일 — GitHub가 실패한 작업을 다시 돌릴 수 있는 기간)에 실행 번호와 커밋(`build-info.txt`)을 함께 둠 |
-| `test shard 1-of-4`~`4-of-4` | 태그 없는 vitest 시험(`--tags-filter '!slow && !browser'`), 파일 단위 4등분. 경로로 빼는 파일: `artifact-export.test.ts`(CI에서는 셸 없이 불러오기도 못 함 — tagged에서 돎), 아래 두 묶음의 파일(T5) |
+| `test shard 1-of-5`~`5-of-5` | 태그 없는 vitest 시험(`--tags-filter '!slow && !browser'`), 파일 단위 5등분. 경로로 빼는 파일: `artifact-export.test.ts`(CI에서는 셸 없이 불러오기도 못 함 — tagged에서 돎), 아래 두 묶음의 파일(T5) |
 | `test shard file-tools` | `apps/server/test/file-tools.test.ts` 하나(태그 없는 시험 — 혼자 4~6분) |
 | `test shard markdown` | Markdown 판독기를 렌더러의 페이지와 견주는 두 파일(`public-links-location-pieces.test.ts`·`public-links-location-combos.test.ts`, #362 — 태그 없는 시험, 시험마다 20초 안) |
 | `test shard tagged` | 태그 `slow`(20초 넘는 시험)와 `browser`(실제 Chrome Headless Shell이 필요한 시험 — `artifact-export.test.ts` 머리의 `// @module-tag browser`). 셸은 이 작업만 설치. 아래 두 묶음의 네 파일은 뺀다 |
-| `test shard tagged-secrets` | `known-secrets-incremental.test.ts`(서버)·`redact.test.ts`(공용 패키지)의 `slow` 시험(알려진 비밀과 비밀 모양을 찾는 시간, #499). 두 파일의 태그 없는 시험은 `n-of-4`에서 돎 |
-| `test shard tagged-markdown` | `public-links-location.test.ts`·`public-links-location-growth.test.ts`의 `slow` 시험(판독 시간의 증가율, #362). 두 파일의 태그 없는 시험은 `n-of-4`에서 돎 |
+| `test shard tagged-secrets` | `known-secrets-incremental.test.ts`(서버)·`redact.test.ts`(공용 패키지)의 `slow` 시험(알려진 비밀과 비밀 모양을 찾는 시간, #499). 두 파일의 태그 없는 시험은 `n-of-5`에서 돎 |
+| `test shard tagged-markdown` | `public-links-location.test.ts`·`public-links-location-growth.test.ts`의 `slow` 시험(판독 시간의 증가율, #362). 두 파일의 태그 없는 시험은 `n-of-5`에서 돎 |
 | `e2e shard <n>-of-12` | desktop·mobile의 `@slow`가 아닌 시험, 시험 개수로 12등분 |
 | `e2e shard slow` | desktop·mobile의 `@slow` 시험(시험마다 `test.setTimeout`) — 늘어 7:00을 넘으면 `--shard`로 나눔 |
 | `e2e shard heavy`·`meeting-tab` | 지금처럼 자기 서버에서(`@heavy` #150, 5종목 1년 비교 차트의 RSI·MACD #402, 탭 녹음 #277, 시스템 소리 녹음 #301) |
@@ -3391,7 +3391,7 @@ Enter(또는 보내기)를 누르면 입력창이 **바로** 비고, 메시지�
 - e2e 묶음은 빌드하지 않고 `build`의 산출물을 받아, 실행 번호와 커밋이 자기 것인지 확인한 뒤 시험한다. 실패한 작업만 다시 돌리면 같은 실행·같은 커밋의 빌드를 다시 쓴다.
 - **묶음을 더할 때**(예: #376의 `big-upload`): `test-shard`나 `e2e-shard` 행렬의 `include`에 `id`가 있는 줄을 하나 더한다(예: `id: big-upload`, `args: "…"`, `heavy_alone: "1"`). 작업 이름(`e2e shard big-upload`)·시간 표·경고(T5)·시험별 시간 로그·결과 올리기(`results-e2e-big-upload`)는 행렬을 따라 저절로 붙는다. 지킬 것:
   - 한 시험은 한 묶음에서만 돈다 — 새 줄이 가져가는 시험은 원래 돌던 줄에서 뺀다(예: `heavy` 줄에 `--grep-invert @big-upload`). 아니면 요약의 '시험 수'가 '두 번 돎'으로 적는다.
-    vitest 파일을 자기 줄로 옮길 때는 태그 없는 시험이면 `n-of-4` 네 줄 모두에, `slow`·`browser` 시험이면 `tagged` 줄에 `--exclude <경로>`를 더한다(`ci-rules.test.ts`가 짝을 맞춘다). 이 규칙 시험은 vitest 줄을 통째로 읽어 지금 쓰는 꼴(`--shard=k/N` 또는 파일 경로들, `--tags-filter`, `--exclude <경로>`들, `browser: shell`)만 통과시킨다 — 없는 파일, 모르는 인자, 빠지거나 겹친 분할 번호, 다른 분모는 실패다. 줄이나 등분 수를 바꾸면 시험의 줄 목록과 `SPLIT`(지금 4)도 함께 바꾼다. e2e의 등분 수는 `E2E_SPLIT`(지금 12)이다: 같은 시험이 `k-of-12` 열두 줄이 하나씩 다 있는지 본다.
+    vitest 파일을 자기 줄로 옮길 때는 태그 없는 시험이면 `n-of-5` 다섯 줄 모두에, `slow`·`browser` 시험이면 `tagged` 줄에 `--exclude <경로>`를 더한다(`ci-rules.test.ts`가 짝을 맞춘다). 이 규칙 시험은 vitest 줄을 통째로 읽어 지금 쓰는 꼴(`--shard=k/N` 또는 파일 경로들, `--tags-filter`, `--exclude <경로>`들, `browser: shell`)만 통과시킨다 — 없는 파일, 모르는 인자, 빠지거나 겹친 분할 번호, 다른 분모는 실패다. 줄이나 등분 수를 바꾸면 시험의 줄 목록과 `SPLIT`(지금 5)도 함께 바꾼다. e2e의 등분 수는 `E2E_SPLIT`(지금 12)이다: 같은 시험이 `k-of-12` 열두 줄이 하나씩 다 있는지 본다.
   - 20초 넘는 시험은 표시(`@slow`, 또는 따로 도는 `@heavy`)와 시험마다 시간 제한을 단다(T6). 재시도는 켜지 않는다(T7 — `retries: 0`·`--retries=0`은 써도 되고, 1 이상은 규칙 시험이 막는다).
   - 묶음도 작업 7:00 안이다(T5). 작업의 멈춤 방지 상한(`timeout-minutes`)은 예산과 별개라 줄마다 둬도 된다.
   - 요약은 `results-e2e-<id>`를 Playwright 결과로, `results-test-<id>`를 vitest 결과로 읽는다(vitest는 `id`가 `tagged`이거나 `tagged-`로 시작하면 태그 묶음, 아니면 일반 묶음으로 친다 — `timing.mjs`의 `shardKind`. 그래서 `slow`·`browser` 시험만 도는 새 줄의 이름은 `tagged-`로 시작한다). e2e 줄에서 vitest도 돌리면(예: 500MB 서버 시험) 시험별 시간은 그 단계 뒤 `node scripts/ci/timing.mjs tests vitest vitest-results.json`으로 로그에만 찍고 `results-test-*`로 올리지 않는다 — 올리면 요약이 일반 묶음의 20초 넘음으로 적는다. 그 시험은 다른 vitest 묶음에서 조건(환경 변수)으로 건너뛰게 두면 시험 수에 '원래 건너뜀'으로 잡힌다.
@@ -3444,6 +3444,7 @@ Enter(또는 보내기)를 누르면 입력창이 **바로** 비고, 메시지�
 - 2026-12-25 다시 나눔(#362 — Markdown 판독 시험이 늘어 vitest 3-of-3 7:10, tagged 7:30으로 예산을 넘은 실행이 있었고, 같은 구성의 다른 실행은 3-of-3 5:26, tagged 5:37, 가장 긴 1-of-3이 6:40이었다 — 러너에 따라 1.3배쯤 다르다): 일반 vitest 3등분 → 4등분, 렌더러 대조 두 파일은 `markdown`, 증가율 시험 두 파일은 `tagged-markdown`으로. 나눈 뒤의 시간은 PR #395 본문에 적는다. vitest는 파일 단위로 나누므로(경로 해시 순서로 같은 개수씩) 파일이 늘거나 이름이 바뀌면 줄마다의 시간이 달라진다.
 - 2026-12-27 다시 나눔(#499 — `tagged`가 7:20인 실행이 있었고, 최근 실행 8번은 4:56~6:49였다): 가장 긴 두 파일 `known-secrets-incremental.test.ts`(119~188초, 다른 긴 파일이 끝난 뒤에야 시작해 묶음의 끝을 정했다)와 `redact.test.ts`(90~170초)의 `slow` 시험을 `tagged-secrets`로. `tagged`에는 `artifact-export.test.ts`(125~154초)와 짧은 파일들이 남는다. 나눈 뒤의 시간은 PR #547 본문에 적는다.
 - 2026-12-27 e2e 일반 6등분 → 10등분(#480): `3-of-6`이 최근 실행 9개에서 5:47~7:47이었고 4개가 7:00을 넘었다(다른 묶음은 4:59~6:53). 시험 개수로 나누므로 긴 시험이 모인 파일(`thread-follow*`·`optimistic-send`)이 한 묶음에 몰린다. 8등분은 첫 실행에서 `1-of-8`이 7:02였다(시험이 고르게 나뉘지 않아 다른 묶음 137~174개에 이 묶음은 204개). 실행 5개의 시험별 시간과 시험 개수로 어림하면 가장 긴 묶음이 8등분 6:06, 10등분 5:15이고, 어림은 실제와 55초까지 달랐다. 시험 목록은 8등분과 10등분이 같고(1,402개) 겹치는 시험이 없다(`playwright test --list`).
+- 2027-01-01 일반 vitest 4등분 → 5등분(#655): 최근 실행 10개에서 `2-of-4`가 5:22~7:19였고 4개가 7:00을 넘었다(다른 세 묶음은 3:15~6:07). 실행 3개의 파일별 시간으로 어림하면 가장 긴 묶음의 파일 시간 합이 4등분 767~887초, 5등분 581~747초, 6등분 554~668초다. 파일은 경로 해시 순서로 같은 개수씩 나뉘어, 어느 실행에서나 모든 파일이 한 묶음에만 든다. 따로 둔 묶음은 그대로다. 나눈 뒤의 시간은 #655의 PR 본문에 적는다.
 - 2026-12-30 e2e 일반 10등분 → 12등분(#591): 발표 스타일의 시험을 더해 묶음의 경계가 밀리자, 최근 실행 10개에서 5:20~6:22이던 `5-of-10`(회의·`thread-follow*`)이 6:37과 7:13이 됐다. 실행 2개의 시험별 시간으로 어림하면 가장 긴 묶음의 시험 시간 합이 10등분 711초, 11등분 722초, 12등분 604초, 13등분 654초다(경계가 어디에 걸리는지에 따라 달라 많이 나눈다고 줄지는 않는다). 시험 목록은 10등분과 12등분이 같고(1,950개) 겹치는 시험이 없다.
 
 ### 57.11 식별 정보의 모양 검사 (#401)
