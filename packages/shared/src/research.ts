@@ -55,6 +55,10 @@ export const RESEARCH_LIMITS = {
   summaryChars: 1500,
 } as const;
 
+/** What a job of this engine is: a 깊이 조사, or a 토론 (#665, discussion.ts). */
+export const ResearchKind = z.enum(["research", "discussion"]);
+export type ResearchKind = z.infer<typeof ResearchKind>;
+
 /** Where a sub-question is looked for: the web, the conversation's attached files, or both (#211 decision 5). */
 export const ResearchScope = z.enum(["web", "files", "both"]);
 export type ResearchScope = z.infer<typeof ResearchScope>;
@@ -280,6 +284,8 @@ export const StartResearchRequest = z
     fileIds: z.array(z.string().min(1).max(64)).max(FILE_LIMITS.perConversation).optional(),
     /** Checked by the server: anything but an available backend is `backend_unavailable` (400). */
     backend: z.string().min(1).max(32).optional(),
+    /** A 토론 (#665) instead: no files, and refused while it is off. */
+    kind: ResearchKind.optional(),
   })
   .strict();
 export type StartResearchRequest = z.infer<typeof StartResearchRequest>;

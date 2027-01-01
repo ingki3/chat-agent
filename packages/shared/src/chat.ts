@@ -6,6 +6,7 @@ import { CitationNotePart } from "./citations.js";
 import { FILE_LIMITS } from "./files.js";
 import { FileFigure } from "./web-images.js";
 import { PlaceMap } from "./places.js";
+import { ResearchKind } from "./research.js";
 
 /**
  * Runtime-neutral message and stream formats (#11, PRD D8). Both runtime adapters (#15, #16) translate their
@@ -122,9 +123,14 @@ export type FinanceNotePart = z.infer<typeof FinanceNotePart>;
 export const ReasoningPart = z.object({ type: z.literal("reasoning"), text: z.string() });
 /**
  * A 깊이 조사 job of the conversation (#211): the card that shows its plan (승인 / 고치기 / 취소), its progress and its
- * result. Written by the server only; the job itself is read from `GET /api/research/:id`.
+ * result. Written by the server only; the job itself is read from `GET /api/research/:id`. `kind`: a 토론 (#665) —
+ * left out of a 깊이 조사's card.
  */
-export const ResearchPart = z.object({ type: z.literal("research"), jobId: z.string() });
+export const ResearchPart = z.object({
+  type: z.literal("research"),
+  jobId: z.string(),
+  kind: ResearchKind.optional(),
+});
 
 export const MessagePart = z.discriminatedUnion("type", [
   TextPart,

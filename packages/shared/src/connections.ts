@@ -141,6 +141,8 @@ export const RuntimeOption = z.object({
   /** Whether runs of this runtime need a connection at all (the development FakeRuntime does not). */
   needsConnection: z.boolean(),
   connections: z.array(Connection),
+  /** Claude in `/api/runtimes/usable` only: whether a 토론 may be started now (#665, `DISCUSSION_ENABLED`). */
+  discussion: z.boolean().optional(),
 });
 export type RuntimeOption = z.infer<typeof RuntimeOption>;
 

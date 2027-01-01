@@ -16,6 +16,7 @@ const PURPOSE: Record<UsageRecordView["purpose"], string> = {
   connection_test: "연결 테스트",
   dreaming: "기억 정리",
   research: "깊이 조사",
+  discussion: "토론",
   media: "미디어 생성",
   meeting_translation: "회의 번역",
 };
