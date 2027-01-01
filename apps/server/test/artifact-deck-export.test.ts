@@ -424,7 +424,9 @@ describe.skipIf(!BROWSER)("a deck's files (real headless shell)", { timeout: 120
           // The same word with one that no letters make fit: in its cell and another, and in one of more columns. What is
           // in code keeps its spaces.
           const [code, long, gap] = [`\`${"a".repeat(letters)}\``, "W".repeat(250), "`a    b`"];
-          const beside = [["name"], [`${long} ${code}`], [code], [gap]];
+          // Not in code too, where there is room between the letters' sizes for what another font's are.
+          const text = style === "basic" ? [["a".repeat(letters)]] : [];
+          const beside = [["name"], [`${long} ${code}`], [code], [gap], ...text];
           const column = [
             ["n", "x", "y"],
             ["a", long, "b"],
