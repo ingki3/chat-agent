@@ -42,7 +42,7 @@ type Call = {
   account?: string | undefined;
 };
 
-/** A scripted server: `fail` says what the next calls of a kind do instead; `hold` keeps a piece until opened. */
+/** A scripted server: `fail` says what the next calls of a kind do instead; `hold` and `holdNext` keep a piece until opened. */
 function fakeServer(o: { boot?: string; piece?: number } = {}) {
   const piece = o.piece ?? 10;
   const calls: Call[] = [];
@@ -50,6 +50,8 @@ function fakeServer(o: { boot?: string; piece?: number } = {}) {
   const totals = new Map<string, number>();
   const fail: Partial<Record<Call["what"], (() => unknown)[]>> = {};
   const gates: Record<string, Promise<void>> = {};
+  /** What `holdNext` holds of the next upload to start. */
+  let next: { seq: number; gate: Promise<void> } | undefined;
   /** The conversations' files as the server lists them (`list`, read right before a big upload starts). */
   const listed = new Map<string, UploadedFile[]>();
   let lists = 0;
@@ -70,6 +72,8 @@ function fakeServer(o: { boot?: string; piece?: number } = {}) {
       const f = failing("start");
       if (f) throw f();
       totals.set(body.uploadId, body.bytes);
+      if (next) gates[`${body.uploadId}:${next.seq}`] = next.gate;
+      next = undefined;
       const state: BigUploadState = {
         pieceBytes: piece,
         pieces: Math.ceil(body.bytes / piece),
@@ -111,7 +115,13 @@ function fakeServer(o: { boot?: string; piece?: number } = {}) {
     gates[`${uploadId}:${seq}`] = new Promise<void>((r) => (open = r));
     return () => open();
   };
-  return { api, calls, fail, hold, listed, lists: () => lists };
+  /** The same for the next upload to start: asked before its file is added, so the piece cannot have gone by. */
+  const holdNext = (seq: number) => {
+    let open!: () => void;
+    next = { seq, gate: new Promise<void>((r) => (open = r)) };
+    return () => open();
+  };
+  return { api, calls, fail, hold, holdNext, listed, lists: () => lists };
 }
 
 const audio = (bytes: number, name = "녹음.m4a") =>
@@ -497,10 +507,10 @@ describe("the composer's chip follows its big upload (#376 Q5 A)", () => {
     const { b } = uploads(server);
     await open(b);
     const secret = `sk-ant-WEBNAMESECRET-${"q".repeat(24)}`;
+    const go = server.holdNext(2);
     now.add([audio(BIG, `회의-${secret}.m4a`)]);
     await settle();
     const uploadId = now.items[0]!.uploadId!;
-    const go = server.hold(uploadId, 2);
     await until(() => seqs(server, uploadId).includes(2));
     await chipIs((a) => a?.progress === 63);
     expect(now.items).toHaveLength(1);
@@ -541,10 +551,10 @@ describe("the composer's chip follows its big upload (#376 Q5 A)", () => {
     const server = fakeServer({ piece: PIECE32 });
     const { b } = uploads(server);
     await open(b);
+    const go = server.holdNext(2);
     now.add([audio(BIG)]);
     await settle();
     const uploadId = now.items[0]!.uploadId!;
-    const go = server.hold(uploadId, 2);
     await until(() => seqs(server, uploadId).includes(2));
     page!.unmount();
     now.items = [];
@@ -615,10 +625,10 @@ describe("the composer's chip follows its big upload (#376 Q5 A)", () => {
     const server = fakeServer({ piece: PIECE32 });
     const { b } = uploads(server);
     await open(b);
+    const go = server.holdNext(2);
     now.add([audio(BIG)]);
     await settle();
     const uploadId = now.items[0]!.uploadId!;
-    const go = server.hold(uploadId, 2);
     await until(() => seqs(server, uploadId).includes(2));
     now.remove(now.items[0]!.key);
     await settle();
