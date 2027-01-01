@@ -495,7 +495,7 @@ describe("the panel (#655)", () => {
     await kept(t);
   });
   /** A question and the reply written with it, as the list has them. */
-  const pair = (n: number, at: number, o: object = {}) => {
+  const pair = (n: number, at: number, o: object = {}, tag: string | null = null) => {
     const row = {
       conversationId: "CA",
       runtime: null,
@@ -505,7 +505,16 @@ describe("the panel (#655)", () => {
       replaces: null,
     };
     return [
-      { ...row, id: `Q${n}`, seq: n * 2, role: "user", status: "complete", parts: [], createdAt: at },
+      {
+        ...row,
+        id: `Q${n}`,
+        seq: n * 2,
+        role: "user",
+        status: "complete",
+        parts: [],
+        createdAt: at,
+        sendTag: tag,
+      },
       {
         ...row,
         id: `A${n}`,
@@ -558,7 +567,10 @@ describe("the panel (#655)", () => {
       t.press("보내기");
       await t.tick();
       expect(await shows(t)).toBe("none");
-      const list = () => t.rows.push(...pair(1, Date.now() - 2_000));
+      // As the server lists it: with the tag of this very send, its answer not here yet.
+      const tag = t.outbox.snapshot()[0]!.tag!;
+      expect(tag).toMatch(/^.{16,}$/);
+      const list = () => t.rows.push(...pair(1, Date.now() - 2_000, {}, tag));
       const began = async () => {
         run.live = reply(1);
         await redraw(t);
@@ -567,10 +579,13 @@ describe("the panel (#655)", () => {
       else await began();
       expect(await shows(t)).toBe("none");
       if (first === "list") {
+        expect(taken(t)).toEqual([]);
         await wait(1100);
         await began();
       } else list();
       expect(await shows(t)).toMatch(/^0:0[2-5]$/);
+      // The list it is in ended its entry: the time needs nothing of the outbox.
+      expect(taken(t)).toEqual([]);
       page!.unmount();
       run.live = null;
     }
@@ -791,39 +806,56 @@ describe("the panel (#655)", () => {
     await t.tick();
     await kept(t, "손으로");
   });
-  it("a new chat: the panel goes along to its conversation, and the time is right there", async () => {
-    const t = await scene("/");
-    const start = { runtime: "claude-code", model: "m", effort: null, useShared: false };
-    t.qc.setQueryData(["settings", "defaults"], { start });
-    await t.tick();
-    vi.spyOn(conversations, "create").mockResolvedValue({
-      id: "CN",
-      owned: true,
-      title: "x",
-      settings: { runtime: "claude-code", model: "m", effort: null, useShared: false },
-    } as never);
-    Object.assign(page!.win, { location: { pathname: "/" } });
-    await talk(t, "shown");
-    expect(t.sent).not.toHaveBeenCalled();
-    let refuse!: (e: unknown) => void;
-    t.sent.mockImplementation(() => new Promise((_, no) => (refuse = no)));
-    t.press("보내기");
-    for (let i = 0; i < 6; i++) await t.tick();
-    expect(t.sent.mock.calls.map((c) => c.slice(0, 2))).toEqual([["CN", "내일 날씨"]]);
-    expect([t.area(), await shows(t, "CN")]).toEqual([undefined, "none"]);
-    t.rows.push(...pair(1, Date.now() - 7_000));
-    run.live = reply(1);
-    t.qc.setQueryData(["conversation", "CN"], (c: object) => ({ ...c, title: "둘" }));
-    expect(await shows(t, "CN")).toMatch(/^0:0[7-9]$/);
-    run.live = null;
-    t.rows.length = 0;
-    // Refused there, the composer it was sent from gone: it stays in the outbox as ever, and nothing sends it again.
-    refuse(new ApiError(409, "run_in_progress"));
-    for (let i = 0; i < 3; i++) await t.tick();
-    await wait(LATER);
-    expect([taken(t), t.sent.mock.calls.length]).toEqual([[["내일 날씨", "refused"]], 1]);
-    expect(t.button("눌러서 말하기")).toBeDefined();
-  });
+  it.each([
+    ["its run known with the list, then refused", false],
+    ["listed first, its run known later", true],
+  ])(
+    "a new chat: the panel goes along, the time once question and reply are known — %s",
+    async (_, first) => {
+      const t = await scene("/");
+      const start = { runtime: "claude-code", model: "m", effort: null, useShared: false };
+      t.qc.setQueryData(["settings", "defaults"], { start });
+      await t.tick();
+      vi.spyOn(conversations, "create").mockResolvedValue({
+        id: "CN",
+        owned: true,
+        title: "x",
+        settings: { runtime: "claude-code", model: "m", effort: null, useShared: false },
+      } as never);
+      Object.assign(page!.win, { location: { pathname: "/" } });
+      await talk(t, "shown");
+      expect(t.sent).not.toHaveBeenCalled();
+      let refuse!: (e: unknown) => void;
+      t.sent.mockImplementation(() => new Promise((_, no) => (refuse = no)));
+      t.press("보내기");
+      for (let i = 0; i < 6; i++) await t.tick();
+      expect(t.sent.mock.calls.map((c) => c.slice(0, 2))).toEqual([["CN", "내일 날씨"]]);
+      expect([t.area(), await shows(t, "CN")]).toEqual([undefined, "none"]);
+      if (first) {
+        t.rows.push(...pair(1, Date.now() - 7_000, {}, t.outbox.snapshot()[0]!.tag!));
+        // The list ended its entry; which answer is being made is not known yet.
+        expect([await shows(t, "CN"), taken(t)]).toEqual(["none", []]);
+        await wait(1100);
+        run.live = reply(1);
+        t.qc.setQueryData(["conversation", "CN"], (c: object) => ({ ...c, title: "둘" }));
+        expect(await shows(t, "CN")).toMatch(/^0:(?:0[89]|1[0-2])$/);
+        expect([taken(t), t.sent.mock.calls.length]).toEqual([[], 1]);
+        return;
+      }
+      t.rows.push(...pair(1, Date.now() - 7_000));
+      run.live = reply(1);
+      t.qc.setQueryData(["conversation", "CN"], (c: object) => ({ ...c, title: "둘" }));
+      expect(await shows(t, "CN")).toMatch(/^0:0[7-9]$/);
+      run.live = null;
+      t.rows.length = 0;
+      // Refused there, the composer it was sent from gone: it stays in the outbox as ever, and nothing sends it again.
+      refuse(new ApiError(409, "run_in_progress"));
+      for (let i = 0; i < 3; i++) await t.tick();
+      await wait(LATER);
+      expect([taken(t), t.sent.mock.calls.length]).toEqual([[["내일 날씨", "refused"]], 1]);
+      expect(t.button("눌러서 말하기")).toBeDefined();
+    },
+  );
   it("whatever comes, in any order: nothing is sent unless 보내기 was pressed — then once", async () => {
     // A generator of its own: the same orders every time.
     let seed = 20270101;
