@@ -405,13 +405,15 @@ test.describe("아티팩트 and 모든 대화, drawn alike (#712 C8, C9, C10)", 
     }) => {
       test.skip(isMobile !== width < 600, "the other project's size");
       await page.setViewportSize({ width, height });
+      // One noon for the browser and the lists: no midnight comes between them.
+      const noon = new Date().setHours(12, 0, 0, 0);
+      await page.clock.setFixedTime(noon);
       await ownAccount(page, baseURL!, `view-same-${width}`);
       const long = "긴 이름 ".repeat(20).trim();
       const unbroken = "W".repeat(90);
       const titles = ["짧은 이름", long, unbroken];
       const DAY = 86_400_000;
-      const noon = new Date().setHours(0, 0, 0, 0) - 12 * 3_600_000;
-      const ages = [Date.now(), noon - 2 * DAY, noon - 2 * DAY - 1];
+      const ages = [noon, noon - 3 * DAY, noon - 3 * DAY - 1];
       const from = new Map<string, string>();
       for (const t of titles) from.set(t, (await newArtifact(page.request, baseURL!, t, t)).id);
       // Both lists at the same times, in this order.
@@ -484,12 +486,67 @@ test.describe("아티팩트 and 모든 대화, drawn alike (#712 C8, C9, C10)", 
       await page.unrouteAll({ behavior: "ignoreErrors" });
     });
 
-  test("a card's ⋯ menu is all on the screen, in every column (C9)", async ({ page, baseURL }) => {
+  test("a window between a phone's and a desktop's: a row's title can be read, and nothing lies over another (C3, C9)", async ({
+    page,
+    baseURL,
+    isMobile,
+  }) => {
+    test.skip(isMobile, "the window's width is set here");
+    await ownAccount(page, baseURL!, "view-between");
+    const long = "긴 이름 ".repeat(20).trim();
+    await newArtifact(page.request, baseURL!, long, long);
+    await page.route(/\/api\/conversations(\?|$)/, async (route) => {
+      const response = await route.fetch();
+      const json = (await response.json()) as { items: object[] };
+      const items = json.items.map((i) => ({ ...i, newResult: true }));
+      await route.fulfill({ response, json: { ...json, items } });
+    });
+    for (const where of ["/conversations", "/artifacts"] as const) {
+      await page.goto(where);
+      await button(page, "목록").click();
+      await shows(page, where, "목록");
+      // The sidebar is a drawer up to 900px, and takes its own width from the page above that.
+      for (const width of [601, 680, 768, 815, 816, 900, 901, 1024, 1079, 1080]) {
+        await page.setViewportSize({ width, height: 800 });
+        const row = await page.getByTestId(ITEM[where]).evaluate((li) => {
+          const parts = [
+            ...li.querySelectorAll(".thing b, .badge, .thing-meta, .thing-from, time, .menu-wrap"),
+          ];
+          const at = parts.map((e) => ({ name: e.className || e.localName, r: e.getBoundingClientRect() }));
+          const over = at.flatMap(({ name, r }, i) =>
+            at
+              .slice(i + 1)
+              .filter(
+                (o) => r.left < o.r.right && o.r.left < r.right && r.top < o.r.bottom && o.r.top < r.bottom,
+              )
+              .map((o) => `${name} / ${o.name}`),
+          );
+          const wide = (q: string) => li.querySelector(q)?.getBoundingClientRect().width;
+          return { title: wide(".thing b")!, from: wide(".thing-from"), badge: wide(".badge"), over };
+        });
+        const at = `${where} at ${width}px`;
+        expect.soft(row.title, `${at}: the title's own width`).toBeGreaterThanOrEqual(160);
+        expect.soft(row.over, `${at}: what lies over what`).toEqual([]);
+        if (where === "/artifacts")
+          expect.soft(row.from, `${at}: where it is from`).toBeGreaterThanOrEqual(160);
+        else expect.soft(row.badge, `${at}: 새 결과`).toBeGreaterThan(0);
+      }
+    }
+    await page.unrouteAll({ behavior: "ignoreErrors" });
+  });
+
+  test("a card's ⋯ menu is all on the screen, in every column (C9)", async ({ page, baseURL, isMobile }) => {
+    const titles = ["하나", "둘", "셋", "넷"];
     await ownAccount(page, baseURL!, "view-menu");
-    for (const t of ["하나", "둘", "셋"]) await newConversation(page.request, baseURL!, t);
+    for (const t of titles) await newConversation(page.request, baseURL!, t);
     await page.goto("/conversations");
     await button(page, "카드").click();
-    for (const t of ["하나", "둘", "셋"]) {
+    await expect(page.getByTestId("all-conv")).toHaveCount(titles.length);
+    const lefts = await page
+      .getByTestId("all-conv")
+      .evaluateAll((cards) => new Set(cards.map((c) => c.getBoundingClientRect().left)).size);
+    expect(lefts, "columns").toBe(isMobile ? 2 : 4);
+    for (const t of titles) {
       const dots = page.locator("main").getByRole("button", { name: `${t} 메뉴`, exact: true });
       await dots.click();
       const menu = page.locator("main").getByRole("menu").first();

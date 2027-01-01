@@ -1347,6 +1347,7 @@ a.chip.fileref:hover {
 }
 .page.wide {
   max-width: 1000px;
+  container-type: inline-size;
 }
 /* After a moment: a short reread in between does not make it blink. */
 .more[aria-disabled="true"] {
@@ -1501,7 +1502,8 @@ a.chip.fileref:hover {
 .things.cards .menu-wrap {
   align-self: end;
 }
-@media (max-width: 600px) {
+/* By the page's own width, as the sidebar may be beside it: one line leaves a title with "새 결과" 186px or more. */
+@container (max-width: 779px) {
   .things.list li {
     grid-template: "title title date menu" "meta from from menu" / auto minmax(0, 1fr) auto 30px;
     row-gap: 2px;
@@ -1509,6 +1511,8 @@ a.chip.fileref:hover {
   .things.list .thing-meta {
     padding-left: 26px;
   }
+}
+@media (max-width: 600px) {
   .things.cards ul {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
