@@ -95,43 +95,33 @@ export function evidenceProblem(e: Evidence, code: string | undefined): string |
   return undefined;
 }
 
-const TEST = ["it", "test"];
+const RUNNERS = ["it", "test", "describe"];
 
-/** Whether the file imports `name`, `it` or `test`, from vitest or Playwright. */
-const importsTest = (source: ts.SourceFile, name: string) =>
-  source.statements.some((s) => {
-    if (!ts.isImportDeclaration(s) || !ts.isStringLiteral(s.moduleSpecifier)) return false;
+/** Which of `RUNNERS` the file imports, under their own names, from vitest or Playwright. */
+const importedRunners = (source: ts.SourceFile): string[] =>
+  source.statements.flatMap((s) => {
+    if (!ts.isImportDeclaration(s) || !ts.isStringLiteral(s.moduleSpecifier)) return [];
     const names = s.importClause?.namedBindings;
-    return (
-      ["vitest", "@playwright/test"].includes(s.moduleSpecifier.text) &&
-      !!names &&
-      ts.isNamedImports(names) &&
-      names.elements.some((e) => e.name.text === name && TEST.includes((e.propertyName ?? e.name).text))
-    );
+    if (!["vitest", "@playwright/test"].includes(s.moduleSpecifier.text)) return [];
+    if (!names || !ts.isNamedImports(names)) return [];
+    return names.elements.filter((e) => !e.propertyName).map((e) => e.name.text);
   });
 
-/** What a call is made of: `it`, `.each`, `.skip` of `it.each(…)`, `describe.skip.each(…)`; its first name last. */
-const chain = (n: ts.Node): string[] =>
-  ts.isIdentifier(n)
-    ? [n.text]
-    : ts.isPropertyAccessExpression(n)
-      ? [n.name.text, ...chain(n.expression)]
-      : ts.isCallExpression(n)
-        ? chain(n.expression)
-        : ts.isTaggedTemplateExpression(n)
-          ? chain(n.tag)
-          : [""];
-
-const inSkipped = (n: ts.Node): boolean =>
-  !!n.parent &&
-  ((ts.isCallExpression(n.parent) && chain(n.parent.expression).some((c) => /^(skip|fixme|todo)$/.test(c))) ||
-    inSkipped(n.parent));
+/** `it` of `it(…)` and of `it.each(table)(…)`; undefined of any other call. */
+function runnerOf(callee: ts.Expression): string | undefined {
+  if (ts.isIdentifier(callee)) return callee.text;
+  const each = ts.isCallExpression(callee) ? callee.expression : undefined;
+  return each && ts.isPropertyAccessExpression(each) && each.name.text === "each"
+    ? each.expression.getText()
+    : undefined;
+}
 
 /**
- * #725: the whole names of the tests `code` has, as written there (`%s` and `${…}` too): calls of the `it` and `test`
- * it imports from vitest or Playwright, with a table or a condition too (`it.each(…)`, `it.skipIf(…)`) — never
- * `it.skip`, nor one in a `describe.skip`. A file that gives one of the two names to something else as well is refused,
- * whosever a call is. A skip decided while the test runs is not seen.
+ * #725: the whole names of the tests `code` has, as written there (`%s` and `${…}` too). Only the shapes agreed on
+ * (docs/decisions/answer-components.md '카드') are tests: `it` or `test`, imported from vitest or Playwright, called by
+ * its name or with a table (`it.each(…)`) as a statement of the file or of a `describe` called the same two ways, with
+ * a name, a function that has statements and at most a time limit. Any other shape is no test here. A file that gives
+ * one of the names to something else as well is refused, whosever a call is.
  */
 export function testNames(file: string, code: string): string[] {
   const source = parse(file, code);
@@ -139,23 +129,26 @@ export function testNames(file: string, code: string): string[] {
     source,
     (n) =>
       ts.isIdentifier(n) &&
-      TEST.includes(n.text) &&
+      RUNNERS.includes(n.text) &&
       (introduces(n.parent, n) || (ts.isFunctionExpression(n.parent) && n.parent.name === n)),
   )[0];
   if (own)
     throw new Error(
       `${file}: \`${own.getText()}\`을(를) 이 파일에서 다시 선언해 시험을 가려낼 수 없다. 다른 이름을 쓴다.`,
     );
-  const names = TEST.filter((name) => importsTest(source, name));
-  const isTest = ([name = "", ...more]: string[]) =>
-    names.includes(name) && more.every((m) => /^(each|for|skipIf|runIf|only)$/.test(m));
-  return find(
-    source,
-    (n) => ts.isCallExpression(n) && isTest(chain(n.expression).reverse()) && !inSkipped(n),
-  ).flatMap((n) => {
-    const name = (n as ts.CallExpression).arguments[0];
-    if (!name) return [];
-    if (ts.isStringLiteralLike(name)) return [name.text];
-    return ts.isTemplateExpression(name) ? [name.getText().slice(1, -1)] : [];
-  });
+  const runners = RUNNERS.filter((name) => importedRunners(source).includes(name));
+  const testsIn = (statements: readonly ts.Statement[]): string[] =>
+    statements.flatMap((s) => {
+      if (!ts.isExpressionStatement(s) || !ts.isCallExpression(s.expression)) return [];
+      const runner = runnerOf(s.expression.expression);
+      const [name, run, limit, ...more] = s.expression.arguments;
+      if (!runner || !runners.includes(runner) || !name || !run || more.length > 0) return [];
+      if (limit && !ts.isNumericLiteral(limit)) return [];
+      if (!(ts.isArrowFunction(run) || ts.isFunctionExpression(run)) || !ts.isBlock(run.body)) return [];
+      if (runner === "describe") return testsIn(run.body.statements);
+      if (run.body.statements.length === 0) return [];
+      if (ts.isStringLiteralLike(name)) return [name.text];
+      return ts.isTemplateExpression(name) ? [name.getText().slice(1, -1)] : [];
+    });
+  return testsIn(source.statements);
 }

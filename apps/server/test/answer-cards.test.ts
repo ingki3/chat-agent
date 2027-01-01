@@ -81,30 +81,43 @@ describe("the cards (#725)", () => {
         for (const t of tests)
           expect(
             testNames(t.file, read(t.file)).includes(t.test),
-            `${id} ${line}: ${t.file}에 이름이 "${t.test}"인 시험이 없다`,
+            `${id} ${line}: ${t.file}에 이름이 "${t.test}"인 시험이 없거나, ${DOC} '카드' 절이 인정하는 모양이 아니다`,
           ).toBe(true);
       }
     },
   );
 
-  it.each([
-    ["another module's", `import { expect } from "vitest"; import { test } from "./fake.js"; test("gone");`],
-    ["another name of the library's", `import { expect as test } from "vitest"; test("gone");`],
-    ["nobody's", `test("gone"); it("gone");`],
+  const BODY = "() => { run(); }";
+  const VITEST = `import { describe, expect, it, test } from "vitest";\n`;
+  const PLAYWRIGHT = `import { test } from "@playwright/test";\n`;
+  it.each<[string, string]>([
     [
-      "in a skipped group",
-      `import { describe, it } from "vitest"; describe.skip("g", () => { it("gone", f); });`,
+      "another module's",
+      `import { expect } from "vitest"; import { test } from "./fake.js"; test("gone", ${BODY});`,
     ],
+    ["another name of the library's", `import { expect as test } from "vitest"; test("gone", ${BODY});`],
+    ["nobody's", `test("gone", ${BODY}); it("gone", ${BODY});`],
     [
-      "in a group of a table, skipped",
-      `import { describe, it } from "vitest"; describe.skip.each([1])("g", () => { it.each([1])("gone", f); });`,
+      "without a body",
+      `${VITEST}it("gone"); it("gone", () => {}); it("gone", () => { /* run(); */ }); it("gone", f);`,
     ],
+    ["with options", `${VITEST}it("gone", { skip: true }, ${BODY}); it("gone", { todo: true }, ${BODY});`],
+    ["with options last", `${VITEST}it("gone", ${BODY}, { skip: true });`],
+    ...["skip", "todo", "only", "skipIf(x)", "runIf(x)", "for([1])", "skip.each([1])", "each([1]).skip"].map(
+      (m): [string, string] => [`it.${m}`, `${VITEST}it.${m}("gone", ${BODY});`],
+    ),
+    ["test.fixme", `${PLAYWRIGHT}test.fixme("gone", ${BODY});`],
+    ["under a condition", `${VITEST}if (x) { it("gone", ${BODY}); }\nx && it("gone", ${BODY});`],
+    ["in a loop", `${VITEST}for (const x of xs) { it("gone", ${BODY}); }`],
     [
-      "in a group Playwright leaves out",
-      `import { test } from "@playwright/test"; test.describe.fixme("g", () => { test("gone", f); });`,
+      "in another function",
+      `${VITEST}function f() { it("gone", ${BODY}); }\nf(() => { it("gone", ${BODY}); });`,
     ],
-    ["left out", `import { test } from "@playwright/test"; test.fixme("gone", f); test.skip("gone", f);`],
-  ])("C3: a call is a test's only when it is the library's and runs: %s", (_, code) => {
+    ...["describe.skip", "describe.skip.each([1])", "describe.skipIf(x)", "test.describe.fixme", "group"].map(
+      (g): [string, string] => [`in ${g}`, `${VITEST}${g}("g", () => { it("gone", ${BODY}); });`],
+    ),
+    ["in a group with options", `${VITEST}describe("g", { skip: true }, () => { it("gone", ${BODY}); });`],
+  ])("C3: only the shapes agreed on are tests: not one %s", (_, code) => {
     expect(testNames("a.test.ts", code)).toEqual([]);
   });
 
@@ -114,32 +127,34 @@ describe("the cards (#725)", () => {
     ["a variable", `function check() { const it = (s: string) => s; it("gone"); }`],
     ["a name taken out of an object", `function check(o: O) { const { run: test } = o; test("gone"); }`],
     ["a function", `{ function test(s: string) {} test("gone"); }`],
+    [
+      "a group's parameter",
+      `function check(describe: F) { describe("g", () => { it("gone", () => {}); }); }`,
+    ],
   ])("C3: a file that gives the name to %s too is refused, whosever the call is", (_, more) => {
-    const code = `import { it, test } from "vitest";\nit("here", () => {});\n${more}`;
+    const code = `${VITEST}it("here", ${BODY});\n${more}`;
     expect(() => testNames("a.test.ts", code)).toThrow("a.test.ts");
   });
 
-  it("C3: a test's name is a call's in the code: not a comment's, a longer name's, a skipped test's or a step's", () => {
+  it("C3: a test is called by its name, or with a table, with a body: at the top of the file or in a group so called", () => {
     const code = `
-      import { it, test } from "vitest";
-      // it("only said", () => {});
-      /* test("only said too", () => {}); */
-      const s = 'it("in a text", () => {})';
-      it("one (#1): 둘 \\"셋\\"", () => {});
-      it.each([1])("each %s", () => {});
-      it.skipIf(!s)("when there", () => {});
-      test(\`with \${s} in it\`, async () => { await test.step("a step", f); });
-      test.describe("a group", () => {});
-      it.skip("left out", () => {});
-      it.todo("to come");
-      submit("another call");
-      /a/.test("a pattern's");
+      import { describe, it } from "vitest";
+      import { test } from "@playwright/test";
+      // it("only said", ${BODY});
+      const s = 'it("in a text", ${BODY})';
+      it("one (#1): 둘 \\"셋\\"", ${BODY});
+      test(\`with \${s} in it\`, async ({ page }) => { await test.step("a step", ${BODY}); });
+      describe("a group", () => {
+        it.each([1])("each %s", ${BODY});
+        describe.each(TABLE)("$name", function () { it("its time set", async ${BODY}, 60_000); });
+      });
+      submit("another call", ${BODY});
     `;
     expect(testNames("a.test.ts", code)).toEqual([
       'one (#1): 둘 "셋"',
-      "each %s",
-      "when there",
       "with ${s} in it",
+      "each %s",
+      "its time set",
     ]);
   });
 
