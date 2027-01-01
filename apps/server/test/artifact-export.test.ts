@@ -70,6 +70,7 @@ import {
   type RendererOptions,
   type RenderResult,
 } from "../src/artifacts/export.js";
+import { deckHtml } from "../src/artifacts/deck.js";
 import { svgText } from "../src/artifacts/diagrams.js";
 import { CDN_ALLOW_LIST } from "../src/artifacts/serve.js";
 import { knownSecrets, scrubKnown } from "../src/secrets/known.js";
@@ -2643,6 +2644,7 @@ describe("the document's id decides, asked for after the capture (stand-in brows
     format: "png" | "pdf",
     limits: RendererOptions["limits"] = {},
     asked = "",
+    body = "<p>x</p>",
   ) => {
     const r = new Renderer({
       browser: process.execPath,
@@ -2652,8 +2654,16 @@ describe("the document's id decides, asked for after the capture (stand-in brows
       test: { args: () => [FAKE_JS, mode, asked], probe: async () => [{ pid: 1, rss: 1 }] },
     });
     closers.push(() => r.close());
-    return r.render(job("html", "<p>x</p>", format));
+    return r.render(job("html", body, format));
   };
+
+  it("a deck's step (#621): an answer that says what it should and an error at once is an error", async () => {
+    const deck = deckHtml("deck", ["# a"]);
+    for (const format of ["png", "pdf"] as const) {
+      expect(await render("fit-ok", format, {}, "", deck), format).toMatchObject({ ok: true });
+      expect(await render("fit-error", format, {}, "", deck), format).toEqual(NOT_THE_DOCUMENT);
+    }
+  }, 30_000);
 
   it.each([
     ["the same", "ok", true],

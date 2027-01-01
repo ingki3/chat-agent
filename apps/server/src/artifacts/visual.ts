@@ -464,3 +464,16 @@ export const VISUAL_STYLE =
   ".callout-warning{--c:var(--vc-warn);--cw:var(--vc-warn-weak)}.callout-caution{--c:var(--vc-error);--cw:var(--vc-error-weak)}" +
   ".callout-title{display:flex;align-items:center;gap:6px;margin-bottom:4px;font-weight:650;font-size:13.5px;color:var(--c)}" +
   ".callout-icon{fill:none;stroke:currentColor;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round}.callout>:last-child{margin-bottom:0}";
+
+/**
+ * Number cards as the app's thin rows (#663, `visual.css`), after `VISUAL_STYLE` and only in a served markdown
+ * document (page, public link, PDF, HTML download). A deck keeps `VISUAL_STYLE`'s cards: its styles are built on them
+ * and its HTML is stored. Not for the screen only: a printed page has the rows too.
+ */
+export const STAT_ROWS_STYLE =
+  ".vz-stats{box-sizing:border-box;max-width:560px}.vz-stat-grid{display:flow-root;padding:2px 14px 8px}" +
+  ".vz-stat{display:grid;grid-template-columns:minmax(0,1fr) fit-content(55%);column-gap:12px;align-items:baseline;padding:7px 0;border-radius:0;background:none;overflow-wrap:anywhere}" +
+  ".vz-stat+.vz-stat{border-top:1px solid var(--vc-line)}.vz-stat dt{font-size:14px;color:inherit}" +
+  ".vz-stat-value{grid-area:1/2;margin-top:0!important;font-size:17px;letter-spacing:-.01em;text-align:right}" +
+  ".vz-stat-delta{grid-area:2/2;margin-top:0!important;font-variant-numeric:tabular-nums;text-align:right}" +
+  ".vz-stat-note{grid-area:2/1;margin-top:0!important;line-height:1.45}.vz-stat-value+.vz-stat-note{grid-column:1/-1}";

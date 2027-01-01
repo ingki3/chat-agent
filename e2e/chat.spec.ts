@@ -399,7 +399,7 @@ test("a stream that keeps failing gives up (open without events does not reset t
   // Not busy any more: the conversation can be edited, and the composer sends again.
   await expect(page.getByRole("button", { name: "✎ 수정" })).toBeVisible();
   await expect(page.getByRole("status").filter({ hasText: "응답 생성 중" })).toHaveCount(0);
-  await expect(page.getByRole("button", { name: "보내기" })).toBeVisible();
+  await expect(page.getByRole("button", { name: /^(보내기|말하기)$/ })).toBeVisible();
 
   await page.unroute("**/api/runs/*/events*");
   await reply(page).getByRole("button", { name: "다시 연결" }).click();

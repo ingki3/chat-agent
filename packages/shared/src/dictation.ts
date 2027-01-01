@@ -1,8 +1,10 @@
 import { z } from "zod";
 
 /**
- * Speech into the chat composer (#477): the page records with the microphone, sends the whole recording once
+ * Speech into the chat composer (#477): the page records with the microphone, sends the whole recording in one request
  * (`POST /api/dictation`, a WebM body) and gets its words back in the same answer. Nothing is stored on either side.
+ * 🎤 asks once. The talking panel (#655) sends the same recording again after `dictation_busy`, and only after that
+ * (`busyMs`, `busyEveryMs`).
  */
 
 export const DICTATION_LIMITS = {
@@ -21,6 +23,9 @@ export const DICTATION_LIMITS = {
   requestMs: 70_000,
   /** The page waits this long for a stopped recorder's last data. */
   lastDataMs: 3_000,
+  /** In the talking panel (#655): after the first `dictation_busy`, asked again every `busyEveryMs` for this long. */
+  busyMs: 10_000,
+  busyEveryMs: 1_000,
 } as const;
 
 /** Why a recording was not turned into words (`{ error }`, and `dictationCode` in the log, with `dictation_ok`). */

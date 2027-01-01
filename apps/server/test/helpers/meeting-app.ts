@@ -249,6 +249,8 @@ export type Opts = {
    * default). Otherwise the scripted pieces' stand-in, `WHOLE_UNIT`.
    */
   speech?: "production";
+  /** #653: `"production"` — the real `unsaid` (default: nothing is missing — scripted answers do not fit their sound). */
+  unsaid?: "production";
 };
 
 /**
@@ -306,6 +308,7 @@ export async function start(o: Opts = {}) {
         ...(o.translation ? { translation: o.translation } : {}),
         ...(o.liveWorker ? { liveWorker: o.liveWorker } : {}),
         ...(o.speech === "production" ? {} : { speech: WHOLE_UNIT }),
+        ...(o.unsaid === "production" ? {} : { unsaid: () => undefined }),
         ...(o.process ? { process: o.process } : { runner: s.runner }),
         state: o.state ?? AVAILABLE,
         start: true,

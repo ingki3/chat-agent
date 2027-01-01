@@ -398,6 +398,158 @@ test("at 390px: charts are laid out for the column, compare cards stack, nothing
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
 });
 
+/** The electric bus answer the shape was chosen with (#663): four numbers, one with a long note. */
+const BUS = {
+  title: "전기버스 시범 운행",
+  items: [
+    { label: "운행 거리", value: 21, unit: "만 km", note: "여섯 달 동안 12대" },
+    {
+      label: "1km당 연료비",
+      value: 312,
+      unit: "원",
+      delta: "46% 적음",
+      trend: "down",
+      tone: "good",
+      note: "경유 버스와 견줌. 전기 요금이 싼 밤에만 충전했을 때의 값이고, 낮에 충전하면 더 듭니다",
+    },
+    { label: "운행을 멈춘 고장", value: 9, unit: "건", note: "그중 7건이 충전기 문제" },
+    { label: "승객 만족도", value: 4.3, unit: "점", note: "5점 만점" },
+  ],
+};
+/** Every text as long as the format allows (`spec.ts`), with and without places to break. */
+const LONGEST = {
+  title: "가장 긴 글",
+  items: [
+    {
+      label: "가".repeat(40),
+      value: "9".repeat(24),
+      unit: "원".repeat(20),
+      delta: "8".repeat(24),
+      trend: "up",
+      note: "나".repeat(160),
+    },
+    {
+      label: "W".repeat(40),
+      value: "W".repeat(24),
+      unit: "W".repeat(20),
+      delta: "W".repeat(24),
+      trend: "down",
+      tone: "bad",
+      note: "W".repeat(160),
+    },
+    { label: "긴 이름 ".repeat(8).trim(), value: "긴 값 ".repeat(6).trim(), unit: "km", trend: "flat" },
+    { label: "짧음", value: "9".repeat(24), note: "긴 설명 ".repeat(32).trim() },
+  ],
+};
+/** One to six numbers: the four pairs of with and without a change and a note, then two more. */
+const COUNTS = Array.from({ length: 6 }, (_, n) => ({
+  title: `값 ${n + 1}개`,
+  items: [
+    { label: "부스", value: 34, unit: "곳" },
+    { label: "방문", value: 1280, unit: "명", delta: "+210명", trend: "up", note: "지난 장터보다" },
+    { label: "기부", value: 103, unit: "만 원", note: "판매액의 4분의 1" },
+    { label: "판매", value: 412, unit: "만 원", delta: "-3%", trend: "down", tone: "bad" },
+    { label: "남은 물건", value: 58, unit: "점" },
+    { label: "자원봉사", value: 20, unit: "명", trend: "flat" },
+  ].slice(0, n + 1),
+}));
+
+/**
+ * Number cards as thin rows (#663), measured in the page — the app's or the server's: one number a row, its name and
+ * note at the left edge, its value and change at the right edge in at most 55%, the note across both without a change,
+ * 560px at most, and no text outside the row or over another.
+ */
+async function thinRows(card: Locator, what: string) {
+  const r = await card.evaluate((el) => {
+    const grid = el.querySelector(".vz-stat-grid")!;
+    const box = (b: DOMRect) => ({ l: b.left, r: b.right, t: b.top, b: b.bottom });
+    return {
+      // The whole card, its border and title too.
+      width: el.getBoundingClientRect().width,
+      overflow: el.scrollWidth - el.clientWidth,
+      rows: [...grid.querySelectorAll(".vz-stat")].map((row) => ({
+        ...box(row.getBoundingClientRect()),
+        parts: Object.fromEntries(
+          ["dt", ".vz-stat-value", ".vz-stat-delta", ".vz-stat-note"].flatMap((s) => {
+            const part = row.querySelector(s);
+            if (!part) return [];
+            // The letters themselves, not the element's box.
+            const range = document.createRange();
+            range.selectNodeContents(part);
+            return [[s, { ...box(range.getBoundingClientRect()), box: box(part.getBoundingClientRect()) }]];
+          }),
+        ),
+      })),
+    };
+  });
+  expect(r.width, `${what}: width`).toBeLessThanOrEqual(560.5);
+  expect(r.overflow, `${what}: overflow`).toBeLessThanOrEqual(0);
+  for (const [i, row] of r.rows.entries()) {
+    const at = `${what}, row ${i + 1}`;
+    const { dt, ".vz-stat-value": value, ".vz-stat-delta": delta, ".vz-stat-note": note } = row.parts;
+    if (i) {
+      expect(row.t, `${at}: under the one before`).toBeGreaterThanOrEqual(r.rows[i - 1]!.b - 0.5);
+      expect(Math.abs(row.l - r.rows[0]!.l), `${at}: same left`).toBeLessThan(1);
+      expect(Math.abs(row.r - r.rows[0]!.r), `${at}: same right`).toBeLessThan(1);
+    }
+    const near = (a: number, b: number, side: string) =>
+      expect(Math.abs(a - b), `${at}: ${side}`).toBeLessThan(3);
+    near(dt!.l, row.l, "name at the left");
+    near(value!.r, row.r, "value at the right");
+    if (delta) near(delta.r, row.r, "change at the right");
+    if (note) near(note.l, row.l, "note at the left");
+    // The first lines of the name and the value are beside each other; the second row is under both.
+    expect(value!.t, `${at}: value beside the name`).toBeLessThan(dt!.b);
+    for (const p of [delta, note])
+      if (p) expect(p.t, `${at}: second row`).toBeGreaterThanOrEqual(Math.max(dt!.b, value!.b) - 4);
+    for (const p of [value, delta])
+      if (p) expect(p.box.r - p.box.l, `${at}: at most 55%`).toBeLessThanOrEqual((row.r - row.l) * 0.55 + 1);
+    if (note && !delta) near(note.box.r, row.r, "note across both");
+    const parts = Object.entries(row.parts);
+    for (const [j, [name, p]] of parts.entries()) {
+      expect(p.l, `${at}: ${name} inside`).toBeGreaterThanOrEqual(row.l - 1);
+      expect(p.r, `${at}: ${name} inside`).toBeLessThanOrEqual(row.r + 1);
+      expect(p.b, `${at}: ${name} inside`).toBeLessThanOrEqual(row.b + 1);
+      for (const [other, q] of parts.slice(j + 1))
+        // Side by side, or one under the other (the line boxes of two sizes may touch by a pixel or two).
+        expect(
+          p.r <= q.l + 1 || q.r <= p.l + 1 || p.b <= q.t + 4 || q.b <= p.t + 4,
+          `${at}: ${name} and ${other} apart`,
+        ).toBe(true);
+    }
+  }
+  return r.rows.length;
+}
+
+test("number cards are thin rows: 1 to 6 numbers and the longest texts, 320, 390 and 900px, light and dark (#663)", async ({
+  page,
+  baseURL,
+}) => {
+  const all = [BUS, ...COUNTS, LONGEST, { title: undefined, items: COUNTS[2]!.items }];
+  const { reply } = await answered(page, baseURL!, all.map((s) => fence("stats", s)).join("\n\n"));
+  const cards = reply.locator(".vz-stats");
+  await expect(cards).toHaveCount(all.length);
+  for (const width of [320, 390, 900])
+    for (const colorScheme of ["light", "dark"] as const) {
+      await page.setViewportSize({ width, height: 844 });
+      await page.emulateMedia({ colorScheme });
+      for (const [i, s] of all.entries())
+        expect(await thinRows(cards.nth(i), `${s.title} at ${width} ${colorScheme}`)).toBe(s.items.length);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+      // 492px as cards, 281px in the sample the shape was chosen from.
+      if (width === 390) expect((await cards.first().boundingBox())!.height).toBeLessThan(320);
+    }
+  // A mark at the corner of a card without a title (`Badge`): every row makes room for it, not the first alone.
+  await cards.last().evaluate((el) => {
+    const mark = document.createElement("span");
+    mark.className = "vz-badge";
+    mark.textContent = "⚠️";
+    el.prepend(mark);
+  });
+  await expect(cards.last().locator(".vz-badge")).toHaveCSS("float", "right");
+  expect(await thinRows(cards.last(), "no title, marked")).toBe(3);
+});
+
 test("hover shows the value with its unit; 표로 보기 by keyboard; SVG, PNG and CSV in the theme's colours", async ({
   page,
   browser,
@@ -1106,6 +1258,8 @@ test("a markdown artifact's public link and PDFs draw the same blocks (no script
     "",
     "> [!WARNING]",
     "> 주의할 점이에요.",
+    "",
+    fence("stats", LONGEST),
   ].join("\n");
   await runAndWait(page.request, baseURL!, conv.id, `/artifact markdown 공개 시각 ${tag}\n${md}`);
   const list = (await (await page.request.get(`/api/conversations/${conv.id}/artifacts`)).json()) as {
@@ -1146,19 +1300,26 @@ test("a markdown artifact's public link and PDFs draw the same blocks (no script
   await visitor.setViewportSize({ width: 390, height: 844 });
   await expect(frame.locator("figure[data-chart=bar] .vz-n svg")).toBeVisible();
   await expect(frame.locator("figure[data-chart=bar] .vz-w svg")).toBeHidden();
-  const cards = frame.locator(".vz-stat");
-  const [c1, c2] = [(await cards.nth(0).boundingBox())!, (await cards.nth(1).boundingBox())!];
-  expect(c2.y).toBeGreaterThan(c1.y + c1.height - 1);
+  // Number cards are the app's thin rows (#663), on a phone, on a wide screen and on paper.
+  const numbers = frame.locator(".vz-stats");
+  await expect(numbers).toHaveCount(2);
+  for (const width of [390, 900]) {
+    await visitor.setViewportSize({ width, height: 844 });
+    expect(await thinRows(numbers.first(), `public at ${width}`)).toBe(3);
+    expect(await thinRows(numbers.last(), `public, longest at ${width}`)).toBe(LONGEST.items.length);
+  }
   await stranger.close();
 
-  if (!SERVER_RENDERS) return;
   // Where January's bar is when the page is laid out for print at the PDF's content width.
   const printCtx = await browser.newContext({ viewport: { width: 717, height: 1000 } });
   const printPage = await printCtx.newPage();
   await printPage.emulateMedia({ media: "print", colorScheme: "light" });
   await printPage.setContent(raw);
   const expected = (await printPage.locator("figure[data-chart=bar] .vz-w svg path").first().boundingBox())!;
+  expect(await thinRows(printPage.locator(".vz-stats").first(), "print")).toBe(3);
+  expect(await thinRows(printPage.locator(".vz-stats").last(), "print, longest")).toBe(LONGEST.items.length);
   await printCtx.close();
+  if (!SERVER_RENDERS) return;
   // PDFs (owner's and the public link's): drawn shapes and Korean labels on the page, in the light print colours.
   const owner = await page.request.get(`/a/${artifactId}/v/1/pdf`);
   expect(owner.status()).toBe(200);

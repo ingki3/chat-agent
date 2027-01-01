@@ -926,11 +926,11 @@ export async function runEnded(request: APIRequestContext, id: string) {
     .toBeNull();
 }
 
-/** …and the page took the end in too: the composer offers 보내기 again. */
+/** …and the page took the end in too: the composer offers 보내기 again (empty: 말하기, #655). */
 export async function settled(page: Page, id: string) {
   await runEnded(page.request, id);
   await expect(page.getByRole("button", { name: "■ 중지" })).toHaveCount(0, { timeout: 15_000 });
-  await expect(page.getByRole("button", { name: "보내기" })).toBeVisible();
+  await expect(page.getByRole("button", { name: /^(보내기|말하기)$/ })).toBeVisible();
 }
 
 /** A message sent through the API, answered to its end. */
