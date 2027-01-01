@@ -34,6 +34,10 @@ describe("whether an answer gets suggestions (C2)", () => {
     ["a short one that asks back", text("어느 지역이 궁금하세요?"), false],
     ["…its mark in emphasis", text("**어느 지역이 궁금하세요?**"), false],
     ["…a full-width mark", text("어느 지역이 궁금하세요？"), false],
+    ["…in closing brackets", text("「어느 지역이 궁금하세요?」"), false],
+    ["…in full-width ones", text("（어느 지역이 궁금하세요?）"), false],
+    ["…a source or a face after it", text("어느 지역이 궁금하세요? [1] 😊"), false],
+    ["…asked before the last sentence", text("어느 지역이요? 서울이면 3.5도예요."), true],
     ["399 characters, asking", text(`${"가".repeat(398)}?`), false],
     ["400 characters, asking", text(`${"가".repeat(399)}?`), true],
     ["a question inside only", text("왜냐고요? 지구가 돌기 때문이에요."), true],
@@ -66,18 +70,47 @@ describe("what may be shown (C8, C9)", () => {
     "암호화 방식을 견줘줘",
     "왜 그런지 더 알려줘!",
     "Explain it in simpler words",
+    "오전 9:30에 알림 예약해줘",
+    '"반도체"가 무슨 뜻이야?',
+    "표(가격 포함)로 정리해줘",
+    "서울·부산 날씨를 견줘줘",
+    "3-4줄로 더 짧게 줄여줘.",
+    "更详细地解释一下？",
   ])("fit: %s", (line) => expect(ok(line)).toBe(true));
 
   it.each([
     "https://example.com 요약해줘",
     "example.com 내용을 요약해줘",
     "mom@example.com에 쓸 글 다듬어줘",
+    "example.jp 내용을 요약해줘",
+    "example.xyz 자료를 정리해줘",
+    "한글주소.한국 내용을 요약해줘",
+    "1024.kr 내용을 요약해줘",
+    "192.0.2.1 설정을 설명해줘",
+    "localhost:3000 화면을 설명해줘",
+    "example/wiki 내용을 정리해줘",
     "1번 출처 [1]을 더 설명해줘",
     "**표로** 정리해줘",
     "- 표로 정리해줘",
     "1. 표로 정리해줘",
+    "이 글을 ~~표로~~ 정리해줘",
     "• 표로 정리해줘",
+    "+ 표로 정리해줘",
+    "○ 표로 정리해줘",
+    "ㅇ 표로 정리해줘",
+    "o 표로 정리해줘",
+    "ㆍ표로 정리해줘",
+    "① 표로 정리해줘",
+    "1) 표로 정리해줘",
+    "가) 표로 정리해줘",
+    "가. 표로 정리해줘",
+    "1 - 표로 정리해줘",
+    "추천 1: 표로 정리해줘",
+    "📊 표로 정리해줘",
     '"표로 정리해줘"',
+    '"표로 정리해줘".',
+    '"표로 정리해줘',
+    '표로 정리해줘"',
     "`표로` 정리해줘",
     "[숨김] 일정을 표로 정리해줘",
     "[redacted] 일정을 정리해줘",
@@ -86,8 +119,13 @@ describe("what may be shown (C8, C9)", () => {
     "빈칸이  두 개 있는 말이야",
     "탭이\t들어간 말을 정리해줘",
     "안 보이는 글자\u200b가 있는 말",
+    "안 보이는 글자\u3164가 있는 말",
     "표로 정리해줘. 영어로도 옮겨줘",
     "표로 정리할까? 영어로 옮길까?",
+    "표로 정리해줘.영어로도 옮겨줘",
+    "표로 정리해줘!영어로도 옮겨줘",
+    "표로 정리해줘。영어로도 옮겨줘",
+    "Make a table.Then translate it",
     "표로 정리해 드릴까요?",
     "더 자세히 알려드릴게요",
   ])("dropped whole: %s", (line) => {
@@ -132,6 +170,11 @@ describe("what may be shown (C8, C9)", () => {
     expect(cleanNext(`합성시험값12345 표로 정리해줘\n${two[0]}`, [])).toEqual([two[0]]);
     expect(cleanNext(`이어지는 말 합성시험값\n12345 표로 정리해줘\n${two[0]}`, [])).toEqual([]);
     expect(cleanNext(`이어지는 말 합성시험값\n없음\n12345 표로 정리해줘`, [])).toEqual([]);
+    const more = ['합성시험\\"값8642', '","합성시험으로'];
+    for (const v of more) knownSecrets.add(v);
+    expect(cleanNext(`이 합성시험"값8642 표로 정리해줘\n${two[0]}`, [])).toEqual([two[0]]);
+    expect(cleanNext(`${two[0]}\n합성시험으로 정리해줘`, [])).toEqual([]);
+    for (const v of more) knownSecrets.remove(v);
   });
 });
 
@@ -139,7 +182,7 @@ describe("what the model is given (C10)", () => {
   it("the last question and the answer's two ends; what was made; never the questions before", () => {
     const long = `앞${"가".repeat(3000)}뒤`;
     const turn = nextTurn({
-      asked: ["첫 질문", "둘째 질문", "너".repeat(1200)],
+      asked: ["첫 질문", "둘째 질문", "너".repeat(1200)].map(text),
       answer: [
         ...text(long),
         { type: "artifact_ref", artifactId: "a" },
@@ -152,7 +195,7 @@ describe("what the model is given (C10)", () => {
     expect(turn).toContain("<answer>\n앞가");
     expect(turn).toContain("가뒤\n</answer>");
     expect(turn).toContain("<made>문서나 차트, 표</made>");
-    expect(nextTurn({ asked: ["질문"], answer: text("짧은 답") })).toBe(
+    expect(nextTurn({ asked: [text("질문")], answer: text("짧은 답") })).toBe(
       `${NEXT_MARKER}\n<question>\n질문\n</question>\n<answer>\n짧은 답\n</answer>`,
     );
   });
@@ -161,10 +204,15 @@ describe("what the model is given (C10)", () => {
     knownSecrets.add("합성시험값67890");
     const value = "합성시험값67890";
     const turn = nextTurn({
-      asked: [`${"나".repeat(995)}${value} 뒤`],
+      asked: [text(`${"나".repeat(995)}${value} 뒤`)],
       answer: text(`${"가".repeat(1495)}${value}${"다".repeat(900)}${value}${"라".repeat(1485)}`),
     });
     expect(turn).not.toMatch(/합성|시험|6789/);
+    const parts = [...text("앞말 합성시험"), ...text("값67890 뒷말")];
+    expect(nextTurn({ asked: [parts], answer: parts })).not.toMatch(/합성|시험|6789/);
+    knownSecrets.add("합성시험\n값67891");
+    const lines = [...text("앞말 합성시험"), ...text("값67891 뒷말")];
+    expect(nextTurn({ asked: [lines], answer: lines })).not.toMatch(/합성|시험|6789/);
   });
 });
 
@@ -310,6 +358,18 @@ describe("asked for by the page that saw the answer end (C7, C10, C13)", () => {
     knownSecrets.add("합성시험값24680");
     expect(await got).toEqual([two[0]]);
   });
+
+  it("masked whole, and only then cut — asked for over HTTP", async () => {
+    const t = await app();
+    const { c, m } = await t.answered();
+    t.db.$client
+      .prepare("update messages set parts = ? where conversation_id = ?")
+      .run(JSON.stringify([...text("앞말 합성시험"), ...text("값13579 뒷말")]), c);
+    knownSecrets.add("합성시험값13579");
+    expect(await t.items(c, m)).toEqual(two);
+    expect(t.asked()[0]!.input).toMatch(/앞말[^]*뒷말[^]*앞말[^]*뒷말/);
+    expect(t.asked()[0]!.input).not.toMatch(/합성|시험|1357/);
+  });
 });
 
 describe("who may ask, and about what (C2, C11)", () => {
@@ -412,6 +472,25 @@ describe("none when they cannot be had; the answer and the connection stay as th
     expect(t.asked()).toHaveLength(0);
   });
 
+  it("a limit already known on the cheap model: not asked until it is over; a title is, as before", async () => {
+    const t = await app();
+    const { c, m } = await t.answered();
+    const limit = (scope: string, until: number) =>
+      t.app.connections!.store.recordLimit(t.connection.id, scope, until, Date.now());
+    limit("model:claude-haiku-5-5", Date.now() + 60_000);
+    expect(await t.items(c, m)).toEqual([]);
+    expect(t.asked()).toHaveLength(0);
+    const fresh = t.app.conversations!.create(t.f.users.owner.id).id;
+    await t.send(fresh, "관심 종목 세 개의 지난 석 달 수익률을 비교해서 표로 보여줘");
+    await until(() => t.claude.turnLog.some((x) => x.input.startsWith(TITLE_MARKER)));
+    limit("model:claude-haiku-5-5", Date.now() - 1);
+    limit("model:claude-opus-5-5", Date.now() + 60_000);
+    expect(await t.items(c, m)).toEqual(two);
+    limit("all", Date.now() + 60_000);
+    expect(await t.items(c, m)).toEqual([]);
+    expect(t.asked()).toHaveLength(1);
+  });
+
   it("the answer's own model is the cheap one: asked only while it is allowed", async () => {
     const t = await app();
     const c = t.app.conversations!.create(t.f.users.owner.id, { title: "시험" }).id;
@@ -483,6 +562,30 @@ describe("what stops them (C5, C11)", () => {
   it("the account turned off", () => stopped((t) => t.app.users!.deactivate(t.f.users.owner.id), 403));
   it("the connection cut", () => stopped((t) => t.app.runs!.stopConnection(t.connection.id)));
   it("the server stopping", () => stopped((t) => t.app.runs!.shutdown()));
+
+  it.each<[string, (t: T, c: string) => unknown]>([
+    ["the next message", (t, c) => t.send(c, "다음 질문이야")],
+    ["the connection cut", (t) => void t.app.runs!.stopConnection(t.connection.id)],
+  ])("%s, all written and its session closing: none, for everyone who asked", async (_, stop) => {
+    const t = await app();
+    const { c, m } = await t.answered();
+    let closing = false;
+    let close!: () => void;
+    const closed = new Promise<void>((r) => (close = r));
+    const start = t.claude.start.bind(t.claude);
+    vi.spyOn(t.claude, "start").mockImplementation(async (ctx) => {
+      const s = await start(ctx);
+      if (!ctx.systemPrompt.startsWith(NEXT_INSTRUCTIONS)) return s;
+      return { ...s, close: () => ((closing = true), closed) };
+    });
+    const got = [t.items(c, m), t.items(c, m)];
+    await until(() => closing);
+    await stop(t, c);
+    close();
+    expect(await Promise.all(got)).toEqual([[], []]);
+    expect(t.asked()).toHaveLength(1);
+    expect(t.lines.join("")).not.toContain("next.given");
+  });
 
   it("signed out meanwhile: refused, whatever was written", async () => {
     const t = await app([{ delayMs: 150 }, { text: two[0]! }]);

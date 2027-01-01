@@ -1,9 +1,9 @@
-import { hasMask, type MessagePart } from "@agentlee/shared";
+import { hasMask, publicParts, sentenceSpans, type MessagePart } from "@agentlee/shared";
 import { messageText } from "../runtime/context.js";
 import { realClock } from "../research/clock.js";
 import { runStep, type StepDeps, type StepSpec } from "../research/step.js";
-import { scrubKnown } from "../secrets/known.js";
-import { textHolds } from "../secrets/serialized.js";
+import { scrubKnown, scrubParts } from "../secrets/known.js";
+import { jsonHolds, maskSerialized, textHolds } from "../secrets/serialized.js";
 
 /**
  * 이어서 할 일 (#668): up to three short requests the user could make after an answer, written beside the chat by one
@@ -42,16 +42,31 @@ const chars = (s: string) => Array.from(s);
 export function wantsNext(parts: readonly MessagePart[]): boolean {
   if (parts.some((p) => p.type === "research")) return false;
   const text = messageText(parts).trim();
-  // (What may stand after its question mark: closing quotes, brackets, emphasis.)
-  return !!text && !(chars(text).length < ASKS_BACK_CHARS && /[?？][\s"'”’)\]*_~`]*$/.test(text));
+  // Its last sentence (a source number or a face after it is none): a question mark, and no word after that.
+  const last = sentenceSpans(text, true)
+    .map((r) => text.slice(r.start, r.end))
+    .findLast((s) => /[\p{L}\p{N}]/u.test(s));
+  return !!text && !(chars(text).length < ASKS_BACK_CHARS && /[?？]\P{L}*$/u.test(last ?? ""));
 }
 
-const ADDRESS = /:\/\/|www\.|@|[a-z0-9-]\.(?:com|net|org|kr|io|ai|app|dev|co|me|gov|edu|info)(?![a-z0-9])/i;
-/** Dressing and citation numbers — anywhere, or a list's mark at the start; quotes around it all. */
-const DRESSED = [/[*`#|<>[\]{}\\]|__|~~/, /^(?:[-–—•·▪◦※→▶]|\d+[.)]\s)/, /^["'“‘「『].*["'”’」』]$/];
-/** Blanks at its ends, double or unusual ones, characters nobody sees: not sent, or not shown, as they are. */
-const CHANGES = /^\s|\s$|\s\s|[^\S ]|\p{C}/u;
-const TWO_SENTENCES = /[.!?。？！…]\s+\S|[!?。？！][^\s!?？！…"'”’)]/;
+/**
+ * How a line may look — a narrow shape rather than a list of what is wrong; one good line too few is fine. It starts
+ * with a letter, a digit or an opening quote (no list's mark, `ㅇ` and `o ` among them), ends with a letter, a digit or
+ * a sentence's end, and has nothing in between but words and plain punctuation: no slash, `@`, bracket, symbol or face.
+ */
+const SHAPE =
+  /^(?![\u3130-\u318f]|[oO] )[\p{L}\p{Nd}"'“‘「『](?:[\p{L}\p{M}\p{Nd} .,!?%()'"“”‘’「」『』~·:&+$₩€℃。、，！？-]*[\p{L}\p{M}\p{Nd}.!?%)。！？])$/u;
+/** Yet not: */
+const UNFIT = [
+  // a dot or a colon but between two digits, or a dot at the end — an address, a label, two sentences run together
+  /(?<!\d)(?:\.(?!$)|:)|\.(?!\d|$)|:(?!\d)|\d\.\d+\.\d/,
+  // a list's `1)`, a dash between words, `~~`
+  /^[^(]*\)| -|- |~~/,
+  // all of it in quotes, or a quote left open
+  /^["'“‘「『](?!.*["'”’」』].*[\p{L}\p{N}])/u,
+  // blanks that are double; characters nobody sees
+  /\s\s|\p{DI}/u,
+];
 /** The helper's words, not the user's. */
 const OFFERS = /드릴까요|드릴게요|드리겠|드려요|드립니다/;
 
@@ -73,20 +88,20 @@ const fit = (line: string) => {
   return (
     n >= MIN_CHARS &&
     n <= MAX_CHARS &&
-    !CHANGES.test(line) &&
-    !ADDRESS.test(line) &&
-    !DRESSED.some((r) => r.test(line)) &&
-    !TWO_SENTENCES.test(line) &&
+    SHAPE.test(line) &&
+    !UNFIT.some((r) => r.test(line)) &&
+    sentenceSpans(line).length === 1 &&
     !OFFERS.test(line) &&
     !REFUSED.some((r) => r.test(line))
   );
 };
 
-/** The lines as they came; a caught one is dropped whole. */
+/** The lines as they came, and as they are sent; a caught one is dropped whole. */
 function unmasked(lines: readonly string[]): string[] {
-  const held = (t: string) => textHolds(t) || scrubKnown(t) !== t;
+  const held = (t: string) => textHolds(t) || scrubKnown(t) !== t || maskSerialized(t) !== t;
   const kept = lines.filter((l) => !hasMask(l) && !held(l));
-  return held(kept.join("\n")) || held(kept.join("")) ? [] : kept;
+  const sent = JSON.stringify({ items: kept });
+  return held(kept.join("\n")) || held(kept.join("")) || jsonHolds(sent) ? [] : kept;
 }
 
 /** What the model wrote, as the suggestions to show; `asked`: the last questions. */
@@ -111,14 +126,18 @@ const MADE: Partial<Record<MessagePart["type"], string>> = {
 
 export type NextAbout = {
   /** The last questions, the answered one last: the others are only compared with. */
-  asked: readonly string[];
+  asked: readonly (readonly MessagePart[])[];
   answer: readonly MessagePart[];
 };
 
+/** A message's text as any context gets it (`contextHistory`), masked whole. */
+const textFor = (parts: readonly MessagePart[]) =>
+  chars(scrubKnown(messageText(scrubParts(publicParts(parts)))));
+
 /** The turn: both texts masked whole and only then cut, as a title's. */
 export function nextTurn(about: NextAbout): string {
-  const question = chars(scrubKnown(about.asked.at(-1) ?? "")).slice(0, NEXT_QUESTION_CHARS);
-  const answer = chars(scrubKnown(messageText(about.answer)));
+  const question = textFor(about.asked.at(-1) ?? []).slice(0, NEXT_QUESTION_CHARS);
+  const answer = textFor(about.answer);
   const shown =
     answer.length > NEXT_ANSWER_CHARS * 2
       ? [...answer.slice(0, NEXT_ANSWER_CHARS), "\n(…)\n", ...answer.slice(-NEXT_ANSWER_CHARS)]
@@ -154,5 +173,10 @@ export async function askNext(
     { ...deps, clock: realClock },
   );
   // Stopped or cut short: what came until then is not used.
-  return r.ended === "done" ? cleanNext(r.text, about.asked) : [];
+  return r.ended === "done"
+    ? cleanNext(
+        r.text,
+        about.asked.map((p) => messageText(p)),
+      )
+    : [];
 }

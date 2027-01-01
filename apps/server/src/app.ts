@@ -1358,6 +1358,7 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
         resolve: (input) => connections.access.resolve(input),
         runFailed: (run, code, info) => connections.runFailed(run, code, info),
         runSucceeded: (run) => connections.runSucceeded(run),
+        limitedUntil: (id, model) => connections.access.connectionLimitedUntil(id, model),
       },
       log: app.log,
       ...(errors ? { errors } : {}),

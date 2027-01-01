@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import { expect, test, type Page } from "@playwright/test";
-import { SON, csrf, useAccount } from "./helpers.js";
+import { MOM, SON, csrf, useAccount } from "./helpers.js";
 
 /**
  * 이어서 할 일 (#668) in a real browser: where the buttons come (the thread does not move), their size, and the setting of
@@ -48,6 +48,13 @@ const send = async (page: Page, text: string) => {
   await box(page).fill(text);
   await box(page).press("Enter");
 };
+/** The questions the server has in a conversation, in order. */
+const said = async (page: Page, id: string) =>
+  (
+    (await (await page.request.get(`/api/conversations/${id}/messages`)).json()) as {
+      items: { role: string; parts: { text?: string }[] }[];
+    }
+  ).items.flatMap((m) => (m.role === "user" ? [m.parts[0]!.text] : []));
 /** Where the last answer stands, and how far the thread is scrolled. */
 const place = (page: Page) =>
   page.evaluate(() => {
@@ -61,7 +68,7 @@ for (const width of [390, 1280])
       page,
       baseURL,
     }, info) => {
-      test.skip(info.project.name !== "desktop", "it sets the width itself");
+      test.skip(info.project.name !== "desktop" && width !== 390, "it sets the width itself");
       await page.setViewportSize({ width, height: 700 });
       const c = await open(page, baseURL!);
       let go!: () => void;
@@ -100,13 +107,7 @@ for (const width of [390, 1280])
       await group(page).getByRole("button", { name: THREE[1]! }).dblclick();
       await expect(group(page)).toHaveCount(0);
       await expect(page.getByTestId("assistant")).toHaveCount(3);
-      const said = async () =>
-        (
-          (await (await page.request.get(`/api/conversations/${c.id}/messages`)).json()) as {
-            items: { role: string; parts: { text?: string }[] }[];
-          }
-        ).items.flatMap((m) => (m.role === "user" ? [m.parts[0]!.text] : []));
-      expect((await said()).slice(2)).toEqual([THREE[1]]);
+      expect((await said(page, c.id)).slice(2)).toEqual([THREE[1]]);
     });
 
 test("설정 → 화면에서 끄면 묻지 않고, 새로 고쳐도 꺼져 있다; 저장하지 못하면 그대로 두고 알린다", async ({
@@ -158,4 +159,78 @@ test("새 대화의 첫 답 아래에도 나온다", async ({ page }) => {
   await expect(page).toHaveURL(/\/c\//);
   await expect(group(page).getByRole("button")).toHaveText(["더 짧게 줄여줘"]);
   expect(asks).toBe(1);
+});
+
+/** A conversation with one suggestion on screen; `posts`: the keys of the messages the page sent since. */
+async function suggested(page: Page, baseURL: string, text: string) {
+  const c = await open(page, baseURL);
+  await send(page, `(다음: ${text})`);
+  const button = group(page).getByRole("button", { name: text });
+  await expect(button).toBeVisible();
+  const posts: (string | undefined)[] = [];
+  const messages = (url: URL) => url.pathname === `/api/conversations/${c.id}/messages`;
+  page.on("request", (r) => {
+    if (r.method() === "POST" && messages(new URL(r.url()))) posts.push(r.headers()["idempotency-key"]);
+  });
+  return { ...c, button, posts, messages };
+}
+
+test("오프라인이면 가지 않고 그대로 남는다; 서버가 거절하면 글이 입력창으로 돌아온다", async ({
+  page,
+  baseURL,
+}) => {
+  const c = await suggested(page, baseURL!, "더 짧게 줄여줘");
+  await page.context().setOffline(true);
+  await c.button.click();
+  await expect(page.getByText("오프라인이에요. 연결되면 다시 보내 주세요.")).toBeVisible();
+  await expect(c.button).toBeVisible();
+  expect(c.posts).toEqual([]);
+  await page.context().setOffline(false);
+
+  await page.route(c.messages, (route) =>
+    route.request().method() === "POST"
+      ? route.fulfill({ status: 409, json: { error: "run_in_progress" } })
+      : route.fallback(),
+  );
+  await c.button.click();
+  await expect(box(page)).toHaveValue("더 짧게 줄여줘");
+  await expect(group(page)).toHaveCount(0);
+  expect(c.posts).toHaveLength(1);
+  expect(await said(page, c.id)).toHaveLength(2);
+});
+
+test("보낸 뒤 응답을 잃어도 한 번만 저장되고 한 번만 보인다", async ({ page, baseURL }) => {
+  const c = await suggested(page, baseURL!, "더 짧게 줄여줘");
+  await page.route(c.messages, async (route) => {
+    if (route.request().method() !== "POST") return route.fallback();
+    await route.fetch(); // written on the server now
+    await route.abort("connectionreset");
+  });
+  await c.button.click();
+  await expect(page.getByTestId("assistant")).toHaveCount(3);
+  await expect(page.getByRole("button", { name: "답변 복사" })).toHaveCount(3);
+  await expect(page.getByTestId("user-message")).toHaveCount(3);
+  await expect(page.locator('[data-testid="user-message"][data-pending]')).toHaveCount(0);
+  await expect(box(page)).toHaveValue("");
+  await expect(group(page)).toHaveCount(0);
+  expect(c.posts).toHaveLength(1);
+  expect((await said(page, c.id)).slice(2)).toEqual(["더 짧게 줄여줘"]);
+});
+
+test("다른 탭에서 계정이 바뀐 뒤 누르면 어디에도 저장되지 않고, 새 계정의 화면에 남지 않는다", async ({
+  page,
+  baseURL,
+}) => {
+  const c = await suggested(page, baseURL!, "더 짧게 줄여줘");
+  const answer = page.waitForResponse((r) => r.request().method() === "POST" && c.messages(new URL(r.url())));
+  await useAccount(page, MOM);
+  await c.button.click();
+  const refused = await answer;
+  expect([refused.status(), await refused.json()]).toMatchObject([409, { error: "account_mismatch" }]);
+  await expect(page.getByTestId("whoami")).toHaveText(MOM.name, { timeout: 10_000 });
+  await expect(page.getByTestId("auth-lock")).toHaveCount(0);
+  await expect(page.getByText("더 짧게 줄여줘")).toHaveCount(0);
+  expect(c.posts).toHaveLength(1);
+  await useAccount(page, SON);
+  expect(await said(page, c.id)).toHaveLength(2);
 });

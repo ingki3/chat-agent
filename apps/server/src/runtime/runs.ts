@@ -430,6 +430,8 @@ export type RunManagerOptions = {
       info?: { resetsAt?: number; retryAfterMs?: number; modelFamily?: string },
     ): StreamEvent[];
     runSucceeded?(run: RunRow): void;
+    /** Until when the model is at a known usage limit on the connection, or null. */
+    limitedUntil?(connectionId: string, model: string): number | null;
   };
   /**
    * Start settings of a conversation that has none yet (#19, FR-12.6): the user's defaults with the fallback order.
@@ -625,6 +627,8 @@ export class RunManager {
           track: (p) => (closed = p.catch(() => {})),
         }),
       )
+      // Stopped after it was written, its session still closing: none all the same.
+      .then((r) => (abort.signal.aborted ? undefined : r))
       .catch(() => undefined);
     const entry = {
       conversationId: run.conversationId,
@@ -698,6 +702,10 @@ export class RunManager {
       // The cheap model only, as this user may use it now: never the answer's own instead.
       const model = adapter && this.cheapModel(run, adapter);
       if (!model) return [];
+      // Nor while it is known to be at its limit (a title or a summary is asked for all the same).
+      const { connectionId } = run;
+      if (connectionId && (this.opts.connections?.limitedUntil?.(connectionId, model.model) ?? null) !== null)
+        return [];
       const user = this.db.select({ youth: users.youth }).from(users).where(eq(users.id, run.userId)).get();
       const rules = youthGuideline({ youth: user?.youth === true }, this.templates).map((t) => t.body);
       // A step of its own every time: each is a usage record.
@@ -725,7 +733,7 @@ export class RunManager {
       .orderBy(desc(runs.createdAt))
       .get();
     if (run?.status !== "done" || !wantsNext(answer)) return undefined;
-    const asked = said.flatMap((m) => (m.role === "user" ? [messageText(m.parts as MessagePart[])] : []));
+    const asked = said.flatMap((m) => (m.role === "user" ? [m.parts as MessagePart[]] : []));
     return { run, answer, asked: asked.slice(-3) };
   }
 
