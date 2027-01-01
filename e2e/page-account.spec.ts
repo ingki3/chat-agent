@@ -1,5 +1,5 @@
 import { expect, test, type Browser, type BrowserContext, type Page } from "@playwright/test";
-import { csrf, newConversation, newMember, signIn } from "./helpers.js";
+import { csrf, newArtifact, newConversation, newMember, signIn } from "./helpers.js";
 
 /**
  * #510: the browser's session becomes another account's while a page still shows the last one's screens. The page says
@@ -222,6 +222,45 @@ test.describe("the conversation lists go through the account check (#712)", () =
       expect(seen[0]).toEqual({ account: a.id, status: 409 });
       // The new account's own screens then have its own.
       await expect(a.page.getByTestId("all-conv")).toHaveText([new RegExp(title)]);
+      expect(await leaked(a)).toBe(false);
+    });
+
+  for (const how of ["opened", "더 보기"])
+    test(`아티팩트: ${how}`, async ({ browser, baseURL, isMobile }) => {
+      const [a, b] = [await member(browser, baseURL!, "pa-x"), await member(browser, baseURL!, "pa-y")];
+      const title = `합성 문서 ${b.name}`;
+      await newArtifact(b.page.request, baseURL!, title);
+      const LIST = "/api/artifacts";
+      if (how === "더 보기") {
+        await newArtifact(a.page.request, baseURL!, "내 문서");
+        // Its first page says there is a next one.
+        await a.page.route(
+          (url) => url.pathname === LIST && !url.search,
+          async (route) => {
+            const response = await route.fetch();
+            await route.fulfill({
+              response,
+              json: { ...((await response.json()) as object), nextCursor: "9999999999999:z" },
+            });
+          },
+          { times: 1 },
+        );
+      }
+      await a.page.goto(how === "opened" ? "/settings" : "/artifacts");
+      const more = a.page.locator("main").getByRole("button", { name: "더 보기" });
+      if (how === "opened") await expect(a.page.getByText("아직 대화가 없어요.")).toBeAttached();
+      else await expect(more).toBeVisible();
+      await watch(a, title);
+      await become(a.ctx, b);
+      const seen = reads(a.page, LIST);
+      if (how === "더 보기") await more.click();
+      else {
+        if (isMobile) await a.page.getByRole("button", { name: "메뉴 열기" }).click();
+        await a.page.getByTestId("sidebar").getByRole("link", { name: "🧩 아티팩트" }).click();
+      }
+      await expect(whoami(a.page)).toHaveText(b.name);
+      expect(seen[0]).toEqual({ account: a.id, status: 409 });
+      await expect(a.page.getByTestId("artifact-item")).toHaveText([new RegExp(title)]);
       expect(await leaked(a)).toBe(false);
     });
 

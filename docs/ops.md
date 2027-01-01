@@ -3620,9 +3620,9 @@ Enter(또는 보내기)를 누르면 입력창이 **바로** 비고, 메시지�
 - 사용량은 관리자 → 사용량에 `토론`으로 따로 쌓인다. 알림은 설정 → 알림 → 깊이 조사 알림의 두 줄이 함께 정한다.
 - 확인: `pnpm vitest run apps/web/test/discussion-card.test.ts apps/server/test/discussion.test.ts`, `pnpm e2e e2e/discussion.spec.ts --project desktop --project mobile`(시험 서버는 켜고 띄운다. 모델은 가짜).
 
-## 62. 왼쪽 목록과 `모든 대화` (#712)
+## 62. 왼쪽 목록과 `모든 대화`, 목록·카드 보기 (#712)
 
-PRD FR-2.1, §6. 대화가 쌓여도 왼쪽이 길어지지 않게, 저절로 숨기고 지우거나 보관하지 않는다.
+PRD FR-2.1, FR-6.6, §6. 대화가 쌓여도 왼쪽이 길어지지 않게, 저절로 숨기고 지우거나 보관하지 않는다.
 
 - **왼쪽에 보이는 것:** 고정한 대화 모두, 최근에 쓴 대화 10개(`RECENT_SHOWN`, `apps/web/src/conversation-list.ts`). 10개 밖이어도 지금 열어 둔 내 대화와, 왼쪽이 이미 읽은 쪽들에 있는 `새 결과` 대화는 보인다. 다른 대화로 옮기거나 결과를 보고 나면 다시 숨는다. 공유받은 대화는 `가족 공유`에만 나온다.
 - **"쓴다"는 것:** 대화 만들기, 보내기, 고쳐 보내기, 다시 생성, 깊이 조사와 회의록 시작, 예약 결과다. 열어 보기, 고정, **이름 바꾸기**는 순서를 바꾸지 않는다. 이 변경 전에 이름을 바꿔 올라온 대화의 순서는 되돌리지 않는다.
@@ -3632,5 +3632,9 @@ PRD FR-2.1, §6. 대화가 쌓여도 왼쪽이 길어지지 않게, 저절로 �
 - **두 값이 다를 때:** 목록에 있는 대화는 이름, 고정, 순서 모두 목록의 값이다. 대화 화면이 읽은 값은 목록에 없을 때만 쓴다.
 - **`가족에게 공유` 창:** 줄이 아니라 화면에 하나다(`useShareWindow`, `apps/web/src/shares/share-window.tsx`). 창을 연 대화가 다른 날짜 묶음으로 가거나 목록에서 빠져도 창과 고르던 내용은 남는다. 닫으면 포커스는 그 줄의 ⋯로 돌아가고, 그 줄이 없어졌으면 다음 Tab이 목록에서 이어진다.
 - **자리:** 바로가기와 계정 줄은 왼쪽 아래에 늘 보이고 목록만 움직인다. 창의 높이가 540px보다 낮으면 왼쪽 전체가 움직인다(목록 자리가 ⋯ 메뉴보다 작아지기 때문이다).
-- **계정:** 새 화면과 왼쪽의 읽기도 지금의 계정 확인을 지난다.
-- **확인:** `pnpm vitest run apps/web/test/conversation-list.test.ts apps/web/test/page-account.test.ts apps/server/test/conversations.test.ts`, `pnpm e2e e2e/conversation-list.spec.ts e2e/page-account.spec.ts`. 왼쪽에서 대화를 누르는 e2e는 자기 계정을 쓴다(`ownAccount`): 함께 쓰는 계정에서는 다른 시험의 새 대화가 10개 밖으로 밀어낸다.
+- **보기 방식(`목록`·`카드`):** `모든 대화`와 아티팩트(`내가 만든 것`)의 위쪽 막대 오른쪽에 있다. 두 화면은 부품 하나(`ItemList`, `apps/web/src/ItemList.tsx`)를 써서 한 줄, 카드, 날짜 묶음, `더 보기`가 같다. 처음에는 아티팩트가 카드, `모든 대화`가 목록이다.
+  - **기억하는 곳:** 그 브라우저의 `localStorage`, `agentlee.view.artifacts`와 `agentlee.view.conversations`(값은 `list`나 `cards`. 밝기 설정과 같은 방식). 서버에는 없고 대화나 제목은 저장하지 않는다. 다른 기기와는 따로이고, 같은 브라우저를 쓰는 다른 계정과는 함께 쓴다. 그 열쇠를 지우면 처음 값으로 돌아간다.
+  - 모르는 값이 있거나 읽을 수 없으면 처음 값이다. 저장할 수 없어도 고를 수 있고, 그때는 그 화면에 있는 동안만이다.
+  - 아티팩트 화면은 읽기에 실패하면 전처럼 목록 대신 까닭을 보인다.
+- **계정:** `모든 대화`, 왼쪽, 아티팩트 화면의 읽기도 지금의 계정 확인을 지난다.
+- **확인:** `pnpm vitest run apps/web/test/conversation-list.test.ts apps/web/test/list-view.test.ts apps/web/test/page-account.test.ts apps/server/test/conversations.test.ts`, `pnpm e2e e2e/conversation-list.spec.ts e2e/artifact-page.spec.ts e2e/page-account.spec.ts`. 왼쪽에서 대화를 누르는 e2e는 자기 계정을 쓴다(`ownAccount`): 함께 쓰는 계정에서는 다른 시험의 새 대화가 10개 밖으로 밀어낸다.

@@ -4,6 +4,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import {
   access,
   admin,
+  artifacts,
   auth,
   connections,
   conversations,
@@ -71,6 +72,8 @@ it.each([
   ["its next page", () => conversations.list("글", "cursor")],
   ["one conversation", () => conversations.get("c1")],
   ["the sidebar's other list", () => shares.incoming()],
+  ["the list of artifacts", () => artifacts.mine()],
+  ["its next page", () => artifacts.mine("1:cursor")],
 ])("%s says the page's account (#712)", async (_name, request) => {
   setPageAccount("user-a");
   await expect(request()).rejects.toThrow();

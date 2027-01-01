@@ -1,9 +1,9 @@
-import { useSyncExternalStore, type ReactNode } from "react";
+import { useState, useSyncExternalStore, type ReactNode } from "react";
 import type { FetchStatus } from "@tanstack/react-query";
 import { Link } from "react-router";
-import { byDate } from "./list-view.js";
+import { byDate, getListView, setListView, type ListView } from "./list-view.js";
 
-/** One thing of a list page: what its row says. */
+/** One thing of a list page: what its row and its card say. */
 export type ListItem = {
   id: string;
   to: string;
@@ -11,8 +11,10 @@ export type ListItem = {
   title: string;
   updatedAt: number;
   pinned?: boolean;
-  /** What it is, in a few words ("회의 · Codex"). */
+  /** What it is, in a few words ("회의 · Codex", "차트 · v3"). */
   meta: string;
+  /** What it was made in: a link of its own. */
+  from?: { to: string; title: string };
   badge?: string | undefined;
   menu?: ReactNode;
 };
@@ -28,13 +30,36 @@ const everyMinute = (look: () => void) => {
   return () => clearInterval(timer);
 };
 
-/** Things under their dates (#712 C3). Nothing here knows what they are. */
-export function ItemList(p: { items: readonly ListItem[]; testid: string }) {
+const VIEWS: readonly [ListView, string][] = [
+  ["list", "목록"],
+  ["cards", "카드"],
+];
+/** How `page` is drawn — `first` until something is chosen — and its two buttons, for the top bar (#712 C8). */
+export function useListView(page: string, first: ListView): [ListView, ReactNode] {
+  const [view, setView] = useState(() => getListView(page, first));
+  const choose = (v: ListView) => {
+    setView(v);
+    setListView(page, v);
+  };
+  return [
+    view,
+    <div key="view" className="view-pick" role="group" aria-label="보기 방식">
+      {VIEWS.map(([v, label]) => (
+        <button key={v} type="button" aria-pressed={view === v} onClick={() => choose(v)}>
+          {label}
+        </button>
+      ))}
+    </div>,
+  ];
+}
+
+/** Things under their dates (#712 C3), as rows or cards (C9). Nothing here knows what they are. */
+export function ItemList(p: { items: readonly ListItem[]; view: ListView; testid: string }) {
   const today = useSyncExternalStore(everyMinute, startOfToday);
   return (
     <div className="thing-groups">
       {byDate(p.items, today).map((g) => (
-        <section key={g.label} className="things list">
+        <section key={g.label} className={`things ${p.view}`}>
           <h2>{g.label}</h2>
           {/* The role is said: Safari takes it from a list drawn without bullets. */}
           <ul role="list" aria-label={g.label}>
@@ -48,6 +73,11 @@ export function ItemList(p: { items: readonly ListItem[]; testid: string }) {
                   {i.badge && <span className="badge new-result">{i.badge}</span>}
                 </Link>
                 <span className="thing-meta small muted">{i.meta}</span>
+                {i.from && (
+                  <Link className="thing-from small muted" to={i.from.to}>
+                    💬 {i.from.title}
+                  </Link>
+                )}
                 <time className="small muted" dateTime={new Date(i.updatedAt).toISOString()}>
                   {(day(i.updatedAt) === day(today) ? TIME : DAY).format(i.updatedAt)}
                 </time>
