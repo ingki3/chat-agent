@@ -39,7 +39,8 @@ export function TalkPanel(props: {
   askedAt?: number | undefined;
   onStop?: (() => void) | undefined;
   onSpeak: () => void;
-  /** Nothing can be said into it: not (yet) known to be this account's, or it may not dictate any more. */
+  /** Nothing can be said into it: not (yet) known to be this account's, it may not dictate any more, or the composer
+   *  can't start listening just now (e.g. the attachments of a message that was sent back are being looked up). */
   mute: boolean;
   onSend: () => void;
   onClose: () => void;
