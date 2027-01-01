@@ -1,5 +1,8 @@
 import {
+  type ApproveDiscussionRequest,
+  DiscussionJob,
   parseResearchJob,
+  type ResearchKind,
   type ResearchScope,
   AdminRuntimesResponse,
   BackupItem,
@@ -921,26 +924,41 @@ export const usage = {
     read(UsageSettings, await ask("PUT", "/api/admin/usage/settings", s)),
 };
 
+/** What the card of a 깊이 조사 and of a 토론 (#665) do alike, each job read as its own kind. */
+export type JobApi<J> = ReturnType<typeof jobApi<J>>;
+const jobApi = <J>(as: { parse: (raw: unknown) => J }) => ({
+  get: async (id: string) => read(as, await ask("GET", `/api/research/${enc(id)}`)),
+  clarify: async (id: string, answer: string) =>
+    read(as, await ask("POST", `/api/research/${enc(id)}/clarify`, { answer })),
+  cancel: async (id: string) => read(as, await ask("POST", `/api/research/${enc(id)}/cancel`, {})),
+  stop: async (id: string) => read(as, await ask("POST", `/api/research/${enc(id)}/stop`, {})),
+});
+
+const starting = (kind?: ResearchKind) => async (conversationId: string, text: string, fileIds: string[]) =>
+  (await call("POST", `/api/conversations/${enc(conversationId)}/research`, {
+    text,
+    ...(kind ? { kind } : {}),
+    ...(fileIds.length ? { fileIds } : {}),
+  })) as { job: unknown; message: unknown; assistant: unknown };
+
 /** 깊이 조사 (#211): start from a conversation, then the card's actions. */
 export const research = {
-  start: async (conversationId: string, text: string, fileIds: string[]) =>
-    (await call("POST", `/api/conversations/${enc(conversationId)}/research`, {
-      text,
-      ...(fileIds.length ? { fileIds } : {}),
-    })) as { job: unknown; message: unknown; assistant: unknown },
-  get: async (id: string) => read({ parse: parseResearchJob }, await ask("GET", `/api/research/${enc(id)}`)),
+  ...jobApi({ parse: parseResearchJob }),
+  start: starting(),
   eventsUrl: (id: string) => `/api/research/${enc(id)}/events`,
   approve: async (id: string, subQuestions?: { question: string; scope: ResearchScope }[]) =>
     read(
       { parse: parseResearchJob },
       await ask("POST", `/api/research/${enc(id)}/approve`, subQuestions ? { subQuestions } : {}),
     ),
-  clarify: async (id: string, answer: string) =>
-    read({ parse: parseResearchJob }, await ask("POST", `/api/research/${enc(id)}/clarify`, { answer })),
-  cancel: async (id: string) =>
-    read({ parse: parseResearchJob }, await ask("POST", `/api/research/${enc(id)}/cancel`, {})),
-  stop: async (id: string) =>
-    read({ parse: parseResearchJob }, await ask("POST", `/api/research/${enc(id)}/stop`, {})),
+};
+
+/** 토론 (#665): its card's actions; `edits`: the kind and the people as the card was left. */
+export const discussion = {
+  ...jobApi(DiscussionJob),
+  start: starting("discussion"),
+  approve: async (id: string, edits: ApproveDiscussionRequest = {}) =>
+    read(DiscussionJob, await ask("POST", `/api/research/${enc(id)}/approve`, edits)),
 };
 
 /** 영상 생성 (#238 stage 3): the confirmation card of a `video_generate` call, and its job. */
@@ -991,6 +1009,8 @@ const MB = 1024 * 1024;
  * (`FILE_LIMITS`) on the 📎 button, before an upload and in the server's refusal (`file_too_large`).
  */
 export const FILE_SIZE_LIMITS = `음성·영상 ${FILE_LIMITS.bigBytes / MB}MB, 그 밖 ${FILE_LIMITS.bytes / MB}MB`;
+/** 토론 (#665) is turned off (`DISCUSSION_ENABLED`): beside its button, on a card that waits, and when refused. */
+export const DISCUSSION_OFF_TEXT = "토론은 지금 새로 시작할 수 없어요. 저장된 토론은 그대로 읽을 수 있어요.";
 export const FILE_TOO_LARGE_TEXT = `파일이 너무 커요. 음성·영상은 ${FILE_LIMITS.bigBytes / MB}MB, 그 밖의 파일은 ${FILE_LIMITS.bytes / MB}MB까지 올릴 수 있어요.`;
 /** Before an upload (#376): over its kind's limit (`fileLimitOf`). */
 export const overLimitText = (limit: number) => `${limit / MB}MB를 넘어서 올릴 수 없어요.`;
@@ -1120,6 +1140,7 @@ const MESSAGES: Record<string, string> = {
   research_claude_only: "깊이 조사는 Claude 대화에서만 쓸 수 있어요.",
   research_busy: "진행 중인 깊이 조사가 있어요. 끝나거나 멈춘 뒤에 시작하세요.",
   research_state: "이 깊이 조사는 지금 그렇게 할 수 없어요. 화면을 새로 고쳐 보세요.",
+  discussion_off: DISCUSSION_OFF_TEXT,
   backend_unavailable: "이 조사 방식은 지금 쓸 수 없어요.",
   no_runtime: "쓸 수 있는 런타임이 없어요 — 관리자에게 문의하세요.",
   // 공개 링크 (#204)

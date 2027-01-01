@@ -77,7 +77,8 @@ export function useClosed(q: { data: unknown; error: unknown }): unknown {
 
 /**
  * A piece of a screen (a card, a list) read on its own. `error`: what stands in its place — its refusal, or its first
- * read's failure; a later failure leaves it, with `note` beside it.
+ * read's failure; a later failure leaves it, with `note` beside it. `at`: when the
+ * data came.
  */
 export function usePart<T>(o: UseQueryOptions<T> & { queryFn: () => Promise<T> }) {
   const qc = useQueryClient();
@@ -85,6 +86,6 @@ export function usePart<T>(o: UseQueryOptions<T> & { queryFn: () => Promise<T> }
   const q = useQuery({ retry: retryUnlessClosed, ...o, queryFn });
   const error = useClosed(q) ?? (q.data === undefined ? q.error : null);
   const note = q.isError && !error && createElement("p", NOTE, "최신 내용을 읽지 못했어요.");
-  return { data: q.data, error, isError: !!error, note };
+  return { data: q.data, at: q.dataUpdatedAt, error, isError: !!error, note };
 }
 const NOTE = { className: "muted small", role: "status", "data-testid": "part-read-failed" };

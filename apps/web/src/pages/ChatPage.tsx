@@ -24,6 +24,7 @@ import {
   type ChatSettings,
   type Conversation,
   Message,
+  type ResearchKind,
   type Run,
   type StartRunResponse,
   type UploadedFile,
@@ -32,6 +33,7 @@ import {
   ApiError,
   conversations,
   dictationApi,
+  discussion,
   errorCode,
   errorText,
   files as filesApi,
@@ -75,6 +77,7 @@ import {
   type Ending,
 } from "../chat/settle.js";
 import { SAID, whyNot, type SendFacts } from "../chat/can-send.js";
+import { ASKED_AS, askErrorText, discussionOff, topicOff } from "../chat/discussion.js";
 import { IDLE, enter, free, type Deferred, type Queued } from "../chat/deferred-send.js";
 import { DividerView, FileRef, Parts, RUNTIME_LABEL, textOf } from "../chat/Parts.js";
 import { RuntimeChip } from "../chat/RuntimeChip.js";
@@ -126,6 +129,9 @@ const SWITCHABLE = new Set([
   "runtime_disconnected",
   "no_runtime",
 ]);
+
+/** What the composer's words may be asked as: 깊이 조사, or 토론 (#665). */
+const ASK = { research, discussion };
 
 const COMPOSER_INPUT = "composer-input";
 /** A result link (`#m-<id>`) loads at most this many older pages looking for its message (review #116). */
@@ -543,9 +549,9 @@ export function ChatPage() {
   // never a question refused or unanswered (its error shows in the composer, the thread stays where it is).
   const cardDue = useRef<string | null>(null);
   const startResearch = useCallback(
-    async (text: string, fileIds: string[]) => {
+    async (text: string, fileIds: string[], _as?: SendAs, kind?: ResearchKind) => {
       setResearchAsked(true);
-      const r = await research.start(id, text, fileIds);
+      const r = await ASK[kind ?? "research"].start(id, text, fileIds);
       // Its files went with the question (#376 U3): sent in the account's list — an older read never brings them back.
       const asked = messageIdOf(r.message);
       if (asked) markFilesSent(qc, id, fileIds, asked);
@@ -961,6 +967,7 @@ export function ChatPage() {
                 ...((chatSettings?.runtime ?? "claude-code") !== "claude-code"
                   ? { disabled: "깊이 조사는 Claude 대화에서만 쓸 수 있어요" }
                   : {}),
+                noDiscussion: discussionOff(usable, chatSettings?.runtime),
               }
             : undefined
         }
@@ -1400,7 +1407,7 @@ export function NewChatPage() {
     });
   }, [goneTarget, slot]);
   /** 🔬 깊이 조사 as the first question (#211): the same conversation creation and chip choice as a send. */
-  const startResearch = async (text: string, fileIds: string[], as?: SendAs) => {
+  const startResearch = async (text: string, fileIds: string[], as?: SendAs, kind?: ResearchKind) => {
     held.current = { ...held.current, asked: true };
     const its = held.current.chips.filter((a) => fileIds.includes(a.file!.id));
     let id: string | undefined;
@@ -1410,7 +1417,7 @@ export function NewChatPage() {
       id = await prepare(as, its).catch((e: unknown) => {
         throw new PreSendError(e);
       });
-      const r = await research.start(id, text, fileIds);
+      const r = await ASK[kind ?? "research"].start(id, text, fileIds);
       // Its files went with the question (#376 U3): sent in the account's list — an older read never brings them back.
       const asked = messageIdOf(r.message);
       if (asked) markFilesSent(qc, id, fileIds, asked);
@@ -1556,6 +1563,7 @@ export function NewChatPage() {
           ...(shown && shown.runtime !== "claude-code"
             ? { disabled: "깊이 조사는 Claude 대화에서만 쓸 수 있어요" }
             : { disabled: blocked }),
+          noDiscussion: blocked ?? discussionOff(usable, shown?.runtime),
         }}
       />
     </>
@@ -1946,8 +1954,10 @@ function Composer(props: {
    */
   research?:
     | {
-        start: (text: string, fileIds: string[], as?: SendAs) => Promise<unknown>;
+        start: (text: string, fileIds: string[], as?: SendAs, kind?: ResearchKind) => Promise<unknown>;
         disabled?: string | undefined;
+        /** Why no 토론 (#665) — the text alone, the same way — may be started here now; null: it may. */
+        noDiscussion: string | null;
       }
     | undefined;
   /**
@@ -2049,9 +2059,12 @@ function Composer(props: {
    * A 깊이 조사 question whose answer was lost (it may be asked): exactly what it sent. While the composer holds just
    * that, neither Enter nor 깊이 조사 sends it again — changed, it is a new message (r12).
    */
-  const [maybeAsked, setMaybeAsked] = useState<{ text: string; fileIds: string[]; keys: string[] } | null>(
-    null,
-  );
+  const [maybeAsked, setMaybeAsked] = useState<{
+    kind: ResearchKind;
+    text: string;
+    fileIds: string[];
+    keys: string[];
+  } | null>(null);
   // The tray's 버리기 of the last message it took: let go here too — nothing of it kept (r14).
   useEffect(() => {
     const keys = maybeAsked?.keys;
@@ -2249,12 +2262,18 @@ function Composer(props: {
       if (alive.current) setChecking(false);
     }
   };
+  /** Why `q` cannot be a 토론's topic, here or as it is (#665): its button says so, and a press. */
+  const noDiscussion = (q: Queued) =>
+    props.research?.noDiscussion ?? topicOff(q.text, attach.uploading || q.fileIds.length > 0);
   /** What `whyNot` (chat/can-send.ts) asks of a send, or a question, as drawn. */
-  const factsOf = (kind: "send" | "research", q: Queued): SendFacts => ({
+  const factsOf = (kind: "send" | ResearchKind, q: Queued): SendFacts => ({
     recording: talking,
     maybeAsked: isMaybeAsked(q.text, q.fileIds),
     locked: outbox.locked,
-    blocked: kind === "send" ? !!props.blocked : !props.research || !!props.research.disabled,
+    blocked:
+      kind === "send"
+        ? !!props.blocked
+        : !props.research || !!(kind === "research" ? props.research.disabled : noDiscussion(q)),
     empty: !q.text.trim(),
     sending,
     checking,
@@ -2264,7 +2283,7 @@ function Composer(props: {
     offline: !!out && !navigator.onLine,
   });
   /** At this very moment: whether it stops here — why, said, when nothing else on the screen does. */
-  const stops = (kind: "send" | "research", q: Queued): boolean => {
+  const stops = (kind: "send" | ResearchKind, q: Queued): boolean => {
     const why = whyNot({
       ...factsOf(kind, q),
       recording: voice.busy(),
@@ -2272,7 +2291,7 @@ function Composer(props: {
       // (The one it waited for let it through.)
       checking: false,
     });
-    const said = why && SAID[why];
+    const said = why === "blocked" && kind === "discussion" ? noDiscussion(q) : why && SAID[why];
     if (said) setError(said);
     return !!why;
   };
@@ -2445,19 +2464,19 @@ function Composer(props: {
     });
   }, [outbox, composerId, slotTarget, eligible, writable, sayable]);
   useEffect(() => () => outbox.setComposer(composerId, null), [outbox, composerId]);
-  /** Sends the composer's text and files as a 깊이 조사 question (never queued: a plan card comes first). */
-  const startResearch = async () => {
+  /** Sends the composer's text and files as a 깊이 조사 question, or its text as a 토론's topic (never queued: a plan card comes first). */
+  const startResearch = async (kind: ResearchKind) => {
     // (Asked at the press alone: what it waits for then — the target's check, the new chat made — goes on as it is.)
-    if (stops("research", { text, fileIds: attach.ready })) return;
+    if (stops(kind, { text, fileIds: attach.ready })) return;
     const as = props.sendAs?.();
     // The new chat's first question: its target checked first, as a send's (#376 review 3).
     if (props.target) {
       if (props.target.reading || !attach.settled()) return setTargetHint(true);
-      return void gated([...attach.ready], (sent) => startResearchNow(as, sent));
+      return void gated([...attach.ready], (sent) => startResearchNow(kind, as, sent));
     }
-    await startResearchNow(as);
+    await startResearchNow(kind, as);
   };
-  const startResearchNow = async (as?: SendAs, sent?: () => void) => {
+  const startResearchNow = async (kind: ResearchKind, as?: SendAs, sent?: () => void) => {
     if (!props.research || !text.trim() || voice.busy()) return;
     setWaiting(true);
     setError(null);
@@ -2469,10 +2488,10 @@ function Composer(props: {
     const had = filesNow();
     // What was put back into it goes with the question: taken (put into no composer) until it is answered.
     const took = outbox.restoredIn(composerId);
-    outbox.researching(took);
+    outbox.researching(took, kind);
     sent?.();
     try {
-      await props.research.start(text.trim(), fileIds, as);
+      await props.research.start(text.trim(), fileIds, as, kind);
       setText((cur) => (cur === asked ? "" : cur));
       attach.sent(fileIds);
       outbox.resent(composerId, took);
@@ -2481,7 +2500,7 @@ function Composer(props: {
       // question now — copied or thrown away, and what is still in the composer unchanged is not sent again (r12).
       const how = firstOutcome(e) === "refused" ? "refused" : "unknown";
       outbox.researched(took, how);
-      if (how === "unknown") setMaybeAsked({ text: asked.trim(), fileIds, keys: took });
+      if (how === "unknown") setMaybeAsked({ kind, text: asked.trim(), fileIds, keys: took });
       // The new chat's conversation found deleted (#687): its files (never another one's, put in since) fit nowhere
       // else — named, as a send's coming back. (Its chips may have gone with the conversation already.)
       const lost =
@@ -2491,7 +2510,10 @@ function Composer(props: {
             )
           : [];
       attachRef.current.drop(lost.map((a) => a.file!.id));
-      setError(errorText(failureOf(e)), lost.length ? [fileNote("다시 붙일 수 없는 파일", lost)] : []);
+      setError(
+        askErrorText(kind, failureOf(e)),
+        lost.length ? [fileNote("다시 붙일 수 없는 파일", lost)] : [],
+      );
     } finally {
       setWaiting(false);
     }
@@ -2623,7 +2645,7 @@ function Composer(props: {
     e.preventDefault();
     addFiles(e.clipboardData.files);
   };
-  // What 깊이 조사 and 보내기 look like. While it is dictated into, others that only say why nothing is sent stand there,
+  // What 깊이 조사, 토론 and 보내기 look like. While it is dictated into, others that only say why nothing is sent stand there,
   // looking the same (`GoingButton`): the ones that send are new once the words are in.
   const asIs = { text, fileIds: attach.ready };
   const researchLook = props.research && {
@@ -2638,6 +2660,23 @@ function Composer(props: {
       <>
         <span aria-hidden>🔬</span>
         <span className="research-label"> 깊이 조사</span>
+      </>
+    ),
+  };
+  const noTopic = noDiscussion(asIs);
+  const discussionLook = props.research && {
+    className: "small research-start",
+    "data-testid": "discussion-start",
+    // Why not, if it is its own reason: said at a press too — a finger finds no title.
+    disabled: !noTopic && !!whyNot(factsOf("discussion", asIs), true),
+    "aria-disabled": !!noTopic || undefined,
+    title:
+      noTopic ?? "입력한 주제로 네 사람이 따로 쓰고, 서로 따지고, 고쳐 쓰는 과정을 보여 드려요 (최대 15분)",
+    "aria-label": noTopic ? `토론 — ${noTopic}` : "토론",
+    children: (
+      <>
+        <span aria-hidden>🗣️</span>
+        <span className="research-label"> 토론</span>
       </>
     ),
   };
@@ -2762,7 +2801,7 @@ function Composer(props: {
           )}
           {isMaybeAsked(text, attach.ready) && (
             <span className="error small" role="alert" data-testid="research-maybe-asked">
-              깊이 조사 질문으로 보냈는지 확인하지 못했어요 — 그대로는 다시 보내지 않아요.{" "}
+              {ASKED_AS[maybeAsked!.kind]} 보냈는지 확인하지 못했어요 — 그대로는 다시 보내지 않아요.{" "}
               <button
                 type="button"
                 className="ghost small"
@@ -2828,7 +2867,24 @@ function Composer(props: {
             (talking ? (
               <GoingButton {...researchLook} aria-disabled onClick={() => voice.refuses()} />
             ) : (
-              <button {...researchLook} type="button" data-sends onClick={() => void startResearch()} />
+              <button
+                {...researchLook}
+                type="button"
+                data-sends
+                onClick={() => void startResearch("research")}
+              />
+            ))}
+          {discussionLook &&
+            !stop &&
+            (talking ? (
+              <GoingButton {...discussionLook} aria-disabled onClick={() => voice.refuses()} />
+            ) : (
+              <button
+                {...discussionLook}
+                type="button"
+                data-sends
+                onClick={() => void startResearch("discussion")}
+              />
             ))}
           {stop ? (
             <GoingButton key="stop" onClick={stop}>

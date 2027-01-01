@@ -136,7 +136,13 @@ PRD v0.6의 모든 항목이 어느 이슈에서 구현되고 어떻게 검증�
 | FR-17.11 | Claude만(Codex 대화 안내), 청소년 허용, 첨부 파일, 주인만 조작·공유받은 사람 읽기 | #211 | I, E | 🟨 (Codex 대화 409·버튼 비활성 이유, 청소년 지침 포함·동시 1개, 공유받은 사람 GET만 — `research.test.ts`·`permissions.test.ts`·`e2e/deep-research.spec.ts`) |
 | FR-17.12 | 완료·실패 알림(한 줄, 방해 금지, 종류별 끄기) | #211 | U, I | 🟨 (`held`·종류별 끄기·한 줄 본문 — `research.test.ts`. 실기기 푸시는 FR-13.1과 같이 M) |
 | FR-17.13 | 외부 Deep Research 백엔드(선택형) | #211 2단계 | — | ⬜ (1단계: 인터페이스 `research/backend.ts`만, 다른 백엔드 id는 400) |
-| — (PRD 번호는 화면 PR에서) | 토론의 서버: 시작(닫아 둠), 되묻기 1회, 계획 고치기·승인, 세 차례와 정리, 이어 하기, 토론 기록 문서, 공유 | #665 | U, I | 🟨 (실제 서버와 가짜 모델로 시작부터 문서 읽기까지 — `discussion.test.ts`. 글 읽기·자르기·문서 — `discussion-text.test.ts`, 앱과 내려받은 HTML로 본 문서 — `discussion-record.test.ts`, 가림의 표 — `known-secrets-serialized.test.ts`. 화면은 다음 PR, 실제 모델은 재지 않음) |
+| FR-18.1 | 토론 시작(글만), 시작하지 않는 까닭, 보냈는지 모를 때 | #665 | U, I, E | 🟨 (파일·길이·런타임·도는 작업의 거절에서 아무것도 쓰이지 않음 — `discussion.test.ts`. 단추의 까닭 — `apps/web/test/discussion-card.test.ts`, 글이 남고 다시 가지 않음 — `e2e/discussion.spec.ts`(데스크톱·모바일)) |
+| FR-18.2 | 되묻기 1회, 계획 카드 승인·고치기·취소, 이름 규칙 | #665 | U, I, E | 🟨 (계획과 승인이 같은 규칙 — `discussion.test.ts`·`discussion-text.test.ts`. 고쳐서 승인, 되돌리기, 승인이 400일 때 다시 적기 — `e2e/discussion.spec.ts`) |
+| FR-18.3 | 오가는 글을 바로 보이기, 끝난 뒤 접기와 건너뛰기, 적지 않은 것·못 쓴 글의 표시 | #665 | U, I, E | 🟨 (글 읽기와 자르기 — `discussion-text.test.ts`. 카드의 모양 — `apps/web/test/discussion-card.test.ts`. 끝나도 접히지 않음, 새로 열면 접힘, 실시간 연결이 막힘, 390과 1280 — `e2e/discussion.spec.ts`. 실제 모델은 재지 않음) |
+| FR-18.4 | 정리와 토론 기록 문서 | #665 | U, I, E | 🟨 (함께 저장됨, 중지·실패·문서 한도 — `discussion.test.ts`. 앱과 내려받은 HTML의 글 — `discussion-record.test.ts`. 열고 내려받기 — `e2e/discussion.spec.ts`) |
+| FR-18.5 | 도구 없음, 15분, 재시작 이어 하기, 한 사람에 하나, 사용량과 알림 | #665 | I, E | 🟨 (`discussion.test.ts`. 알림 설정의 말 — `e2e/discussion.spec.ts`) |
+| FR-18.6 | 주인만 조작, 공유받은 사람은 읽기만 | #665 | U, I | 🟨 (보이는 칸과 공유를 거둔 뒤 — `discussion.test.ts`, 가림의 표 — `known-secrets-serialized.test.ts`, 단추 없음 — `apps/web/test/discussion-card.test.ts`) |
+| FR-18.7 | 설정으로 새 토론 켜고 끄기(처음에는 꺼짐) | #665 | U, I, E | 🟨 (꺼짐·다시 켜기 — `discussion.test.ts`. 켜진 것을 확인했을 때만 눌리는 단추, 기다리던 카드 — `apps/web/test/discussion-card.test.ts`·`e2e/discussion.spec.ts`(서버의 답을 바꿔 넣음)) |
 
 ## 핵심 결정 (D)
 
