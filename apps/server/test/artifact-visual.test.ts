@@ -5,7 +5,10 @@ import { describe, expect, it } from "vitest";
 import { GFM_OPTIONS, parseVisualBlock, type MessagePart } from "@agentlee/shared";
 import { missingUnits } from "../src/citations/checker.js";
 import { markdownHtml } from "../src/artifacts/markdown.js";
+import { deckHtml } from "../src/artifacts/deck.js";
+import { exportDocument } from "../src/artifacts/export.js";
 import { serveVersion } from "../src/artifacts/serve.js";
+import { STAT_ROWS_STYLE, VISUAL_STYLE } from "../src/artifacts/visual.js";
 
 /**
  * Charts, cards and callouts in the server's markdown pages (#265, R3, R8): drawn from micromark's tokens, every text
@@ -204,6 +207,21 @@ describe("visual blocks in the server's markdown pages (#265)", () => {
     expect(r.body).toMatch(
       /@media screen and \(max-width:560px\)\{[^}]*\.vz-stat-grid\{grid-template-columns:minmax\(0,1fr\)\}/,
     );
+  });
+
+  it("number cards are thin rows in a document — page, download and PDF, on paper too — and not in a deck (#663)", () => {
+    for (const served of [
+      serveVersion("markdown", "문서", "x")!,
+      serveVersion("markdown", "문서", "x", { file: true, report: true })!,
+      exportDocument("markdown", "문서", "x")!,
+    ]) {
+      expect(served.body).toContain(VISUAL_STYLE + STAT_ROWS_STYLE);
+    }
+    expect(STAT_ROWS_STYLE).not.toContain("@media");
+    const deck = deckHtml("발표", [fence("stats", { items: [{ label: "매출", value: 1 }] })]);
+    expect(deck).toContain(VISUAL_STYLE);
+    expect(deck).not.toContain(STAT_ROWS_STYLE);
+    expect(serveVersion("html", "발표", deck)!.body).not.toContain(STAT_ROWS_STYLE);
   });
 
   it("everything else is exactly as before: ordinary code, quotes, lists, tables, math", () => {
