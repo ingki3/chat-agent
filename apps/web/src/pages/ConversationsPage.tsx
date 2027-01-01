@@ -1,8 +1,8 @@
 import { useDeferredValue, useState } from "react";
 import { useInfiniteQuery } from "@tanstack/react-query";
 import type { Conversation } from "@agentlee/shared";
-import { conversations, errorText } from "../api.js";
-import { onceEach } from "../conversation-list.js";
+import { conversations } from "../api.js";
+import { notRead, onceEach } from "../conversation-list.js";
 import { ItemList, MoreButton, type ListItem } from "../ItemList.js";
 import { TopBar } from "../Shell.js";
 import { CONVERSATIONS_KEY, ConvMenu, RUNTIME_LABEL } from "../Sidebar.js";
@@ -38,6 +38,7 @@ export function ConversationsPage() {
     getNextPageParam: (last) => last.nextCursor ?? undefined,
   });
   const items = list.data && onceEach(list.data.pages.flatMap((p) => p.items)).map(item);
+  const why = notRead(list);
   return (
     <>
       <TopBar title="💬 모든 대화" />
@@ -50,16 +51,17 @@ export function ConversationsPage() {
           onChange={(e) => setQ(e.target.value)}
         />
         {/* What was read before stays under it. */}
-        {list.isError && (
+        {why && (
           <div className="notice err" role="alert">
-            목록을 불러오지 못했어요. {errorText(list.error)}
+            {list.isPaused ? "" : "목록을 불러오지 못했어요. "}
+            {why}
           </div>
         )}
-        {!items && !list.isError && <div className="empty muted">불러오는 중…</div>}
+        {!items && !why && <div className="empty muted">불러오는 중…</div>}
         {items?.length === 0 && (
           <div className="empty muted">{query ? "찾는 대화가 없어요." : "아직 대화가 없어요."}</div>
         )}
-        {items && <ItemList items={items} now={list.dataUpdatedAt} testid="all-conv" />}
+        {items && <ItemList items={items} testid="all-conv" />}
         <MoreButton {...list} />
       </div>
     </>

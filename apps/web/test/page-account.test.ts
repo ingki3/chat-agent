@@ -12,6 +12,7 @@ import {
   meetingsApi,
   schedules,
   setPageAccount,
+  shares,
 } from "../src/api.js";
 
 /** #510: the page's account goes with every write; the server refuses it in another account's session. */
@@ -69,6 +70,7 @@ it.each([
   ["the list of conversations", () => conversations.list()],
   ["its next page", () => conversations.list("글", "cursor")],
   ["one conversation", () => conversations.get("c1")],
+  ["the sidebar's other list", () => shares.incoming()],
 ])("%s says the page's account (#712)", async (_name, request) => {
   setPageAccount("user-a");
   await expect(request()).rejects.toThrow();

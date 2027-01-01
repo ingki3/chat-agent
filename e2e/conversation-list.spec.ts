@@ -29,6 +29,12 @@ async function make(page: Page, baseURL: string, n: number, name = "대화") {
     made.unshift((await newConversation(page.request, baseURL, `${name} ${i}`)) as Conv);
   return made;
 }
+/** Offline or not, and the page knows. */
+async function offline(page: Page, off: boolean) {
+  await page.context().setOffline(off);
+  await expect.poll(() => page.evaluate(() => navigator.onLine)).toBe(!off);
+}
+const OFFLINE = "오프라인이에요. 목록을 새로 읽지 못했어요.";
 /** One of `/conversations`'s ⋯ menu items, pressed. */
 async function menu(page: Page, title: string, item: string) {
   await page
@@ -165,6 +171,88 @@ test.describe("the sidebar", () => {
     await page.unrouteAll({ behavior: "ignoreErrors" });
   });
 
+  test("offline while the list is read again: it says so, keeps what was read and waits with that read (C1)", async ({
+    page,
+    baseURL,
+    isMobile,
+  }) => {
+    await ownAccount(page, baseURL!, "list-off");
+    for (const c of await make(page, baseURL!, 52, "고정"))
+      await page.request.patch(`/api/conversations/${c.id}`, {
+        data: { pinned: true },
+        headers: csrf(baseURL!),
+      });
+    // The first page stays alone: its next one is never answered, then the network goes.
+    const asked: string[] = [];
+    let gone = false;
+    await page.route(LIST, async (route) => {
+      if (route.request().method() !== "GET") return route.fallback();
+      const which = route.request().url().includes("cursor=") ? "next" : "first";
+      asked.push(which);
+      if (gone || (which === "first" && asked.length === 1)) return route.fallback();
+      if (which === "next") return;
+      await offline(page, true);
+      await route.abort("internetdisconnected").catch(() => undefined);
+    });
+    await page.goto("/settings");
+    await expect(side(page).getByTestId("conv")).toHaveCount(50);
+    await expect.poll(() => asked).toEqual(["first", "next"]);
+    // Renamed: the list is read again from its first page, and the network goes meanwhile.
+    await openSide(page, isMobile);
+    page.once("dialog", (d) => void d.accept("새 이름"));
+    await side(page).getByRole("button", { name: "고정 0 메뉴", exact: true }).click();
+    await page.getByRole("menuitem", { name: "이름 변경" }).click();
+    await expect(side(page).getByText(OFFLINE)).toBeVisible();
+    await expect(side(page).getByTestId("conv")).toHaveCount(50);
+    await page.waitForTimeout(1_000);
+    expect(asked).toEqual(["first", "next", "first"]);
+    // Back: that read goes on, not one of the next page put in its place.
+    gone = true;
+    await offline(page, false);
+    await expect(side(page).getByTestId("conv")).toHaveCount(52);
+    expect(asked[3]).toBe("first");
+    await expect(side(page).getByText("새 이름", { exact: true })).toHaveCount(1);
+    await expect(side(page).getByText(OFFLINE)).toHaveCount(0);
+    await page.unrouteAll({ behavior: "ignoreErrors" });
+  });
+
+  test("the list cannot be read at all: my conversation on screen shows, and nothing says there is none (C2)", async ({
+    page,
+    baseURL,
+  }) => {
+    await ownAccount(page, baseURL!, "list-none");
+    const [c] = await make(page, baseURL!, 1);
+    await page.route(LIST, (route) => route.fulfill({ status: 503, json: { error: "unavailable" } }));
+    await page.goto(`/c/${c!.id}`);
+    await expect(side(page).locator(".error")).toHaveCount(1);
+    await expect.poll(() => sideTitles(page)).toEqual([c!.title]);
+    await page.goto("/settings");
+    await expect(side(page).locator(".error")).toHaveCount(1);
+    await expect(side(page).getByTestId("conv")).toHaveCount(0);
+    await expect(side(page).getByText("아직 대화가 없어요.")).toHaveCount(0);
+    await page.unrouteAll({ behavior: "ignoreErrors" });
+  });
+
+  test("a search for a word another screen keeps its list under is a search all the same (C4)", async ({
+    page,
+    baseURL,
+    isMobile,
+  }) => {
+    await ownAccount(page, baseURL!, "list-word");
+    await make(page, baseURL!, 2, "share-picker");
+    await page.goto("/shared");
+    await expect(page.getByLabel("공유할 대화").getByRole("option")).toHaveCount(3);
+    await openSide(page, isMobile);
+    await side(page).getByLabel("내 대화 검색").fill("share-picker");
+    await expect(side(page).getByText("검색 결과")).toBeVisible();
+    await expect.poll(() => sideTitles(page)).toEqual(["share-picker 0", "share-picker 1"]);
+    // Offline: another search says why it finds nothing.
+    await offline(page, true);
+    await side(page).getByLabel("내 대화 검색").fill("다른 글");
+    await expect(side(page).getByText(OFFLINE)).toBeVisible();
+    await offline(page, false);
+  });
+
   test("its search finds the hidden ones, by their text too, and goes on with 더 보기 (C4)", async ({
     page,
     baseURL,
@@ -295,6 +383,92 @@ test.describe("모든 대화", () => {
     await expect(rows(page)).toHaveCount(55);
     await page.unrouteAll({ behavior: "ignoreErrors" });
   });
+
+  test("offline: it says so at the first read and at the next ones, and keeps what was read (C3)", async ({
+    page,
+    baseURL,
+    isMobile,
+  }) => {
+    await ownAccount(page, baseURL!, "list-offline");
+    await make(page, baseURL!, 55);
+    const why = page.locator("main").getByRole("alert");
+    const more = page.locator("main").getByRole("button", { name: "더 보기" });
+    await page.goto("/settings");
+    await expect(side(page).getByTestId("conv")).toHaveCount(10);
+    await offline(page, true);
+    await openSide(page, isMobile);
+    await side(page).getByRole("link", { name: "모든 대화 보기" }).click();
+    await expect(why).toHaveText(OFFLINE);
+    await expect(page.getByText("불러오는 중…")).toHaveCount(0);
+    await offline(page, false);
+    await expect(rows(page)).toHaveCount(50);
+    await expect(why).toHaveCount(0);
+    // Again, with a page read.
+    await offline(page, true);
+    await more.click();
+    await expect(why).toHaveText(OFFLINE);
+    await expect(rows(page)).toHaveCount(50);
+    await expect(more).toHaveAttribute("aria-disabled", "true");
+  });
+
+  test("더 보기 waits while the list is read again, and keeps the focus (C3)", async ({ page, baseURL }) => {
+    await ownAccount(page, baseURL!, "list-busy");
+    await make(page, baseURL!, 55);
+    await page.goto("/conversations");
+    await expect(rows(page)).toHaveCount(50);
+    let go!: () => void;
+    const held = new Promise<void>((r) => (go = r));
+    let next = 0;
+    await page.route(LIST, async (route) => {
+      if (route.request().method() !== "GET") return route.fallback();
+      if (route.request().url().includes("cursor=")) next++;
+      else await held;
+      await route.fallback();
+    });
+    page.once("dialog", (d) => void d.accept("새 이름"));
+    await menu(page, "대화 0", "이름 변경");
+    const more = page.locator("main").getByRole("button", { name: "더 보기" });
+    await expect(more).toHaveAttribute("aria-disabled", "true");
+    await more.focus();
+    await page.keyboard.press("Enter");
+    await more.click({ force: true });
+    await page.waitForTimeout(300);
+    expect(next).toBe(0);
+    await expect(more).toBeFocused();
+    go();
+    await expect(rows(page).getByText("새 이름", { exact: true })).toBeVisible();
+    await expect(more).not.toHaveAttribute("aria-disabled");
+    await expect(more).toBeFocused();
+    await page.keyboard.press("Enter");
+    await expect(rows(page)).toHaveCount(55);
+    expect(next).toBe(1);
+    await page.unrouteAll({ behavior: "ignoreErrors" });
+  });
+
+  test("left open past midnight: under its new date within a minute, nothing read (C3)", async ({
+    page,
+    baseURL,
+  }) => {
+    await ownAccount(page, baseURL!, "list-midnight");
+    await make(page, baseURL!, 1);
+    const late = new Date().setHours(23, 50, 0, 0);
+    await page.clock.install({ time: late });
+    await changed(page, () => ({ updatedAt: late - 60_000 }));
+    await page.goto("/conversations");
+    const today = page.getByRole("list", { name: "오늘" });
+    await expect(today.getByTestId("all-conv")).toHaveCount(1);
+    await expect(today.locator("time")).toHaveText("오후 11:49");
+    // From here on no list is read.
+    await page.route(LIST, (route) => route.abort());
+    await page.clock.runFor(9 * 60_000);
+    await expect(today.getByTestId("all-conv")).toHaveCount(1);
+    await page.clock.runFor(2 * 60_000);
+    await expect(today).toHaveCount(0);
+    const week = page.getByRole("list", { name: "지난 7일" });
+    await expect(week.getByTestId("all-conv")).toHaveCount(1);
+    await expect(week.locator("time")).not.toContainText("오후");
+    await page.unrouteAll({ behavior: "ignoreErrors" });
+  });
 });
 
 test.describe("the shortcuts at the sidebar's foot (C6, C10)", () => {
@@ -337,6 +511,41 @@ test.describe("the shortcuts at the sidebar's foot (C6, C10)", () => {
       await expect(side(page).getByTestId("conv").last()).toBeInViewport();
       expect(await top()).toBe(before);
       await inView(foot(page, SHORTCUTS));
+    });
+
+  for (const [what, name] of [
+    ["letters", "W".repeat(40)],
+    ["한글", "가".repeat(40)],
+  ] as const)
+    test(`an account's name of forty ${what} is cut short, never 로그아웃`, async ({ page, baseURL }) => {
+      await ownAccount(page, baseURL!, "list-name");
+      await page.route("**/api/auth/state", async (route) => {
+        const response = await route.fetch();
+        const json = (await response.json()) as { user: object };
+        await route.fulfill({ response, json: { ...json, user: { ...json.user, name } } });
+      });
+      const out = side(page).getByRole("button", { name: "로그아웃" });
+      for (const [width, height] of [
+        [1280, 800],
+        [1280, 500],
+        [390, 844],
+        [390, 500],
+      ] as const) {
+        await page.setViewportSize({ width, height });
+        await page.goto("/settings");
+        await openSide(page, width < 900);
+        await expect(side(page).getByTestId("whoami")).toHaveText(name);
+        // As it is drawn: nothing scrolled sideways to find the button.
+        const fits = await out.evaluate((el) => {
+          const [b, s] = [el.getBoundingClientRect(), el.closest(".side")!.getBoundingClientRect()];
+          const who = el.closest(".me")!.querySelector("[data-testid=whoami]")!;
+          const line = parseFloat(getComputedStyle(who).lineHeight);
+          return [b.right <= s.right && b.left >= s.left, who.getBoundingClientRect().height < line * 1.5];
+        });
+        expect(fits, `${width}x${height}: the button whole, the name on one line`).toEqual([true, true]);
+        await out.click({ trial: true });
+      }
+      await page.unrouteAll({ behavior: "ignoreErrors" });
     });
 
   test("the admin's four at the lowest window they stay in: the last row's whole menu shows with them", async ({

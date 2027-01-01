@@ -1652,7 +1652,15 @@ export const shares = {
     read(Share, await ask("PATCH", `/api/shares/${enc(id)}`, { target })),
   revoke: async (id: string) => read(Share, await ask("DELETE", `/api/shares/${enc(id)}`)),
   incoming: async (q = "") =>
-    read(IncomingSharesResponse, await ask("GET", `/api/shared-with-me${q ? `?q=${enc(q)}` : ""}`)).items,
+    read(
+      IncomingSharesResponse,
+      await ask(
+        "GET",
+        `/api/shared-with-me${q ? `?q=${enc(q)}` : ""}`,
+        undefined,
+        accountHeader(pageAccount),
+      ),
+    ).items,
   view: async (id: string) => read(SharedView, await ask("GET", `/api/shares/${enc(id)}/view`)),
   /** SSE that stays open while the share reaches me; a `revoked` event (or a refused reconnect) means it is gone. */
   eventsUrl: (id: string) => `/api/shares/${enc(id)}/events`,

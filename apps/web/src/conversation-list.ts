@@ -1,7 +1,16 @@
 import type { Conversation } from "@agentlee/shared";
+import { errorText } from "./api.js";
 
 /** How many recent conversations the sidebar shows (#712); the rest are on `/conversations` and in the search. */
 export const RECENT_SHOWN = 10;
+
+/** Why a list could not be read (again) just now: what was read before stays under it. */
+export const notRead = (list: { isPaused: boolean; isError: boolean; error: unknown }) =>
+  list.isPaused
+    ? "오프라인이에요. 목록을 새로 읽지 못했어요."
+    : list.isError
+      ? errorText(list.error)
+      : undefined;
 
 /** Pages read one after another, as one list: a conversation that moved meanwhile is there once, as last read. */
 export function onceEach(read: readonly Conversation[]): Conversation[] {

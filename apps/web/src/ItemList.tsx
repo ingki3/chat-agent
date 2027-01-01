@@ -1,4 +1,5 @@
-import type { ReactNode } from "react";
+import { useSyncExternalStore, type ReactNode } from "react";
+import type { FetchStatus } from "@tanstack/react-query";
 import { Link } from "react-router";
 import { byDate } from "./list-view.js";
 
@@ -20,11 +21,19 @@ const TIME = new Intl.DateTimeFormat("ko-KR", { hour: "numeric", minute: "2-digi
 const DAY = new Intl.DateTimeFormat("ko-KR", { month: "numeric", day: "numeric" });
 const day = (at: number) => new Date(at).toDateString();
 
-/** Things under their dates (#712 C3) as of `now` (when they were read). Nothing here knows what they are. */
-export function ItemList({ now, ...p }: { items: readonly ListItem[]; now: number; testid: string }) {
+/** This device's date: looked at every minute, and what shows it drawn again only once it is another. */
+const startOfToday = () => new Date().setHours(0, 0, 0, 0);
+const everyMinute = (look: () => void) => {
+  const timer = setInterval(look, 60_000);
+  return () => clearInterval(timer);
+};
+
+/** Things under their dates (#712 C3). Nothing here knows what they are. */
+export function ItemList(p: { items: readonly ListItem[]; testid: string }) {
+  const today = useSyncExternalStore(everyMinute, startOfToday);
   return (
     <div className="thing-groups">
-      {byDate(p.items, now).map((g) => (
+      {byDate(p.items, today).map((g) => (
         <section key={g.label} className="things list">
           <h2>{g.label}</h2>
           {/* The role is said: Safari takes it from a list drawn without bullets. */}
@@ -40,7 +49,7 @@ export function ItemList({ now, ...p }: { items: readonly ListItem[]; now: numbe
                 </Link>
                 <span className="thing-meta small muted">{i.meta}</span>
                 <time className="small muted" dateTime={new Date(i.updatedAt).toISOString()}>
-                  {(day(i.updatedAt) === day(now) ? TIME : DAY).format(i.updatedAt)}
+                  {(day(i.updatedAt) === day(today) ? TIME : DAY).format(i.updatedAt)}
                 </time>
                 {i.menu}
               </li>
@@ -52,19 +61,24 @@ export function ItemList({ now, ...p }: { items: readonly ListItem[]; now: numbe
   );
 }
 
-/** "더 보기" under a list read in pages: nothing once all of it was read. */
+/**
+ * "더 보기" under a list read in pages: nothing once all of it was read. It waits for any read under way, which it would
+ * cut off, or held offline — still there to hold the focus.
+ */
 export function MoreButton(p: {
   hasNextPage: boolean;
   isFetchingNextPage: boolean;
+  fetchStatus: FetchStatus;
   fetchNextPage: () => unknown;
 }) {
   if (!p.hasNextPage) return null;
+  const busy = p.fetchStatus !== "idle";
   return (
     <button
       type="button"
       className="ghost small more"
-      disabled={p.isFetchingNextPage}
-      onClick={() => void p.fetchNextPage()}
+      aria-disabled={busy || undefined}
+      onClick={() => !busy && void p.fetchNextPage()}
     >
       {p.isFetchingNextPage ? "불러오는 중…" : "더 보기"}
     </button>

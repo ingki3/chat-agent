@@ -225,6 +225,46 @@ test.describe("the conversation lists go through the account check (#712)", () =
       expect(await leaked(a)).toBe(false);
     });
 
+  test("the sidebar's reads: refused, the screens are locked at once", async ({ browser, baseURL }) => {
+    const [a, b] = [await member(browser, baseURL!, "pa-v"), await member(browser, baseURL!, "pa-w")];
+    const c = await newConversation(a.page.request, baseURL!, `합성 대화 ${a.name}`);
+    const shared = await a.page.request.post(`/api/conversations/${c.id}/shares`, {
+      data: { target: { audience: "users", userIds: [b.id] }, mode: "live" },
+      headers: csrf(baseURL!),
+    });
+    expect(shared.status()).toBe(201);
+    await a.page.goto("/settings");
+    await expect(a.page.getByTestId("sidebar").getByTestId("conv")).toHaveCount(1);
+    await a.page.evaluate((name) => {
+      const seen = window as unknown as { leaked: boolean };
+      seen.leaked = false;
+      const look = () => {
+        if (document.querySelector("[data-testid=whoami]")?.textContent !== name) return;
+        if (document.querySelector("[data-testid=shared-item]")) seen.leaked = true;
+      };
+      new MutationObserver(look).observe(document, { childList: true, subtree: true });
+    }, a.name);
+    // These two wait until the end.
+    let hold = true;
+    const held: (() => void)[] = [];
+    for (const url of [/\/api\/conversations(\?|$)/, /\/api\/auth\/state$/])
+      await a.page.route(url, async (route) => {
+        if (hold) await new Promise<void>((go) => held.push(go));
+        await route.fallback().catch(() => undefined);
+      });
+    const seen = reads(a.page, "/api/shared-with-me");
+    await become(a.ctx, b);
+    await a.page.waitForTimeout(5_500);
+    await a.page.evaluate(() => window.dispatchEvent(new Event("visibilitychange")));
+    await expect.poll(() => seen[0]).toEqual({ account: a.id, status: 409 });
+    await expect(a.page.getByTestId("auth-lock")).toBeVisible();
+    hold = false;
+    for (const go of held.splice(0)) go();
+    await expect(whoami(a.page)).toHaveText(b.name);
+    await expect(a.page.getByTestId("shared-item")).toHaveCount(1);
+    expect(await leaked(a)).toBe(false);
+  });
+
   test("one conversation on screen, shared with this account: never in its own list", async ({
     browser,
     baseURL,

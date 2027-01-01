@@ -33,7 +33,7 @@ import { unsubscribeOnSignOut } from "./push.js";
 import { usageLine } from "./usage-format.js";
 import { takeAfter } from "./chat/after-run.js";
 import { useOutbox } from "./chat/outbox.js";
-import { onceEach, RECENT_SHOWN, sidebarLists } from "./conversation-list.js";
+import { notRead, onceEach, RECENT_SHOWN, sidebarLists } from "./conversation-list.js";
 import { MoreButton } from "./ItemList.js";
 
 export const CONVERSATIONS_KEY = ["conversations"] as const;
@@ -55,7 +55,8 @@ export function Sidebar({
   const query = useDeferredValue(q.trim());
   // Pages of 50, pinned first then most recent (server order); in a search "더 보기" loads the next page.
   const list = useInfiniteQuery({
-    queryKey: [...CONVERSATIONS_KEY, query],
+    // Named: whatever is searched for, never another screen's list under the same key.
+    queryKey: [...CONVERSATIONS_KEY, "sidebar", query],
     queryFn: ({ pageParam }) => conversations.list(query, pageParam),
     initialPageParam: undefined as string | undefined,
     getNextPageParam: (last) => last.nextCursor ?? undefined,
@@ -67,16 +68,16 @@ export function Sidebar({
   const onScreen = useOnScreen();
   const found = items?.filter((c) => !c.pinned) ?? [];
   // Only what is shown is cut short (#712): a search finds them all, and /conversations has them all.
-  const { pinned, recent } =
-    query || !items
-      ? { pinned: items?.filter((c) => c.pinned) ?? [], recent: found }
-      : sidebarLists(items, onScreen);
+  const { pinned, recent } = query
+    ? { pinned: items?.filter((c) => c.pinned) ?? [], recent: found }
+    : sidebarLists(items ?? [], onScreen);
   // Many pinned ones come first: read on until the recent ones are here too — after a failure, with the next read.
-  const { hasNextPage, isFetching, isError, fetchNextPage } = list;
+  const { hasNextPage, fetchStatus, isError, fetchNextPage } = list;
   const short = !query && hasNextPage && found.length < RECENT_SHOWN;
   useEffect(() => {
-    if (short && !isFetching && !isError) void fetchNextPage();
-  }, [short, isFetching, isError, fetchNextPage]);
+    if (short && fetchStatus === "idle" && !isError) void fetchNextPage();
+  }, [short, fetchStatus, isError, fetchNextPage]);
+  const why = notRead(list);
   // Unread badge (FR-13.3): refreshed on focus, every minute, and at once when a push arrives (Shell).
   const unread = useQuery({
     queryKey: [...NOTIFICATIONS_KEY, "unread"],
@@ -140,7 +141,7 @@ export function Sidebar({
         onChange={(e) => setQ(e.target.value)}
       />
       <div className="side-list">
-        {list.isError && <p className="error small">{errorText(list.error)}</p>}
+        {why && <p className="error small">{why}</p>}
         {pinned.length > 0 && <div className="grp">고정</div>}
         {pinned.map((c) => (
           <ConvItem key={c.id} c={c} />
@@ -153,7 +154,7 @@ export function Sidebar({
           <ConvItem key={c.id} c={c} />
         ))}
         {query && <MoreButton {...list} />}
-        {items?.length === 0 && (
+        {items && pinned.length + recent.length === 0 && (
           <p className="muted small pad">{query ? "찾는 대화가 없어요." : "아직 대화가 없어요."}</p>
         )}
         <SharedWithMe />

@@ -362,6 +362,10 @@ h2 {
   border-top: 1px solid var(--line);
   padding-top: 8px;
 }
+/* A long name is cut short: the button beside it stays whole. */
+.me .grow {
+  min-width: 0;
+}
 .side .grp a {
   color: var(--accent);
 }
@@ -1344,6 +1348,12 @@ a.chip.fileref:hover {
 .page.wide {
   max-width: 1000px;
 }
+/* After a moment: a short reread in between does not make it blink. */
+.more[aria-disabled="true"] {
+  opacity: 0.45;
+  cursor: not-allowed;
+  transition: opacity 0s 0.3s;
+}
 /* ---- pages that list (#712): rows under their dates (ItemList.tsx) ---- */
 .thing-groups {
   display: grid;
@@ -1461,8 +1471,10 @@ a.chip.fileref:hover {
 
 /* ---- usage (#32) ---- */
 .me-usage {
-  display: block;
   text-decoration: none;
+}
+.me .grow > * {
+  display: block;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
