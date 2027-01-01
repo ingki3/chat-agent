@@ -1,9 +1,10 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
 import {
   AUDIO_LIMITS,
+  frameExternal,
   MEETING_CLOSED,
   MEETING_FAILED_SHORT,
   MEETING_LIMITS,
@@ -12,10 +13,14 @@ import {
   MEETING_OPEN,
   MEETING_STREAMS_PER_MEETING,
   MEETING_LIVE,
+  meetingLines,
   meetingNameOf,
+  meetingNameShown,
   meetingProvisionalText,
+  meetingSpeaker,
   MEETING_PROVISIONAL_JOIN,
   MEETING_LIVE_LOG_CODES,
+  type MeetingLine,
   type MeetingLiveCode,
   type MeetingStreamEvent,
   type ChatSettings,
@@ -28,6 +33,7 @@ import {
   type MeetingTranscript,
   type MeetingTranslationAccess,
   type MeetingView,
+  type SetName,
 } from "@agentlee/shared";
 import type { Db } from "../db/client.js";
 import {
@@ -70,6 +76,7 @@ import {
   storedSegments,
 } from "../secrets/serialized.js";
 import { isInside } from "../fs-safety.js";
+import { checkNames, namesShown, type OfferedName } from "./names.js";
 import { CLEANUP_PENDING_KEY, setKey } from "../secrets/markers.js";
 import { storagePaths } from "../storage/paths.js";
 import {
@@ -1254,16 +1261,83 @@ export class MeetingService {
     };
   }
 
-  /** #660: the names its owner wrote, masked at this read too. */
-  private names(conversationId: string): { speaker: number; name: string }[] {
+  /** #660: the names to show (`namesShown`), masked at this read too — found ones against the words as masked now. */
+  private names(conversationId: string): SetName[] {
     const t = meetingSpeakerNames;
-    return this.o.db
-      .select({ speaker: t.speaker, name: t.name })
+    const rows = this.o.db
+      .select({ speaker: t.speaker, name: t.name, line: t.line })
       .from(t)
       .where(eq(t.meetingId, conversationId))
       .orderBy(asc(t.speaker))
       .all()
-      .map((r) => ({ speaker: r.speaker, name: this.scrubbed(r.name) }));
+      .map((r) => ({ ...r, name: this.scrubbed(r.name) }));
+    return namesShown(rows, rows.some((r) => r.line !== null) ? this.originalLines(conversationId) : []);
+  }
+
+  /** The transcript's lines as the model reads them (masked, without translations or names). */
+  private originalLines(conversationId: string): MeetingLine[] {
+    const t = this.transcript(conversationId, undefined, { translations: false });
+    return t ? meetingLines(t) : [];
+  }
+
+  /**
+   * `meeting_speaker_names` (#660): what the minutes run offers, checked (`checkNames`) and stored in one transaction
+   * in place of all it found before — only while this run writes the minutes. The answer: what the minutes call each
+   * speaker, never why a name was left out.
+   */
+  nameTool(
+    r: MeetingReader & { runId: string },
+    raw: Record<string, unknown>,
+  ):
+    | { ok: true; output: { names: string }; count: number }
+    | { ok: false; code: "meeting_names_closed" | "meeting_unavailable" } {
+    const id = r.conversationId;
+    const t = meetingSpeakerNames;
+    // The MCP server checked the shape (strict). The one place the tool's numbers (from 1) become the stored ones.
+    const offered = (raw.speakers as OfferedName[]).map((s) => ({ ...s, speaker: s.speaker - 1 }));
+    try {
+      let lines: MeetingLine[] = [];
+      const count = this.o.db.$client
+        .transaction(() => {
+          const m = this.readableBy(r) ? this.get(id) : undefined;
+          if (m?.status !== "finalizing" || m.minutesRunId !== r.runId) return undefined;
+          lines = this.originalLines(id);
+          this.forgetFound(id);
+          const written = this.o.db.select({ speaker: t.speaker }).from(t).where(eq(t.meetingId, id)).all();
+          const names = checkNames(lines, offered, new Set(written.map((w) => w.speaker)));
+          for (const n of names)
+            this.o.db
+              .insert(t)
+              .values({ ...n, meetingId: id, name: this.scrubbed(n.name), updatedAt: this.now() })
+              .run();
+          return names.length;
+        })
+        .immediate();
+      if (count === undefined) return { ok: false, code: "meeting_names_closed" };
+      this.changed(id);
+      const shown = new Map(this.names(id).map((n) => [n.speaker, n]));
+      const speakers = new Set(lines.map((l) => (l.kind === "speech" ? l.speaker : null)));
+      const said = [...speakers]
+        .filter((s) => s !== null)
+        .sort((a, b) => a - b)
+        .map((s) => {
+          const n = shown.get(s);
+          return `${meetingSpeaker(s)} → ${n?.name ? meetingNameShown(n) : meetingSpeaker(s)}`;
+        });
+      const names = frameExternal({ source: "meeting_speaker_names", content: said.join("\n") });
+      return { ok: true, output: { names }, count };
+    } catch {
+      return { ok: false, code: "meeting_unavailable" };
+    }
+  }
+
+  /** The names found in the conversation go; the written ones and the numbers its owner cleared stay. */
+  private forgetFound(conversationId: string): void {
+    const t = meetingSpeakerNames;
+    this.o.db
+      .delete(t)
+      .where(and(eq(t.meetingId, conversationId), isNotNull(t.line)))
+      .run();
   }
 
   private scrubbed(text: string): string {
@@ -1287,7 +1361,7 @@ export class MeetingService {
         if (m.transcriptVersion !== input.version) throw new MeetingRefusal("meeting_names_stale", 409);
         if (!this.pieces(conversationId).some((p) => p.segments?.some((s) => s.speaker === speaker)))
           throw new MeetingRefusal("meeting_name_invalid", 400);
-        const set = { name: this.scrubbed(name), updatedAt: this.now() };
+        const set = { name: this.scrubbed(name), line: null, updatedAt: this.now() };
         this.o.db
           .insert(meetingSpeakerNames)
           .values({ meetingId: conversationId, speaker, ...set })
@@ -2795,6 +2869,8 @@ export class MeetingService {
             ),
           )
           .run();
+        // #660: the next attempt finds the names anew, never reading this one's.
+        if (r.changes === 1) this.forgetFound(conversationId);
         return r.changes === 1;
       })
       .immediate();

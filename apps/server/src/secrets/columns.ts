@@ -582,7 +582,8 @@ export const TEXT_COLUMNS: Record<string, ColumnRule> = {
   },
   "meeting_pieces.error_code": ENUM,
   "meeting_speaker_names.meeting_id": ID,
-  "meeting_speaker_names.name": { write: "MeetingService.setName (scrubKnown)", rescrub: "text" },
+  "meeting_speaker_names.name": { write: "MeetingService.setName, nameTool (scrubKnown)", rescrub: "text" },
+  "meeting_speaker_names.line": { exempt: "a transcript line's numbers (`seq.index`, made by the server)" },
   // 실시간 번역 (#287): a confirmed line's translation — made only from masked words, masked again (the batch's lines
   // joined) before it is stored and at every read; rescrubbed as text; hidden and made again when its source changes.
   "meeting_translation_targets.meeting_id": ID,

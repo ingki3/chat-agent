@@ -1,0 +1,1 @@
+ALTER TABLE `meeting_speaker_names` ADD `line` text;
