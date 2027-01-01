@@ -232,7 +232,9 @@ describe.skipIf(!BROWSER)("a deck's files (real headless shell)", { timeout: 120
       expect(bodies.filter((w) => !again.includes(w) && text.split(w).length !== 2)).toEqual([]);
       // The first of twenty columns goes with each table they are parted into, where the device's font is wide (#621).
       for (const w of again) {
-        const parts = fitted.filter((t) => t.rows[1]![0] === w).length;
+        // By any of its twenty: one that lacks its first cell is one of them too.
+        const own = Array.from({ length: 20 }, (_, i) => `${w[0]}${first20 + i}z`);
+        const parts = fitted.filter((t) => t.rows[1]!.some((c) => own.includes(c))).length;
         expect(parts, w).toBeGreaterThan(0);
         expect(text.split(w).length - 1, w).toBe(parts);
       }
