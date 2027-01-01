@@ -4,6 +4,7 @@ import {
   useQueryClient,
   type Query,
   type QueryClient,
+  type QueryFunctionContext,
   type QueryKey,
   type UseQueryOptions,
 } from "@tanstack/react-query";
@@ -80,9 +81,11 @@ export function useClosed(q: { data: unknown; error: unknown }): unknown {
  * read's failure; a later failure leaves it, with `note` beside it. `at`: when the
  * data came.
  */
-export function usePart<T>(o: UseQueryOptions<T> & { queryFn: () => Promise<T> }) {
+export function usePart<T>(
+  o: Omit<UseQueryOptions<T>, "queryFn"> & { queryFn: (c: QueryFunctionContext) => Promise<T> },
+) {
   const qc = useQueryClient();
-  const queryFn = () => readOpen(qc, o.queryKey, null, o.queryFn);
+  const queryFn = (c: QueryFunctionContext) => readOpen(qc, o.queryKey, null, () => o.queryFn(c));
   const q = useQuery({ retry: retryUnlessClosed, ...o, queryFn });
   const error = useClosed(q) ?? (q.data === undefined ? q.error : null);
   const note = q.isError && !error && createElement("p", NOTE, "최신 내용을 읽지 못했어요.");

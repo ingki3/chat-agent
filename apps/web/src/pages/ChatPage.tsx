@@ -2805,9 +2805,7 @@ function Composer(props: {
           {lost && (
             <span className="error small" role="alert" data-testid="research-maybe-asked">
               {ASKED_AS[lost.kind]} 보냈는지 확인하지 못했어요
-              {asAsked
-                ? " — 그대로는 다시 보내지 않아요."
-                : `: “${lost.text.slice(0, 30)}${lost.text.length > 30 ? "…" : ""}”`}{" "}
+              {asAsked ? " — 그대로는 다시 보내지 않아요." : "."}{" "}
               <button
                 type="button"
                 className="ghost small"

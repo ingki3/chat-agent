@@ -160,7 +160,7 @@ export function useJob<J extends AnyJob>(kind: JobKind<J>, id: string) {
   const [polling, setPolling] = useState(false);
   const q = usePart({
     queryKey: key(id),
-    queryFn: () => kind.api.get(id),
+    queryFn: (c) => kind.api.get(id, kind.always && c.signal),
     // A read that comes back older than what the stream already showed does not replace it.
     structuralSharing: (old: unknown, next: unknown) => kind.newest(old as J | undefined, next as J),
     ...(kind.always ? { staleTime: 0 } : {}),

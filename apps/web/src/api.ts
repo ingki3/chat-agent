@@ -927,7 +927,8 @@ export const usage = {
 /** What the card of a 깊이 조사 and of a 토론 (#665) do alike, each job read as its own kind. */
 export type JobApi<J> = ReturnType<typeof jobApi<J>>;
 const jobApi = <J>(as: { parse: (raw: unknown) => J }) => ({
-  get: async (id: string) => read(as, await ask("GET", `/api/research/${enc(id)}`)),
+  get: async (id: string, signal?: AbortSignal) =>
+    read(as, await ask("GET", `/api/research/${enc(id)}`, undefined, {}, signal)),
   clarify: async (id: string, answer: string) =>
     read(as, await ask("POST", `/api/research/${enc(id)}/clarify`, { answer })),
   cancel: async (id: string) => read(as, await ask("POST", `/api/research/${enc(id)}/cancel`, {})),

@@ -287,9 +287,13 @@ test("토론 카드는 화면에 돌아올 때마다 서버를 다시 읽는다"
   await expect(textsOf(card)).toHaveCount(12);
   let reads = 0;
   let status = 200;
+  let held: Promise<void> | undefined;
   await page.route(/\/api\/research\/[^/]+$/, async (r) => {
     reads++;
-    await (status === 200 ? r.continue() : r.fulfill({ status, json: { error: "forbidden" } }));
+    const refused = status !== 200;
+    await held;
+    // (The page may be gone by now.)
+    await (refused ? r.fulfill({ status, json: { error: "forbidden" } }) : r.continue()).catch(() => {});
   });
   const menu = async () => {
     if (isMobile) await page.getByRole("button", { name: "메뉴 열기" }).click();
@@ -304,11 +308,17 @@ test("토론 카드는 화면에 돌아올 때마다 서버를 다시 읽는다"
   await awayAndBack();
   await expect(textsOf(card)).toHaveCount(12);
   await expect.poll(() => reads).toBe(1);
+  let answer = () => {};
+  held = new Promise<void>((r) => (answer = r));
+  await awayAndBack();
+  await expect.poll(() => reads).toBe(2);
+  held = undefined;
   status = 403;
   await awayAndBack();
   await expect(card).toContainText("토론을 불러오지 못했어요.");
+  answer();
   await expect(textsOf(card)).toHaveCount(0);
-  expect(reads).toBe(2);
+  expect(reads).toBe(3);
 });
 
 test("without a closing, a person without a first thought, no document: each is said", async ({
@@ -495,15 +505,17 @@ test("its answer lost after the composer was written in: said of that 토론, an
     },
     { times: 1 },
   );
-  await box(page).fill("답을 잃을 주제");
+  const topic = "합성값-Zq7 이 든 주제";
+  await box(page).fill(topic);
   await startButton(page).click();
   await box(page).fill("그 사이에 적은 글");
   const notice = page.getByTestId("research-maybe-asked");
   await expect(notice).toHaveCount(0);
   lose();
-  await expect(notice).toContainText("토론 주제로 보냈는지 확인하지 못했어요: “답을 잃을 주제”");
+  // 안내에 보낸 글을 다시 적지 않는다.
+  await expect(notice).toHaveText("토론 주제로 보냈는지 확인하지 못했어요. 복사 버리기");
   // The same words again are still not sent; 버리기 leaves what was written since.
-  await box(page).fill("답을 잃을 주제");
+  await box(page).fill(topic);
   await expect(notice).toContainText("그대로는 다시 보내지 않아요");
   await startButton(page).click();
   await box(page).fill("그 사이에 적은 글");

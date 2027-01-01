@@ -248,10 +248,14 @@ describe("the card as it is used", () => {
     page = undefined;
     vi.restoreAllMocks();
   });
-  async function show(card: ReactNode = createElement(DiscussionCard, { jobId: "j1" })) {
+  /** `away`: what is there while the card is left. */
+  async function show(
+    card: ReactNode = createElement(DiscussionCard, { jobId: "j1" }),
+    { away = null, strict = false }: { away?: ReactNode; strict?: boolean } = {},
+  ) {
     const qc = new QueryClient({ defaultOptions: { queries: { retry: 1, retryDelay: 1, staleTime: 5000 } } });
     let here = true;
-    page = stage(() => createElement(QueryClientProvider, { client: qc }, here ? card : null));
+    page = stage(() => createElement(QueryClientProvider, { client: qc }, here ? card : away), strict);
     const doc = page.win.document as unknown as { createTextNode: (s: string) => unknown };
     doc.createTextNode = (s: string) =>
       Object.assign(new FakeElement("span", page!.win.document as never), { nodeType: 3, nodeValue: s });
@@ -428,6 +432,104 @@ describe("the card as it is used", () => {
     await t.go(true);
     expect(t.text()).toContain("토론을 불러오지 못했어요.");
     expect(t.text()).not.toContain("새로 읽은 줄");
+  });
+  describe("토론 카드는 화면에 돌아올 때마다 서버를 다시 읽는다: 요청", () => {
+    const said = (line: string) => job({ turns: [turn("p1", 1, { line })] });
+    /** Every request the cards send, answered by hand. */
+    function requests() {
+      const sent: {
+        id: string;
+        signal: AbortSignal | null | undefined;
+        answer: (body: object, status?: number) => void;
+      }[] = [];
+      vi.stubGlobal("fetch", (url: string, init: RequestInit) => {
+        return new Promise<Response>((resolve) =>
+          sent.push({
+            id: url.split("/").pop()!,
+            signal: init.signal,
+            answer: (body, status = 200) => resolve(Response.json(body, { status })),
+          }),
+        );
+      });
+      onTestFinished(() => void vi.unstubAllGlobals());
+      return sent;
+    }
+    const cards = (...ids: string[]) => ids.map((key) => createElement(DiscussionCard, { key, jobId: "j1" }));
+
+    it("돌아온 뒤에 보낸 것의 답을 쓴다", async () => {
+      const sent = requests();
+      const t = await show();
+      sent[0]!.answer(said("처음 읽은 줄"));
+      await t.tick();
+      await t.go(false);
+      await t.go(true);
+      await t.go(false);
+      expect([sent.length, sent[1]!.signal?.aborted]).toEqual([2, true]);
+      await t.go(true);
+      expect(sent).toHaveLength(3);
+      expect(t.text()).toContain("처음 읽은 줄");
+      expect(t.text()).not.toMatch(/못했어요/);
+      sent[1]!.answer(said("늦게 온 줄"));
+      await t.tick();
+      expect(t.text()).not.toContain("늦게 온 줄");
+      sent[2]!.answer(said("새로 읽은 줄"));
+      await t.tick();
+      expect(t.text()).toContain("새로 읽은 줄");
+      expect(sent).toHaveLength(3);
+    });
+    it("… 거절이면 카드의 글이 보이지 않는다", async () => {
+      const sent = requests();
+      const t = await show();
+      sent[0]!.answer(said("처음 읽은 줄"));
+      await t.tick();
+      await t.go(false);
+      await t.go(true);
+      await t.go(false);
+      await t.go(true);
+      sent[2]!.answer({ error: "forbidden" }, 403);
+      await t.tick();
+      sent[1]!.answer(said("늦게 온 줄"));
+      await t.tick();
+      expect(t.text()).toContain("토론을 불러오지 못했어요.");
+      expect(t.text()).not.toMatch(/ 줄/);
+      expect(sent).toHaveLength(3);
+    });
+    it("… 처음 읽기에서도", async () => {
+      const sent = requests();
+      const t = await show();
+      await t.go(false);
+      await t.go(true);
+      expect(sent.map((s) => s.signal?.aborted)).toEqual([true, false]);
+      expect(t.text()).toBe("토론을 불러오는 중…");
+      sent[1]!.answer(said("새로 읽은 줄"));
+      await t.tick();
+      expect(t.text()).toContain("새로 읽은 줄");
+    });
+    it("같은 토론의 카드 둘 가운데 하나만 떠나면 남은 카드의 읽기는 이어진다", async () => {
+      const sent = requests();
+      const t = await show(cards("a", "b"), { away: cards("a") });
+      await t.go(false);
+      expect(sent.map((s) => s.signal?.aborted)).toEqual([false]);
+      sent[0]!.answer(said("처음 읽은 줄"));
+      await t.tick();
+      expect(t.text()).toContain("처음 읽은 줄");
+    });
+    it("StrictMode: 오류 없이 읽힌다", async () => {
+      const sent = requests();
+      const t = await show(undefined, { strict: true });
+      expect(sent.map((s) => s.signal?.aborted)).toEqual([true, false]);
+      expect(t.text()).toBe("토론을 불러오는 중…");
+      sent[1]!.answer(said("새로 읽은 줄"));
+      await t.tick();
+      expect(t.text()).toContain("새로 읽은 줄");
+    });
+    it("깊이 조사는 그대로다: 하나를 보내고 그 답을 쓴다", async () => {
+      const sent = requests();
+      const t = await show(createElement(ResearchCard, { jobId: "j2" }));
+      await t.go(false);
+      await t.go(true);
+      expect(sent.map((s) => [s.id, s.signal])).toEqual([["j2", undefined]]);
+    });
   });
   it("where the page has no live stream at all: read again by itself (C12); 깊이 조사 as it was", async () => {
     // (Node is a server to the query library: it would set no timer. It has no `EventSource` either.)
