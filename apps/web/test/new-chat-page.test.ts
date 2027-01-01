@@ -2044,4 +2044,141 @@ describe("#687: the first 🔬 question goes the way of a first send", () => {
     await t.enter();
     expect(conversations.create).toHaveBeenCalledTimes(2);
   });
+
+  describe.each(["asked", "sent"] as const)("its target being checked, %s", (how) => {
+    it.each([
+      ["the same words written again", ["", "조사해 줘"], "조사해 줘"],
+      ["a letter put in and taken out", ["조사해 줘!", "조사해 줘"], "조사해 줘"],
+      ["other words", ["다른 글"], "다른 글"],
+      ["a file put in and taken out", [], "조사해 줘"],
+    ] as const)(
+      "C2 %s: nothing goes, said, all of it stays — the next press goes, once",
+      async (_n, texts, left) => {
+        const t = await scene();
+        vi.spyOn(files, "cancelUpload").mockResolvedValue(undefined as never);
+        const start = vi.spyOn(research, "start").mockImplementation(() => new Promise(() => {}));
+        const press = how === "asked" ? t.ask : t.enter;
+        await t.edit("조사해 줘");
+        const read = held<UploadedFile[]>();
+        t.list.mockImplementationOnce(() => read.promise);
+        await press();
+        for (const text of texts) await t.edit(text);
+        if (!texts.length) {
+          await t.pick();
+          await t.removeLast();
+        }
+        read.resolve([FA]);
+        await t.tick();
+        expect([start.mock.calls.length, t.sent.mock.calls.length]).toEqual([0, 0]);
+        expect(t.text()).toContain(TARGET_EDITED_TEXT);
+        expect([t.props("TEXTAREA").value, t.chips().length]).toEqual([left, 1]);
+        expect(t.outbox.snapshot()).toEqual([]);
+        await press();
+        expect(start.mock.calls).toEqual(how === "asked" ? [["CA", left, ["FA"]]] : []);
+        expect(t.sent.mock.calls.map((c) => [c[0], c[1], c[3]])).toEqual(
+          how === "sent" ? [["CA", left, ["FA"]]] : [],
+        );
+      },
+    );
+  });
+
+  /** A file put in (its conversation CB made for it), a text; the next conversation made is CC, its file FC. */
+  const filed = async () => {
+    const t = await scene({ own: true });
+    const make = vi.mocked(conversations.create);
+    await t.pick();
+    const set = { runtime: "claude-code", model: "a", effort: "low", useShared: false };
+    make.mockResolvedValue({ id: "CC", settings: set } as never);
+    vi.spyOn(conversations, "changeSettings").mockResolvedValue({ id: "CC", settings: set } as never);
+    await t.edit("hello");
+    return {
+      t,
+      make,
+      set,
+      another: async () => {
+        const c = { ...FA, id: "FC", conversationId: "CC", uploadId: "UC", name: "c.txt", kind: "txt" };
+        t.uploaded.mockResolvedValueOnce(c as UploadedFile);
+        await t.pick();
+        expect(t.uploaded.mock.calls.map((c) => c[0])).toEqual(["CB", "CC"]);
+      },
+    };
+  };
+  const names = (t: Awaited<ReturnType<typeof scene>>) => t.chips().map((c) => c.attrs.get("title"));
+
+  it.each(["before the Enter", "while the chip's choice is waited for"] as const)(
+    "C3 a first send, the conversation its file made deleted from this tab's menu %s: nothing is made or sent, it waits apart — put back without that file, it goes to a new one",
+    async (when) => {
+      const choice = held<never>();
+      vi.spyOn(settings, "preview").mockReturnValue(choice.promise);
+      const { t, make, set } = await filed();
+      if (when !== "before the Enter") {
+        void (chipShown.props as { onChange: (c: object) => Promise<void> }).onChange(set);
+        await t.enter();
+      }
+      t.outbox.targetGone("CB");
+      await t.tick();
+      if (when === "before the Enter") await t.enter();
+      else choice.resolve(set as never);
+      await t.tick();
+      expect([make.mock.calls.length, t.sent.mock.calls.length]).toEqual([1, 0]);
+      const [e] = t.outbox.snapshot();
+      expect([e!.target, e!.state, e!.gone, e!.input]).toEqual(["CB", "refused", true, "hello"]);
+      expect(await t.outbox.usableComposer()!.take(e!)).toBe(true);
+      await t.tick();
+      expect(t.text()).toContain("다시 붙일 수 없는 파일: b.txt");
+      expect([t.props("TEXTAREA").value, t.chips().length]).toEqual(["hello", 0]);
+      await t.enter();
+      expect(sentTo(t.sent)).toEqual([["CC", []]]);
+    },
+  );
+
+  it("C3 asked, its conversation deleted here, another file put in (a new one made for it), then the answer that the old one is gone: only the old one's file goes — the next press is asked in the new one, with its file", async () => {
+    const { t, make, another } = await filed();
+    const answer = held<never>();
+    const start = vi.spyOn(research, "start").mockReturnValueOnce(answer.promise);
+    await t.ask();
+    expect(start.mock.calls).toEqual([["CB", "hello", ["FB"]]]);
+    t.outbox.targetGone("CB");
+    await another();
+    answer.reject(new ApiError(404, "not_found"));
+    await t.tick();
+    expect(t.text()).toContain("찾을 수 없어요. (다시 붙일 수 없는 파일: b.txt)");
+    expect([t.props("TEXTAREA").value, names(t)]).toEqual(["hello", ["c.txt"]]);
+    start.mockImplementation(() => new Promise(() => {}));
+    await t.ask();
+    expect([start.mock.calls.at(-1), make.mock.calls.length]).toEqual([["CC", "hello", ["FC"]], 2]);
+  });
+
+  it("C3 asked, answered that its conversation — full — is gone: a file put in then is counted for a new one", async () => {
+    const { t, another } = await filed();
+    t.db.list = twenty().map((f) => ({ ...f, conversationId: "CB" }));
+    await t.qc.invalidateQueries({ queryKey: ["files", "CB"] });
+    await t.tick();
+    expect(t.chips()).toHaveLength(21);
+    vi.spyOn(research, "start").mockRejectedValueOnce(new ApiError(404, "not_found"));
+    await t.ask();
+    expect(t.chips()).toHaveLength(0);
+    await another();
+    expect([names(t), t.text().includes(TOO_MANY_FILES_TEXT)]).toEqual([["c.txt"], false]);
+  });
+
+  it.each(["gone", "its settings, read before"] as const)(
+    "C3 the same for a first send, answered %s: the next one goes to the new one, with its file",
+    async (how) => {
+      const { t, make, set, another } = await filed();
+      const look = held<never>();
+      vi.mocked(conversations.get).mockImplementationOnce(() => look.promise);
+      await t.enter();
+      t.outbox.targetGone("CB");
+      await another();
+      if (how === "gone") look.reject(new ApiError(404, "not_found"));
+      else look.resolve({ id: "CB", settings: set } as never);
+      await t.tick();
+      expect(t.outbox.snapshot().map((e) => [e.target, e.state, e.gone])).toEqual([["CB", "refused", true]]);
+      expect(names(t)).toEqual(["c.txt"]);
+      await t.edit("again");
+      await t.enter();
+      expect([sentTo(t.sent), make.mock.calls.length]).toEqual([[["CC", ["FC"]]], 2]);
+    },
+  );
 });
