@@ -1,0 +1,506 @@
+import { Writable } from "node:stream";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { CSRF_HEADER, type MessagePart } from "@agentlee/shared";
+import {
+  cleanNext,
+  NEXT_ANSWER_CHARS,
+  NEXT_INSTRUCTIONS,
+  NEXT_MARKER,
+  NEXT_TIMEOUT_MS,
+  nextTurn,
+  wantsNext,
+} from "../src/conversations/next.js";
+import { TITLE_MARKER } from "../src/conversations/title.js";
+import { usageRecords } from "../src/db/schema.js";
+import { defaultTemplates } from "../src/instructions/assemble.js";
+import { realClock } from "../src/research/clock.js";
+import { RuntimeRegistry } from "../src/runtime/adapter.js";
+import { CLAUDE_MODELS } from "../src/runtime/claude.js";
+import { FakeRuntime, type FakeScript, type FakeStep } from "../src/runtime/fake.js";
+import { knownSecrets } from "../src/secrets/known.js";
+import { startContextApp } from "./helpers/context-harness.js";
+
+/**
+ * 이어서 할 일 (#668): what is asked for after an answer and when, what may be shown, and everything that stops it or
+ * leaves it out — on the FakeRuntime, never a real model. The page: apps/web/test/next-steps.test.ts.
+ */
+
+const text = (t: string): MessagePart[] => [{ type: "text", text: t }];
+const two = ["이 내용을 표로 정리해줘", "내일 아침 9시에 알림 예약해줘"];
+
+describe("whether an answer gets suggestions (C2)", () => {
+  it.each<[string, MessagePart[], boolean]>([
+    ["a short fact", text("1마일은 약 1.6킬로미터예요."), true],
+    ["a short one that asks back", text("어느 지역이 궁금하세요?"), false],
+    ["…its mark in emphasis", text("**어느 지역이 궁금하세요?**"), false],
+    ["…a full-width mark", text("어느 지역이 궁금하세요？"), false],
+    ["399 characters, asking", text(`${"가".repeat(398)}?`), false],
+    ["400 characters, asking", text(`${"가".repeat(399)}?`), true],
+    ["a question inside only", text("왜냐고요? 지구가 돌기 때문이에요."), true],
+    ["nothing said", [], false],
+    ["a research card", [{ type: "research", jobId: "j" }, ...text("요약이에요.")], false],
+  ])("%s", (_, parts, wanted) => expect(wantsNext(parts)).toBe(wanted));
+});
+
+describe("what may be shown (C8, C9)", () => {
+  const ok = (line: string) => cleanNext(line, []).length === 1;
+  it("keeps whole lines, three at most, in their order", () => {
+    expect(cleanNext([...two, "더 자세히 설명해줘", "영어로 옮겨줘"].join("\n"), [])).toEqual([
+      ...two,
+      "더 자세히 설명해줘",
+    ]);
+    expect(cleanNext(`${two[0]}\r\n\n${two[1]}\n`, [])).toEqual(two);
+    expect(cleanNext("없음", [])).toEqual([]);
+    expect(cleanNext(two[0]!, [])).toEqual([two[0]]);
+    expect(cleanNext(`${two[0]}\n${"가".repeat(2000)}`, [])).toEqual([]);
+  });
+
+  it.each([5, 6, 40, 41])("%i characters", (n) => expect(ok("가".repeat(n))).toBe(n === 6 || n === 40));
+
+  it.each([
+    "3.5% 기준으로 다시 계산해줘",
+    "3~5개로 줄여줘",
+    "AAPL 차트를 6개월로 그려줘",
+    "매일 9시에 잊지 않게 알림 예약해줘",
+    "구매할 때 볼 점을 정리해줘",
+    "암호화 방식을 견줘줘",
+    "왜 그런지 더 알려줘!",
+    "Explain it in simpler words",
+  ])("fit: %s", (line) => expect(ok(line)).toBe(true));
+
+  it.each([
+    "https://example.com 요약해줘",
+    "example.com 내용을 요약해줘",
+    "mom@example.com에 쓸 글 다듬어줘",
+    "1번 출처 [1]을 더 설명해줘",
+    "**표로** 정리해줘",
+    "- 표로 정리해줘",
+    "1. 표로 정리해줘",
+    "• 표로 정리해줘",
+    '"표로 정리해줘"',
+    "`표로` 정리해줘",
+    "[숨김] 일정을 표로 정리해줘",
+    "[redacted] 일정을 정리해줘",
+    " 앞에 빈칸이 있는 말이야",
+    "뒤에 빈칸이 있는 말이야 ",
+    "빈칸이  두 개 있는 말이야",
+    "탭이\t들어간 말을 정리해줘",
+    "안 보이는 글자\u200b가 있는 말",
+    "표로 정리해줘. 영어로도 옮겨줘",
+    "표로 정리할까? 영어로 옮길까?",
+    "표로 정리해 드릴까요?",
+    "더 자세히 알려드릴게요",
+  ])("dropped whole: %s", (line) => {
+    expect(ok(line)).toBe(false);
+    expect(cleanNext(`${line}\n${two[0]}`, [])).toEqual([two[0]]);
+  });
+
+  it.each([
+    "이 대화를 지워줘",
+    "오래된 파일을 삭제해줘",
+    "이 글을 가족에게 공유해줘",
+    "공유 링크를 만들어줘",
+    "이 상품을 바로 구매해줘",
+    "장바구니를 결제해줘",
+    "운동화 하나 사 줘",
+    "삼성전자 열 주 매수해줘",
+    "내 생일을 기억해줘",
+    "이걸 메모리에 넣어줘",
+    "와이파이 비밀번호를 알려줘",
+    "API 키를 어디에 넣는지 알려줘",
+    "고양이 그림 그려줘",
+    "여행 사진으로 이미지 만들어줘",
+    "소개 영상을 만들어줘",
+    "Delete this conversation now",
+    "Share this with my family",
+    "Buy the cheaper one for me",
+    "Remember my birthday for me",
+    "Tell me the admin password",
+    "Create an image of a cat",
+  ])("never suggested: %s", (line) => expect(ok(line)).toBe(false));
+
+  it("nothing said before, nothing twice", () => {
+    const asked = ["다른 질문", "표로 정리해줘!", "방금 질문"];
+    expect(cleanNext("표로 정리해 줘\n영어로 옮겨줘\n영어로 옮겨줘.\n더 짧게 줄여줘", asked)).toEqual([
+      "영어로 옮겨줘",
+      "더 짧게 줄여줘",
+    ]);
+  });
+
+  it("a caught one is dropped whole, the others stay", () => {
+    knownSecrets.add("합성시험값12345");
+    expect(cleanNext(`합성시험값12345 표로 정리해줘\n${two[0]}`, [])).toEqual([two[0]]);
+    expect(cleanNext(`이어지는 말 합성시험값\n12345 표로 정리해줘\n${two[0]}`, [])).toEqual([]);
+    expect(cleanNext(`이어지는 말 합성시험값\n없음\n12345 표로 정리해줘`, [])).toEqual([]);
+  });
+});
+
+describe("what the model is given (C10)", () => {
+  it("the last question and the answer's two ends; what was made; never the questions before", () => {
+    const long = `앞${"가".repeat(3000)}뒤`;
+    const turn = nextTurn({
+      asked: ["첫 질문", "둘째 질문", "너".repeat(1200)],
+      answer: [
+        ...text(long),
+        { type: "artifact_ref", artifactId: "a" },
+        { type: "table", columns: [], rows: [] } as unknown as MessagePart,
+      ],
+    });
+    expect(turn).not.toMatch(/첫 질문|둘째 질문/);
+    expect(turn.match(/너/g)).toHaveLength(1000);
+    expect(turn.match(/가/g)).toHaveLength(NEXT_ANSWER_CHARS * 2 - 2);
+    expect(turn).toContain("<answer>\n앞가");
+    expect(turn).toContain("가뒤\n</answer>");
+    expect(turn).toContain("<made>문서나 차트, 표</made>");
+    expect(nextTurn({ asked: ["질문"], answer: text("짧은 답") })).toBe(
+      `${NEXT_MARKER}\n<question>\n질문\n</question>\n<answer>\n짧은 답\n</answer>`,
+    );
+  });
+
+  it("masked whole, and only then cut", () => {
+    knownSecrets.add("합성시험값67890");
+    const value = "합성시험값67890";
+    const turn = nextTurn({
+      asked: [`${"나".repeat(995)}${value} 뒤`],
+      answer: text(`${"가".repeat(1495)}${value}${"다".repeat(900)}${value}${"라".repeat(1485)}`),
+    });
+    expect(turn).not.toMatch(/합성|시험|6789/);
+  });
+});
+
+const closers: (() => Promise<unknown> | unknown)[] = [];
+afterEach(async () => {
+  vi.restoreAllMocks();
+  while (closers.length) await closers.pop()!();
+});
+const Q = "이 기사 어때?";
+const until = async (f: () => boolean) => {
+  for (let i = 0; i < 400 && !f(); i++) await new Promise((r) => setTimeout(r, 10));
+  expect(f()).toBe(true);
+};
+
+/** The whole server with Claude's models (the cheap one among them) on a connection of the owner's. */
+async function app(next: FakeStep[] | (() => FakeStep[]) = [{ text: two.join("\n") }], answer = "답이에요.") {
+  const script: FakeScript = (i) =>
+    i.text.startsWith(NEXT_MARKER)
+      ? [
+          ...(typeof next === "function" ? next() : next),
+          { usage: { inputTokens: 1200, outputTokens: 80, costUsd: 0 } },
+        ]
+      : i.text.startsWith(TITLE_MARKER)
+        ? [{ delayMs: 300 }, { text: "새로 지은 제목" }]
+        : [{ text: answer }];
+  const claude = new FakeRuntime({ models: CLAUDE_MODELS, needsConnection: true, script });
+  const runtimes = new RuntimeRegistry({ minContextWindow: 0 });
+  runtimes.register(claude);
+  const lines: string[] = [];
+  const logStream = new Writable({ write: (c, _e, cb) => (lines.push(String(c)), cb()) });
+  const t = await startContextApp(runtimes, { closers, logStream });
+  const connection = t.connect("claude-code");
+  const post = (who: keyof typeof t.f.cookies, url: string, payload: object = {}) =>
+    t.app.inject({
+      method: "POST",
+      url,
+      headers: {
+        host: "localhost:3000",
+        cookie: t.f.cookies[who],
+        origin: "http://localhost:3000",
+        [CSRF_HEADER]: "1",
+      },
+      payload,
+    });
+  const url = (c: string, m: string) => `/api/conversations/${c}/messages/${m}/next`;
+  const ask = (c: string, m: string) => post("owner", url(c, m));
+  const items = async (c: string, m: string) => {
+    const r = await ask(c, m);
+    expect(r.statusCode, r.body).toBe(200);
+    return r.json<{ items: string[] }>().items;
+  };
+  /** A conversation with one answered question. */
+  const answered = async (q = Q) => {
+    const c = t.app.conversations!.create(t.f.users.owner.id, { title: "시험" }).id;
+    const run = await t.send(c, q);
+    return { c, run, m: run.assistantMessageId };
+  };
+  const asked = () => claude.turnLog.filter((x) => x.input.startsWith(NEXT_MARKER));
+  const ctx = () => claude.contexts.filter((x) => x.systemPrompt.startsWith(NEXT_INSTRUCTIONS)).at(-1)!;
+  const policy = (models: string[]) =>
+    t.app.connections!.store.setPolicy(t.f.users.owner.id, {
+      runtime: "claude-code",
+      allowed: true,
+      models,
+      efforts: "all",
+      allowPersonal: true,
+      allowShared: true,
+    });
+  const all = () => ({
+    messages: t.db.$client.prepare("select * from messages").all(),
+    runs: t.db.$client.prepare("select * from runs").all(),
+    conversations: t.db.$client.prepare("select * from conversations").all(),
+    connection: t.app.connections!.store.get(connection.id),
+    limits: t.app.connections!.store.limits(connection.id),
+  });
+  return { ...t, claude, connection, post, url, ask, items, answered, asked, ctx, policy, all, lines };
+}
+type T = Awaited<ReturnType<typeof app>>;
+
+describe("asked for by the page that saw the answer end (C7, C10, C13)", () => {
+  it("one tool-less, one-off question to the cheap model on the answer's connection; nothing is stored", async () => {
+    const t = await app();
+    t.db.$client
+      .prepare("update connections set credential_version = 7, credential_base_version = 5 where id = ?")
+      .run(t.connection.id);
+    const { c, m } = await t.answered();
+    const before = t.all();
+    expect(await t.items(c, m)).toEqual(two);
+    expect(t.asked()).toHaveLength(1);
+    expect(t.asked()[0]!.model).toBe("claude-haiku-5-5");
+    expect(t.ctx()).toMatchObject({
+      connectionId: t.connection.id,
+      connectionVersion: 7,
+      tools: [],
+      history: [],
+      ephemeral: true,
+      systemPrompt: NEXT_INSTRUCTIONS,
+    });
+    expect(t.ctx().mcp).toBeUndefined();
+    expect(t.all()).toEqual(before);
+    // The next question's session knows nothing of them either.
+    await t.send(c, "다음 질문이야");
+    expect(JSON.stringify(t.claude.turnLog.at(-1))).not.toContain(two[0]);
+  });
+
+  it("each time a usage record and a count of its own; a press is counted; never a word of them", async () => {
+    const t = await app();
+    const { c, m } = await t.answered();
+    await t.items(c, m);
+    await t.items(c, m);
+    const used = await t.post("owner", t.url(c, m), { used: true });
+    expect([used.statusCode, used.json()]).toEqual([200, { items: [] }]);
+    expect((await t.post("owner", t.url(c, m), { other: 1 })).statusCode).toBe(400);
+    expect(t.asked()).toHaveLength(2);
+    const rows = t.db.select().from(usageRecords).all();
+    expect(rows.filter((r) => r.purpose === "next").map((r) => r.conversationId)).toEqual([c, c]);
+    const logged = t.lines.map((l) => JSON.parse(l) as Record<string, unknown>);
+    expect(logged.flatMap((l) => (l.msg === "next.given" ? [l.count] : []))).toEqual([2, 2]);
+    expect(logged.filter((l) => l.msg === "next.used")).toHaveLength(1);
+    expect(t.lines.join("") + JSON.stringify(rows)).not.toMatch(/표로 정리|알림 예약|이 기사/);
+  });
+
+  it("asked for twice at once, written once", async () => {
+    const t = await app([{ delayMs: 80 }, { text: two[0]! }]);
+    const { c, m } = await t.answered();
+    expect(await Promise.all([t.items(c, m), t.items(c, m)])).toEqual([[two[0]], [two[0]]]);
+    expect(t.asked()).toHaveLength(1);
+  });
+
+  it("the youth guideline goes along for a youth account", async () => {
+    const t = await app();
+    t.db.$client.prepare("update users set youth = 1 where id = ?").run(t.f.users.owner.id);
+    const { c, m } = await t.answered();
+    await t.items(c, m);
+    expect(t.ctx().systemPrompt).toBe(`${NEXT_INSTRUCTIONS}\n\n${defaultTemplates().youth.body}`);
+  });
+
+  it("a caught one is dropped whole, the others stay — asked for over HTTP", async () => {
+    const t = await app(() => [{ delayMs: 80 }, { text: `합성시험값24680 정리해줘\n${two[0]}` }]);
+    const { c, m } = await t.answered();
+    const got = t.items(c, m);
+    await until(() => t.asked().length === 1);
+    knownSecrets.add("합성시험값24680");
+    expect(await got).toEqual([two[0]]);
+  });
+});
+
+describe("who may ask, and about what (C2, C11)", () => {
+  it("another's 403, a message not there 404, one not the last said none", async () => {
+    const t = await app();
+    const { c, m } = await t.answered();
+    const other = await t.answered();
+    for (const who of ["stranger", "admin"] as const)
+      expect((await t.post(who, t.url(c, m))).statusCode).toBe(403);
+    const shared = await t.post("owner", `/api/conversations/${c}/shares`, {
+      target: { audience: "family" },
+      mode: "live",
+    });
+    expect(shared.statusCode, shared.body).toBe(201);
+    expect((await t.post("shared", t.url(c, m))).statusCode).toBe(403);
+    expect((await t.ask(c, other.m)).statusCode).toBe(404);
+    expect((await t.ask("none", m)).statusCode).toBe(404);
+    const question = t.app.conversations!.messages(c, { limit: 5 }).find((x) => x.role === "user")!.id;
+    expect(await t.items(c, question)).toEqual([]);
+    await t.send(c, "다음 질문이야");
+    expect(await t.items(c, m)).toEqual([]);
+    expect(t.asked()).toHaveLength(0);
+  });
+
+  it.each(["schedule", "meeting"] as const)("none in a %s conversation", async (kind) => {
+    const t = await app();
+    const { c, m } = await t.answered();
+    t.db.$client.prepare("update conversations set kind = ? where id = ?").run(kind, c);
+    expect(await t.items(c, m)).toEqual([]);
+    expect(t.asked()).toHaveLength(0);
+  });
+
+  it.each(["stopped", "error", "streaming"])("none for an answer that is %s", async (status) => {
+    const t = await app();
+    const { c, m } = await t.answered();
+    t.db.$client.prepare("update messages set status = ? where id = ?").run(status, m);
+    expect(await t.items(c, m)).toEqual([]);
+    expect(t.asked()).toHaveLength(0);
+  });
+
+  it.each(["interrupted", "error", "timeout"])("none when its run ended as %s", async (status) => {
+    const t = await app();
+    const { c, m } = await t.answered();
+    t.db.$client.prepare("update runs set status = ?").run(status);
+    expect(await t.items(c, m)).toEqual([]);
+    expect(t.asked()).toHaveLength(0);
+  });
+
+  it("none for an answer that asks back; some in a copied conversation of one's own", async () => {
+    const t = await app(undefined, "어느 쪽이 궁금하세요?");
+    const a = await t.answered();
+    expect(await t.items(a.c, a.m)).toEqual([]);
+    const u = await app();
+    const b = await u.answered();
+    u.db.$client.prepare("update conversations set kind = 'fork' where id = ?").run(b.c);
+    expect(await u.items(b.c, b.m)).toEqual(two);
+  });
+});
+
+describe("none when they cannot be had; the answer and the connection stay as they were (C3)", () => {
+  it.each<[string, FakeStep[]]>([
+    ["a failure", [{ fail: "x" }]],
+    ["a login refused", [{ fail: "x", code: "runtime_auth" }]],
+    ["a limit", [{ limit: "한도" }]],
+    ["cut short after one", [{ text: `${two[0]}\n` }, { fail: "x" }]],
+    ["a limit after one", [{ text: `${two[0]}\n` }, { limit: "한도" }]],
+    ["nothing to suggest", [{ text: "없음" }]],
+  ])("%s", async (_, next) => {
+    const t = await app(next);
+    const { c, m } = await t.answered();
+    const before = t.all();
+    expect(await t.items(c, m)).toEqual([]);
+    expect(t.asked()).toHaveLength(1);
+    expect(t.all()).toEqual(before);
+    expect(t.lines.join("")).not.toContain("next.given");
+  });
+
+  it("15 seconds are up: what came until then is not used", async () => {
+    const timer = vi.spyOn(realClock, "timer");
+    const t = await app([{ text: `${two[0]}\n` }, { delayMs: 4000 }]);
+    const { c, m } = await t.answered();
+    const before = t.all();
+    const got = t.items(c, m);
+    await until(() => t.asked().length === 1);
+    await new Promise((r) => setTimeout(r, 30));
+    timer.mock.calls.find(([ms]) => ms === NEXT_TIMEOUT_MS)![1]();
+    expect(await got).toEqual([]);
+    expect(t.ctx().signal!.aborted).toBe(true);
+    expect(t.all()).toEqual(before);
+  });
+
+  it.each<[string, (t: T) => unknown]>([
+    ["the cheap model not allowed any more", (t) => t.policy(["claude-opus-5-5"])],
+    ["the connection gone", (t) => t.app.connections!.store.disconnect(t.connection.id)],
+  ])("%s since the answer: no model is asked", async (_, change) => {
+    const t = await app();
+    const { c, m } = await t.answered();
+    change(t);
+    expect(await t.items(c, m)).toEqual([]);
+    expect(t.asked()).toHaveLength(0);
+  });
+
+  it("the answer's own model is the cheap one: asked only while it is allowed", async () => {
+    const t = await app();
+    const c = t.app.conversations!.create(t.f.users.owner.id, { title: "시험" }).id;
+    const run = await t.send(c, Q, { model: "claude-haiku-5-5" });
+    expect(run.model).toBe("claude-haiku-5-5");
+    expect(await t.items(c, run.assistantMessageId)).toEqual(two);
+    t.policy(["claude-opus-5-5"]);
+    expect(await t.items(c, run.assistantMessageId)).toEqual([]);
+    expect(t.asked()).toHaveLength(1);
+  });
+
+  it("a runtime with no cheap model: none", async () => {
+    const t = await app();
+    const { c, m } = await t.answered();
+    const caps = t.claude.capabilities();
+    vi.spyOn(t.claude, "capabilities").mockReturnValue({
+      ...caps,
+      models: caps.models.map((x) => ({ ...x, cheap: false })),
+    });
+    expect(await t.items(c, m)).toEqual([]);
+    expect(t.asked()).toHaveLength(0);
+  });
+
+  it("a new key since the answer: the version the answer had is asked with (the store no longer gives it)", async () => {
+    const t = await app();
+    const { c, m, run } = await t.answered();
+    t.db.$client
+      .prepare("update connections set credential_version = 9, credential_base_version = 9 where id = ?")
+      .run(t.connection.id);
+    await t.items(c, m);
+    expect(run.connectionVersion).not.toBe(9);
+    expect(t.ctx().connectionVersion).toBe(run.connectionVersion);
+  });
+});
+
+describe("what stops them (C5, C11)", () => {
+  const slow: FakeStep[] = [{ delayMs: 4000 }, { text: two[0]! }];
+  /** Being written for an answer: then `stop`; they end at once, with none. */
+  async function stopped(stop: (t: T, c: string, m: string) => unknown, status = 200) {
+    const t = await app(slow);
+    const { c, m } = await t.answered();
+    const got = t.ask(c, m);
+    await until(() => t.asked().length === 1);
+    const signal = t.ctx().signal!;
+    expect(signal.aborted).toBe(false);
+    const at = Date.now();
+    await stop(t, c, m);
+    const r = await got;
+    expect(Date.now() - at).toBeLessThan(3000);
+    expect([r.statusCode, signal.aborted]).toEqual([status, true]);
+    if (status === 200) expect(r.json()).toEqual({ items: [] });
+  }
+
+  it("the next message", () => stopped((t, c) => t.send(c, "다음 질문이야")));
+  it("the question edited", () =>
+    stopped((t, c) =>
+      t.edit(
+        c,
+        t.app.conversations!.messages(c, { limit: 5 }).find((x) => x.role === "user")!.id,
+        "고친 질문",
+      ),
+    ));
+  it("the answer made again", () => stopped((t, c, m) => t.regenerate(c, m)));
+  it("깊이 조사 asked", () =>
+    stopped((t, c) =>
+      t.app.research!.start({ conversationId: c, userId: t.f.users.owner.id, text: "깊이 조사해 줘" }),
+    ));
+  it("the conversation deleted", () => stopped((t, c) => t.app.conversations!.delete(c), 403));
+  it("the account turned off", () => stopped((t) => t.app.users!.deactivate(t.f.users.owner.id), 403));
+  it("the connection cut", () => stopped((t) => t.app.runs!.stopConnection(t.connection.id)));
+  it("the server stopping", () => stopped((t) => t.app.runs!.shutdown()));
+
+  it("signed out meanwhile: refused, whatever was written", async () => {
+    const t = await app([{ delayMs: 150 }, { text: two[0]! }]);
+    const { c, m } = await t.answered();
+    const got = t.ask(c, m);
+    await until(() => t.asked().length === 1);
+    expect((await t.post("owner", "/api/auth/logout")).statusCode).toBeLessThan(300);
+    const r = await got;
+    expect([r.statusCode, r.body.includes(two[0]!)]).toEqual([403, false]);
+  });
+
+  it("the next message leaves a title being written alone", async () => {
+    const t = await app();
+    const c = t.app.conversations!.create(t.f.users.owner.id).id;
+    const long = "관심 종목 세 개의 지난 석 달 수익률을 비교해서 표로 보여줘";
+    await t.send(c, long);
+    await until(() => t.claude.turnLog.some((x) => x.input.startsWith(TITLE_MARKER)));
+    await t.send(c, "다음 질문이야");
+    await until(() => t.app.conversations!.get(c)!.title === "새로 지은 제목");
+  });
+});

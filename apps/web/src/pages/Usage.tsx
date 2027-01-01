@@ -18,6 +18,7 @@ const PURPOSE: Record<UsageRecordView["purpose"], string> = {
   research: "깊이 조사",
   media: "미디어 생성",
   meeting_translation: "회의 번역",
+  next: "이어서 할 일",
 };
 
 function GroupTable({ groups, label }: { groups: UsageGroup[]; label: string }) {

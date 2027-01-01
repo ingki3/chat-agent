@@ -42,6 +42,7 @@ import {
   type ChangeSettingsRequest,
   ChatSettings,
   ConsumeFallbackNoticeResponse,
+  NextStepsResponse,
   CreateUserResponse,
   ACCOUNT_HEADER,
   CSRF_HEADER,
@@ -817,6 +818,15 @@ export const conversations = {
         "Idempotency-Key": newKey(),
       }),
     ),
+  /** 이어서 할 일 (#668): what to do after this answer, written now — or none. */
+  nextSteps: async (id: string, messageId: string, signal: AbortSignal) =>
+    read(
+      NextStepsResponse,
+      await ask("POST", `/api/conversations/${enc(id)}/messages/${enc(messageId)}/next`, {}, {}, signal),
+    ).items,
+  /** One of them was sent: counted, nothing more. */
+  nextUsed: async (id: string, messageId: string) =>
+    call("POST", `/api/conversations/${enc(id)}/messages/${enc(messageId)}/next`, { used: true }),
   activeRun: async (id: string, signal?: AbortSignal) => {
     const a = await ask("GET", `/api/conversations/${enc(id)}/active-run`, undefined, {}, signal);
     // `{ run: null }`: nothing running. Any other body is read inside, so a misfit keeps this answer's verdict.
