@@ -1,4 +1,5 @@
 import {
+  B64_EDGE,
   KNOWN_PLACEHOLDER,
   knownMasks,
   knownSafeEnd,
@@ -119,6 +120,48 @@ export function mayInsert(
     const p = joined.length - texts.slice(i).join("").length;
     return p <= safe && !ranges.some((r) => r.a < p && p < r.b);
   });
+}
+
+/** What every coded form `secrets/known.ts` reads begins with. What people say ("30%입니다", "2%p") is none. */
+const CODED = /\\|%[0-9A-Fa-f]/;
+
+/**
+ * #653: whether `words` may go in before `texts[i]`: not when they may bear on how this unit or the next is masked —
+ * the unit is then stored as it is today. What cannot be told is no:
+ * - none of the held words, the unit's own and `words` is coded text (`CODED`), nor is any made where two of them meet;
+ * - where they go in (without them, and with them) and where they end, the known ranges and what comes next
+ *   (`knownSafeEnd`, `B64_EDGE`) stay clear of that place;
+ * - the ranges known in the words there today are the same with them: none less, none more.
+ */
+export function mayAdd(
+  held: Held | undefined,
+  texts: readonly string[],
+  i: number,
+  words: readonly string[],
+  registry: KnownSecrets = knownSecrets,
+): boolean {
+  const before = [...(held?.parts ?? []).map((p) => p.raw), ...texts.slice(0, i)].join("");
+  const upTo = before + words.join("");
+  const after = texts.slice(i).join("");
+  if (CODED.test(before + after) || CODED.test(upTo + after)) return false;
+  const was = rangesOf(before + after, held?.masks ?? [], registry);
+  const now = rangesOf(upTo + after, held?.masks ?? [], registry);
+  const apart = (text: string, ranges: readonly Range[], p: number) => {
+    const safe = knownSafeEnd(text, registry);
+    const beside = !!registry.matcher() && B64_EDGE.test(text[p - 1] ?? "") && safe - p < 3;
+    return p <= safe && !beside && !ranges.some((r) => r.a < p && p <= r.b);
+  };
+  const more = upTo.length - before.length;
+  const today = now
+    .filter((r) => r.a < before.length || r.a >= upTo.length)
+    .map((r) => (r.a < before.length ? r : { ...r, a: r.a - more, b: r.b - more }));
+  return (
+    apart(before + after, was, before.length) &&
+    apart(upTo + after, now, before.length) &&
+    apart(upTo + after, now, upTo.length) &&
+    was.length === today.length &&
+    was.every((r, k) => r.a === today[k]!.a && r.b === today[k]!.b && r.marker === today[k]!.marker)
+  );
 }
 
 /** Masked words to append to one segment. */

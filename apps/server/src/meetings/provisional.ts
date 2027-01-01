@@ -1,4 +1,6 @@
+import { deflateSync } from "node:zlib";
 import { MEETING_LIMITS, MEETING_LIVE } from "@agentlee/shared";
+import { bytesMs } from "./pcm.js";
 
 /**
  * 회의록 모드's provisional lines (#286): the pure parts — no process, no file, no database. The tab's live PCM is kept
@@ -125,20 +127,30 @@ export function frameFeatures(pcm: Buffer): { db: number; zcr: number }[] {
   return out;
 }
 
-/** Where the speech of this PCM is (P3): how much, where it last ends, and how much of it to send. */
-export function speechIn(pcm: Buffer): Speech {
+/** Which 20 ms frames of this PCM have speech (the three conditions above). */
+function speechFrames(pcm: Buffer): boolean[] {
   const f = frameFeatures(pcm);
-  const n = pcm.length >> 1;
-  let voiced = 0;
-  let lastVoiced = 0;
   const dip = (i: number, from: number, to: number) => {
     for (let j = Math.max(0, from); j < Math.min(f.length, to); j++)
       if (f[j]!.db <= f[i]!.db - GUARD_REL_DB) return true;
     return false;
   };
-  for (const [i, x] of f.entries()) {
-    if (x.db < GUARD_ABS_DB || x.zcr > GUARD_MAX_ZCR) continue;
-    if (!dip(i, i - GUARD_SIDE_FRAMES, i) || !dip(i, i + 1, i + 1 + GUARD_SIDE_FRAMES)) continue;
+  return f.map(
+    (x, i) =>
+      x.db >= GUARD_ABS_DB &&
+      x.zcr <= GUARD_MAX_ZCR &&
+      dip(i, i - GUARD_SIDE_FRAMES, i) &&
+      dip(i, i + 1, i + 1 + GUARD_SIDE_FRAMES),
+  );
+}
+
+/** Where the speech of this PCM is (P3): how much, where it last ends, and how much of it to send. */
+export function speechIn(pcm: Buffer): Speech {
+  const n = pcm.length >> 1;
+  let voiced = 0;
+  let lastVoiced = 0;
+  for (const [i, x] of speechFrames(pcm).entries()) {
+    if (!x) continue;
     voiced += Math.min(GUARD_FRAME, n - i * GUARD_FRAME);
     lastVoiced = Math.min(n, (i + 1) * GUARD_FRAME);
   }
@@ -351,6 +363,77 @@ export function missedWords(
     const said = own.map((s) => s.text).join(" ");
     return onlyPhrases(letters(said.normalize("NFC"))) || hasWord(segments, a, said) ? [] : own;
   });
+}
+
+/** A stretch with no words this long, with this much speech in it, is one whose words are missing (#653). */
+const UNSAID_MIN_MS = 3000;
+const UNSAID_SPEECH_MS = 1500;
+/** A segment this long accounts for no more sound than its letters take, slowly said, and a second more. */
+const UNSAID_LONG_MS = 20_000;
+const UNSAID_LETTER_MS = 400;
+const UNSAID_SLACK_MS = 1000;
+/** Of the stretch, the part the speaker model must hear a voice in; the letters a second its words have at least. */
+const UNSAID_VOICE = 0.6;
+const UNSAID_LETTERS_S = 2;
+/** Text that packs tighter than this repeats itself (Whisper's own limit, which its first answer alone does not get). */
+const UNSAID_REPEATS = 2.4;
+
+/** Letters and digits, composed (a decomposed syllable is one letter), in code points. */
+const letterCount = (s: string) => [...letters(s.normalize("NFC"))].length;
+
+/**
+ * #653: the first stretch (whole ms, in the time of the sound sent) that has speech in it and no words: Whisper now
+ * and then ends its answer after a sentence, or jumps over some. `segments`: all the unit's words as they stand (#465's
+ * short ones too), in any order.
+ */
+export function unsaid(pcm: Buffer, segments: readonly Said[]): { from: number; to: number } | undefined {
+  const end = bytesMs(pcm.length);
+  const frameMs = GUARD_FRAME / SAMPLES_PER_MS;
+  const byStart = [...segments].sort((a, b) => a.start - b.start).concat({ start: end, end, text: "" });
+  let speech: boolean[] | undefined;
+  let at = 0;
+  for (const s of byStart) {
+    if (s.start - at >= UNSAID_MIN_MS) {
+      speech ??= speechFrames(pcm);
+      const n = speech.slice(Math.ceil(at / frameMs), Math.floor(s.start / frameMs)).filter(Boolean).length;
+      if (n * frameMs >= UNSAID_SPEECH_MS) return { from: at, to: s.start };
+    }
+    const slow = s.start + letterCount(s.text) * UNSAID_LETTER_MS + UNSAID_SLACK_MS;
+    at = Math.max(at, s.end - s.start < UNSAID_LONG_MS ? s.end : Math.min(s.end, slow));
+  }
+  return undefined;
+}
+
+/**
+ * #653: whether the speaker model heard a voice in most of a stretch of `ms`: the union of its voices (seconds in the
+ * stretch), whoever speaks, as they are — no pause between them filled. An answer more than 20 ms past the end: no
+ * (in whole samples, as `saidAlone`).
+ */
+export function mostlyVoice(voices: readonly { start: number; end: number }[], ms: number): boolean {
+  const n = ms * SAMPLES_PER_MS;
+  if (voices.some((v) => sample(v.end) > n + GUARD_FRAME)) return false;
+  let said = 0;
+  let at = 0;
+  for (const v of [...voices].sort((a, b) => a.start - b.start)) {
+    const [from, to] = [Math.max(at, sample(v.start)), Math.min(n, sample(v.end))];
+    said += Math.max(0, to - from);
+    at = Math.max(at, to);
+  }
+  return said >= n * UNSAID_VOICE;
+}
+
+/** #653: whether a stretch's words may be taken: enough of them for its `ms`, not one thing over and over. */
+export function plausible(words: readonly Said[], ms: number): boolean {
+  const text = words
+    .map((w) => w.text)
+    .join(" ")
+    .normalize("NFC");
+  const bytes = Buffer.from(text);
+  return (
+    letterCount(text) >= (ms / 1000) * UNSAID_LETTERS_S &&
+    bytes.length <= deflateSync(bytes).length * UNSAID_REPEATS &&
+    !onlyPhrases(text)
+  );
 }
 
 export type RawSegment = { start: number; end: number; text: string };

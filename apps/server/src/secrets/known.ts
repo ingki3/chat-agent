@@ -716,7 +716,7 @@ function scan(text: string, m: Compiled, mode: ScanMode = "plain", ctl?: ScanCtl
 }
 
 /** Base64 (both alphabets) and padding characters. */
-const B64_EDGE = /[A-Za-z0-9+/_=-]/;
+export const B64_EDGE = /[A-Za-z0-9+/_=-]/;
 
 function merge(found: [number, number][]): [number, number][] {
   found.sort((a, b) => a[0] - b[0] || b[1] - a[1]);
