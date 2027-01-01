@@ -1,4 +1,4 @@
-import { hasMask, publicParts, sentenceSpans, type MessagePart } from "@agentlee/shared";
+import { hasMask, MARKER_TOKEN, publicParts, type MessagePart } from "@agentlee/shared";
 import { messageText } from "../runtime/context.js";
 import { realClock } from "../research/clock.js";
 import { runStep, type StepDeps, type StepSpec } from "../research/step.js";
@@ -38,35 +38,33 @@ const OUTPUT_CHARS = 2000;
 
 const chars = (s: string) => Array.from(s);
 
-/** Whether an answer is worth suggestions: not a research card, nothing empty, nor a short one that asks the user. */
+/**
+ * Whether an answer is worth suggestions: not a research card, nothing empty, nor a short one that asks the user — one
+ * with a question mark after its last letter or digit. Its source numbers (`[1]`) are none, nor the faces made of one.
+ */
 export function wantsNext(parts: readonly MessagePart[]): boolean {
   if (parts.some((p) => p.type === "research")) return false;
   const text = messageText(parts).trim();
-  // Its last sentence (a source number or a face after it is none): a question mark, and no word after that.
-  const last = sentenceSpans(text, true)
-    .map((r) => text.slice(r.start, r.end))
-    .findLast((s) => /[\p{L}\p{N}]/u.test(s));
-  return !!text && !(chars(text).length < ASKS_BACK_CHARS && /[?？]\P{L}*$/u.test(last ?? ""));
+  const said = text.replace(MARKER_TOKEN, "").replace(/[\d#*]\ufe0f?\u20e3|ℹ/gu, "");
+  return !!text && !(chars(text).length < ASKS_BACK_CHARS && /[?？❓❔⁇⁈⁉][^\p{L}\p{N}]*$/u.test(said));
 }
 
 /**
- * How a line may look — a narrow shape rather than a list of what is wrong; one good line too few is fine. It starts
- * with a letter, a digit or an opening quote (no list's mark, `ㅇ` and `o ` among them), ends with a letter, a digit or
- * a sentence's end, and has nothing in between but words and plain punctuation: no slash, `@`, bracket, symbol or face.
+ * How a line may look: one sentence of plain words with a single space between them, and nothing else. What is not
+ * named here is not shown, whatever it is; one good line too few is fine (`3.5`, `C#`, `don't`, `更`).
  */
-const SHAPE =
-  /^(?![\u3130-\u318f]|[oO] )[\p{L}\p{Nd}"'“‘「『](?:[\p{L}\p{M}\p{Nd} .,!?%()'"“”‘’「」『』~·:&+$₩€℃。、，！？-]*[\p{L}\p{M}\p{Nd}.!?%)。！？])$/u;
-/** Yet not: */
-const UNFIT = [
-  // a dot or a colon but between two digits, or a dot at the end — an address, a label, two sentences run together
-  /(?<!\d)(?:\.(?!$)|:)|\.(?!\d|$)|:(?!\d)|\d\.\d+\.\d/,
-  // a list's `1)`, a dash between words, `~~`
-  /^[^(]*\)| -|- |~~/,
-  // all of it in quotes, or a quote left open
-  /^["'“‘「『](?!.*["'”’」』].*[\p{L}\p{N}])/u,
-  // blanks that are double; characters nobody sees
-  /\s\s|\p{DI}/u,
-];
+export const SHAPE = (() => {
+  // letters and digits, a comma between two digits, a percent after one; or a time, and what is said of it (`8:30에`)
+  const run = String.raw`(?:(?:[01]?\d|2[0-3]):[0-5]\d[가-힣]*|(?:[가-힣A-Za-z\d]|(?<=\d),(?=\d)|(?<=\d)%(?![A-Za-z\d]))+)`;
+  // joined: `3~4개`, `한·일`, `2-page`; no digit to Hangul, as a list's number would be (`1-표로`)
+  const plain = String.raw`${run}(?:(?!(?<=\d).[가-힣])[~·-]${run})*`;
+  const list = (word: string) => `${word}(?:,? ${word})*`;
+  const quoted = ['""', "''", "“”", "‘’", "「」", "『』"].map(([l, r]) => l + list(plain) + r).join("|");
+  const held = String.raw`(?:${quoted}|\(${list(plain)}\))`;
+  const word = `(?:${plain}(?:${held}(?:${plain})?)*|(?:${held}(?:${plain})?)+)`;
+  // Not in a bracket at the start, nor all of it in quotes; `o` is how a list's round mark is typed.
+  return new RegExp(String.raw`^(?!\(|[oO] |${list(held)}[.?!]?$)${list(word)}[.?!]?$`, "u");
+})();
 /** The helper's words, not the user's. */
 const OFFERS = /드릴까요|드릴게요|드리겠|드려요|드립니다/;
 
@@ -89,8 +87,6 @@ const fit = (line: string) => {
     n >= MIN_CHARS &&
     n <= MAX_CHARS &&
     SHAPE.test(line) &&
-    !UNFIT.some((r) => r.test(line)) &&
-    sentenceSpans(line).length === 1 &&
     !OFFERS.test(line) &&
     !REFUSED.some((r) => r.test(line))
   );
