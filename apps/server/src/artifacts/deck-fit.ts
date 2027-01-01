@@ -15,13 +15,21 @@ export const maybeDeck = (html: string): boolean => new RegExp(DECK).test(html);
  * with the first column again, in the largest letters that need no more of them and cut no word. Cells are only copied
  * whole: no text of its own. When that would push out of the picture (`height`, CSS px) a slide or a row of such a table that was
  * whole in it, all of them get the smallest letters; it says "ok", or "tall" when even so one is pushed out. A page
- * whose own `main`, as the browser read it, is not a deck's is not touched.
+ * whose own `main`, as the browser read it, is not a deck's is not touched. First, in a PDF of the report style, it
+ * sees that no page is left empty.
  */
 export const fitTables = (height: number): string => `(() => {
   const main = document.querySelector("main");
   if (!main || !new RegExp(${JSON.stringify("^" + DECK)}).test(main.outerHTML)) return "ok";
   const print = matchMedia("print").matches, least = print ? 14 : 12, slides = [...main.children], made = [];
   const shown = (e) => print || e.getBoundingClientRect().bottom <= ${height};
+  // The report style's page number stands before the heading: what has no room under it took the heading along, and left
+  // the number alone on a page. A first block goes on to the next page between its items; a chart (one drawing), or an item,
+  // moves there by itself. Nor does the space under the last block, which shows nothing, take a page.
+  if (print) {
+    for (const e of main.querySelectorAll(".st-conclusion header h2,.st-conclusion .bd>:is(.vz,.callout):first-child")) Object.assign(e.style, { breakInside: "auto", breakAfter: "auto" });
+    for (const e of main.querySelectorAll(".st-conclusion .bd>:last-child")) e.style.marginBottom = "0";
+  }
   // Marked, not remembered: a row's copies have it too.
   for (const e of [...slides, ...main.querySelectorAll("tr")]) if (shown(e)) e.dataset.shown = "";
   const kept = () => [...slides, ...made.flatMap((p) => [...p.rows])].every((e) => !("shown" in e.dataset) || shown(e));
