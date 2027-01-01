@@ -94,3 +94,22 @@ export function evidenceProblem(e: Evidence, code: string | undefined): string |
     return `${where}: \`${e.outer}\` 안에서 \`${e.name}\`을(를) 쓰지 않는다. 지금 쓰는 자리의 바깥 이름으로 고친다.`;
   return undefined;
 }
+
+/** `it`, `test`, and what they give with a table or a condition (`it.each(…)`, `it.skipIf(…)`): never `it.skip`. */
+const isTest = (n: ts.Node): boolean =>
+  ts.isIdentifier(n)
+    ? n.text === "it" || n.text === "test"
+    : ts.isPropertyAccessExpression(n)
+      ? /^(each|for|skipIf|runIf|only)$/.test(n.name.text) && isTest(n.expression)
+      : ts.isCallExpression(n)
+        ? isTest(n.expression)
+        : ts.isTaggedTemplateExpression(n) && isTest(n.tag);
+
+/** #725: the whole names of the tests `code` calls, as written there (`%s` and `${…}` too); a comment holds none. */
+export const testNames = (file: string, code: string): string[] =>
+  find(parse(file, code), (n) => ts.isCallExpression(n) && isTest(n.expression)).flatMap((n) => {
+    const name = (n as ts.CallExpression).arguments[0];
+    if (!name) return [];
+    if (ts.isStringLiteralLike(name)) return [name.text];
+    return ts.isTemplateExpression(name) ? [name.getText().slice(1, -1)] : [];
+  });

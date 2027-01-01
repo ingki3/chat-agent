@@ -102,7 +102,8 @@
 
 ## 레지스트리 (코드)
 - `packages/shared/src/answer-components.ts`의 `ANSWER_COMPONENTS`: 규약대로 만든 구성 요소의 항목 — 메시지 형태(F2), 값의 출처(F3), 정책(F7), 합의한 예외(F6), T1~T6마다 시험(F9). 지도, 금융 차트, 시각 블록, 답변 그림, 다이어그램 다섯이다. 최대 개수가 `null`이면 정한 것이 없다는 뜻이다.
-- 같은 파일의 `NOT_COMPONENTS`: 구성 요소가 아닌 메시지 파트와 비워 둘 수 있는 필드(안쪽의 것도)를 이름 하나하나와 까닭으로 적는다. **답변에 새 파트나 필드를 더하면 두 목록 가운데 하나에 먼저 적는다.** `apps/server/test/answer-catalog.test.ts`가 메시지 스키마를 읽어 두 목록과 양쪽으로 견주고, 빠진 이름과 할 일을 말한다(#608). 파트와 필드의 이름은 비우지 않고 `.`, `[`, `]`를 쓰지 않는다. 그런 이름, 두 자리가 같은 이름이 되는 것, 이 시험이 읽을 줄 모르는 스키마 꼴은 지나치지 않고 그 자리와 목록에 올리는 방법을 말하며 실패한다. 늘 있어야 하는 새 필드는 이름과 꼴만 보고 목록에 올리라고 하지 않는다(여러 꼴 가운데 하나에만 있는 필드는 비워 둘 수 있는 것으로 센다). 이미 있는 필드의 값이 바뀌는 것은 보지 않는다. 메시지에 남지 않고 화면에만 그리는 것은 이 시험이 보지 못한다.
+- `packages/shared/src/answer-cards.ts`의 `ANSWER_CARDS`: 상태가 바뀌거나 누르는 카드 여섯의 항목(#725). 아래 '카드'에 규칙과 표가 있고, `apps/server/test/answer-cards.test.ts`가 확인한다.
+- `answer-components.ts`의 `NOT_COMPONENTS`: 구성 요소가 아닌 메시지 파트와 비워 둘 수 있는 필드(안쪽의 것도, 메시지 자체의 것도)를 이름 하나하나와 까닭으로 적는다. **답변에 새 파트나 필드를 더하면 세 목록 가운데 하나에 먼저 적는다.** `apps/server/test/answer-catalog.test.ts`가 메시지 스키마를 읽어 세 목록과 양쪽으로 견주고, 빠진 이름과 할 일을 말한다(#608). 파트와 필드의 이름은 비우지 않고 `.`, `[`, `]`를 쓰지 않는다. 그런 이름, 두 자리가 같은 이름이 되는 것, 이 시험이 읽을 줄 모르는 스키마 꼴은 지나치지 않고 그 자리와 목록에 올리는 방법을 말하며 실패한다. 늘 있어야 하는 새 필드는 이름과 꼴만 보고 목록에 올리라고 하지 않는다(여러 꼴 가운데 하나에만 있는 필드는 비워 둘 수 있는 것으로 센다). 이미 있는 필드의 값이 바뀌는 것은 보지 않는다. 메시지에 남지 않고 화면에만 그리는 것은 이 시험이 보지 못한다.
 - `apps/server/test/answer-components.test.ts`가 확인한다.
   - 항목마다 T1~T6에 시험이 있고, 그 이름의 시험이 그 파일에 있는지. T2·T4·T6에는 그 구성 요소 자신의 시험이 있는지.
   - 최대 개수가 서버의 상한(금융 차트와 시각 블록은 지침의 개수, 다이어그램은 정한 개수 없음)과 같은지, 답변 그림을 서버가 청소년 계정과 예약 실행에 내놓지 않는지, 스위치 이름이 도구의 스킬과 같은지, 지도의 도구 설명에 G2 네 가지가 있는지.
@@ -111,12 +112,13 @@
   - 기존 넷의 지침(`common.md`의 '다이어그램'·'시각 요소', `finance.md`의 차트 줄 여섯, `pictures.md`)과 버전이 그대로인지(#367 C8 — 바꾸면 G3대로 버전을 올리고 시험의 고정값을 고친다).
 
 ### 넣는 자리 (#608)
-답변에 그리는 것을 더하는 자리는 아래 여섯이다. 메시지의 자리는 시험이, 나머지 다섯은 타입 검사가 본다. 다섯은 읽기 전용 목록(`readonly Catalogued<…>[]`)이고 `catalogued(이름, 넣을 것)`(`packages/shared/src/answer-components.ts`)만 받는다. **이름은 `ANSWER_COMPONENTS`의 id이거나 `CARDS_AND_MARKS`(구성 요소가 아닌 카드 넷과 글 단계 일곱, 이름마다 까닭)의 이름이다.** 두 목록에 없는 이름을 넣으면 `pnpm typecheck`가 넣은 줄에서 그 이름과 목록에 올리는 방법을 말하며 실패한다. 조건을 붙여 넣거나, 두 갈래에 다른 이름을 넣거나, 이름을 조건으로 골라도 같다. 이름 없이 넣어도 실패한다. 이름이 타입에 구체적으로 남아 있을 때 오류가 이름과 방법을 말한다. 이름의 타입이 `string`으로 넓어지면 실패는 하지만 이름을 말하지 못하고 한글 안내가 문자 번호로 나온다. **이미 만든 목록에 나중에 넣거나(`push`, `splice`) 자리를 바꿔 넣는 것(`[0] =`)도 실패한다.** 새 것은 목록을 만드는 곳에 적는다.
+답변에 그리는 것을 더하는 자리는 아래 일곱이다. 메시지의 자리는 시험이, 나머지 여섯은 타입 검사가 본다. 여섯은 `catalogued(이름, 넣을 것)`(`packages/shared/src/answer-components.ts`)만 받고, 작업 카드의 자리(종류마다 하나인 표)를 뺀 다섯은 읽기 전용 목록(`readonly Catalogued<…>[]`)이다. **이름은 `ANSWER_COMPONENTS`나 `ANSWER_CARDS`의 id이거나 `TEXT_MARKS`(구성 요소가 아닌 글 단계 일곱, 이름마다 까닭)의 이름이다.** 세 목록에 없는 이름을 넣으면 `pnpm typecheck`가 넣은 줄에서 그 이름과 목록에 올리는 방법을 말하며 실패한다. 조건을 붙여 넣거나, 두 갈래에 다른 이름을 넣거나, 이름을 조건으로 골라도 같다. 이름 없이 넣어도 실패한다. 이름이 타입에 구체적으로 남아 있을 때 오류가 이름과 방법을 말한다. 이름의 타입이 `string`으로 넓어지면 실패는 하지만 이름을 말하지 못하고 한글 안내가 문자 번호로 나온다. **이미 만든 목록에 나중에 넣거나(`push`, `splice`) 자리를 바꿔 넣는 것(`[0] =`)도 실패한다.** 새 것은 목록을 만드는 곳에 적는다.
 
 | 넣는 것 | 자리 | 파일 | 잡는 것 |
 |---|---|---|---|
-| 메시지의 파트와 필드 | `MessagePart` | `packages/shared/src/chat.ts` | `answer-catalog.test.ts` |
+| 메시지의 파트와 필드, 메시지 자체의 필드 | `MessagePart`, `Message` | `packages/shared/src/chat.ts` | `answer-catalog.test.ts` |
 | 도구 결과 카드 | `TOOL_CARDS` | `apps/web/src/chat/Parts.tsx` | 타입 |
+| 작업 카드(`research` 파트) | `JOB_CARDS`. `ResearchKind`에 종류를 더하면 카드를 정할 때까지 타입 오류다 | `apps/web/src/chat/Parts.tsx` | 타입 |
 | 앱의 글 표식 | `remarkSteps`(강조 상자가 켜지면 하나 더), `rehypeSteps`(출처가 있는 답변은 뒤에 `md.citation`을 더하고, 출처 없는 범위와 표시 이름(`markId`)까지 있을 때만 앞에 `md.missing`을 더한다) | `apps/web/src/chat/Markdown.tsx` | 타입 |
 | 앱의 블록 | `BLOCKS` | `apps/web/src/chat/Markdown.tsx` | 타입 |
 | 서버의 글 표식 | `markdownHtml`의 `steps`(`htmlExtensions`는 이름을 풀어 라이브러리에 넘기는 곳이다) | `apps/server/src/artifacts/markdown.ts` | 타입 |
@@ -125,7 +127,42 @@
 - 적은 순서가 그리는 순서다. 블록은 먼저 받는 것이 그리고, 받는 것이 없으면 코드로 남는다. 같은 이름을 두 번 넣으면 둘 다 적은 순서대로 들어간다.
 - 목록에 올리는 방법의 문장은 `listIt` 한 곳에 있고, 시험과 타입 오류가 함께 쓴다(이름의 타입이 `string`이면 위에 적은 대로 읽을 수 있는 글로 나오지 않는다).
 - 카드와 블록은 이름이 붙은 채로 돌며 `.item`을 쓴다. 글 표식은 라이브러리가 고칠 수 있는 배열을 요구하므로 **넘기는 그 자리에서만** `inOrder`로 이름을 풀고, 푼 배열을 이름에 담지 않는다. 앱에서는 그 자리의 `useMemo`가 배열을 지녀 그릴 때마다 새로 만들지 않는다.
-- **자리가 아닌 곳에 그린 것은 자동으로 잡지 않는다.** 이미 있는 보기나 단계의 안, 다섯 자리를 거치지 않고 따로 붙인 것, 답변의 둘레, 서버가 만든 HTML을 고치는 곳이 그렇다. 이름이나 넣을 것의 타입을 `any`나 타입 단언으로 지운 것, 목록에 있는 다른 이름을 붙여 넣은 것, `{...catalogued(…), item: 다른 것}`처럼 이름이 붙은 것을 베껴 속만 바꾼 것, 라이브러리에 넘기는 자리에서 푼 배열에 더 붙인 것도 타입에 보이지 않는다. 다른 곳에 그려야 하면 PR에 까닭을 적어 리뷰에서 본다.
+- **자리가 아닌 곳에 그린 것은 자동으로 잡지 않는다.** 이미 있는 보기나 단계의 안, 여섯 자리를 거치지 않고 따로 붙인 것, 답변의 둘레, 서버가 만든 HTML을 고치는 곳이 그렇다. 이름이나 넣을 것의 타입을 `any`나 타입 단언으로 지운 것, 목록에 있는 다른 이름을 붙여 넣은 것, `{...catalogued(…), item: 다른 것}`처럼 이름이 붙은 것을 베껴 속만 바꾼 것, 라이브러리에 넘기는 자리에서 푼 배열에 더 붙인 것도 타입에 보이지 않는다. 다른 곳에 그려야 하면 PR에 까닭을 적어 리뷰에서 본다.
+
+## 카드 (#725)
+
+답한 뒤에도 상태가 바뀌거나 누르는 단추가 있는 구성 요소가 카드다. 규약 본문의 칸과 규칙을 그대로 따르고, 아래 규칙 넷(K)과 시험 두 줄(T7, T8)만 더한다. 목록은 `packages/shared/src/answer-cards.ts`의 `ANSWER_CARDS`다. 카드는 대화에만 있으므로 S4, S5, S6은 해당 없음이고, 결과물(보고서, 기록 문서, 영상 파일)이 그 자리에 나간다.
+
+| 규칙 | 지킬 것 | 어기면 |
+|---|---|---|
+| **K1** 상태 | 서버에 저장된 행이 정한다. 화면에만 있는 것은 적는 중인 글과 펼침이다. 서버가 다시 시작되면 도는 일은 이어 가거나 끝난 것으로 적는다 | 기기마다 다른 상태가 보이거나, 끝나지 않는 카드가 남는다 |
+| **K2** 누르는 일 | 주인만 누르고 서버도 거절한다. 두 번 눌러도 한 번만 일어난다. 거절되거나 답을 잃으면 까닭을 말하고 다시 읽는다. 돈이 들거나 무엇을 만드는 일은 카드가 보여 준 것의 번호(`version`)를 함께 보내고, 달라졌으면 하지 않는다 | 두 번 만들거나 본 것과 다른 것을 만든다. 끝난 일의 단추가 남는다 |
+| **K3** 다시 읽기 | `usePart`로 읽고, 도는 일은 `useJob`과 `useAction`을 쓴다. 쓰지 못하면 같은 셋을 지킨다: 돌아오면 새로 읽는다, 실시간이 끊기면 사이를 두고 읽는다, 늦게 온 것이 새 상태를 덮지 않는다 | 끝난 일이 도는 것으로 보인다 |
+| **K4** 보는 사람 | 누가 보는지 정해 적는다. 카드는 메시지 파트에 둔다(M1). 이어 간 대화에는 카드 없이 결과물만 남긴다. 주인만 보는 지금의 카드 넷이 도구 결과에만 있는 것은 M1과의 차이이고, 새 카드에 허용하는 예외가 아니다. 새 카드가 그렇게 하려면 그 카드의 명세에서 따로 정한다 | 보이지 않아야 할 카드가 보인다 |
+
+- **T7** 누른 일: 두 번 누름, 답을 잃음, 거절. **T8** 돌아옴: 떠났다 돌아옴, 실시간이 끊김.
+- 시험은 이름을 통째로 적고, 없으면 `none`에 까닭을 적는다. `answer-cards.test.ts`는 코드를 해석해 그 이름의 시험을 실제로 부르는지 본다(주석 속의 이름은 세지 않는다). 적은 시험이 그 일을 정말 보는지는 리뷰에서 본다.
+- 새 카드는 `ANSWER_CARDS`에 항목을, 아래 표에 열을 먼저 더한다. 칸은 '맞음', '차이', '해당 없음' 가운데 하나로 시작하고 뒤의 둘에는 까닭을 적는다. 근거는 F6과 같은 꼴(이름과 파일)로 적는다.
+
+| 칸 | `card.research` 깊이 조사 | `card.discussion` 토론 | `card.schedule` 예약 확인 | `card.memory` 기억 확인 | `card.video` 영상 만들기 | `card.compose` 영상 합치기 |
+|---|---|---|---|---|---|---|
+| F2·K4 메시지, 보는 사람 | 맞음 — (다) `research` 파트의 작업 id. `ResearchPart` (`packages/shared/src/chat.ts`). 주인과 공유받은 사람 | 맞음 — 같은 파트에 `kind: discussion`. 주인과 공유받은 사람 | 차이 — 도구 결과의 제안 id에만 있음(M1). `proposalIds` (`apps/web/src/schedules/format.ts`). 주인만 | 차이 — 도구 결과의 제안 id에만 있음(M1). `memoryProposalIds` (`apps/web/src/instructions/memory-card.ts`). 주인만 | 차이 — 도구 결과의 작업 id에만 있음(M1). `videoJobIds` (`apps/web/src/chat/video-card.ts`). 주인만 | 차이 — 도구 결과의 작업 id에만 있음(M1). `composeJobIds` (`apps/web/src/chat/compose-card.ts`). 주인만 |
+| F3 값의 출처 | 맞음 — (나) 모델이 쓴 계획을 서버가 정한 꼴로 냄. `toResearchJob` (`apps/server/src/research/store.ts`) | 맞음 — (나) 사람들의 글은 꾸밈 없는 글로만. `toDiscussionJob` (`apps/server/src/research/discussion.ts`) | 맞음 — (나) 모델의 제안을 서버가 검사. `callScheduleTool` (`apps/server/src/mcp/service.ts`) | 맞음 — (나) 모델의 제안을 서버가 검사. `MemoryProposals` (`apps/server/src/memory/proposals.ts`) | 맞음 — (나) 설명은 모델이 쓰고 최대 비용은 서버가 셈. `videoCostBound` (`apps/server/src/media/cost.ts`) | 맞음 — (나) 모델의 편집 계획을 서버가 검사. `ComposeJobs` (`apps/server/src/media/compose-jobs.ts`) |
+| F4 그리는 곳 | 맞음 — `ResearchCard` (`apps/web/src/chat/ResearchCard.tsx`) | 맞음 — `DiscussionCard` (`apps/web/src/chat/DiscussionCard.tsx`) | 맞음 — `ScheduleCard` (`apps/web/src/schedules/ScheduleCard.tsx`) | 맞음 — `MemoryCard` (`apps/web/src/instructions/MemoryCard.tsx`). 설정의 기억 정리에도 쓰임. `MemoryCard` (`apps/web/src/instructions/DreamingPanel.tsx` `DreamingPanel`) | 맞음 — `VideoCard` (`apps/web/src/chat/VideoCard.tsx`) | 맞음 — `ComposeCard` (`apps/web/src/chat/ComposeCard.tsx`) |
+| F5 S2·S3 공유, 이어 간 대화 | 맞음 — 공유: 읽기만. 이어 간 대화: 카드 없이 요약과 보고서. `remapParts` (`apps/server/src/shares/fork.ts`) | 맞음 — 공유: 읽기만. 이어 간 대화: 카드 없이 정리와 기록 문서 | 맞음 — 카드 없음. `projectPart` (`apps/server/src/shares/views.ts`) | 맞음 — 카드 없음 | 맞음 — 카드 없음 | 맞음 — 카드 없음 |
+| F5 S7 휴대폰 | 맞음 | 맞음 | 맞음 | 맞음 | 차이 — 시험이 컴퓨터 크기뿐임 | 차이 — 시험이 컴퓨터 크기뿐임 |
+| F5 S8 이전 빌드 | 맞음 — 모르는 상태가 오면 불러오지 못했다고 보임 | 맞음 — 모르는 상태는 같음. 토론이 없던 버전으로는 되돌리지 않음(#665 결정) | 맞음 — 메시지의 꼴은 도구 결과 그대로 | 맞음 — 메시지의 꼴은 도구 결과 그대로 | 맞음 — 메시지의 꼴은 도구 결과 그대로 | 맞음 — 메시지의 꼴은 도구 결과 그대로 |
+| F6 B5 가림 | 맞음 — 질문, 계획, 진행. `research_jobs.plan` (`apps/server/src/secrets/columns.ts` `TEXT_COLUMNS`) | 맞음 — 같은 칸. `research_jobs.state` (`apps/server/src/secrets/columns.ts` `TEXT_COLUMNS`) | 맞음 — 이름과 할 일. `schedule_proposals.prompt` (`apps/server/src/secrets/columns.ts` `TEXT_COLUMNS`) | 맞음 — 결정의 글. `memory_proposal_decisions.text` (`apps/server/src/secrets/columns.ts` `TEXT_COLUMNS`) | 맞음 — 설명 글. 걸리면 카드를 만들지 않음. `video_jobs.prompt` (`apps/server/src/secrets/columns.ts` `TEXT_COLUMNS`) | 맞음 — 편집 계획의 글. `compose_jobs.timeline_json` (`apps/server/src/secrets/columns.ts` `TEXT_COLUMNS`) |
+| F7 청소년, 예약 실행, 한 답의 개수, 스위치 | 맞음 — 켬, 끔(사용자가 단추로만 시작), 1개(서버), 늘 켬 | 맞음 — 켬, 끔(사용자가 단추로만 시작), 1개(서버), `DISCUSSION_ENABLED`. `DISCUSSION_ENABLED` (`apps/server/src/config.ts` `ConfigSchema`) | 차이 — 켬, 켬(예약 실행의 답에도 나올 수 있는데 정한 기록이 없음), 정한 개수 없음, 늘 켬 | 차이 — 켬, 끔, 정한 개수 없음, 늘 켬. `memoryFor` (`apps/server/src/mcp/service.ts`) | 맞음 — 켬, 끔, 처음 값 1개(서버. 관리자가 바꿈), 관리자 설정. `mayGenerate` (`apps/server/src/mcp/service.ts`) | 맞음 — 켬, 끔, 처음 값 1개(서버. 관리자가 바꿈), 관리자 설정. 같은 함수 |
+| K1 상태 | 맞음 — 작업 행. 끝난 것 넷 `RESEARCH_ENDED` (`packages/shared/src/research.ts`). 다시 시작하면 이어 가거나 끝냄 | 맞음 — 같은 행과 상태. 다시 시작하면 이어 감 | 맞음 — 제안 행: 기다림, 만듦, 취소함. 도는 일 없음. `ScheduleProposalStore` (`apps/server/src/schedules/proposals.ts`) | 맞음 — 제안 하나하나의 결정 행. 도는 일 없음. `MemoryProposals` (`apps/server/src/memory/proposals.ts`) | 맞음 — 작업 행. 끝난 것 넷 `VIDEO_ENDED` (`packages/shared/src/video.ts`). 다시 시작하면 이어 묻거나 확인하지 못한 것으로 끝냄 | 맞음 — 작업 행. 끝난 것 둘 `COMPOSE_ENDED` (`packages/shared/src/compose.ts`). 다시 시작하면 중단으로 끝냄 |
+| K2 누르는 일 | 차이 — 승인, 답하기, 취소, 중지. 승인에 카드의 번호를 보내지 않음(승인은 한 번만 됨). 거절되거나 답을 잃으면 다시 읽음. `useAction` (`apps/web/src/chat/ResearchCard.tsx`) | 차이 — 같은 일과 부품. 승인에 카드의 번호를 보내지 않음(승인은 한 번만 됨) | 차이 — 만들기(번호를 보냄), 취소. 답을 잃거나, 지금 카드 없이 거절되면 다시 읽지 않음 | 차이 — 반영, 거절, 되돌리기. 번호 대신 서버가 문서의 판을 견줌. 거절되면 지금 카드를 받고, 답을 잃으면 다시 읽지 않음 | 차이 — 승인, 닫기(번호를 보냄). 거절되면 지금 카드를 받고, 답을 잃으면 30초 안에야 다시 읽음. `videoPollMs` (`apps/web/src/chat/video-card.ts`) | 해당 없음 — 누르는 일이 없음 |
+| K3 다시 읽기 | 맞음 — `useJob` (`apps/web/src/chat/ResearchCard.tsx`) | 맞음 — 같은 부품. `useJob` (`apps/web/src/chat/DiscussionCard.tsx` `DiscussionCard`) | 차이 — `usePart`만 씀. 5초 안에 돌아오면 읽어 둔 것을 보임. `usePart` (`apps/web/src/schedules/ScheduleCard.tsx` `ScheduleCard`) | 차이 — `usePart`만 씀. 5초 안에 돌아오면 읽어 둔 것을 보임. `usePart` (`apps/web/src/instructions/MemoryCard.tsx` `MemoryCard`) | 차이 — 제 부품. 5초 안에 돌아오면 읽어 둔 것을 보임(도는 동안은 실시간). `useVideoJob` (`apps/web/src/chat/VideoCard.tsx`) | 차이 — 제 부품. 5초 안에 돌아오면 읽어 둔 것을 보임(도는 동안은 실시간). `useComposeJob` (`apps/web/src/chat/ComposeCard.tsx`) |
+| T4 접근성 | 차이 — 카드에 이름이 없고, 바뀐 상태를 소리로 알리지 않음 | 차이 — 카드에 이름이 없고, 바뀐 상태를 소리로 알리지 않음 | 차이 — 이름은 있음. 시험이 없음 | 차이 — 이름은 있음. 시험이 없음 | 차이 — 이름은 있음. 시험이 없음 | 차이 — 이름은 있음. 시험이 없음 |
+| F8 지침 | 해당 없음 — 사용자가 단추로 시작 | 해당 없음 — 사용자가 단추로 시작 | 차이 — 도구 설명에 한 답의 최대 개수가 없음. `SCHEDULE_CREATE_TOOL` (`packages/mcp-tools/src/schedules.ts`) | 차이 — 도구 설명에 한 답의 최대 개수가 없음. `MEMORY_PROPOSE_TOOL` (`packages/mcp-tools/src/memory.ts`) | 맞음 — 도구 설명. `VIDEO_GENERATE_TOOL` (`packages/mcp-tools/src/media.ts`) | 맞음 — 도구 설명. `COMPOSE_VIDEO_TOOL` (`packages/mcp-tools/src/media.ts`) |
+| F9 시험 | 차이 — T3 없음 | 차이 — T3 없음 | 차이 — T3, T4, T8 없음 | 차이 — T3, T4, T8 없음 | 차이 — T3, T4 없음 | 차이 — T3, T4 없음 |
+| F10 문서 | 맞음 — `docs/ops.md` 50, `docs/decisions/deep-research.md` | 맞음 — `docs/ops.md` 61, `docs/decisions/discussion.md` | 맞음 — `docs/ops.md` 28 | 맞음 — `docs/ops.md` 44.5 | 맞음 — `docs/ops.md` 51.8, `docs/decisions/media-generation.md` | 맞음 — `docs/ops.md` 51.9, `docs/decisions/media-generation.md` |
+
+'차이'는 그 카드를 다음에 손대는 이슈에서 옮긴다. K2의 '다시 읽지 않음'은 #725의 다음 PR에서 고친다.
 
 ## 지도 항목 (#362)
 
@@ -271,3 +308,7 @@
   - 사용자가 견주어 본 것은 값이 넷과 다섯인 답이다. 셋인 답은 견준 적이 없다. 실제 모델이 따르는지는 재지 않았고, 설치하고 두 주 뒤에 센다(`docs/ops.md` 14.5).
 - 2027-01-01 #690 — 다섯 항목의 F6 근거를 `파일:줄`에서 파일과 이름으로 바꿨다. 위 2026-12-18 기록의 '그 줄에 적은 이름'을 보던 시험은 이제 그 이름의 정의나 쓰는 자리를 본다. 가리키는 자리와 확정본은 그대로다.
 - 2027-01-01 #668 — 답 아래의 '이어서 할 일' 단추는 답변 구성 요소로 올리지 않는다. 답에 저장하지 않고 공유, 내보내기, 다음 질문의 맥락에 들어가지 않는, 그 화면만의 것이기 때문이다(`docs/ops.md` 27.6).
+- 2027-01-02 #725 — 상태가 바뀌거나 누르는 카드 여섯을 카탈로그에 올렸다('카드'). 규약 본문은 그대로 두고 규칙 넷(K1~K4)과 시험 두 줄(T7, T8)을 더했다.
+  - 목록은 `ANSWER_CARDS`다. `CARDS_AND_MARKS`에서 카드 넷을 옮기고 남은 글 단계 일곱의 이름을 `TEXT_MARKS`로 바꿨다. 카드의 규약을 #267에서 정한다던 글은 이 절이 대신한다.
+  - `research` 파트의 종류마다 카드를 정하는 자리(`JOB_CARDS`)를 더했고, 메시지 자체의 비워 둘 수 있는 필드도 목록과 견준다.
+  - 카드의 모양과 동작, 저장 형식, 지침은 그대로다.

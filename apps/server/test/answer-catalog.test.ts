@@ -2,20 +2,21 @@ import { describe, expect, it } from "vitest";
 import { z } from "zod";
 import * as mini from "zod/mini";
 import {
+  ANSWER_CARDS,
   ANSWER_COMPONENTS,
-  CARDS_AND_MARKS,
   type Catalogued,
   Message,
   MessagePart,
   NOT_COMPONENTS,
+  TEXT_MARKS,
   catalogued,
   inOrder,
 } from "@agentlee/shared";
 import { LIST_IT, named, partNames, unknownShape } from "./helpers/answer-parts.js";
 
 /**
- * Every message part, and every field of one that may be left out (however deep), is in the catalogue (#608): a
- * component's, or listed with why it is none. The schema itself is asked, never the text of the code.
+ * Every message part, and every field of one or of the message itself (#725) that may be left out (however deep), is in
+ * the catalogue (#608): a component's, a card's, or listed with why it is none. The schema itself is asked, never the text of the code.
  */
 const TODO = (what: string[]) => `목록에 없는 것: ${what.join(", ")} — ${LIST_IT}`;
 
@@ -110,8 +111,11 @@ function fieldsLeftOut(
   );
 }
 
-/** Each part by every name its `type` may have, and its fields that may be left out. No two places have one name. */
-function namesIn(parts: readonly z.ZodType[]): string[] {
+/**
+ * Each part by every name its `type` may have, and its fields that may be left out; then the message's own (#725), its
+ * `parts` aside: those are the parts already walked. No two places have one name.
+ */
+function namesIn(parts: readonly z.ZodType[], message?: z.ZodObject): string[] {
   const places = new Map<string, string>();
   const add = (name: string, place: string) => {
     const first = places.get(name);
@@ -121,31 +125,38 @@ function namesIn(parts: readonly z.ZodType[]): string[] {
       );
     places.set(name, place);
   };
+  const addFields = (s: z.ZodType, at: string) => {
+    for (const place of fieldsLeftOut(s, at)) add(place.replace(/\[[^\]]*\]/g, ""), place);
+  };
   for (const [i, part] of parts.entries())
     for (const name of partNames(part, `${i + 1}번째 파트`)) {
       add(name, `${i + 1}번째 파트`);
-      for (const place of fieldsLeftOut(part, name)) add(place.replace(/\[[^\]]*\]/g, ""), place);
+      addFields(part, name);
     }
+  if (message) addFields(message.omit({ parts: true }), "message");
   return [...places.keys()];
 }
 
 const components = ANSWER_COMPONENTS.flatMap(({ message: m }) =>
   m.kind === "optional-field" ? [`${m.part}.${m.field}`] : m.kind === "part" ? [m.part] : [],
 );
-const listed = [...components, ...Object.keys(NOT_COMPONENTS)];
-const missingFrom = (parts: readonly z.ZodType[]) => namesIn(parts).filter((s) => !listed.includes(s));
+// Two cards of one part (깊이 조사, 토론): its name once.
+const cardParts = new Set(ANSWER_CARDS.flatMap(({ message: m }) => (m.kind === "part" ? [m.part] : [])));
+const listed = [...components, ...cardParts, ...Object.keys(NOT_COMPONENTS)];
+const missingFrom = (parts: readonly z.ZodType[], message?: z.ZodObject) =>
+  namesIn(parts, message).filter((s) => !listed.includes(s));
 
 describe("a new part or field of an answer is listed first (#608)", () => {
-  it("every message part and every field of one that may be left out: a component's, or listed with why it is none", () => {
+  it("every message part and every field of one, or of the message, that may be left out: a component's, a card's, or listed with why it is none", () => {
     expect(
       Message.shape.parts.element,
       `메시지의 파트가 이 시험이 읽는 \`MessagePart\`와 다르다 — 새 파트는 \`MessagePart\`에 더하고 그 이름을 목록에 올린다: ${LIST_IT}`,
     ).toBe(MessagePart);
-    const missing = missingFrom(MessagePart.options);
+    const missing = missingFrom(MessagePart.options, Message);
     expect(missing, TODO(missing)).toEqual([]);
     // Each by its own name, once: no line for a group, none left behind by a field that is gone.
     expect([...listed].sort(), "목록에만 있거나 두 번 적힌 것이 있다").toEqual(
-      namesIn(MessagePart.options).sort(),
+      namesIn(MessagePart.options, Message).sort(),
     );
     for (const [name, why] of Object.entries(NOT_COMPONENTS)) expect(why.trim(), name).not.toBe("");
   });
@@ -207,6 +218,18 @@ describe("a new part or field of an answer is listed first (#608)", () => {
     expect(missingFrom(parts)).toEqual(names);
   });
 
+  it("the walk names a new field of the message itself, and its parts' fields once (#725)", () => {
+    const parts = table(text.optional());
+    const message = z.object({
+      id: text,
+      parts: z.array(parts[0]!),
+      card: z.object({ zoom: text }).optional(),
+    });
+    expect(missingFrom(parts, message)).toEqual(["table.display", "message.card"]);
+    expect(missingFrom([], Message.extend({ card: text.optional() }))).toEqual(["message.card"]);
+    expect(() => namesIn(parts, message.loose())).toThrow("이 시험이 모르는 스키마 꼴: message의 `object`");
+  });
+
   const loop: z.ZodType = z.object({
     get next() {
       return loop.optional();
@@ -241,7 +264,7 @@ describe("a new part or field of an answer is listed first (#608)", () => {
 
   // What a developer reads, whole: the place, what is wrong, and how to list it.
   const how =
-    "답변에 그림, 차트, 지도, 카드처럼 보이는 요소이면 규약(docs/decisions/answer-components.md)대로 ANSWER_COMPONENTS에 먼저 올리고, " +
+    "답변에 그림, 차트, 지도, 카드처럼 보이는 요소이면 규약(docs/decisions/answer-components.md)대로 ANSWER_COMPONENTS(상태가 바뀌거나 누르는 카드는 ANSWER_CARDS)에 먼저 올리고, " +
     "요소가 아니면 packages/shared/src/answer-components.ts의 NOT_COMPONENTS에 까닭을 한 줄 적는다.";
   const badName = (at: string, name: string) =>
     `쓸 수 없는 이름: ${at}의 "${name}" — 빈 이름과 \`.\`, \`[\`, \`]\`가 든 이름은 다른 자리와 구별되지 않는다. 이름을 바꾸고 목록에 올린다: ${how}`;
@@ -319,8 +342,10 @@ describe("a card, a mark or a block goes in by a name that is listed first (#608
     expect(inOrder(catalogued(on ? "md.math" : "card.schedule", 5))).toEqual([5]);
     // The same name twice: both stay, neither takes the other's place.
     expect(inOrder(...base, catalogued("md.base", 6))).toEqual([1, 2, 6]);
-    for (const [name, why] of Object.entries(CARDS_AND_MARKS)) expect(why.trim(), name).not.toBe("");
-    expect(ANSWER_COMPONENTS.map((c) => c.id).filter((id) => id in CARDS_AND_MARKS)).toEqual([]);
+    for (const [name, why] of Object.entries(TEXT_MARKS)) expect(why.trim(), name).not.toBe("");
+    expect([...ANSWER_COMPONENTS, ...ANSWER_CARDS].map((c) => c.id).filter((id) => id in TEXT_MARKS)).toEqual(
+      [],
+    );
   });
 
   it("any other name is a type error", () => {
@@ -368,11 +393,11 @@ describe("a card, a mark or a block goes in by a name that is listed first (#608
 
   it("the error names what is missing and says how to list it, in the words of the failures above", () => {
     const said =
-      "목록에 없는 것: card.form — 답변에 그림, 차트, 지도, 카드처럼 보이는 요소이면 규약(docs/decisions/answer-components.md)대로 ANSWER_COMPONENTS에 먼저 올리고, 요소가 아니면 packages/shared/src/answer-components.ts의 CARDS_AND_MARKS에 까닭을 한 줄 적는다.";
+      "목록에 없는 것: card.form — 답변에 그림, 차트, 지도, 카드처럼 보이는 요소이면 규약(docs/decisions/answer-components.md)대로 ANSWER_COMPONENTS(상태가 바뀌거나 누르는 카드는 ANSWER_CARDS)에 먼저 올리고, 요소가 아니면 packages/shared/src/answer-components.ts의 TEXT_MARKS에 까닭을 한 줄 적는다.";
     // The type `catalogued` asks of such a name is this very text.
     type Asked = Parameters<typeof catalogued<"card.form", number>>[0];
     const same: Asked extends typeof said ? true : false = true;
     expect(same).toBe(true);
-    expect(TODO(["card.form"]).replace("NOT_COMPONENTS", "CARDS_AND_MARKS")).toBe(said);
+    expect(TODO(["card.form"]).replace("NOT_COMPONENTS", "TEXT_MARKS")).toBe(said);
   });
 });

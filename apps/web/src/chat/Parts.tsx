@@ -18,6 +18,7 @@ import {
   redactForDisplay,
   type CitationNotePart,
   type PublicPart,
+  type ResearchKind,
 } from "@agentlee/shared";
 import { Link } from "react-router";
 import { files } from "../api.js";
@@ -229,6 +230,12 @@ export function DividerView({ d }: { d: DividerPart }) {
   );
 }
 
+/** The card of a `research` part, by what its job is (#725): a new kind needs one here, by a name of the catalogue. */
+const JOB_CARDS: Readonly<Record<ResearchKind, Catalogued<(jobId: string) => ReactElement>>> = {
+  research: catalogued("card.research", (id) => <ResearchCard jobId={id} />),
+  discussion: catalogued("card.discussion", (id) => <DiscussionCard jobId={id} />),
+};
+
 const PartView = memo(function PartView({
   part,
   cite,
@@ -307,8 +314,7 @@ const PartView = memo(function PartView({
       return <FileRef part={part} preview />;
     // A 깊이 조사 job (#211), or a 토론 (#665): its plan, progress and end.
     case "research":
-      if (part.kind === "discussion") return <DiscussionCard jobId={part.jobId} />;
-      return <ResearchCard jobId={part.jobId} />;
+      return JOB_CARDS[part.kind ?? "research"].item(part.jobId);
     default:
       return null;
   }
