@@ -95,21 +95,67 @@ export function evidenceProblem(e: Evidence, code: string | undefined): string |
   return undefined;
 }
 
-/** `it`, `test`, and what they give with a table or a condition (`it.each(…)`, `it.skipIf(…)`): never `it.skip`. */
-const isTest = (n: ts.Node): boolean =>
-  ts.isIdentifier(n)
-    ? n.text === "it" || n.text === "test"
-    : ts.isPropertyAccessExpression(n)
-      ? /^(each|for|skipIf|runIf|only)$/.test(n.name.text) && isTest(n.expression)
-      : ts.isCallExpression(n)
-        ? isTest(n.expression)
-        : ts.isTaggedTemplateExpression(n) && isTest(n.tag);
+const TEST = ["it", "test"];
 
-/** #725: the whole names of the tests `code` calls, as written there (`%s` and `${…}` too); a comment holds none. */
-export const testNames = (file: string, code: string): string[] =>
-  find(parse(file, code), (n) => ts.isCallExpression(n) && isTest(n.expression)).flatMap((n) => {
+/** Whether the file imports `name`, `it` or `test`, from vitest or Playwright. */
+const importsTest = (source: ts.SourceFile, name: string) =>
+  source.statements.some((s) => {
+    if (!ts.isImportDeclaration(s) || !ts.isStringLiteral(s.moduleSpecifier)) return false;
+    const names = s.importClause?.namedBindings;
+    return (
+      ["vitest", "@playwright/test"].includes(s.moduleSpecifier.text) &&
+      !!names &&
+      ts.isNamedImports(names) &&
+      names.elements.some((e) => e.name.text === name && TEST.includes((e.propertyName ?? e.name).text))
+    );
+  });
+
+/** What a call is made of: `it`, `.each`, `.skip` of `it.each(…)`, `describe.skip.each(…)`; its first name last. */
+const chain = (n: ts.Node): string[] =>
+  ts.isIdentifier(n)
+    ? [n.text]
+    : ts.isPropertyAccessExpression(n)
+      ? [n.name.text, ...chain(n.expression)]
+      : ts.isCallExpression(n)
+        ? chain(n.expression)
+        : ts.isTaggedTemplateExpression(n)
+          ? chain(n.tag)
+          : [""];
+
+const inSkipped = (n: ts.Node): boolean =>
+  !!n.parent &&
+  ((ts.isCallExpression(n.parent) && chain(n.parent.expression).some((c) => /^(skip|fixme|todo)$/.test(c))) ||
+    inSkipped(n.parent));
+
+/**
+ * #725: the whole names of the tests `code` has, as written there (`%s` and `${…}` too): calls of the `it` and `test`
+ * it imports from vitest or Playwright, with a table or a condition too (`it.each(…)`, `it.skipIf(…)`) — never
+ * `it.skip`, nor one in a `describe.skip`. A file that gives one of the two names to something else as well is refused,
+ * whosever a call is. A skip decided while the test runs is not seen.
+ */
+export function testNames(file: string, code: string): string[] {
+  const source = parse(file, code);
+  const own = find(
+    source,
+    (n) =>
+      ts.isIdentifier(n) &&
+      TEST.includes(n.text) &&
+      (introduces(n.parent, n) || (ts.isFunctionExpression(n.parent) && n.parent.name === n)),
+  )[0];
+  if (own)
+    throw new Error(
+      `${file}: \`${own.getText()}\`을(를) 이 파일에서 다시 선언해 시험을 가려낼 수 없다. 다른 이름을 쓴다.`,
+    );
+  const names = TEST.filter((name) => importsTest(source, name));
+  const isTest = ([name = "", ...more]: string[]) =>
+    names.includes(name) && more.every((m) => /^(each|for|skipIf|runIf|only)$/.test(m));
+  return find(
+    source,
+    (n) => ts.isCallExpression(n) && isTest(chain(n.expression).reverse()) && !inSkipped(n),
+  ).flatMap((n) => {
     const name = (n as ts.CallExpression).arguments[0];
     if (!name) return [];
     if (ts.isStringLiteralLike(name)) return [name.text];
     return ts.isTemplateExpression(name) ? [name.getText().slice(1, -1)] : [];
   });
+}

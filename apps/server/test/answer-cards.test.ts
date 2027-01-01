@@ -17,24 +17,34 @@ const section = () => {
   expect(at, `${DOC}에 '## 카드 (#725)' 절이 없다`).toBeGreaterThan(-1);
   return doc.slice(at + 1, doc.indexOf("\n## ", at + 1)).split("\n");
 };
-const cells = (row: string) =>
-  row
-    .split("|")
-    .slice(1, -1)
-    .map((c) => c.trim());
+/**
+ * The cells of each row among `lines`, read once: names, cells and evidence all go by them. Whatever stands before a
+ * row's first `|` is no matter; a line with a `|` that is no whole row cannot be read, and fails.
+ */
+const rowsIn = (lines: string[]): string[][] =>
+  lines.flatMap((l) => {
+    const line = l.trim();
+    if (!line.includes("|")) return [];
+    if (!/^\|.*\|$/.test(line))
+      throw new Error(`표의 줄로 보이는데 읽지 못했다(\`| 칸 |\` 꼴로 적는다): ${line}`);
+    const cells = line.slice(1, -1).split("|");
+    return [cells.map((c) => c.trim())];
+  });
 /** The cells after the first of the one row that begins with `name`. */
-const rowOf = (lines: string[], name: string) => {
-  const rows = lines.map(cells).filter(([first]) => first === name || first?.startsWith(`${name} `));
-  expect(rows, `${DOC}의 '카드' 절에 '${name}' 행이 하나 있어야 한다`).toHaveLength(1);
-  return rows[0]!.slice(1);
+const rowOf = (rows: string[][], name: string) => {
+  const found = rows.filter(([first]) => first === name || first?.startsWith(`${name} `));
+  expect(found, `${DOC}의 '카드' 절에 '${name}' 행이 하나 있어야 한다`).toHaveLength(1);
+  return found[0]!.slice(1);
 };
+const evidenceOf = (rows: string[][]) => rows.flat().flatMap(evidenceIn);
 
 describe("the cards (#725)", () => {
   it("C1: the convention holds for them, with four rules — each says what breaking it does — and two test lines", () => {
     const lines = section();
+    const rows = rowsIn(lines);
     expect(lines.join("\n")).toContain("규약 본문의 칸과 규칙을 그대로 따르고");
     for (const rule of ["**K1**", "**K2**", "**K3**", "**K4**"]) {
-      const row = rowOf(lines, rule);
+      const row = rowOf(rows, rule);
       expect(row, rule).toHaveLength(2);
       for (const cell of row) expect(cell, rule).not.toBe("");
     }
@@ -77,8 +87,41 @@ describe("the cards (#725)", () => {
     },
   );
 
+  it.each([
+    ["another module's", `import { expect } from "vitest"; import { test } from "./fake.js"; test("gone");`],
+    ["another name of the library's", `import { expect as test } from "vitest"; test("gone");`],
+    ["nobody's", `test("gone"); it("gone");`],
+    [
+      "in a skipped group",
+      `import { describe, it } from "vitest"; describe.skip("g", () => { it("gone", f); });`,
+    ],
+    [
+      "in a group of a table, skipped",
+      `import { describe, it } from "vitest"; describe.skip.each([1])("g", () => { it.each([1])("gone", f); });`,
+    ],
+    [
+      "in a group Playwright leaves out",
+      `import { test } from "@playwright/test"; test.describe.fixme("g", () => { test("gone", f); });`,
+    ],
+    ["left out", `import { test } from "@playwright/test"; test.fixme("gone", f); test.skip("gone", f);`],
+  ])("C3: a call is a test's only when it is the library's and runs: %s", (_, code) => {
+    expect(testNames("a.test.ts", code)).toEqual([]);
+  });
+
+  it.each([
+    ["a parameter", `function check(test: (s: string) => boolean) { return test("gone"); }`],
+    ["an arrow's parameter", `const check = (it: (s: string) => void) => it("gone");`],
+    ["a variable", `function check() { const it = (s: string) => s; it("gone"); }`],
+    ["a name taken out of an object", `function check(o: O) { const { run: test } = o; test("gone"); }`],
+    ["a function", `{ function test(s: string) {} test("gone"); }`],
+  ])("C3: a file that gives the name to %s too is refused, whosever the call is", (_, more) => {
+    const code = `import { it, test } from "vitest";\nit("here", () => {});\n${more}`;
+    expect(() => testNames("a.test.ts", code)).toThrow("a.test.ts");
+  });
+
   it("C3: a test's name is a call's in the code: not a comment's, a longer name's, a skipped test's or a step's", () => {
     const code = `
+      import { it, test } from "vitest";
       // it("only said", () => {});
       /* test("only said too", () => {}); */
       const s = 'it("in a text", () => {})';
@@ -90,6 +133,7 @@ describe("the cards (#725)", () => {
       it.skip("left out", () => {});
       it.todo("to come");
       submit("another call");
+      /a/.test("a pattern's");
     `;
     expect(testNames("a.test.ts", code)).toEqual([
       'one (#1): 둘 "셋"',
@@ -99,15 +143,27 @@ describe("the cards (#725)", () => {
     ]);
   });
 
+  it("C5: a row is read whatever stands before it, its evidence with it; a table's line that cannot be read fails", () => {
+    const row = "| F3 값 | 맞음 — `gone` (`a.ts`) |";
+    for (const before of ["", " ", "   ", "\t"]) {
+      const rows = rowsIn([before + row]);
+      expect(rowOf(rows, "F3")).toEqual(["맞음 — `gone` (`a.ts`)"]);
+      expect(evidenceOf(rows).map((e) => e.name)).toEqual(["gone"]);
+    }
+    expect(rowsIn(["", "- 글 한 줄", "|---|---|"])).toEqual([["---", "---"]]);
+    for (const line of ["F3 값 | 맞음 |", "| F3 값 | 맞음", "- | F3 값 | 맞음 |"])
+      expect(() => rowsIn([line]), line).toThrow(line);
+  });
+
   it("C5: the table has a column for each card, in the list's order, and every row is filled, with why", () => {
-    const lines = section();
-    const columns = rowOf(lines, "칸").map((c) => /^`([^`]+)`/.exec(c)?.[1]);
+    const rows = rowsIn(section());
+    const columns = rowOf(rows, "칸").map((c) => /^`([^`]+)`/.exec(c)?.[1]);
     const ids = ANSWER_CARDS.map((c) => c.id);
     const missing = ids.filter((id) => !columns.includes(id));
     expect(missing, `${DOC}의 '카드' 표에 열이 없다: ${missing.join(", ")}`).toEqual([]);
     expect(columns, "표의 열은 목록과 같은 차례다").toEqual(ids);
     for (const name of ROWS) {
-      const row = rowOf(lines, name);
+      const row = rowOf(rows, name);
       expect(row, name).toHaveLength(ANSWER_CARDS.length);
       for (const [i, cell] of row.entries())
         expect(cell, `${ANSWER_CARDS[i]!.id}의 '${name}' 칸`).toMatch(
@@ -117,9 +173,9 @@ describe("the cards (#725)", () => {
   });
 
   it("C5: what the table names is in the code as it is now", () => {
-    const table = section().filter((l) => l.startsWith("|"));
-    expect(table.flatMap(unreadable), "근거는 `이름` (`파일`) 꼴로 적는다").toEqual([]);
-    const refs = table.flatMap(evidenceIn);
+    const rows = rowsIn(section());
+    expect(rows.flat().flatMap(unreadable), "근거는 `이름` (`파일`) 꼴로 적는다").toEqual([]);
+    const refs = evidenceOf(rows);
     expect(refs.length).toBeGreaterThanOrEqual(30);
     const codeOf = (f: string) => (fs.existsSync(path.join(REPO_ROOT, f)) ? read(f) : undefined);
     const gone = refs.flatMap((e) => evidenceProblem(e, codeOf(e.file)) ?? []);

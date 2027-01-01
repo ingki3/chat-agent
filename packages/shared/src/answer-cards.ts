@@ -134,7 +134,13 @@ const DISCUSSION_CARD: AnswerCard<"card.discussion"> = {
         "a known value is not kept; one registered later leaves the card, the message and the document, the rest stays",
       ),
     ],
-    T6: [t(`${WEB}discussion-card.test.ts`, "texts are words, never markup")],
+    // Names of people that cannot be: said why, and not approved.
+    T6: [
+      t(
+        "e2e/discussion.spec.ts",
+        "asked back once, the answer makes a new plan; an edit undone; people who cannot be are not approved; 취소",
+      ),
+    ],
     T7: [
       t(
         "e2e/discussion.spec.ts",
@@ -255,8 +261,12 @@ const VIDEO_CARD: AnswerCard<"card.video"> = {
     ],
     T6: [
       t(
-        `${WEB}video-card.test.ts`,
-        "finds the cards of a reply's video_generate calls (each once, never a refused call's)",
+        `${SERVER}media-video.test.ts`,
+        "resolution: 720p by default (else the lowest), ≤ 1080p only; aspect ratio: 16:9 by default, listed only",
+      ),
+      t(
+        `${SERVER}media-video.test.ts`,
+        "the tool makes a card only — no reservation, no POST; the defaults and the bound are on it",
       ),
     ],
     T7: [
