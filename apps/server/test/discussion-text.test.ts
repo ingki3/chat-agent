@@ -74,6 +74,17 @@ describe("the people of a discussion: one rule for the card, the approval and th
     ["200 characters to care about", people([{ care: "가".repeat(200) }]), true],
     ["201", people([{ care: "가".repeat(201) }]), false],
     ["an empty name", people([{ name: "  " }]), false],
+    ["… with only characters nobody sees on it", people([{ name: "\u200B\u3164" }]), false],
+    ["a name over two lines", people([{ name: "가\n나" }]), false],
+    ["… a line's end after it", people([{ name: "가\r\n" }]), false],
+    ["a control character in a name", people([{ name: "가\u0001나" }]), false],
+    ["what one cares about over two lines", people([{ care: "값\n자리" }]), false],
+    ["… by another line's end", people([{ care: "값\u2028자리" }]), false],
+    ["two names but for how many spaces", people([{ name: "가  나" }, { name: "가 나" }]), false],
+    ["… but for a character nobody sees", people([{ name: "가나" }, { name: "가\u200B나" }]), false],
+    ["… but for how a letter is put together", people([{ name: "\uAC00" }, { name: "\u1100\u1161" }]), false],
+    ["… and one nobody sees inside it", people([{ name: "\uAC00" }, { name: "\u1100\u200B\u1161" }]), false],
+    ["two names, one with a space", people([{ name: "가나" }, { name: "가 나" }]), true],
     ["no word of who objects", without("against"), false],
     ["… of one who does not", people([{ against: undefined as never }]), false],
     ["… of what one cares about", without("care"), false],
@@ -85,11 +96,15 @@ describe("the people of a discussion: one rule for the card, the approval and th
     expect(answer({ title: "t", mode: "create", people: ps })?.kind).toBe(expected ? "plan" : undefined);
   });
 
-  it("a model's name is one line with something on it, still another than the others'", () => {
-    const named = (name: string) => answer({ title: "t", mode: "create", people: people([{ name }]) });
-    expect(named("가람\n둘")).toMatchObject({ plan: { people: [{ name: "가람 둘" }, {}, {}, {}] } });
-    expect(named("\u0001\u0002")).toBeUndefined();
-    expect(named("나루\u0001")).toBeUndefined();
+  it("what is kept is what was written, the spaces at its ends aside", () => {
+    const written = people([{ name: " 가  \u200B나 ", care: "  **값**  먼저 " }]);
+    const kept = { name: "가  \u200B나", care: "**값**  먼저" };
+    expect(answer({ title: "t", mode: "create", people: written })).toMatchObject({
+      plan: { people: [kept, {}, {}, {}] },
+    });
+    expect(ApproveDiscussionRequest.parse({ mode: "create", people: written })).toMatchObject({
+      people: [kept, {}, {}, {}],
+    });
   });
 
   it("the plan as it is, or kind and people together — never a 깊이 조사's request", () => {
@@ -103,8 +118,8 @@ describe("the people of a discussion: one rule for the card, the approval and th
       expect(ApproveDiscussionRequest.safeParse(body).success).toBe(false);
   });
 
-  it("a model's plan: one line of title, the server's ids and estimate; one the rule refuses is none", () => {
-    expect(answer({ title: "작은\n부엌", mode: "analyze", people: people() })).toEqual({
+  it("a model's plan: the first line of its title, the server's ids and estimate; one the rule refuses is none", () => {
+    expect(answer({ title: "\n작은 부엌\r\n둘째 줄", mode: "analyze", people: people() })).toEqual({
       kind: "plan",
       plan: { ...PLAN, estimateMinutes: 5 },
     });
@@ -131,7 +146,7 @@ describe("the people of a discussion: one rule for the card, the approval and th
 
   it("every prompt is there and asks for the lines the server reads", () => {
     const prompts = loadDiscussionPrompts();
-    for (const said of ["20자", "200자", "세 칸을 모두", "다른 칸은 넣지 않는다"])
+    for (const said of ["20자", "200자", "세 칸을 모두", "다른 칸은 넣지 않는다", "줄을 바꾸지 않는다"])
       expect(prompts.plan).toContain(said);
     for (const id of ["first", "argue", "revise"] as const) expect(prompts[id]).toContain("`한 줄: `");
     expect(prompts.revise).toContain("`바꾼 것: `");
@@ -224,6 +239,41 @@ describe("a finished answer as it is kept (C10)", () => {
     expect(readTurn("글이다.\n남는 반대: 하나.\n남는 반대: 둘.", 3)!.objection).toBe("하나.\n둘.");
   });
 
+  it.each<[string, string]>([
+    ["남는 반대: **비용**", "**비용**"],
+    ["**남는 반대**: **비용**", "**비용**"],
+    ["**남는 반대:** **비용** 걱정", "**비용** 걱정"],
+    ["**끝까지 남는 반대** : *비용*", "*비용*"],
+    ["- 남는 반대 ： 5*3", "5*3"],
+    ["* **남는 반대：**비용", "비용"],
+  ])("a label in one of its three forms, %s: what follows is kept as written", (l, says) => {
+    expect(readTurn(`글이다.\n${l}`, 3)).toMatchObject({ body: "글이다.", objection: says });
+    const changed = l.replace(/(끝까지 )?남는 반대/, "바꾼 것");
+    expect(readTurn(`글이다.\n${changed}`, 3)).toMatchObject({ body: "글이다.", changed: says });
+  });
+
+  it.each([
+    "__바꾼 것__: 값",
+    "**바꾼 것: 값**",
+    "## 바꾼 것: 값",
+    "**바꾼 것: 값",
+    "바꾼 것 값",
+    "> 바꾼 것: 값",
+  ])("a line in any other form, %s: no label, and it stays in the body", (l) => {
+    expect(readTurn(`글이다.\n${l}\n끝이다.`, 3)).toMatchObject({
+      body: `글이다.\n${l}\n끝이다.`,
+      changed: "",
+    });
+    expect(readTurn(l, 3)).toMatchObject({ body: l, changed: "" });
+  });
+
+  it("lines keep the ends they were written with", () => {
+    expect(readTurn("하나\r\n  둘\r\n바꾼 것: 값\r\n셋", 3)).toMatchObject({
+      body: "하나\r\n  둘\r\n셋",
+      changed: "값",
+    });
+  });
+
   it("nothing written is nothing", () => {
     for (const t of ["", "  \n ", "\uFEFF"]) expect(readTurn(t, 1)).toBeUndefined();
     expect(readClosing(" [1] ")).toBeUndefined();
@@ -309,22 +359,22 @@ describe("the record document (C14)", () => {
       "토론 기록 · 2027-01-01 · 분석 · 4명",
       "사실인지 확인하지 않았어요.",
       "## 주제",
-      "> 부엌을 어떻게 쓸까",
-      "> 몇 명이 쓰나요?",
-      "> 세 명이요.",
+      "```글\n부엌을 어떻게 쓸까\n```",
+      "```글\n몇 명이 쓰나요?\n```",
+      "```글\n세 명이요.\n```",
       "## 사람들",
       "- `라온`: `라온이 보는 것` — 반대를 맡음",
       "## 첫 생각",
-      "> p1의 1번째 글",
-      "> p4의 1번째 글",
+      "```글\np1의 1번째 글\n```",
+      "```글\np4의 1번째 글\n```",
       "## 서로 따진 것",
-      "> p1의 2번째 글",
+      "```글\np1의 2번째 글\n```",
       "## 고쳐 쓴 생각",
-      "> p1의 3번째 글",
-      "> p1가 바꾼 것",
-      "> 적지 않았어요",
-      "> p2의 3번째 글",
-      "> 남는다",
+      "```글\np1의 3번째 글\n```",
+      "```글\np1가 바꾼 것\n```",
+      "\n\n적지 않았어요\n\n",
+      "```글\np2의 3번째 글\n```",
+      "```글\n남는다\n```",
       "## 정리",
       "## 모인 곳",
     ].map((s) => md.indexOf(s));
@@ -333,22 +383,43 @@ describe("the record document (C14)", () => {
     expect(md).not.toContain("## 빠진 글");
   });
 
-  it.each<[string, string, { found: boolean; withheld: boolean }]>([
-    ["nothing in it a mark", "zq9-k3v_8Xw/2+p=.7", { found: true, withheld: false }],
-    ["what could be marks, each alone", "zq9k3$v8Xw&2p*7m~", { found: true, withheld: false }],
-    ["marks, of a formula", "zq9$k3v8$Xw2p7", { found: false, withheld: true }],
-    ["marks, of emphasis", "zq9*k3v8*Xw2p7", { found: false, withheld: true }],
-    ["marks, of a link", "zq9[k3v8]Xw2p7", { found: false, withheld: true }],
-    ["marks, of an escape", "zq9k3v8\\!Xw2p7", { found: true, withheld: false }],
-  ])(
-    "a value registered later, %s: masked in place, or the whole document withheld",
-    (_, value, expected) => {
-      const md = record({ question: `앞말 ${value} 뒷말` });
-      register(value);
-      const kept = scrubKnown(md);
-      expect({ found: kept !== md, withheld: showsKnown("markdown", kept) }).toEqual(expected);
-    },
-  );
+  it("each text stands whole in the document, as it was written, in a fence longer than any in it", () => {
+    for (const text of [
+      "a",
+      "  앞  뒤  ",
+      "가\r\n나\t",
+      "```js\nx\n```\n`````\n끝",
+      "~~~\n# *제목*\n\n\n[^1]: 둘",
+    ]) {
+      const md = record({ question: text });
+      const fence = "`".repeat(text.includes("`") ? 6 : 3);
+      expect(md).toContain(`## 주제\n\n${fence}글\n${text}\n${fence}\n\n**되물은 것**`);
+    }
+  });
+
+  it.each([
+    "zq9-k3v_8Xw/2+p=.7",
+    "zq9$k3v8$Xw2p7",
+    "zq9*k3v8*Xw2p7",
+    "zq9[k3v8](Xw)2p7",
+    "zq9&k3v8<Xw>&amp;2",
+    "zq9k3v8\\!Xw2p7",
+    "zq9 k3v8\nXw2p7 m4",
+    "zq9 {\n    k3v8: 1,\n\n\tXw: 2\n}",
+    "zq9```\nk3v8``Xw\n```2p7",
+    "|zq9|k3v8|\n|---|---|\n|Xw|2|p7|",
+  ])("a value registered later, form %#: masked in place, and the document stays", (value) => {
+    const text = `앞말 ${value} 뒷말`;
+    const md = record({
+      question: text,
+      turns: [turn("p1", 3, { body: text, changed: text, objection: text })],
+    });
+    register(value);
+    const kept = scrubKnown(md);
+    expect(kept.match(/앞말 \[숨김\] 뒷말/g)).toHaveLength(4);
+    expect(kept).not.toContain(value);
+    expect(showsKnown("markdown", kept)).toBe(false);
+  });
 
   it("who is missing is said by name, and a closing that is not there", () => {
     const md = record({

@@ -310,6 +310,8 @@ describe("토론: the plan (C2, C3)", () => {
     for (const body of [
       { mode: "create", people: [P("하나"), P("둘", true)] },
       { mode: "create", people: [P("하나"), P("하나 "), P("셋", true)] },
+      { mode: "create", people: [P("하나\n둘"), P("하나 둘"), P("셋", true)] },
+      { mode: "create", people: [P("하나  둘"), P("하나 둘"), P("셋", true)] },
       { mode: "create", people: [P("하나", true), P("둘"), P("셋", true)] },
       { mode: "create", people: [P("하나"), P("둘"), P("셋")] },
       {
@@ -1043,29 +1045,45 @@ describe("토론: who sees what (C17)", () => {
   });
 });
 
-describe("토론: a value registered later that the document does not hold as it was written (C14, C17)", () => {
-  it("masked on the card; the document is withheld whole — to the owner and to who it is shared with", async () => {
-    const late = `zq9$${crypto.randomBytes(8).toString("hex")}$x`;
+describe("토론: a value registered after the end (C14, C17)", () => {
+  it("leaves the card and the document in its place alone — for the owner and who it is shared with", async () => {
+    const rnd = () => crypto.randomBytes(8).toString("hex");
+    const values = [`zq9$${rnd()}$&<x>`, `zq9 ${rnd()}\n  *${rnd()}*\n\n${rnd()} x`];
+    const body = `앞말 ${values[0]} 사이 ${values[1]} 뒷말.`;
     const t = await start({
-      script: talk((who, n) => (who === COST && n === 1 ? [{ text: `앞말 ${late} 뒷말.` }] : undefined)),
+      script: talk((who, n) => (who === COST && n === 1 ? [{ text: body }] : undefined)),
     });
     const { c, id } = await approved(t);
     await statusIs(t.app, id, "done");
     shareWithShared(t.f, c);
-    const url = `/a/${docsOf(t, c)[0]!.id}/v/1/download`;
+    const doc = docsOf(t, c)[0]!.id;
+    const plain = (s: string) => s.replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&");
     const read = async () =>
       Promise.all(
-        (["owner", "shared"] as const).flatMap((who) =>
-          [url, `${url}?format=html`].map(async (u) => (await t.api(t.f.cookies[who], "GET", u)).body),
-        ),
+        (["owner", "shared"] as const).flatMap((who) => {
+          const get = async (url: string) => {
+            const r = await t.api(t.f.cookies[who], "GET", url);
+            expect(r.statusCode, url).toBe(200);
+            return r;
+          };
+          return [
+            get(`/api/artifacts/${doc}/versions/1`)
+              .then((r) => JSON.stringify(r.json()))
+              .then((s) => s.replaceAll("\\n", "\n")),
+            get(`/a/${doc}/v/1/download`).then((r) => r.body),
+            get(`/a/${doc}/v/1/download?format=html`).then((r) => plain(r.body)),
+          ];
+        }),
       );
-    for (const text of await read()) expect(text).toContain("뒷말");
-    register(late);
+    for (const text of await read()) expect(text).toContain(body);
+    for (const v of values) register(v);
     await t.app.storedRescrub!.idle();
-    expect(turnOf((await t.view(id)).turns, COST, 1).body).toMatch(/^앞말 \[숨김\] 뒷말\.$/);
+    const masked = "앞말 [숨김] 사이 [숨김] 뒷말.";
+    for (const who of ["owner", "shared"] as const)
+      expect(turnOf((await t.view(id, t.f.cookies[who])).turns, COST, 1).body).toBe(masked);
     for (const text of await read()) {
-      expect(text.replaceAll("\\", "")).not.toContain(late);
-      expect(text).not.toContain("뒷말");
+      expect(text).toContain(masked);
+      expect(text).toContain(fixtureText(TIME, 1).split("\n")[0]!);
     }
   });
 });

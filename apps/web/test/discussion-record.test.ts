@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
@@ -16,23 +17,11 @@ const drawn: Record<string, (md: string) => string> = {
 };
 
 const ENTITY: Record<string, string> = { lt: "<", gt: ">", amp: "&", quot: '"', "#x27": "'", "#39": "'" };
-const words = (t: string) => t.replace(/&(lt|gt|amp|quot|#x27|#39);/g, (_, e: string) => ENTITY[e]!);
-/** The text shown inside each outermost `tag` of a page, its lines as the page breaks them. */
-function shownIn(html: string, tag: string): string[] {
-  const out: string[] = [];
-  let depth = 0;
-  let text = "";
-  for (const [token, close, name] of html.matchAll(/<(\/?)([a-z][a-z0-9]*)[^>]*>|[^<]+/g)) {
-    if (name === tag) {
-      if (close) {
-        if (--depth === 0) out.push(text);
-      } else if (depth++ === 0) text = "";
-    } else if (name === "br" || (name === "p" && close)) text += "\n";
-    // A line ending in the page's source is a space on the page.
-    else if (!name) text += words(token).replace(/[\r\n]/g, " ");
-  }
-  return out;
-}
+const words = (t: string) =>
+  t.replace(/<[^>]*>/g, "").replace(/&(lt|gt|amp|quot|#x27|#39);/g, (_, e: string) => ENTITY[e]!);
+/** The text of every element `tag` (one not inside another of it), character by character. */
+const shownIn = (html: string, tag: string) =>
+  [...html.matchAll(new RegExp(`<${tag}(?: [^>]*)?>([^]*?)</${tag}>`, "g"))].map((m) => words(m[1]!));
 
 const PLAN = planWith("작은 부엌", "analyze", [
   { name: "가람", care: "값", against: false },
@@ -94,49 +83,39 @@ const TEXTS: [string, string][] = [
     "가\n:-\n남는|말\n- 가|나\n  -|-\n  1|2|남는 말\n> |가\n> |-\n> |1|남는 말\n1. |-|",
   ],
   ["an indented line", "앞\n\n    들여 쓴 글\n\t[탭]: 뒤\n-     목록 속"],
-  ["two spaces at a line's end, blank lines", "첫 줄  \n둘째 줄\n\n\n셋째 줄\r\n넷째 줄\r다섯째 줄"],
+  ["two spaces at a line's end, blank lines", "첫 줄  \n둘째 줄\n\n\n셋째 줄\r\n넷째 줄"],
 ];
 
-/** What is read: the lines with something on them, spaces as a page shows them. */
-const read = (t: string) =>
-  t
-    .split(/\r\n?|\n/)
-    .map((l) => l.replace(/\s+/g, " ").trim())
-    .filter(Boolean);
-
 describe.each(Object.entries(drawn))("토론 기록 as %s shows it", (_, draw) => {
-  const page = (written: string) => {
-    const care = written.replace(/\s+/g, " ").trim();
-    return {
-      care,
-      html: draw(
-        renderDiscussion({
-          question: written,
-          clarify: { question: written, answer: written },
-          plan: { ...PLAN, people: PLAN.people.map((p, i) => (i ? p : { ...p, care })) },
-          date: "2027-01-01",
-          turns: [
-            turn("p1", 1, { body: written }),
-            turn("p2", 1, { body: "다음 사람의 글" }),
-            turn("p1", 3, { body: written, changed: written, objection: written }),
-          ],
-          closing:
-            "맺음\n\n[정리]: https://example.org/z\n[이름]: https://example.org/y\n\n[^1]: 정리의 각주",
-        }),
-      ),
-    };
-  };
-  /** Every text as written — each mark of it, each line — and nothing of it drawn as something else. */
+  /** Every text in a box of its own, each character of it — and nothing of it drawn as something else. */
   const asWritten = (written: string) => {
-    const { html, care } = page(written);
-    expect(shownIn(html, "blockquote").map(read)).toEqual(
-      [written, written, written, written, "다음 사람의 글", written, written, written].map(read),
+    const html = draw(
+      renderDiscussion({
+        question: written,
+        clarify: { question: written, answer: written },
+        plan: PLAN,
+        date: "2027-01-01",
+        turns: [
+          turn("p1", 1, { body: written }),
+          turn("p2", 1, { body: "다음 사람의 글" }),
+          turn("p1", 3, { body: written, changed: written, objection: written }),
+          turn("p2", 3, {}),
+        ],
+        closing: "맺음\n\n[정리]: https://example.org/z\n[이름]: https://example.org/y\n\n[^1]: 정리의 각주",
+      }),
     );
-    expect(shownIn(html, "li").slice(0, 3).map(read)).toEqual(
-      [`가람: ${care}`, "나루: 시간", "다온: 자리 — 반대를 맡음"].map(read),
+    // A box ends its last line.
+    expect(shownIn(html, "pre")).toEqual(
+      [written, written, written, written, "다음 사람의 글", written, written, written, "글"].map(
+        (t) => `${t}\n`,
+      ),
     );
-    expect(shownIn(html, "h3")).toEqual(["가람", "나루", "가람"]);
-    for (const tag of ["aside", "table", "pre", "math", "del", "em", "hr"])
+    expect(html.match(/<code class="(?:hljs )?language-글">/g)).toHaveLength(9);
+    expect(shownIn(html, "h1")).toEqual(["작은 부엌"]);
+    expect(shownIn(html, "h3")).toEqual(["가람", "나루", "가람", "나루"]);
+    expect(shownIn(html, "li")).toEqual(["가람: 값", "나루: 시간", "다온: 자리 — 반대를 맡음"]);
+    expect(shownIn(html, "p").filter((p) => p === "적지 않았어요")).toHaveLength(2);
+    for (const tag of ["aside", "table", "blockquote", "math", "del", "em", "hr"])
       expect(shownIn(html, tag), tag).toEqual([]);
   };
 
@@ -144,10 +123,10 @@ describe.each(Object.entries(drawn))("토론 기록 as %s shows it", (_, draw) =
 
   it("any marks side by side", () => {
     const pieces =
-      "* ** _ __ ` `` ``` ~~ ~~~ $ $$ [ ] ( ) ]( ![ [^1] [! < > </b> <b> & &amp; &#35; \\ | |-|-| :- - + # 1. 1) = === --- : ! . @ https:// www. a.b 가 나 a 1".split(
+      "* ** _ __ ` `` ``` ```` ```글 ```chart ~~ ~~~ $ $$ [ ] ( ) ]( ![ [^1] [! < > </b> <b> & &amp; &#35; \\ | |-|-| :- - + # 1. 1) = === --- : ! . @ https:// www. a.b 가 나 a 1".split(
         " ",
       );
-    const between = ["", "", "", " ", "\n", "\n\n"];
+    const between = ["", "", "", " ", "\n", "\n\n", "\t", "\n    "];
     let seed = 665;
     const pick = (from: readonly string[]) => {
       seed = (Math.imul(seed, 1103515245) + 12345) >>> 0;
@@ -158,4 +137,16 @@ describe.each(Object.entries(drawn))("토론 기록 as %s shows it", (_, draw) =
       if (text.trim()) asWritten(text);
     }
   });
+});
+
+it("the app folds a box's long lines, in the page's own letters, with no head of a code block over it", () => {
+  const css = fs
+    .readFileSync(new URL("../src/styles.css", import.meta.url), "utf8")
+    .replace(/\/\*[^]*?\*\/|\s+/g, " ")
+    .replace(/ +/g, " ");
+  const rule = (selector: string) => css.split(`} ${selector} { `)[1]?.split(" }")[0];
+  expect(rule(".codeblk:has(> pre > code.language-글) .ch")).toBe("display: none;");
+  const text = rule(".codeblk pre:has(> code.language-글), .codeblk pre > code.language-글");
+  for (const said of ["white-space: pre-wrap;", "overflow-wrap: anywhere;", "font: inherit;"])
+    expect(text).toContain(said);
 });

@@ -33,22 +33,36 @@ export const DISCUSSION_LIMITS = {
 export const DiscussionMode = z.enum(["create", "analyze"]);
 export type DiscussionMode = z.infer<typeof DiscussionMode>;
 
-/** 1–`n` characters (code points), the spaces at its ends taken off. */
-const words = (n: number) =>
+/**
+ * What a name is told apart by: without the characters nobody sees, its letters put together (NFC) — in this order: one
+ * between two parts of a letter keeps them apart — and its spaces as one. Only compared, never kept.
+ */
+const nameKey = (s: string) =>
+  s
+    .replace(/[\p{Cf}\p{Default_Ignorable_Code_Point}]/gu, "")
+    .normalize("NFC")
+    .replace(/\s+/g, " ")
+    .trim();
+
+/**
+ * One line of 1–`n` characters (code points) with something to see on it, kept as written but for the spaces at its
+ * ends. A line break or a control character is refused, not turned into a space: what is checked is what is kept.
+ */
+const line = (n: number) =>
   z
     .string()
+    .refine((s) => !/[\p{Cc}\u2028\u2029]/u.test(s), "one line")
     .trim()
-    .min(1)
-    .refine((s) => Array.from(s).length <= n);
+    .refine((s) => nameKey(s) !== "" && Array.from(s).length <= n);
 
 /** The people of a discussion as written — the one rule of the card's edits, the approval and the model's plan (C3). */
 export const DiscussionPeople = z
   .array(
     z
       .object({
-        name: words(DISCUSSION_LIMITS.nameChars),
+        name: line(DISCUSSION_LIMITS.nameChars),
         /** What this person cares about. */
-        care: words(DISCUSSION_LIMITS.careChars),
+        care: line(DISCUSSION_LIMITS.careChars),
         /** The one who is asked to object. */
         against: z.boolean(),
       })
@@ -56,7 +70,7 @@ export const DiscussionPeople = z
   )
   .min(DISCUSSION_LIMITS.minPeople)
   .max(DISCUSSION_LIMITS.maxPeople)
-  .refine((ps) => new Set(ps.map((p) => p.name)).size === ps.length, "names must differ")
+  .refine((ps) => new Set(ps.map((p) => nameKey(p.name))).size === ps.length, "names must differ")
   .refine((ps) => ps.filter((p) => p.against).length === 1, "exactly one objects");
 export type DiscussionPeople = z.infer<typeof DiscussionPeople>;
 

@@ -14,8 +14,7 @@ import {
 import { INSTRUCTIONS_DIR } from "../instructions/assemble.js";
 import { scrubKnown } from "../secrets/known.js";
 import { firstJson, PROMPT_HEADER } from "./prompts.js";
-import { codeSpan, oneLine, previewOf } from "./report.js";
-import { quoted } from "./verbatim.js";
+import { codeSpan, previewOf } from "./report.js";
 
 /**
  * 토론 (#665): its texts — the five step prompts (`instructions/discussion/`) and turns, what the server reads of the
@@ -68,7 +67,7 @@ const NOT_WRITTEN = "적지 않았어요";
 
 /** The finished texts of these rounds: other people's words, so as external content, each with its writer's name. */
 function said(plan: DiscussionPlan, turns: readonly DiscussionTurn[], keep: (t: DiscussionTurn) => boolean) {
-  const nameOf = new Map(plan.people.map((p) => [p.id, oneLine(p.name)]));
+  const nameOf = new Map(plan.people.map((p) => [p.id, p.name]));
   return turns
     .filter((t) => t.status === "done" && keep(t))
     .map((t) =>
@@ -99,8 +98,8 @@ export function personTurn(
     DISCUSSION_MARK[ROUND_PROMPT[round]],
     ...topicLines(input),
     `종류: ${MODE_LABEL[input.plan.mode]}`,
-    `너의 이름: ${oneLine(me.name)}`,
-    `네가 중요하게 보는 것: ${oneLine(me.care)}`,
+    `너의 이름: ${me.name}`,
+    `네가 중요하게 보는 것: ${me.care}`,
     ...(me.against ? ["너는 반대를 맡았다."] : []),
     ...(round === 1
       ? []
@@ -123,13 +122,16 @@ export const closingTurn = (input: Topic & { plan: DiscussionPlan; turns: readon
 // ---- reading the answers ----
 
 const clip = (s: string, n: number) => Array.from(s.trim()).slice(0, n).join("").trim();
-/** One line, without control characters (a document's title takes none). */
-// eslint-disable-next-line no-control-regex -- taking control characters out is the point
-const plain = (s: string) => s.replace(/[\0-\x1f\x7f]+/g, " ");
+/** The first line with something on it, without control characters (a document's title takes none). */
+const firstLine = (s: string) =>
+  s
+    .trim()
+    .split(/[\n\v\f\r\x85\u2028\u2029]/, 1)[0]!
+    .replace(/\p{Cc}+/gu, " ");
 
 /**
  * The plan answer: a plan, one clarifying question, or nothing usable. Its people are held to the card's own rule
- * (`DiscussionPeople`) as the model wrote them — nothing cut, filled in or turned into what fits — and again as lines.
+ * (`DiscussionPeople`) as the model wrote them: nothing cut, filled in or turned into what fits.
  */
 export function parseDiscussionPlan(
   text: string,
@@ -140,12 +142,9 @@ export function parseDiscussionPlan(
   if (typeof v.clarify === "string" && v.clarify.trim() && opts.mayClarify && !Array.isArray(v.people))
     return { kind: "clarify", question: clip(scrubKnown(v.clarify), RESEARCH_LIMITS.clarifyChars) };
   const mode = DiscussionMode.safeParse(v.mode);
-  const written = DiscussionPeople.safeParse(v.people);
-  const people = DiscussionPeople.safeParse(
-    written.data?.map((p) => ({ ...p, name: plain(p.name), care: plain(p.care) })),
-  );
+  const people = DiscussionPeople.safeParse(v.people);
   if (!mode.success || !people.success) return undefined;
-  const title = typeof v.title === "string" ? clip(plain(scrubKnown(v.title)), 120) : "";
+  const title = typeof v.title === "string" ? clip(firstLine(scrubKnown(v.title)), 120) : "";
   return { kind: "plan", plan: planWith(title || "토론", mode.data, people.data) };
 }
 
@@ -167,9 +166,15 @@ export function cutText(text: string, limit: number): string {
   return whole || Array.from(t).slice(0, limit).join("");
 }
 
-/** A line of the asked form: its label (bold or a list mark tolerated) and what follows, if anything. */
-const LABELLED =
-  /^\s*(?:[-*]\s+)?(\*\*|__)?(한 줄|바꾼 것|(?:끝까지 )?남는 반대)\s*(?:\1)?\s*[:：]\s*(?:\1)?\s*(.*)$/u;
+/**
+ * A line of the asked form — `label:`, `**label**:` or `**label:**`, a list mark before it or not — and what follows, as
+ * written. The bold is closed in one place only: a `**` after that is the writer's. Any other form is no label.
+ */
+const LABEL = "(한 줄|바꾼 것|(?:끝까지 )?남는 반대)[ \\t]*";
+const LABELLED = new RegExp(
+  `^[ \\t]*(?:[-*][ \\t]+)?(?:${LABEL}[:：]|\\*\\*${LABEL}\\*\\*[ \\t]*[:：]|\\*\\*${LABEL}[:：]\\*\\*)(.*)$`,
+  "su",
+);
 /** A line with nothing on it but marks (a rule, a fence). */
 const BARE = /^[\s`~*_=#>-]*$/;
 
@@ -185,10 +190,11 @@ export function readTurn(
 ): Pick<DiscussionTurn, "line" | "body" | "changed" | "objection"> | undefined {
   const masked = scrubKnown(text).trim();
   if (!masked) return undefined;
-  const lines = masked.split(/\r\n?|\n/).map((l) => {
+  const lines = masked.split("\n").map((l) => {
     const m = LABELLED.exec(l);
-    const key = m?.[2] === "한 줄" ? "line" : m?.[2] === "바꾼 것" ? "changed" : "objection";
-    return m && (key === "line" || round === 3) ? { l, key, says: m[3]!.trim() } : { l };
+    const label = m && (m[1] ?? m[2] ?? m[3]);
+    const key = label === "한 줄" ? "line" : label === "바꾼 것" ? "changed" : "objection";
+    return m && (key === "line" || round === 3) ? { l, key, says: m[4]!.trim() } : { l };
   });
   const said = (key: string) => lines.flatMap((x) => (x.key === key && x.says ? [x.says] : []));
   const [line] = said("line");
@@ -231,9 +237,18 @@ export type DiscussionRecord = Topic & {
   closing: string | undefined;
 };
 
+/**
+ * Someone's words, whole and as they were written — not a character put in, taken out or changed — in a fence longer
+ * than any run of backticks in them. Its mark `글` is what the app folds its lines by (`styles.css`).
+ */
+function boxed(text: string): string {
+  const fence = "`".repeat(Math.max(3, ...(text.match(/`+/g) ?? []).map((r) => r.length + 1)));
+  return `${fence}글\n${text}\n${fence}`;
+}
+
 /** The whole discussion, nothing folded: the topic, the people, every finished text, the closing last as written. */
 export function renderDiscussion(r: DiscussionRecord): string {
-  const name = (id: string) => codeSpan(oneLine(r.plan.people.find((p) => p.id === id)?.name ?? id));
+  const name = (id: string) => codeSpan(r.plan.people.find((p) => p.id === id)?.name ?? id);
   const round = (n: DiscussionTurn["round"], status: DiscussionTurn["status"]) =>
     r.turns.filter((t) => t.round === n && t.status === status);
   const noFirst = new Set(round(1, "missing").map((t) => t.person));
@@ -250,28 +265,28 @@ export function renderDiscussion(r: DiscussionRecord): string {
     ...(round(n, "done").length ? [] : ["쓴 글이 없어요."]),
     ...round(n, "done").flatMap((t) => [
       `### ${name(t.person)}`,
-      quoted(t.body),
+      boxed(t.body),
       ...(n === 3
         ? [
             "**바꾼 것**",
-            quoted(t.changed || NOT_WRITTEN),
+            t.changed ? boxed(t.changed) : NOT_WRITTEN,
             "**끝까지 남는 반대**",
-            quoted(t.objection || NOT_WRITTEN),
+            t.objection ? boxed(t.objection) : NOT_WRITTEN,
           ]
         : []),
     ]),
   ]);
   return [
-    `# ${codeSpan(oneLine(r.plan.title))}`,
+    `# ${codeSpan(r.plan.title)}`,
     `토론 기록 · ${r.date} · ${MODE_LABEL[r.plan.mode]} · ${r.plan.people.length}명`,
     "모델이 사람마다 역할을 맡아 쓴 글이에요. 사실인지 확인하지 않았어요.",
     ...(gone.length ? ["## 빠진 글", gone.join("\n")] : []),
     "## 주제",
-    quoted(r.question),
-    ...(r.clarify ? ["**되물은 것**", quoted(r.clarify.question), "**답**", quoted(r.clarify.answer)] : []),
+    boxed(r.question),
+    ...(r.clarify ? ["**되물은 것**", boxed(r.clarify.question), "**답**", boxed(r.clarify.answer)] : []),
     "## 사람들",
     r.plan.people
-      .map((p) => `- ${name(p.id)}: ${codeSpan(oneLine(p.care))}${p.against ? " — 반대를 맡음" : ""}`)
+      .map((p) => `- ${name(p.id)}: ${codeSpan(p.care)}${p.against ? " — 반대를 맡음" : ""}`)
       .join("\n"),
     ...texts,
     "## 정리",
