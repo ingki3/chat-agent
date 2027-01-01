@@ -61,7 +61,7 @@ const topicLines = (t: Topic) => [
 
 /** What the plan is asked for a second time with: that it is, and nothing of what was in the first or wrong with it. */
 const PLAN_AGAIN =
-  "앞서 세운 계획은 쓸 수 없었다. 사람의 이름을 다른 말로 다시 지어 계획을 새로 세운다. 이름은 서로 뚜렷이 다르게 하고, 사람과 출력 형식의 규칙을 모두 지킨다.";
+  "앞서 세운 계획은 쓸 수 없었다. 사람의 이름을 다른 말로 다시 지어 계획을 새로 세운다. 이름은 서로 뚜렷이 다르게 하고, 사람과 출력 형식의 규칙을 모두 지킨다. 확인 질문은 하지 않는다.";
 
 export const discussionPlanTurn = (t: Topic, again = false) =>
   [DISCUSSION_MARK.plan, ...topicLines(t), ...(again ? [PLAN_AGAIN] : [])].join("\n\n");
@@ -148,27 +148,25 @@ export function parseDiscussionPlan(
   if (typeof v.clarify === "string" && v.clarify.trim() && opts.mayClarify && !Array.isArray(v.people))
     return { kind: "clarify", question: clip(scrubKnown(v.clarify), RESEARCH_LIMITS.clarifyChars) };
   const mode = DiscussionMode.safeParse(v.mode);
-  const people = DiscussionPeople.safeParse(v.people);
-  if (!mode.success || !people.success) return undefined;
+  if (!mode.success) return undefined;
   const title = typeof v.title === "string" ? clip(firstLine(scrubKnown(v.title)), 120) : "";
-  const plan = planWith(title || "토론", mode.data, people.data);
+  const plan = planWith(title || "토론", mode.data, v.people);
   return plan && { kind: "plan", plan };
 }
 
 /**
- * A plan of these people: their ids and the estimate are the server's. None when a name, or what someone cares about,
- * would not be stored as it was written — the people that were checked are the ones kept (C3).
+ * A plan of these people, the model's and the approved one alike: their ids and the estimate are the server's. None when
+ * they break the rule (`DiscussionPeople`), or when a name, or what someone cares about, would not be stored as it was
+ * written — the people that were checked are the ones kept (C3).
  */
-export function planWith(
-  title: string,
-  mode: DiscussionMode,
-  people: DiscussionPeople,
-): DiscussionPlan | undefined {
+export function planWith(title: string, mode: DiscussionMode, written: unknown): DiscussionPlan | undefined {
+  const people = DiscussionPeople.safeParse(written);
+  if (!people.success) return undefined;
   const plan: DiscussionPlan = {
     title,
     mode,
-    people: people.map((p, i) => ({ id: `p${i + 1}`, name: p.name, care: p.care, against: p.against })),
-    estimateMinutes: discussionMinutes(people.length),
+    people: people.data.map((p, i) => ({ id: `p${i + 1}`, name: p.name, care: p.care, against: p.against })),
+    estimateMinutes: discussionMinutes(people.data.length),
   };
   const kept = storedJson(plan, { column: "research_jobs.plan" });
   return kept.ok && JSON.stringify(kept.value.people) === JSON.stringify(plan.people) ? plan : undefined;

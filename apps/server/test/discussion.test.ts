@@ -11,19 +11,19 @@ import {
   type DiscussionTurn,
   type MessagePart,
 } from "@agentlee/shared";
-import { buildApp } from "../src/app.js";
+import { buildApp, type BuildOptions } from "../src/app.js";
 import { loadConfig } from "../src/config.js";
 import { createTestDb, type Db } from "../src/db/client.js";
 import { defaultTemplates } from "../src/instructions/assemble.js";
 import { compose } from "../src/notifications/compose.js";
 import { ManualClock } from "../src/research/clock.js";
-import { DISCUSSION_MARK, readClosing } from "../src/research/discussion-text.js";
+import { DISCUSSION_MARK, planWith, readClosing } from "../src/research/discussion-text.js";
 import { TURN_MARK } from "../src/research/prompts.js";
 import { ResearchStore } from "../src/research/store.js";
 import { RuntimeRegistry } from "../src/runtime/adapter.js";
 import { FakeRuntime, releaseGate, type FakeScript, type FakeStep } from "../src/runtime/fake.js";
 import { DISCUSSION_FIXTURE, fixtureText } from "../src/runtime/fake-discussion.js";
-import { knownSecrets } from "../src/secrets/known.js";
+import { KNOWN_PLACEHOLDER, knownSecrets } from "../src/secrets/known.js";
 import { createFamily, shareWithShared, type Family } from "./helpers/permission-matrix.js";
 import { closers, Counting, failingWrites, MIN, scripted, statusIs, tmp, until } from "./helpers/research.js";
 
@@ -41,6 +41,8 @@ const [COST, TIME, SPACE, AGAINST] = DISCUSSION_FIXTURE.people.map((p) => p.name
 const NAMES = [COST, TIME, SPACE, AGAINST];
 const MARK = { 1: DISCUSSION_MARK.first, 2: DISCUSSION_MARK.argue, 3: DISCUSSION_MARK.revise } as const;
 
+/** Short enough to be a name, a word after it too. */
+const nameValue = () => `name-${crypto.randomBytes(6).toString("hex")}`;
 const registered: string[] = [];
 const register = (v: string) => {
   knownSecrets.add(v);
@@ -60,6 +62,7 @@ async function start(
     family?: Family;
     dataDir?: string;
     logStream?: NodeJS.WritableStream;
+    rescrub?: BuildOptions["rescrub"];
   } = {},
 ) {
   const db = o.db ?? createTestDb();
@@ -82,6 +85,7 @@ async function start(
       runtimes,
       runs: { flushMs: 0 },
       research: o.clock ? { clock: o.clock } : {},
+      ...(o.rescrub ? { rescrub: o.rescrub } : {}),
     },
   );
   closers.push(() => app.close());
@@ -328,12 +332,15 @@ describe("토론: the plan (C2, C3)", () => {
     ).map((u) => u.run.split(":")[2]);
 
   it("a plan that cannot be used is made once more, told nothing of what was wrong; the second is the plan", async () => {
-    const value = `name-${crypto.randomBytes(8).toString("hex")}`;
+    const value = nameValue();
+    const unkept = [planned({ name: value }), planned({}, { care: `보는 것 ${value}` })];
+    // Nothing else is wrong with these two.
+    for (const p of unkept) expect(planWith("t", "create", p.people)).toBeDefined();
     register(value);
     for (const [first, holds] of [
       [ONE_NAME, "이름 하나"],
-      [planned({ name: value }), value],
-      [planned({}, { care: `보는 것 ${value}` }), value],
+      [unkept[0]!, value],
+      [unkept[1]!, value],
       [{ ...planned(), people: DISCUSSION_FIXTURE.people.slice(2) }, COST],
       [{ note: "계획이 없다" }, "계획이 없다"],
     ] as const) {
@@ -346,6 +353,7 @@ describe("토론: the plan (C2, C3)", () => {
       expect(t.counting.turns).toHaveLength(2);
       expect(two!.startsWith(`${one!}\n\n`)).toBe(true);
       expect(two).toContain("이름을 다른 말로 다시");
+      expect(two).toContain("확인 질문은 하지 않는다");
       for (const x of [holds, "[숨김]"]) expect(two).not.toContain(x);
       // Each its own run: what the first one used stays counted.
       expect(planRuns(t.db, id)).toEqual(["plan", "replan"]);
@@ -359,6 +367,13 @@ describe("토론: the plan (C2, C3)", () => {
     expect([row.errorCode, row.plan]).toEqual(["plan_failed", null]);
     expect(t.counting.turns).toHaveLength(2);
     expectCardOnly(t, c, messageId);
+
+    // Nor does it ask anything: only the first plan may.
+    const back = await start({ script: plans(ONE_NAME, { clarify: "누가 쓰나요?" }) });
+    const other = await begin(back);
+    const ended = await statusIs(back.app, other.id, "failed", "awaiting_approval", "clarifying");
+    expect([ended.status, ended.errorCode, ended.clarifyQuestion]).toEqual(["failed", "plan_failed", null]);
+    expect(back.counting.turns).toHaveLength(2);
 
     const asked = await start({ script: plans({ clarify: "누가 쓰나요?" }, { clarify: "또요?" }) });
     const two = await begin(asked);
@@ -398,6 +413,24 @@ describe("토론: the plan (C2, C3)", () => {
     clock.advance(1);
     expect((await statusIs(t.app, id, "failed")).errorCode).toBe("plan_failed");
     expect(t.counting.turns).toHaveLength(2);
+  });
+
+  it("no time left once the first has ended: the second is not begun", async () => {
+    const clock = new ManualClock();
+    const t = await start({ clock, script: plans(ONE_NAME) });
+    const begun = t.counting.start.bind(t.counting);
+    vi.spyOn(t.counting, "start").mockImplementation(async (ctx) => {
+      const s = await begun(ctx);
+      const close = async () => {
+        clock.advance(MIN);
+        await s.close();
+      };
+      return { ...s, close };
+    });
+    const { c, id, messageId } = await begin(t);
+    expect((await statusIs(t.app, id, "failed", "awaiting_approval")).errorCode).toBe("plan_failed");
+    expect(t.counting.turns).toHaveLength(1);
+    expectCardOnly(t, c, messageId);
   });
 
   it("cancelled before the second, or while it is written: nothing more is asked, nothing of it is kept", async () => {
@@ -457,7 +490,11 @@ describe("토론: the plan (C2, C3)", () => {
   });
 
   it("an edited name that would not be kept as written: refused as any other, all as it was, not a word of it", async () => {
-    const value = `name-${crypto.randomBytes(8).toString("hex")}`;
+    const value = nameValue();
+    const edited = (over: object) => DISCUSSION_FIXTURE.people.map((p, i) => (i ? p : { ...p, ...over }));
+    const unkept = [{ name: value }, { name: `${value} 님` }, { care: `앞 ${value}` }].map(edited);
+    // Nothing else is wrong with them.
+    for (const people of unkept) expect(planWith("t", "create", people)).toBeDefined();
     let log = "";
     const logStream = new Writable({
       write(chunk, _, done) {
@@ -470,8 +507,7 @@ describe("토론: the plan (C2, C3)", () => {
     await statusIs(t.app, id, "awaiting_approval");
     register(value);
     const before = [await t.view(id), t.app.research!.get(id)];
-    for (const over of [{ name: value }, { name: `${value} 님` }, { care: `앞 ${value}` }]) {
-      const people = DISCUSSION_FIXTURE.people.map((p, i) => (i ? p : { ...p, ...over }));
+    for (const people of unkept) {
       const r = await t.act(id, "approve", { mode: "create", people });
       expect([r.statusCode, r.json()]).toEqual([400, { error: "invalid_request" }]);
       expect([await t.view(id), t.app.research!.get(id)]).toEqual(before);
@@ -479,12 +515,44 @@ describe("토론: the plan (C2, C3)", () => {
     expect(t.sent(1)).toEqual([]);
     expect(log).not.toContain(value);
     expect(log).not.toContain("research.approved");
-    const people = DISCUSSION_FIXTURE.people.map((p, i) => (i ? p : { ...p, name: "다른 이름" }));
-    expect((await t.act(id, "approve", { mode: "create", people })).statusCode).toBe(200);
+    expect(
+      (await t.act(id, "approve", { mode: "create", people: edited({ name: "다른 이름" }) })).statusCode,
+    ).toBe(200);
     expect((await t.view(id)).plan!.people[0]!.name).toBe("다른 이름");
     await until(() => t.sent(1).length === 3, "the first thoughts");
     expect(log).toContain("research.approved");
   });
+
+  it.each([0, 600_000])(
+    "approved as it is or as edited: the same last check of the people",
+    async (delayMs) => {
+      const value = nameValue();
+      const first = planned({ name: value }, { name: KNOWN_PLACEHOLDER });
+      const t = await start({ rescrub: { delayMs }, script: plans(first) });
+      const { id } = await begin(t);
+      await statusIs(t.app, id, "awaiting_approval");
+      expect(t.counting.turns).toHaveLength(1);
+      register(value);
+      if (!delayMs) await t.app.storedRescrub!.idle();
+      const before = t.app.research!.get(id)!;
+      expect(before.plan!.includes(value)).toBe(delayMs > 0);
+      const shown = (await t.view(id)).plan!.people.map(({ name, care, against }) => ({
+        name,
+        care,
+        against,
+      }));
+      expect(shown.slice(0, 2).map((p) => p.name)).toEqual([KNOWN_PLACEHOLDER, KNOWN_PLACEHOLDER]);
+      for (const body of [{}, { mode: "create", people: shown }]) {
+        const r = await t.act(id, "approve", body);
+        expect([r.statusCode, r.json()]).toEqual([400, { error: "invalid_request" }]);
+        expect(t.app.research!.get(id)).toEqual(before);
+      }
+      expect(t.counting.turns).toHaveLength(1);
+      const people = shown.map((p, i) => (i ? p : { ...p, name: "다른 이름" }));
+      expect((await t.act(id, "approve", { mode: "create", people })).statusCode).toBe(200);
+      expect((await t.view(id)).plan!.people.map((p) => p.name)).toEqual(people.map((p) => p.name));
+    },
+  );
 
   it("approved as edited: the server's ids, 15 minutes from now; a request the rule refuses changes nothing", async () => {
     const clock = new ManualClock();
@@ -536,6 +604,42 @@ describe("토론: the plan (C2, C3)", () => {
       (await t.act(other, "approve", { mode: "create", people: [P("하나"), P("둘", true), P("셋")] }))
         .statusCode,
     ).toBe(400);
+  });
+});
+
+describe("깊이 조사, beside 토론 (C19)", () => {
+  it("its planning time is its model's alone: neither the look at the connection before it nor the reading after", async () => {
+    const clock = new ManualClock();
+    const answer = JSON.stringify({
+      title: "t",
+      subQuestions: ["하나", "둘", "셋"].map((question) => ({ question, scope: "web" })),
+    });
+    const t = await start({
+      clock,
+      script: scripted((x) =>
+        x.startsWith(TURN_MARK.plan) ? [{ gate: "d-research" }, { text: answer }] : undefined,
+      ),
+    });
+    const engine = t.app.research! as unknown as { stepCtx(row: unknown): unknown };
+    const look = engine.stepCtx.bind(engine);
+    vi.spyOn(engine, "stepCtx").mockImplementation((row) => {
+      clock.advance(3000);
+      return look(row);
+    });
+    const parse = JSON.parse;
+    vi.spyOn(JSON, "parse").mockImplementation((text, reviver) => {
+      if (text === answer) clock.advance(5000);
+      return parse(text, reviver) as unknown;
+    });
+    const at = clock.now();
+    const r = await ask(t, newChat(t), "조사", { kind: "research" });
+    const id = r.json().job.id as string;
+    await until(() => t.counting.turns.length === 1, "planning");
+    await new Promise((x) => setTimeout(x, 20));
+    clock.advance(2000);
+    releaseGate("d-research");
+    const row = await statusIs(t.app, id, "awaiting_approval", "failed");
+    expect([row.status, clock.now() - at, row.activeMs]).toEqual(["awaiting_approval", 10_000, 2000]);
   });
 });
 

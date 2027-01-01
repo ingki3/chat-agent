@@ -18,6 +18,8 @@ import { anySignal, pool } from "./concurrency.js";
 import {
   CLOSING_MISSING,
   closingTurn,
+  discussionPlanTurn,
+  parseDiscussionPlan,
   personTurn,
   readClosing,
   readTurn,
@@ -30,11 +32,12 @@ import type { StepResult } from "./step.js";
 import type { DiscussionState, JobPatch, ResearchJobRow, ResearchStore } from "./store.js";
 
 /**
- * 토론 (#665, docs/decisions/discussion.md): the stages of a job of `kind: "discussion"` after its approval, run by the
- * 깊이 조사 engine (its deadline, its stop, its restart, its saves). `researching`: three rounds, each person once per
- * round, a round only once the one before it is over. `writing`: the closing, then the record document, the card's
- * message and `done` in one transaction. No step has a tool. Only a text whose step ended by itself is one: what a
- * limit, an error or a stop cut off is not written (`missing`). A page is told of nothing that is not saved.
+ * 토론 (#665, docs/decisions/discussion.md): the stages of a job of `kind: "discussion"`, run by the 깊이 조사 engine (its
+ * deadline, its stop, its restart, its saves). `planning`: the plan, or one question back. `researching`: three rounds,
+ * each person once per round, a round only once the one before it is over. `writing`: the closing, then the record
+ * document, the card's message and `done` in one transaction. No step has a tool. Only a text whose step ended by itself
+ * is one: what a limit, an error or a stop cut off is not written (`missing`). A page is told of nothing that is not
+ * saved.
  */
 export type DiscussionHost = {
   db: Db;
@@ -42,6 +45,8 @@ export type DiscussionHost = {
   store: ResearchStore;
   conversations: ConversationStore;
   artifacts: ArtifactStore;
+  /** The planning stage's time, all of it. */
+  planMs: number;
   stepCtx(row: ResearchJobRow): RunCtx | ResearchErrorCode;
   step(
     row: ResearchJobRow,
@@ -118,6 +123,46 @@ function material(row: ResearchJobRow | undefined) {
 
 export class Discussion {
   constructor(private readonly h: DiscussionHost) {}
+
+  /**
+   * The plan, or one question back — which only the first answer may be. A finished answer that is neither is asked for
+   * once more, in what is left of the same time: that one is a plan, or the job fails (C3).
+   */
+  async plan(row: ResearchJobRow, live: Live): Promise<void> {
+    const { clock } = this.h;
+    const t0 = clock.now();
+    const end = clock.monotonic() + this.h.planMs;
+    const clarify =
+      row.clarifyQuestion && row.clarifyAnswer
+        ? { question: row.clarifyQuestion, answer: row.clarifyAnswer }
+        : null;
+    for (const again of [false, true]) {
+      const ms = end - clock.monotonic();
+      if (ms <= 0) break;
+      const ctx = this.h.stepCtx(row);
+      if (typeof ctx === "string") return this.h.fail(row.id, ctx, live);
+      const r = await this.h.step(row, ctx, {
+        name: `${again ? "replan" : "plan"}:${t0}`,
+        prompt: "plan",
+        text: () => discussionPlanTurn({ question: row.question, clarify }, again),
+        ms,
+        signal: live.abort.signal,
+      });
+      if (live.abort.signal.aborted) return;
+      if (r.ended === "failed") return this.h.fail(row.id, r.error ?? "runtime_error", live);
+      // Only an answer its model finished is read (C15), as of its texts.
+      if (r.ended !== "done") break;
+      const made = parseDiscussionPlan(r.text, { mayClarify: !again && !row.clarifyQuestion });
+      if (!made) continue;
+      const activeMs = row.activeMs + (clock.now() - t0);
+      const patch: JobPatch =
+        made.kind === "clarify"
+          ? { status: "clarifying", clarifyQuestion: made.question, activeMs }
+          : { status: "awaiting_approval", plan: made.plan, activeMs };
+      return void this.h.save(row.id, patch, ["planning"], live);
+    }
+    this.h.fail(row.id, "plan_failed", live);
+  }
 
   /** The three rounds. */
   async talk(row: ResearchJobRow, live: Live): Promise<void> {
