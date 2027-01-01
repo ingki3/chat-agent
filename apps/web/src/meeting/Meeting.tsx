@@ -834,6 +834,9 @@ export function MeetingPanel({
   const [folded, setFolded] = useState(startsFolded);
   const [retried, setRetried] = useState<number | null>(null);
   const retrying = retryPending(retried, v);
+  /** Asked for again while the failure is still the state shown: the wait is told instead of it. */
+  const remaking = retrying && v?.status === "failed";
+  const canRemake = !retrying && v?.status === "failed";
   /** #660: the speakers' names being corrected. */
   const [naming, setNaming] = useState<Naming>("closed");
   // #287: the translation's target while it records, and this browser's '번역 숨기기'.
@@ -917,6 +920,8 @@ export function MeetingPanel({
     try {
       await retryMinutes(qc, conversationId, attempt, live.reopen);
     } catch (e) {
+      // A later attempt is shown already (and may be asked for again): this late failure says nothing of it.
+      if (!retryPending(attempt, qc.getQueryData<MeetingView>(meetingKey(conversationId)))) return;
       setRetried(null);
       setError(errorText(e));
       // Its answer may be lost only: the state as it is now.
@@ -991,7 +996,7 @@ export function MeetingPanel({
     <section className="meeting" aria-label="회의 녹음" data-testid="meeting-panel">
       <div className="meeting-bar" data-testid="meeting-bar">
         <span className={`meeting-dot${open ? " live" : ""}`} aria-hidden="true" />
-        <b data-testid="meeting-status">{v ? meetingStatusText(v) : "…"}</b>
+        {!remaking && <b data-testid="meeting-status">{v ? meetingStatusText(v) : "…"}</b>}
         <span className="muted" data-testid="meeting-elapsed">
           {minSec(elapsed)}
         </span>
@@ -1052,10 +1057,15 @@ export function MeetingPanel({
             </Link>
           )}
           {v?.status === "failed" && (
+            <span className="muted small" role="status">
+              {remaking && "회의록을 다시 만들고 있어요"}
+            </span>
+          )}
+          {canRemake && (
             <button
               type="button"
               className="primary"
-              disabled={retrying || namingLocks}
+              disabled={namingLocks}
               onClick={() => void retry()}
               data-testid="meeting-retry"
             >
@@ -1063,7 +1073,7 @@ export function MeetingPanel({
             </button>
           )}
         </span>
-        {v?.status === "failed" && namingLocks && (
+        {canRemake && namingLocks && (
           <span className="muted small" data-testid="meeting-retry-locked">
             이름 고치기를 닫으면 다시 만들 수 있어요.
           </span>
@@ -1079,7 +1089,7 @@ export function MeetingPanel({
           회의는 최대 2시간이에요. 5분 뒤 자동으로 회의를 마쳐요.
         </p>
       )}
-      {codeText && (
+      {codeText && !remaking && (
         <p className="notice err small" role="alert" data-testid="meeting-error">
           {codeText}
         </p>

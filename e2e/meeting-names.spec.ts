@@ -147,8 +147,11 @@ const ui = (page: Page) => {
     clear: button("이름 지우기"),
     fold: panel.getByTestId("meeting-fold"),
     retry: panel.getByTestId("meeting-retry"),
+    remaking: panel.getByRole("status").filter({ hasText: "회의록을 다시 만들고 있어요" }),
+    state: panel.getByTestId("meeting-status"),
     box: panel.getByRole("textbox"),
     alert: panel.getByRole("alert"),
+    why: panel.getByText("이름 고치기를 닫으면 다시 만들 수 있어요."),
     names: panel.getByTestId("meeting-names"),
     row: (text: string) => panel.getByTestId("meeting-names").getByRole("listitem").filter({ hasText: text }),
     said: () => panel.locator(".meeting-line .meeting-speaker").allInnerTexts(),
@@ -182,6 +185,20 @@ async function fits(page: Page) {
     return [...out, ...hit].map((x) => x.textContent);
   });
   expect(over).toEqual([]);
+}
+
+/** The minutes are being made again: told in the button's place, inside the panel — no button, nothing of the failure. */
+async function remakes(page: Page) {
+  const u = ui(page);
+  await expect(u.remaking).toBeVisible();
+  await expect(u.retry).toHaveCount(0);
+  await expect(u.panel).not.toContainText("회의록 실패");
+  await expect(u.alert).toHaveCount(0);
+  await expect(u.why).toHaveCount(0);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(0);
+  const [box, said] = [(await u.panel.boundingBox())!, (await u.remaking.boundingBox())!];
+  expect(said.x).toBeGreaterThanOrEqual(box.x);
+  expect(said.x + said.width).toBeLessThanOrEqual(box.x + box.width);
 }
 
 test.beforeEach(async ({ page }, info) => {
@@ -339,13 +356,12 @@ test("correcting names and making the minutes again wait for each other, and say
   await h.send(1);
   await unfold(page);
   const u = ui(page);
-  const why = u.panel.getByText("이름 고치기를 닫으면 다시 만들 수 있어요.");
   await expect(u.retry).toBeEnabled();
-  await expect(why).toHaveCount(0);
+  await expect(u.why).toHaveCount(0);
   // Open, nothing typed or sent yet: the minutes wait.
   await u.open.click();
   await expect(u.retry).toBeDisabled();
-  await expect(why).toBeVisible();
+  await expect(u.why).toBeVisible();
   await fits(page);
   await u.shut.click();
   await expect(u.retry).toBeEnabled();
@@ -362,10 +378,14 @@ test("correcting names and making the minutes again wait for each other, and say
   expect(one.url).toBe("minutes");
   await expect(u.open).toBeDisabled();
   await expect(wait).toBeVisible();
+  await remakes(page);
   await fits(page);
   await h.refuse(one.route, "meeting_minutes_conflict");
   await expect(u.open).toBeEnabled();
   await expect(wait).toHaveCount(0);
+  await expect(u.retry).toBeEnabled();
+  await expect(u.remaking).toHaveCount(0);
+  await expect(u.state).toHaveText("회의록 실패");
   await expect.poll(h.streams).toBe(2);
   await h.send(2, false);
   await u.retry.click();
@@ -381,11 +401,12 @@ test("correcting names and making the minutes again wait for each other, and say
   });
   await two.route.fulfill({ json: again });
   await expect.poll(h.streams).toBe(3);
-  await expect(u.panel.getByTestId("meeting-status")).toHaveText("회의록 실패");
+  await remakes(page);
   await expect(u.open).toBeDisabled();
-  await expect(u.retry).toBeDisabled();
   await expect(wait).toBeVisible();
   await h.send(3, false);
+  await expect(u.state).toHaveText("회의록 작성 대기(진행 중인 답변이 끝나면 시작)");
+  await expect(u.remaking).toHaveCount(0);
   await expect(u.open).toHaveCount(0);
   await expect(u.retry).toHaveCount(0);
   await expect(u.names).toContainText("홍길동 · 화자 1");
@@ -406,6 +427,55 @@ test("correcting names and making the minutes again wait for each other, and say
   await three.route.fulfill({ json: last });
   await expect(u.open).toHaveCount(0);
   await expect(u.retry).toHaveCount(0);
+});
+
+test("the minutes made again with the list folded: told where the button was until the next attempt is shown (C12)", async ({
+  page,
+  baseURL,
+}) => {
+  const failed = { status: "failed", errorCode: "meeting_minutes_failed" } as const;
+  const minutes = (attempt: number) => ({ runId: null, artifactId: null, attempt });
+  const h = await openMeeting(page, baseURL!, failed);
+  await h.send(1, false);
+  const u = ui(page);
+  if ((await u.fold.getAttribute("aria-expanded")) === "true") await u.fold.click();
+  await expect(u.state).toHaveText("회의록 실패");
+  await expect(u.alert).toHaveCount(1);
+  await expect(u.remaking).toHaveCount(0);
+  await u.retry.click();
+  const one = await h.next(1);
+  await remakes(page);
+  // The same attempt's failure once more, before the answer.
+  await h.send(1);
+  const again = h.set({ status: "finalizing", errorCode: null, minutes: minutes(1) });
+  await one.route.fulfill({ json: again });
+  await expect.poll(h.streams).toBe(2);
+  await remakes(page);
+  await h.send(2, false);
+  await expect(u.state).toHaveText("회의록 작성 대기(진행 중인 답변이 끝나면 시작)");
+  await expect(u.remaking).toHaveCount(0);
+  // That attempt failed too; asked again, and the stream tells of the next one and its failure before any answer.
+  h.set(failed);
+  await h.send(2, false);
+  await u.retry.click();
+  const two = await h.next(2);
+  h.set({ minutes: minutes(2) });
+  await h.send(2, false);
+  await u.retry.click();
+  const three = await h.next(3);
+  expect([two.body, three.body]).toEqual([{ attempt: 1 }, { attempt: 2 }]);
+  // The earlier request fails late: nothing of the one under way changes.
+  const late = page.waitForResponse((r) => r.request() === two.route.request());
+  await h.refuse(two.route, "meeting_minutes_conflict");
+  await (await late).finished();
+  await page.evaluate(() => new Promise((done) => setTimeout(done, 100)));
+  await remakes(page);
+  // Its own refusal: the button and the failure are back, and why.
+  await h.refuse(three.route, "meeting_minutes_conflict");
+  await expect(u.retry).toBeEnabled();
+  await expect(u.remaking).toHaveCount(0);
+  await expect(u.state).toHaveText("회의록 실패");
+  await expect(u.alert).toHaveCount(2);
 });
 
 test("a state newer than the words shown: no written name on them and nothing to write until the new words come (C9)", async ({
