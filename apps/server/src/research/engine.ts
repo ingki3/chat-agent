@@ -299,11 +299,12 @@ export class ResearchEngine {
       stepCtx: (row) => this.stepCtx(row),
       step: (row, ctx, s) => this.step(row, ctx, { ...s, tools: [] }),
       gather: (row, ctx, s) => this.gather(row, ctx, s),
-      files: (row) =>
+      files: (row, ms, signal) =>
         readFiles(
           deps.fileTools,
           { conversationId: row.conversationId, userId: row.ownerId, runId: `discussion:${row.id}` },
           fileIdsOf(row),
+          { clock: this.clock, ms, signal },
         ),
       save: (id, patch, from, live) => this.save(id, patch, from, live),
       fail: (id, code, live) => this.fail(id, code, live),

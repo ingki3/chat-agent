@@ -292,19 +292,21 @@ export const materialDay = (publishedAt: string | null) =>
 
 /**
  * The files sent with the topic (#721 C19, C20): how many, never which. `cut`: the first, by its place from 1, that was
- * not read to its end for the limit (0: none); nothing was of any after it. `unread`: with no text to read; `gone`: deleted since.
+ * not read to its end for the limit (0: none); nothing was of any after it. `part`: read as far as its text could be
+ * taken out, which was not all of it. `unread`: with no text to read; `gone`: deleted since.
  */
 export const DiscussionFiles = z.object({
   count: z.number().int().min(1),
   cut: z.number().int().min(0),
+  part: z.number().int().min(0),
   unread: z.number().int().min(0),
   gone: z.number().int().min(0),
 });
 export type DiscussionFiles = z.infer<typeof DiscussionFiles>;
-/** Whether anyone is given a text of them. */
-export const filesRead = (f: DiscussionFiles | undefined) => !!f && f.unread + f.gone < f.count;
-/** What the card and the record say of them, each a line. */
-export function filesText({ count, cut, unread, gone }: DiscussionFiles): string[] {
+/** What the card and the record say of them, each a line. `before`: nobody talks yet, and they are read again for it. */
+export function filesText({ count, cut, part, unread, gone }: DiscussionFiles, before = false): string[] {
+  const later = "지금은 읽지 못했어요. 다음 글을 쓸 때 다시 읽어 봐요.";
+  if (unread === count && before) return [`붙인 파일 ${count}개를 ${later}`];
   if (unread === count) return [`붙인 파일 ${count}개를 읽지 못해서 파일 없이 이야기해요.`];
   const most = `${DISCUSSION_LIMITS.fileChars / 10_000}만 자`;
   return [
@@ -318,7 +320,8 @@ export function filesText({ count, cut, unread, gone }: DiscussionFiles): string
           }`.trim(),
         ]
       : []),
-    ...(unread ? [`${unread}개는 읽지 못해서 빼고 이야기해요.`] : []),
+    ...(part ? [`${part}개는 글을 끝까지 꺼내지 못해서 꺼낸 데까지만 봐요.`] : []),
+    ...(unread ? [`${unread}개는 ${before ? later : "읽지 못해서 빼고 이야기해요."}`] : []),
     ...(gone ? [`${gone}개는 도중에 지워져서 그다음 글부터 빠졌어요.`] : []),
   ];
 }

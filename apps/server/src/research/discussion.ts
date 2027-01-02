@@ -90,8 +90,8 @@ export type DiscussionHost = {
   ): Promise<
     (Pick<DiscussionMaterial, "items"> & { lines: ReadonlySet<unknown>; step: StepResult }) | undefined
   >;
-  /** The files sent with the topic (#721 C19), read for one step; undefined: there are none. */
-  files(row: ResearchJobRow): Promise<(() => FilesGiven) | undefined>;
+  /** The files sent with the topic (#721 C19), for one step: `readFiles`; undefined: there are none. */
+  files(row: ResearchJobRow, ms: number, signal: AbortSignal): Promise<(() => FilesGiven) | undefined>;
   save(id: string, patch: JobPatch, from: readonly ResearchStatus[], live: Live): boolean;
   fail(id: string, code: ResearchErrorCode, live: Live): void;
   /** Whether `live` is still the job's own execution, not stopped. */
@@ -213,7 +213,8 @@ export class Discussion {
         : null;
     const state = discussionStateOf(row);
     for (const again of [false, true]) {
-      const files = await this.h.files(row);
+      const files = await this.h.files(row, end - clock.monotonic(), live.abort.signal);
+      if (live.abort.signal.aborted) return;
       const ctx = this.h.stepCtx(row);
       if (typeof ctx === "string") return this.h.fail(row.id, ctx, live);
       const ms = end - clock.monotonic();
@@ -276,7 +277,8 @@ export class Discussion {
         text: () => {
           const given = material(this.h.store.get(row.id));
           sought = gatherLines(given.plan.gather ?? "");
-          return gatherTurn(given);
+          // Who asked back may have read the files: only what the user wrote goes where there are tools (C20).
+          return gatherTurn(given, !fileIdsOf(row).length);
         },
         ms: Math.min(DISCUSSION_LIMITS.gatherMs, left),
         signal,
@@ -345,7 +347,7 @@ export class Discussion {
       t: T,
       read: (text: string, given: People) => Partial<T> | undefined,
     ): Promise<void> => {
-      const files = await this.h.files(row);
+      const files = await this.h.files(row, end - clock.now(), signal);
       if (live.abort.signal.aborted || broken) return;
       let r: StepResult | undefined;
       let given: ReturnType<typeof material> | undefined;

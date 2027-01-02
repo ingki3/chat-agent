@@ -18,6 +18,7 @@ import { buildApp, type BuildOptions } from "../src/app.js";
 import { loadConfig } from "../src/config.js";
 import { createTestDb, type Db } from "../src/db/client.js";
 import { inProcessExtractor } from "../src/files/extract.js";
+import { FileTools } from "../src/files/text.js";
 import { defaultTemplates } from "../src/instructions/assemble.js";
 import { compose } from "../src/notifications/compose.js";
 import { McpTokens } from "../src/isolation/tokens.js";
@@ -2885,7 +2886,7 @@ describe("토론: 자료를 먼저 모으기 (#721 C14–C18)", () => {
 describe("토론: 주제에 붙인 파일 (#721 C19, C20)", () => {
   const NOTE = ["수납장은 두 칸이다", "문은 안으로 열린다"];
   const COSTS = "견적은 삼백만 원이다";
-  const ALL_READ = { cut: 0, unread: 0, gone: 0 };
+  const ALL_READ = { cut: 0, part: 0, unread: 0, gone: 0 };
   const isGather = (x: string) => x.startsWith(MARK.gather);
   /** The turns of the stages that are given the files. */
   const reads = (x: string) => [MARK.plan, ...STAGES.map((s) => MARK[s])].some((m) => x.startsWith(m));
@@ -2941,22 +2942,19 @@ describe("토론: 주제에 붙인 파일 (#721 C19, C20)", () => {
     ["수납 메모.txt", NOTE[0]!],
     ["견적서.md", COSTS],
   ];
+  const PAGE = FIXTURE_PAGES[0]!;
+  const FACT = { claim: "사실", sourceId: "{{$0.sourceId}}", quote: PAGE.text.split("\n")[1]! };
+  const FOUND: FakeStep[] = [
+    { call: "web_fetch", input: { url: PAGE.url } },
+    { textRefs: `NOTE ${JSON.stringify(FACT)}\nDONE` },
+  ];
 
   it("everyone is given what was sent with the topic, in its order; who gathers and who closes nothing of it, the card how many", async () => {
     const c = newChat(t);
     const before = await upload(t, c, "앞서.txt", "앞서 붙인 글");
     t.app.files!.attach(c, t.app.conversations!.append(c, { role: "user", parts: [] }).id, [before]);
-    const PAGE = FIXTURE_PAGES[0]!;
-    const note = { claim: "사실", sourceId: "{{$0.sourceId}}", quote: PAGE.text.split("\n")[1]! };
     const rest = talk(() => undefined);
-    answered((input, memory) =>
-      isGather(input.text)
-        ? [
-            { call: "web_fetch", input: { url: PAGE.url } },
-            { textRefs: `NOTE ${JSON.stringify(note)}\nDONE` },
-          ]
-        : rest(input, memory),
-    );
+    answered((input, memory) => (isGather(input.text) ? FOUND : rest(input, memory)));
     const d = await planned([["수납 메모.txt", NOTE.join("\n")], TWO[1]!], c);
     expect((await t.view(d.id)).files).toEqual({ count: 2, ...ALL_READ });
     await t.act(d.id, "approve", { gather: "수납장 값" });
@@ -2989,9 +2987,71 @@ describe("토론: 주제에 붙인 파일 (#721 C19, C20)", () => {
     }
     expect(docText(t, c)).toContain("붙인 파일 2개");
     expect(docText(t, c)).not.toContain("견적서");
-    // The message they were sent with has them as any other does.
-    const parts = t.app.conversations!.messages(c, { limit: 9 }).flatMap((m) => m.parts as MessagePart[]);
-    expect(parts.filter((p) => p.type === "file_ref")).toHaveLength(2);
+  });
+
+  it("the message they were sent with has them as any other message has its own, to who it is shared with too", async () => {
+    const d = await planned(TWO);
+    await t.act(d.id, "cancel");
+    const names = TWO.map(([name]) => name);
+    const fileIds: string[] = [];
+    for (const [name, body] of TWO) fileIds.push(await upload(t, d.c, name, body));
+    const r = await t.app.inject({
+      method: "POST",
+      url: `/api/conversations/${d.c}/messages`,
+      headers: {
+        host: "localhost:3000",
+        cookie: t.owner,
+        origin: "http://localhost:3000",
+        [CSRF_HEADER]: "1",
+        "idempotency-key": crypto.randomUUID(),
+      },
+      payload: { text: "이 파일도 봐 줘", fileIds },
+    });
+    expect(r.statusCode, r.body).toBe(201);
+    await until(() => !t.app.runs!.active(d.c), "the answer");
+    await shareWithShared(t.f, d.c);
+    const refs = (ids: string[]) => ids.map((fileId, i) => ({ type: "file_ref", fileId, name: names[i] }));
+    for (const cookie of [t.owner, t.f.cookies.shared]) {
+      const got = await t.api(cookie, "GET", `/api/conversations/${d.c}/messages`);
+      expect(got.statusCode, got.body).toBe(200);
+      const asked = (got.json().items as { role: string; parts: MessagePart[] }[])
+        .filter((m) => m.role === "user")
+        .map((m) => m.parts.filter((p) => p.type !== "text"));
+      expect(asked).toEqual([refs(d.fileIds), refs(fileIds)]);
+    }
+  });
+
+  it("who gathers is given what the user wrote and approved alone: no question of who has read the files", async () => {
+    const asks = (x: string) => x.startsWith(MARK.plan) && !x.includes("사용자의 답:");
+    const rest = talk(() => undefined);
+    answered((input, memory) =>
+      asks(input.text)
+        ? [{ text: JSON.stringify({ clarify: `${COSTS} 맞나요?` }) }]
+        : isGather(input.text)
+          ? FOUND
+          : rest(input, memory),
+    );
+    const begun = async (fileIds?: string[], c = newChat(t)) => {
+      const id = (await ask(t, c, "작은 부엌", { fileIds })).json().job.id as string;
+      await statusIs(t.app, id, "clarifying");
+      await t.act(id, "clarify", { answer: "셋이 써요" });
+      await statusIs(t.app, id, "awaiting_approval");
+      expect((await t.act(id, "approve", { gather: "" })).statusCode).toBe(200);
+      await statusIs(t.app, id, "done");
+      return t.counting.turns.splice(0).filter(isGather);
+    };
+    const c = newChat(t);
+    const turn = (question: string[]) => [
+      [
+        MARK.gather,
+        "주제: 작은 부엌",
+        ...question,
+        "사용자의 답: 셋이 써요 (다시 묻지 않는다)",
+        "찾을 것: 적은 것이 없다. 주제를 이야기할 때 사실이 필요한 것을 스스로 고른다.",
+      ].join("\n\n"),
+    ];
+    expect(await begun([await upload(t, c, ...TWO[1]!)], c)).toEqual(turn([]));
+    expect(await begun()).toEqual(turn([`확인 질문: ${COSTS} 맞나요?`]));
   });
 
   it("without a file every turn is as it was to the letter, and nothing is said or kept of any", async () => {
@@ -3040,6 +3100,56 @@ describe("토론: 주제에 붙인 파일 (#721 C19, C20)", () => {
     expect((await t.view(id)).files).toEqual({ count: 3, ...ALL_READ, cut: 2 });
     expect(docText(t, c)).toContain("2번째 파일은 끝까지 보지 못했");
   });
+
+  it("a CSV cell with what reads as the next row's place is counted as the text it is", async () => {
+    const cell = `첫 줄\n\n[A2]${"나".repeat(15_000)}`;
+    const d = await planned([["표.csv", `"${cell}"\n"${"다".repeat(15_000)}"\n`]]);
+    expect(framesOf(t.counting.turns[0]!)).toEqual([
+      ["[파일 1]", `[A1]\n${cell}\n\n[A2]\n${"다".repeat(20_000 - cell.length)}`],
+    ]);
+    expect((await t.view(d.id)).files).toEqual({ count: 1, ...ALL_READ, cut: 1 });
+    await t.act(d.id, "cancel");
+  });
+
+  it("one whose text was not all taken out is given as far as it was, and those after it still are", async () => {
+    const d = await planned(TWO);
+    t.counting.turns.length = 0;
+    t.db.$client.prepare("update file_extracts set truncated = 1 where file_id = ?").run(d.fileIds[0]!);
+    await t.act(d.id, "approve");
+    await statusIs(t.app, d.id, "done");
+    for (const x of t.counting.turns.filter(reads)) {
+      expect(framesOf(x)).toEqual([FIRST, SECOND]);
+      expect(x).toContain("1개는 글을 끝까지 꺼내지 못해");
+      expect(x).not.toContain("글이 길어");
+    }
+    expect((await t.view(d.id)).files).toEqual({ count: 2, ...ALL_READ, part: 1 });
+    expect(docText(t, d.c)).toContain("1개는 글을 끝까지 꺼내지 못해서 꺼낸 데까지만 봐요.");
+    expect(docText(t, d.c)).not.toContain("글이 길어");
+  });
+
+  const LATE = crypto.randomBytes(60).toString("hex");
+  const LINES = Buffer.from(LATE)
+    .toString("base64")
+    .match(/.{1,60}/g)!;
+  it.each<[string, string[]]>([
+    [LATE, LINES],
+    [`[2번째 줄]\n${COSTS}`, [COSTS]],
+  ])(
+    "given as reading the file gives it at the moment the turn is sent, not as it was before that (%#)",
+    async (value, lines) => {
+      t.counting.beforeStart = async () => register(value);
+      const d = await planned([["메모.txt", [NOTE[0], ...lines, NOTE[1]].join("\n")]]);
+      const [[, text]] = framesOf(t.counting.turns[0]!) as [[string, string]];
+      for (const line of lines) expect(text).not.toContain(line.slice(0, 20));
+      for (const line of NOTE) expect(text).toContain(line);
+      const scope = { conversationId: d.c, userId: t.f.users.owner.id, runId: "r" };
+      const read = await new FileTools(t.app.files!, t.app.fileExtracts!, t.app.conversations!).read(scope, {
+        fileId: d.fileIds[0]!,
+      });
+      expect((read as { output: { content: string } }).output.content).toContain(`>\n${text}\n</`);
+      await t.act(d.id, "cancel");
+    },
+  );
 
   it.each(["before it is read", "after"])(
     "masked first, then cut: nothing is left of a value that lies over the end, registered %s",
@@ -3125,6 +3235,41 @@ describe("토론: 주제에 붙인 파일 (#721 C19, C20)", () => {
     for (const x of t.sent("first")) expect(framesOf(x)).toEqual([FIRST]);
     for (const x of [...t.sent("ask"), ...t.sent("revise")]) expect(framesOf(x)).toEqual([FIRST, SECOND]);
     expect((await t.view(d.id)).files).toEqual({ count: 2, ...ALL_READ });
+  });
+
+  /** From now on no file is ever ready to be read: how many were asked for. */
+  const neverReady = () => vi.spyOn(FileTools.prototype, "ready").mockReturnValue(new Promise(() => {}));
+
+  it("stopped while a file is waited for: over at once, and none is waited for, read or sent after it", async () => {
+    const d = await planned([TWO[0]!]);
+    const ready = neverReady();
+    const read = vi.spyOn(t.app.fileExtracts!, "segments");
+    await t.act(d.id, "approve");
+    await until(() => ready.mock.calls.length === 3, "three of them");
+    expect((await t.act(d.id, "stop")).statusCode).toBe(200);
+    await t.app.research!.idle();
+    expect([ready.mock.calls.length, read.mock.calls.length, t.sent("first").length]).toEqual([3, 0, 0]);
+  });
+
+  it("the time is over while a file is waited for: nobody waits on, and it ends", async () => {
+    const clock = new ManualClock();
+    const x = await start({ clock, files: path.join(tmp(), "data") });
+    const c = newChat(x);
+    const fileIds = [await upload(x, c, ...TWO[0]!)];
+    const id = (await ask(x, c, "주제", { fileIds })).json().job.id as string;
+    await statusIs(x.app, id, "awaiting_approval");
+    const ready = neverReady();
+    await x.act(id, "approve");
+    await until(() => ready.mock.calls.length === 3, "three of them");
+    clock.advance(12 * MIN);
+    await statusIs(x.app, id, "failed");
+    expect([ready.mock.calls.length, x.sent("first")]).toEqual([3, []]);
+    // The plan's own time too.
+    const again = (await ask(x, c, "주제", { fileIds: [await upload(x, c, ...TWO[1]!)] })).json().job.id;
+    await until(() => ready.mock.calls.length === 4, "the plan");
+    clock.advance(5 * MIN);
+    expect((await statusIs(x.app, again, "failed")).errorCode).toBe("plan_failed");
+    expect(x.counting.turns).toHaveLength(1);
   });
 
   it("… while the server was down too: read as they are then", async () => {

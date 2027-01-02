@@ -7,7 +7,6 @@ import {
   DiscussionJob,
   DiscussionPeople,
   estimateMinutes,
-  filesRead,
   filesText,
   gatheredAt,
   gatherLines,
@@ -123,7 +122,7 @@ export function DiscussionCard({ jobId }: { jobId: string }) {
       {q.note}
       {job.files && (
         <div className="muted small" data-testid="discussion-files">
-          {filesText(job.files).map((l) => (
+          {filesText(job.files, !ended && job.approvedAt === null).map((l) => (
             <p key={l}>{l}</p>
           ))}
         </div>
@@ -169,7 +168,7 @@ function PlanReview({ job, off }: { job: DiscussionJob; off: string | undefined 
   const people: DiscussionPeople = draft?.people ?? plan.people;
   const { minPeople, maxPeople } = DISCUSSION_LIMITS;
   const all = headcount(people);
-  const withFiles = filesRead(job.files);
+  const withFiles = !!job.files && job.files.gone < job.files.count;
   /** What is being edited. Turned off, it is shown as it was left and nothing of it changes; on again, it goes on. */
   const editing = off ? null : draft;
   // What was refused before is not said of it once it is on again.

@@ -643,16 +643,16 @@ describe("the card", () => {
         /<p>(.*?)<\/p>/g,
       ),
     ].map((m) => m[1]);
-  it.each<[string, number[], string[]]>([
-    ["all read", [2, 0, 0, 0], ["붙인 파일 2개 · 모두가 같은 글을 봐요."]],
+  it.each<[string, number[], string[], string[]?]>([
+    ["all read", [2, 0, 0, 0, 0], ["붙인 파일 2개 · 모두가 같은 글을 봐요."]],
     [
       "too long, alone",
-      [1, 1, 0, 0],
+      [1, 1, 0, 0, 0],
       ["붙인 파일 1개 · 모두가 같은 글을 봐요.", "글이 길어 앞에서부터 2만 자까지만 봐요."],
     ],
     [
       "… the second of three",
-      [3, 2, 0, 0],
+      [3, 2, 0, 0, 0],
       [
         "붙인 파일 3개 · 모두가 같은 글을 봐요.",
         "글이 길어 앞에서부터 모두 합쳐 2만 자까지만 봐요. 2번째 파일은 끝까지 보지 못했고, 그 뒤의 파일은 보지 못했어요.",
@@ -660,7 +660,7 @@ describe("the card", () => {
     ],
     [
       "… the last of two",
-      [2, 2, 0, 0],
+      [2, 2, 0, 0, 0],
       [
         "붙인 파일 2개 · 모두가 같은 글을 봐요.",
         "글이 길어 앞에서부터 모두 합쳐 2만 자까지만 봐요. 2번째 파일은 끝까지 보지 못했어요.",
@@ -668,19 +668,38 @@ describe("the card", () => {
     ],
     [
       "one not read, one deleted",
-      [3, 0, 1, 1],
+      [3, 0, 0, 1, 1],
       [
         "붙인 파일 3개 · 모두가 같은 글을 봐요.",
         "1개는 읽지 못해서 빼고 이야기해요.",
         "1개는 도중에 지워져서 그다음 글부터 빠졌어요.",
       ],
+      [
+        "붙인 파일 3개 · 모두가 같은 글을 봐요.",
+        "1개는 지금은 읽지 못했어요. 다음 글을 쓸 때 다시 읽어 봐요.",
+        "1개는 도중에 지워져서 그다음 글부터 빠졌어요.",
+      ],
     ],
-    ["none of them read", [2, 0, 2, 0], ["붙인 파일 2개를 읽지 못해서 파일 없이 이야기해요."]],
+    [
+      "one not all taken out",
+      [2, 0, 1, 0, 0],
+      ["붙인 파일 2개 · 모두가 같은 글을 봐요.", "1개는 글을 끝까지 꺼내지 못해서 꺼낸 데까지만 봐요."],
+    ],
+    [
+      "none of them read",
+      [2, 0, 0, 2, 0],
+      ["붙인 파일 2개를 읽지 못해서 파일 없이 이야기해요."],
+      ["붙인 파일 2개를 지금은 읽지 못했어요. 다음 글을 쓸 때 다시 읽어 봐요."],
+    ],
   ])(
     "the files it was started with, %s: how many, never which — to who it is shared with too (#721 C19, C20)",
-    (_, n, said) => {
-      const files = { count: n[0]!, cut: n[1]!, unread: n[2]!, gone: n[3]! };
-      for (const over of [{ status: "awaiting_approval" }, {}, { owned: false, open: undefined }] as const)
+    (_, n, said, before = said) => {
+      const files = { count: n[0]!, cut: n[1]!, part: n[2]!, unread: n[3]!, gone: n[4]! };
+      const waits = { status: "awaiting_approval", approvedAt: null } as const;
+      // One not read by then is read again for what is written next: that is said as long as there is such a thing.
+      expect(filesIn({ ...waits, files })).toEqual(before);
+      expect(filesIn({ ...waits, status: "cancelled", files })).toEqual(said);
+      for (const over of [{}, { owned: false, open: undefined }])
         expect(filesIn({ ...over, files })).toEqual(said);
       expect(filesIn({})).toEqual([]);
     },
@@ -1173,14 +1192,14 @@ describe("the card as it is used", () => {
     await t.press("자료를 먼저 모으기");
     expect(t.sought()).toEqual(["줄\n".repeat(6)]);
   });
-  it("with files: what they write from, gathered first or not; as without one when none was read (#721 C19)", async () => {
-    const read = { count: 2, cut: 0, unread: 1, gone: 0 };
+  it("with files: what they write from, gathered first or not, and not read yet too; as without one when none is left (#721 C19)", async () => {
+    const read = { count: 2, cut: 0, part: 0, unread: 2, gone: 0 };
     const files = vi.spyOn(discussion, "get").mockResolvedValue(job({ ...waiting, files: read }));
     const t = await show();
     expect(t.text()).toContain("주제에 적은 글과 붙인 파일, 모은 자료, 모델이 아는 것으로 써요.");
     await t.press("주어진 것만으로");
     expect(t.text()).toContain("주제에 적은 글과 붙인 파일, 모델이 아는 것만으로 쓰고, 웹은 찾지 않아요.");
-    files.mockResolvedValue(job({ ...waiting, files: { ...read, unread: 2 } }));
+    files.mockResolvedValue(job({ ...waiting, files: { ...read, unread: 0, gone: 2 } }));
     const none = await show();
     await none.press("주어진 것만으로");
     expect(none.text()).toContain("주제에 적은 글과 모델이 아는 것만으로 쓰고, 웹이나 파일은 찾지 않아요.");

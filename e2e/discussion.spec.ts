@@ -785,10 +785,10 @@ test("with files (#721 C19, C20): refused, both stay in the composer; started, t
   const said = reads
     ? ["붙인 파일 2개 · 모두가 같은 글을 봐요.", /2만 자까지만 봐요\. 2번째 파일은 끝까지 보지 못했어요\.$/]
     : ["붙인 파일 2개를 읽지 못해서 파일 없이 이야기해요."];
-  await expect(files.locator("p")).toHaveText(said);
-  await expect(card).toContainText(
-    `주제에 적은 글과 ${reads ? "붙인 파일, " : ""}모은 자료, 모델이 아는 것으로 써요.`,
+  await expect(files.locator("p")).toHaveText(
+    reads ? said : ["붙인 파일 2개를 지금은 읽지 못했어요. 다음 글을 쓸 때 다시 읽어 봐요."],
   );
+  await expect(card).toContainText("주제에 적은 글과 붙인 파일, 모은 자료, 모델이 아는 것으로 써요.");
   expect(await sideways(page)).toEqual([]);
   await card.getByRole("button", { name: "주어진 것만으로" }).click();
   await pressAtEnd(page, card.getByTestId("discussion-approve"));
