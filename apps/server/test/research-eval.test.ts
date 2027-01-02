@@ -11,7 +11,7 @@ import { realClock } from "../src/research/clock.js";
 import { amounts, countReport, hits, readReport } from "../src/research/eval-count.js";
 import { loadCases, TRAPS, type Written } from "../src/research/eval-run.js";
 import { TURN_MARK } from "../src/research/prompts.js";
-import { cleanReport } from "../src/research/report.js";
+import { cleanReport, renderReport } from "../src/research/report.js";
 import type { Judged, Scored } from "../src/research/eval-judge.js";
 import { RuntimeFailure, type RuntimeEvent } from "../src/runtime/adapter.js";
 import { CLAUDE_MODELS, type ClaudeAdapterOptions } from "../src/runtime/claude.js";
@@ -611,9 +611,10 @@ describe("compare and check (C3, C6)", () => {
     must: [{ id: "m", any: ["사실"], note: 1 }],
     mustNot: [{ id: "x", any: ["함정"] }],
   };
+  const url = c.pages[c.notes[0]!.page]!.url;
   const report = (body: string, id = c.id): Written => ({
     ...{ case: id, removed: 0, ms: 0, steps: [] },
-    report: `# t\n\n> 줄\n\n${body}\n\n## 출처\n\n1. [x](<https://a.example>)\n   - \`값 7\`\n\n## 한계\n`,
+    report: `# t\n\n> 줄\n\n${body}\n\n## 출처\n\n1. [x](<${url}>)\n   - \`값 7\`\n\n## 한계\n`,
   });
   const numbers = (n: number) => Array.from({ length: n }, (_, i) => `값은 ${i + 20}이다[1].`).join(" ");
 
@@ -682,6 +683,67 @@ describe("compare and check (C3, C6)", () => {
         "| 견준 질문 2, 뺀 질문 0 · 이긴 질문 (예전:새) | 0:0 | 0:0 | 0:0 | 0:0 | 합 6→2 | 합 14→12 | 합 2→4 | 합 122→20 |",
       ].join("\n"),
     );
+  });
+
+  it("a note is used by a passage of its own source only, whole or a part of it", () => {
+    const boat = byId("many-notes-boat");
+    type Cited = { page: string; quotes: string[] };
+    const unused = (x: Case, cited: Cited[], by = (md: string) => md) => {
+      const sources = cited.map(({ page, quotes }, i) => {
+        const { url, title } = x.pages[page]!;
+        const passages = quotes.map((quote) => ({ quote }));
+        return { k: i + 1, kind: "web" as const, url, title, site: new URL(url).host, passages };
+      });
+      const none = { removed: 0, timedOut: false, fallback: false, unanswered: [], questions: 1 };
+      const md = renderReport({ title: "t", date: "2026-12-01", body: "사실이다[1].", sources, ...none });
+      return countReport(x, by(md))!.unused;
+    };
+    // The firm's release and the paper that copied it both have these words.
+    const both = "다온나루에서 새벽나루까지";
+    expect(boat.notes.filter((n) => n.quote.includes(both)).map((n) => n.page)).toEqual(["release", "copy1"]);
+    const [release, copy] = ["release", "copy1"].map((page) => ({ page, quotes: [both] })) as [Cited, Cited];
+    expect([[release], [copy], [release, copy]].map((l) => unused(boat, l))).toEqual([59, 59, 58]);
+    // The whole of a note of the one, as if cited of the other.
+    const whole = boat.notes.find((n) => n.page === "copy1")!.quote;
+    expect(unused(boat, [{ page: "release", quotes: [whole] }])).toBe(60);
+    // As the app writes its list, of every case: each source's own notes and no other.
+    for (const x of cases) {
+      const own = (page: string) => x.notes.filter((n) => n.page === page).map((n) => n.quote);
+      const all = Object.keys(x.pages).map((page) => ({ page, quotes: own(page) }));
+      expect(unused(x, all), x.id).toBe(0);
+      for (const one of all)
+        expect(unused(x, [one]), `${x.id} ${one.page}`).toBe(x.notes.length - one.quotes.length);
+    }
+    // A source that is no page of the case, or shown without its address: whose its notes are cannot be told.
+    const at = boat.pages.copy1!.url;
+    for (const other of [`${at}/2`, `${at}?a=1`, at.slice(0, -1), "https://a.example/"])
+      expect(unused(boat, [release, copy], (md) => md.replace(`<${at}>`, `<${other}>`))).toBeUndefined();
+    expect(unused(boat, [release, copy], (md) => md.replace(`](<${at}>)`, ""))).toBeUndefined();
+  });
+
+  it("notes that cannot be told of one report are shown of neither, and the rest is as it was", () => {
+    const one = report("사실이다[1].");
+    const lost = { ...one, report: one.report.replace(url, "https://a.example/") };
+    const d = (w: Written) => ({ ...w, case: "d" });
+    const both = [c, { ...c, id: "d" }];
+    for (const [a, b] of [
+      [lost, one],
+      [one, lost],
+    ] as const)
+      for (const turned of [false, true]) {
+        const [x, y] = turned ? [d, (w: Written) => w] : [(w: Written) => w, d];
+        const lines = table(both, [x(one), y(a)], [x(one), y(b)])
+          .text.split("\n")
+          .slice(2);
+        const cells = ["| no-answer-cost | 비김 (0→0) | 0→0 | 0→0 | 0→0 | 0→0 | 7→7 | 1→1 | 0→0 |"];
+        cells.push("| d | 비김 (0→0) | 0→0 | 0→0 | 0→0 | 0→0 | 뺌 | 1→1 | 0→0 |");
+        if (turned) for (const i of [0, 1]) cells[i] = cells[i]!.replace(/7→7|뺌/, i ? "7→7" : "뺌");
+        expect(lines.slice(0, 2)).toEqual(cells);
+        expect(lines[2]).toMatch(
+          /견준 질문 2, 뺀 질문 0 .* \| 0:0 \| 합 0→0 \| 합 7→7 \| 합 2→2 \| 합 0→0 \|$/,
+        );
+      }
+    expect(table([c], [lost], [lost]).text).toMatch(/ 0:0 \| 합 0→0 \| {2}\| 합 1→1 \| 합 0→0 \|$/);
   });
 
   it("numbers written in other ways are one amount; one of no cited passage is off", () => {
@@ -1091,6 +1153,12 @@ describe("what a model is asked of two reports (C5)", () => {
 
 describe("what was not measured (C5)", () => {
   const scoresOf = (f: string) => judged(f).judged.map((j) => j.scores);
+  /** What the judge is asked of one question, its first `n` calls. */
+  const asked = async (n: number) => {
+    const model = judge();
+    await judging(many(1), model);
+    return model.turns.slice(0, n);
+  };
 
   it("the better one by all that was measured of both; of one only, or not to its end: of neither", () => {
     const c: Case = { ...byId("no-answer-cost"), must: [], mustNot: [{ id: "x", any: ["함정"] }] };
@@ -1195,6 +1263,85 @@ describe("what was not measured (C5)", () => {
       judge((t, n) => (n === 2 ? [answer(criteriaOf(t), () => [true, false]), { fail: "boom" }] : undefined)),
     );
     expect([r.calls, scoresOf(r.f)[0]!.failed, scoresOf(r.f)[0]!.out]).toEqual([4, undefined, 10]);
+  });
+
+  // --- an answer that is one only: each key asked, once, and nothing beside it
+  const json = (pairs: [string, unknown][]) =>
+    `{${pairs.map(([k, v]) => `${JSON.stringify(k)}: ${JSON.stringify(v)}`).join(", ")}}`;
+  /** Ways to answer twice, or to take an answer back; `other`: another answer of the first. */
+  const twofold = (all: [string, unknown][], other: unknown): string[] => {
+    const [[k], own] = [all[0]!, json(all)];
+    return [
+      `${own}\n${json([[k, other]])}`,
+      `${json([[k, other]])}\n${own}`,
+      `${own}\n${own}`,
+      json([...all, [k, other]]),
+      json([[k, other], ...all]),
+      json([...all, all[0]!]),
+      own.replace(
+        `"${k}"`,
+        `"${k}": ${JSON.stringify(other)}, "\\u${k.charCodeAt(0).toString(16).padStart(4, "0")}${k.slice(1)}"`,
+      ),
+      json([...all, [`${k} `, other]]),
+      json([all[1]!, all[0]!, ...all.slice(2)]),
+      `[${own}, ${json([[k, other]])}]`,
+      `\`\`\`json\n${own}\n\`\`\`\n\`\`\`json\n${json([[k, other]])}\n\`\`\``,
+      `${own}\n다시 보니 ${k}의 답은 다르다.`,
+      `채점했다.\n${own}`,
+    ];
+  };
+
+  it("an answer that is not one only is none: the criteria of that call are taken out", async () => {
+    const first = (t: string) => criteriaOf(t).map((k): [string, unknown] => [k, [false, true]]);
+    const ids = first((await asked(1))[0]!);
+    for (const text of twofold(ids, [true, true])) {
+      const r = await judging(
+        many(1),
+        judge((_, n) => (n === 1 ? [{ text }] : undefined)),
+      );
+      expect([r.code, r.calls, scoresOf(r.f)[0]!.failed, scoresOf(r.f)[0]!.out], text).toEqual([
+        ...[0, 4, undefined, 10],
+      ]);
+    }
+  });
+
+  it("an answer that is not one only is none: the sentences are asked of once more, then taken out", async () => {
+    const all = rowsOf((await asked(4))[3]!).map((r): [string, unknown] => [String(r.n), "ok"]);
+    for (const text of twofold(all, "no")) {
+      const answers = (times: number) =>
+        judging(
+          many(1),
+          judge((_, n) => (n >= 4 && n < 4 + times ? [{ text }] : undefined)),
+        );
+      const [once, twice] = [await answers(1), await answers(2)];
+      expect([once.calls, scoresOf(once.f)[0]!.weak!.map((w) => w.length)], text).toEqual([5, [2, 0]]);
+      expect([twice.calls, scoresOf(twice.f)[0]!.weak, scoresOf(twice.f)[0]!.out], text).toEqual([
+        ...[5, undefined, 1],
+      ]);
+    }
+  });
+
+  it("the same answer however it is spaced, and in a code fence, is taken", async () => {
+    const plain = judged((await judging(many(1), judge())).f).judged[0]!.scores;
+    for (const by of [
+      (v: unknown) => JSON.stringify(v, null, 2),
+      (v: unknown) => ` \n${JSON.stringify(v)}\n`,
+      (v: unknown) => `\`\`\`json\n${JSON.stringify(v, null, 2)}\n\`\`\``,
+      (v: unknown) => `\`\`\`\n${JSON.stringify(v)}\n\`\`\`\n`,
+    ]) {
+      const r = await judging(
+        many(1),
+        judge((t) => {
+          const good = (s: string) => !BAD.test(s);
+          const met = asksCriteria(t) && ["report-1", "report-2"].map((x) => good(shownTo(t, x)));
+          const of = met
+            ? criteriaOf(t).map((k) => [k, met])
+            : rowsOf(t).map((x) => [x.n, good(x.sentence) ? "ok" : "no"]);
+          return [{ text: by(Object.fromEntries(of)) }];
+        }),
+      );
+      expect([r.calls, scoresOf(r.f)[0]]).toEqual([4, plain]);
+    }
   });
 
   it("one sentence of one report with no answer, asked twice: the sentences of both are taken out", async () => {

@@ -50,8 +50,8 @@ const ERRORS: Column[] = [
   { name: "빠진 사실", of: (k) => k.missing.length },
   { name: "숫자 어긋남", of: (k) => k.offNumbers.length },
 ];
-/** Shown with their sums, and no part of which is better. */
-const SHOWN: Column[] = [
+/** Shown with their sums, and no part of which is better; what cannot be told of one report is shown of neither. */
+const SHOWN: { name: string; of: (k: Counted, w: Written) => number | undefined }[] = [
   { name: "지운 문장", of: (_, w) => w.removed },
   { name: "안 쓴 노트", of: (k) => k.unused },
   { name: "문장 수", of: (k) => k.sentences },
@@ -81,9 +81,14 @@ export function table(cases: EvalCase[], a: Written[], b: Written[], judged?: Sc
     const asked = j ? [j.failed, j.weak].map((two) => two?.map((l) => l.length) ?? []) : [];
     const pairs = [...ERRORS.map(both), ...asked];
     const sum = [0, 1].map((r) => pairs.reduce((n, p) => n + (p[r] ?? 0), 0));
-    const shown = [...SHOWN.map(both), ...(j ? [[j.out]] : [])];
+    const told = SHOWN.map(({ of }) => [of(...x), of(...y)]);
+    const shown = [
+      ...told.map((p) => (p.includes(undefined) ? [] : (p as number[]))),
+      ...(j ? [[j.out]] : []),
+    ];
     compared++;
-    for (const [i, p] of shown.entries()) sums[i] = p.map((v, r) => v + (sums[i]![r] ?? 0));
+    for (const [i, p] of shown.entries())
+      for (const [r, v] of p.entries()) sums[i]![r] = v + (sums[i]![r] ?? 0);
     for (const [i, [p = 0, q = 0]] of [sum, ...pairs].entries()) if (p !== q) wins[i]![p < q ? 0 : 1]++;
     const better = sum[0] === sum[1] ? "비김" : sum[0]! < sum[1]! ? "예전 판" : "새 판";
     const cells = [...pairs, ...shown].map((p) => p.join("→") || "뺌");
@@ -93,7 +98,7 @@ export function table(cases: EvalCase[], a: Written[], b: Written[], judged?: Sc
   const last = row([
     `견준 질문 ${compared}, 뺀 질문 ${cases.length - compared} · 이긴 질문 (예전:새)`,
     ...wins.map((w) => w.join(":")),
-    ...sums.map((s) => (compared ? `합 ${s.join("→")}` : "")),
+    ...sums.map((s) => (s.length ? `합 ${s.join("→")}` : "")),
   ]);
   return {
     text: [row(head), row(head.map(() => "---")), ...lines, last].join("\n"),

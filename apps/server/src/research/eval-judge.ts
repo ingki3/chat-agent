@@ -4,7 +4,6 @@ import { realClock } from "./clock.js";
 import { markersOf, sentencesOf, type readReport } from "./eval-count.js";
 import type { Call, Guard } from "./eval-guard.js";
 import type { EvalCase } from "./eval-run.js";
-import { firstJson } from "./prompts.js";
 import { runStep } from "./step.js";
 
 /**
@@ -32,15 +31,31 @@ export type Judged = { failed?: Two<string[]>; weak?: Two<string[]>; out: number
 /** One question judged: to its end, or the reason in `error`. */
 export type Scored = { case: string; scores?: Judged; error?: string; ms: number; steps: Call[] };
 
-/** One question, one answer, no tools; `{}` when it cannot be read. */
-async function ask(guard: Guard, text: string): Promise<Record<string, unknown>> {
+type Answer = Record<string, unknown>;
+/**
+ * The answer, when it can be one only: written anew from what was asked, it is what was said, spaces apart. So each key
+ * once, in the order asked, and no word beside it, which may take it back; a code fence round it is let be.
+ */
+function onlyAnswer(said: string, keys: string[]): Answer {
+  const text = said.trim().replace(/^```(?:json)?\s([^]*)```$/, "$1");
+  try {
+    const v = JSON.parse(text) as Answer | null;
+    const answer = Object.fromEntries(keys.map((k) => [k, v?.[k]]));
+    return JSON.stringify(answer) === text.replace(/\s/g, "") ? answer : {};
+  } catch {
+    return {};
+  }
+}
+
+/** One question, one answer to each of `keys`, no tools; `{}` when it cannot be read. */
+async function ask(guard: Guard, keys: string[], text: string): Promise<Answer> {
   const ids = { stepId: "research:eval:judge", userId: "eval", conversationId: "eval", connectionId: "eval" };
   const how = { ...JUDGE, connectionVersion: null, systemPrompt: SYSTEM, tools: [] };
   const r = await runStep(
     { ...ids, ...how, adapter: guard, text, ms: 240_000, signal: guard.signal },
     { mcpTokens: new McpTokens(), clock: realClock },
   );
-  return (r.ended === "done" && (firstJson(r.text) as Record<string, unknown> | undefined)) || {};
+  return r.ended === "done" ? onlyAnswer(r.text, keys) : {};
 }
 
 export async function scoreCase(c: EvalCase, two: Two<Report>, guard: Guard): Promise<Scored> {
@@ -57,6 +72,7 @@ async function judgePair(c: EvalCase, [a, b]: Two<Report>, guard: Guard): Promis
   const inOrder = (...reports: Two<Report>) =>
     ask(
       guard,
+      c.criteria.map((k) => k.id),
       [
         "[심판 · 기준]",
         `질문: ${c.question}`,
@@ -96,7 +112,11 @@ async function weakOf({ body, passages }: Report, guard: Guard): Promise<string[
     });
     const framed = frameExternal({ source: "sentences", content: rows.join("\n") });
     const once = async () => {
-      const v = await ask(guard, `[심판 · 뒷받침]\n\n${SUPPORT}\n\n${framed}`);
+      const v = await ask(
+        guard,
+        some.map((_, n) => `${n + 1}`),
+        `[심판 · 뒷받침]\n\n${SUPPORT}\n\n${framed}`,
+      );
       const said = some.map((_, n) => v[n + 1]);
       return said.every((s) => SUPPORTS.includes(s as string)) ? said : undefined;
     };
