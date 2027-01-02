@@ -1,12 +1,14 @@
 import { useEffect, useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { VIDEO_ENDED, videoEndText, VideoJob, VideoJobRefusal } from "@agentlee/shared";
-import { ApiError, errorText, files, videoJobs } from "../api.js";
+import { answerLost, ApiError, errorText, files, videoJobs } from "../api.js";
 import { audioText, canPlayMp4, newestJob, usdText, VIDEO_STATUS_TEXT, videoPollMs } from "./video-card.js";
 import { onStreamOpen } from "../build-version.js";
 import { usePart } from "../closed.js";
+import { pressFailed } from "../press-failed.js";
 
 const key = (id: string) => ["video-job", id] as const;
+type Notice = { kind: "changed" | "error"; error: unknown; pressed: VideoJob };
 
 function useOnline(): boolean {
   const [online, setOnline] = useState(() => (typeof navigator === "undefined" ? true : navigator.onLine));
@@ -69,25 +71,26 @@ export function VideoCard({ jobId }: { jobId: string }) {
   const qc = useQueryClient();
   const q = useVideoJob(jobId);
   const online = useOnline();
-  const [notice, setNotice] = useState<{ kind: "changed" | "error"; error?: unknown } | null>(null);
-  const settle = (e: unknown) => {
+  const [notice, setNotice] = useState<Notice | null>(null);
+  const settle = (e: unknown, pressed: VideoJob) => {
     const body = e instanceof ApiError ? VideoJobRefusal.safeParse(e.body) : undefined;
     if (body?.success && body.data.job) qc.setQueryData<VideoJob>(key(jobId), body.data.job);
+    else void pressFailed(qc, key(jobId), e);
     const changed =
       e instanceof ApiError &&
       (e.code === "video_job_changed" ||
         e.code === "video_estimate_changed" ||
         e.code === "video_card_refreshed");
-    setNotice(changed ? { kind: "changed", error: e } : { kind: "error", error: e });
+    setNotice({ kind: changed ? "changed" : "error", error: e, pressed });
   };
   const approve = useMutation({
-    mutationFn: (version: number) => videoJobs.approve(jobId, version),
+    mutationFn: (job: VideoJob) => videoJobs.approve(jobId, job.version),
     onMutate: () => setNotice(null),
     onSuccess: (j) => qc.setQueryData<VideoJob>(key(jobId), (old) => newestJob(old, j)),
     onError: settle,
   });
   const dismiss = useMutation({
-    mutationFn: (version: number) => videoJobs.dismiss(jobId, version),
+    mutationFn: (job: VideoJob) => videoJobs.dismiss(jobId, job.version),
     onMutate: () => setNotice(null),
     onSuccess: (j) => qc.setQueryData<VideoJob>(key(jobId), (old) => newestJob(old, j)),
     onError: settle,
@@ -109,6 +112,8 @@ export function VideoCard({ jobId }: { jobId: string }) {
       </div>
     );
   const busy = approve.isPending || dismiss.isPending;
+  const pressed = notice && answerLost(notice.error) ? notice.pressed : job;
+  const moved = pressed.status !== job.status || pressed.version !== job.version;
   const waiting = job.status === "awaiting_approval";
   const running = !waiting && !VIDEO_ENDED.has(job.status);
   return (
@@ -160,7 +165,7 @@ export function VideoCard({ jobId }: { jobId: string }) {
               type="button"
               className="primary"
               disabled={busy || !online}
-              onClick={() => approve.mutate(job.version)}
+              onClick={() => approve.mutate(job)}
               data-testid="video-card-approve"
             >
               {approve.isPending ? "보내는 중…" : "승인하고 만들기"}
@@ -168,7 +173,7 @@ export function VideoCard({ jobId }: { jobId: string }) {
             <button
               type="button"
               disabled={busy || !online}
-              onClick={() => dismiss.mutate(job.version)}
+              onClick={() => dismiss.mutate(job)}
               data-testid="video-card-dismiss"
             >
               닫기
@@ -205,7 +210,7 @@ export function VideoCard({ jobId }: { jobId: string }) {
           {errorText(notice.error)}
         </p>
       )}
-      {notice?.kind === "error" && (
+      {notice?.kind === "error" && !moved && (
         <p className="error small" role="alert" data-testid="video-card-error">
           {errorText(notice.error)}
         </p>
