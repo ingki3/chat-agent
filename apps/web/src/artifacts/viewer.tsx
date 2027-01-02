@@ -18,6 +18,7 @@ import {
 import { ApiError, artifacts, errorText, files, ResponseReadError, servedName } from "../api.js";
 import { ShareButton } from "../shares/ShareDialog.js";
 import { ConvertMenu, convertAsks } from "./ConvertMenu.js";
+import { Mp4Button } from "./Mp4Button.js";
 import { PublicLinkButton } from "../public-links/PublicLinkDialog.js";
 import { RichText } from "../chat/RichText.js";
 import { onStreamOpen } from "../build-version.js";
@@ -402,6 +403,7 @@ export function ArtifactToolbar({ v, framed }: { v: ArtifactViewer; framed: bool
   if (v.revoked || !data || version === undefined) return null;
   // A redacted version (#53 review) has nothing to download, export or restore.
   const redacted = isRedactedVersion(v);
+  const motion = !redacted && !!versionOnScreen(v)?.motion;
   // The menu keeps its place while the detail is read again (#563): gone, it took the press that brought the focus back
   // from the frame with it, or moved the buttons beside it from under one. What is in it waits for that read (`ready`).
   const asks = redacted ? [] : convertAsks(data, v.owner);
@@ -441,6 +443,7 @@ export function ArtifactToolbar({ v, framed }: { v: ArtifactViewer; framed: bool
             >
               {data.kind === "html" ? "HTML 내려받기" : "원본 내려받기"}
             </a>
+            {motion && <span className="small muted">앱 밖에서는 MP4로 보세요</span>}
             {ARTIFACT_HTML_DOWNLOAD.has(data.kind) && (
               <a
                 href={artifactDownloadPath(data.id, version, "html")}
@@ -463,6 +466,7 @@ export function ArtifactToolbar({ v, framed }: { v: ArtifactViewer; framed: bool
             {v.exporting === format ? "만드는 중…" : format.toUpperCase()}
           </button>
         ))}
+        {data.mp4 && motion && <Mp4Button key={`${data.id}:${version}`} id={data.id} version={version} />}
         {asks.length > 0 && <ConvertMenu data={data} version={version} asks={asks} ready={v.confirmed} />}
         {v.owner && (
           // The title as confirmed again (a fixed one until then, #306 review).

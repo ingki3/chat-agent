@@ -466,6 +466,12 @@ export const APP_MATRIX: MatrixRow[] = [
   // PNG/PDF export (#51): the same check before anything is rendered (the matrix app has a stand-in renderer).
   { route: "GET /a/:id/v/:version/png", expect: READ, fixture: artifact },
   { route: "GET /a/:id/v/:version/pdf", expect: READ, fixture: artifact },
+  // A moving picture's MP4 (#758): who passes the check is told that this one is none (made: motion-app.test.ts).
+  {
+    route: "GET /a/:id/v/:version/mp4",
+    expect: { ...READ, owner: 404, shared: 404 },
+    fixture: artifact,
+  },
   { route: "GET /api/connections/:id", expect: OWNER_ONLY, fixture: connection },
   {
     route: "PATCH /api/connections/:id",

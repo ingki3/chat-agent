@@ -1,6 +1,7 @@
 import { useContext, useRef, type ReactNode } from "react";
 import { artifactRawPath, type ArtifactVersionInfo } from "@agentlee/shared";
 import { MotionPlay } from "../chat/motion-play.js";
+import { Mp4Button } from "./Mp4Button.js";
 import { ARTIFACT_SANDBOX } from "./viewer.js";
 
 /**
@@ -11,10 +12,13 @@ import { ARTIFACT_SANDBOX } from "./viewer.js";
 export function MotionCard({
   id,
   info,
+  mp4,
   children,
 }: {
   id: string;
   info: ArtifactVersionInfo;
+  /** Whether its MP4 can be made. */
+  mp4: boolean;
   children: ReactNode;
 }) {
   const { playing, play } = useContext(MotionPlay)!;
@@ -56,6 +60,7 @@ export function MotionCard({
             닫기
           </button>
         )}
+        {mp4 && <Mp4Button key={info.version} id={id} version={info.version} />}
       </div>
     </div>
   );

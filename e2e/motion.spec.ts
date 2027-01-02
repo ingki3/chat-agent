@@ -2,10 +2,10 @@ import crypto from "node:crypto";
 import { expect, test, type Page } from "@playwright/test";
 import {
   MOM,
-  backToChat,
   csrf,
   newConversation,
   newMember,
+  ownAccount,
   sendMessage as send,
   signIn,
   useAccount,
@@ -53,9 +53,19 @@ const bar = (page: Page, id = "motion-frame") => {
   };
 };
 
+/** To another screen of the app, without loading anything again; the way back. */
+async function away(page: Page) {
+  await page.evaluate(() => {
+    window.history.pushState(null, "", "/settings");
+    window.dispatchEvent(new PopStateEvent("popstate"));
+  });
+  await expect(page.getByTestId("thread")).toHaveCount(0);
+  return () => page.goBack();
+}
+
 /** A conversation of one's own on screen, and the pages of pictures the browser asked for. */
 async function open(page: Page, baseURL: string, ...said: string[]) {
-  await useAccount(page, MOM);
+  if (!(await page.context().cookies()).length) await useAccount(page, MOM);
   const c = await newConversation(page.request, baseURL, `그림 ${crypto.randomBytes(4).toString("hex")}`);
   /** As another tab asks it: this screen did not. */
   const say = async (text: string) => {
@@ -135,10 +145,9 @@ test("만드는 중이 같은 크기로 보인다; 답이 도는 중에 떠났�
   const after = await page.locator(".motion-stage").boundingBox();
   expect([after!.width, after!.height]).toEqual([before!.width, before!.height]);
   // Away by the app's own links, and back well before the answer is over.
-  await page.evaluate(() => window.history.pushState(null, "", "/settings"));
-  await page.evaluate(() => window.dispatchEvent(new PopStateEvent("popstate")));
-  await expect(page.getByTestId("thread")).toHaveCount(0);
-  await page.goBack();
+  await (
+    await away(page)
+  )();
   await done(page, 1);
   await expect(rests(page)).toHaveCount(1);
   await page.waitForTimeout(500);
@@ -150,16 +159,21 @@ test("떠난 동안 끝난 답, 다른 탭이 부탁한 답, 새로 고침: 누�
   page,
   baseURL,
 }) => {
-  const endless = `/artifact html 끝나지 않음\n${picture("끝없이", "for (;;);")}`;
-  const c = await open(page, baseURL!, endless);
+  const c = await open(page, baseURL!, `/artifact html 끝나지 않음\n${picture("끝없이", "for (;;);")}`);
+  await send(page, made("떠난 동안", true));
+  const back = await away(page);
+  await c.over();
+  await back();
+  await done(page, 2);
+  await expect(rests(page)).toHaveCount(2);
+  // This tab stays here and sends nothing.
   await c.say(made("다른 탭"));
-  await done(page, 2);
-  await expect(rests(page)).toHaveCount(2);
+  await c.over();
   await page.reload();
-  await done(page, 2);
-  await expect(rests(page)).toHaveCount(2);
-  await send(page, "그대로 쓸 수 있나요");
   await done(page, 3);
+  await expect(rests(page)).toHaveCount(3);
+  await send(page, "그대로 쓸 수 있나요");
+  await done(page, 4);
   expect(c.raw).toEqual([]);
 });
 
@@ -176,10 +190,9 @@ test("보류된 말을 두고 떠났다가 돌아와서 보내진 답은 눌러�
   await box.fill(made("보류"));
   await box.press("Enter");
   await expect(box).toHaveValue("");
-  await page.evaluate(() => window.history.pushState(null, "", "/settings"));
-  await page.evaluate(() => window.dispatchEvent(new PopStateEvent("popstate")));
-  await expect(page.getByTestId("thread")).toHaveCount(0);
-  await page.goBack();
+  await (
+    await away(page)
+  )();
   await expect(page.getByTestId("thread")).toBeVisible();
   hold = false;
   for (const go of held) go();
@@ -229,13 +242,17 @@ test("움직임을 줄이는 설정: 저절로 재생하지 않고, 누르면 �
 });
 
 test("아티팩트 화면의 막대: 멈춤, 위치, 마지막 화면, 재생할 수 없는 그림", async ({ page, baseURL }) => {
-  const c = await open(
+  await open(
     page,
     baseURL!,
     `/artifact html 막대\n${picture("막대", undefined, 10)}`,
     `/artifact html 안 됨\n${picture("안 됨", "nothing.here();")}`,
   );
-  await page.getByTestId("artifact-card").first().click();
+  await expect(rests(page)).toHaveCount(2);
+  const pages = await page
+    .getByTestId("artifact-card")
+    .evaluateAll((cards) => cards.map((a) => a.getAttribute("href")!));
+  await page.goto(pages[0]!);
   await expect(page.getByTestId("artifact-kind")).toHaveText("움직이는 그림");
   await expect(page.getByTestId("artifact-title")).toContainText("🎬 막대");
   const { n, press, at, says } = bar(page, "artifact-frame");
@@ -252,9 +269,7 @@ test("아티팩트 화면의 막대: 멈춤, 위치, 마지막 화면, 재생할
   await press.click();
   await expect(n).toHaveText("10.0");
   await expect(press).toHaveText("재생");
-  await backToChat(page);
-  await expect(page).toHaveURL(new RegExp(`/c/${c.id}$`));
-  await page.getByTestId("artifact-card").last().click();
+  await page.goto(pages[1]!);
   const bad = bar(page, "artifact-frame");
   await expect(bad.says).toHaveText("재생할 수 없어요");
   await expect(bad.press).toBeDisabled();
@@ -278,4 +293,77 @@ test("공유받은 대화에서는 링크 카드이고, 아티팩트 화면에�
   await card.click();
   await expect(bar(theirs, "artifact-frame").says).toHaveText("3 / 3초", { timeout: 10_000 });
   await ctx.close();
+});
+
+test("MP4: 만드는 중, 까닭의 문구, 다른 화면으로 가도 내려받기, 로그아웃한 뒤에는 저장하지 않기", async ({
+  page,
+  baseURL,
+}) => {
+  /** What the server answers next, once `go` is called. */
+  let answer: { status: number; contentType: string; body: string; headers?: Record<string, string> };
+  let go = () => {};
+  let asked = 0;
+  await page.route("**/a/*/v/*/mp4", async (route) => {
+    asked++;
+    await new Promise<void>((r) => (go = r));
+    await route.fulfill(answer).catch(() => {});
+  });
+  // Offered whether or not this machine has what makes one.
+  await page.route(/\/api\/artifacts\/[^/?]+$/, async (route) => {
+    const r = await route.fetch().catch(() => undefined);
+    if (!r?.ok()) return route.continue().catch(() => {});
+    await route.fulfill({ response: r, json: { ...((await r.json()) as object), mp4: true } });
+  });
+  // Signed out below: an account of its own.
+  await ownAccount(page, baseURL!, "mp4");
+  const c = await open(page, baseURL!, made("받을 그림"));
+  const button = page.getByTestId("artifact-export-mp4");
+  const error = page.getByTestId("artifact-mp4-error");
+  const press = async (next: typeof answer) => {
+    answer = next;
+    const before = asked;
+    await button.click();
+    await expect(button).toHaveText("만드는 중…");
+    await expect(button).toBeDisabled();
+    await expect.poll(() => asked).toBe(before + 1);
+  };
+  const file = {
+    status: 200,
+    contentType: "video/mp4",
+    body: "mp4",
+    headers: { "content-disposition": "attachment; filename*=UTF-8''picture.mp4" },
+  };
+  await press({ status: 503, contentType: "application/json", body: '{"error":"export_busy"}' });
+  go();
+  await expect(error).toContainText("다른 그림의 MP4를 만들고 있어요");
+  await press({ status: 504, contentType: "text/html", body: "<p>gateway</p>" });
+  await expect(error).toHaveCount(0);
+  go();
+  await expect(error).toContainText("그림이 무거워 MP4로 만들지 못했어요");
+
+  // Another screen of the app: saved all the same.
+  await press(file);
+  const first = page.waitForEvent("download");
+  await page.getByTestId("artifact-card").click();
+  await expect(page.getByTestId("artifact-page")).toBeVisible();
+  go();
+  expect((await first).suggestedFilename()).toBe("picture.mp4");
+  await expect(page.getByText("앱 밖에서는 MP4로 보세요")).toBeVisible();
+  await expect(button).toHaveText("MP4");
+
+  // Signed out meanwhile: nothing is saved.
+  let saved = 0;
+  page.on("download", () => saved++);
+  await press(file);
+  await page.request.post("/api/auth/logout", { headers: csrf(baseURL!) });
+  await page.evaluate(() => {
+    window.dispatchEvent(new Event("blur"));
+    window.dispatchEvent(new Event("focus"));
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  await expect(page.getByLabel("비밀번호")).toBeVisible({ timeout: 10_000 });
+  go();
+  await page.waitForTimeout(500);
+  expect(saved).toBe(0);
+  expect(c.raw.length).toBeLessThanOrEqual(1);
 });

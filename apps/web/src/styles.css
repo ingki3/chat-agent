@@ -1409,6 +1409,7 @@ a.chip.fileref:hover {
 }
 .mp4-error {
   flex: 0 0 100%;
+  order: 1;
   margin: 0;
 }
 .page.wide {

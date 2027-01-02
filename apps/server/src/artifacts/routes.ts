@@ -15,6 +15,8 @@ import { BASE_HEADERS } from "../headers.js";
 import { logEvent } from "../logging.js";
 import { deckStyles } from "./deck-sample.js";
 import { EXPORT_FORMATS, exportDocument, exportFormats, type ExportCode, type Renderer } from "./export.js";
+import type { MotionVideos } from "./motion-video.js";
+import { motionSeconds } from "./motion.js";
 import { artifactCsp, attachment, downloadVersion, serveVersion } from "./serve.js";
 import { ArtifactError, toArtifact, type ArtifactRow, type ArtifactStore } from "./store.js";
 import { sharedWith, viewOf } from "../shares/projection.js";
@@ -58,6 +60,7 @@ const notFound = (reply: FastifyReply) =>
  *   `GET /a/:id/v/:version/download` — the file (`?format=html`: a chart's, table's or markdown's page as HTML, #28, #386)
  * - `GET /a/:id/v/:version/png` · `/pdf` — rendered by the isolated browser (#51, `export.ts`); the renderer gets
  *   the stored version only — never the request, its cookies or session
+ * - `GET /a/:id/v/:version/mp4` — a moving picture's video (#758, `motion-video.ts`); any other version: 404
  */
 export function registerArtifactRoutes(
   app: FastifyInstance,
@@ -66,6 +69,7 @@ export function registerArtifactRoutes(
   appPage: AppPage,
   renderer?: Pick<Renderer, "render">,
   offersSpeech?: (userId: string) => boolean,
+  videos?: MotionVideos,
 ): void {
   app.resources.register(ARTIFACT_KIND, (id) => {
     const a = store.get(id);
@@ -109,6 +113,7 @@ export function registerArtifactRoutes(
       return {};
     }
   };
+  const mp4 = (): Pick<ArtifactDetail, "mp4"> => (videos?.ready ? { mp4: true } : {});
   const forbidden = (reply: FastifyReply) =>
     reply.code(403).header("Cache-Control", "no-store").send({ error: "forbidden" });
 
@@ -168,6 +173,7 @@ export function registerArtifactRoutes(
           const { versions: visible, ...artifact } = shared;
           return {
             ...artifact,
+            ...mp4(),
             versions: store.versionInfos(a.id).filter((v) => visible.includes(v.version)),
           };
         })()
@@ -175,6 +181,7 @@ export function registerArtifactRoutes(
           ...toArtifact(a),
           versions: store.versionInfos(a.id, true),
           ...speechFor(req.ctx.user!.id),
+          ...mp4(),
           mine: true,
         };
     return reply.header("Cache-Control", "no-store").send(detail);
@@ -207,6 +214,7 @@ export function registerArtifactRoutes(
         const { artifact } = store.revert(req.params.id, body.data.version);
         const detail: ArtifactDetail = {
           ...toArtifact(artifact),
+          ...mp4(),
           versions: store.versionInfos(artifact.id, true),
           mine: true, // only its owner may write
         };
@@ -303,6 +311,23 @@ export function registerArtifactRoutes(
     },
   );
 
+  /** The log line of one export, and the answer of one that failed. */
+  const exported = (req: FastifyRequest, reply: FastifyReply, exportFormat: string) => {
+    const started = Date.now();
+    const done = (exportCode: ExportCode) =>
+      logEvent(req.log, exportCode === "export_ok" ? "info" : "warn", "artifact.exported", {
+        userId: req.ctx.user!.id,
+        exportFormat,
+        exportCode,
+        durationMs: Date.now() - started,
+      });
+    const failed = (code: Exclude<ExportCode, "export_ok">) => {
+      done(code);
+      if (code === "export_busy") reply.header("Retry-After", "5");
+      return reply.code(EXPORT_STATUS[code]).header("Cache-Control", "no-store").send({ error: code });
+    };
+    return { done, failed };
+  };
   for (const format of EXPORT_FORMATS)
     app.get<{ Params: { id: string; version: string } }>(
       `/a/:id/v/:version/${format}`,
@@ -319,25 +344,11 @@ export function registerArtifactRoutes(
             ? exportDocument(a.kind, v.title, v.content, store.isReport(a.id, v.version))
             : undefined;
         if (!v || !doc) return notFound(reply);
-        const started = Date.now();
-        const done = (exportCode: ExportCode) =>
-          logEvent(req.log, exportCode === "export_ok" ? "info" : "warn", "artifact.exported", {
-            userId: req.ctx.user!.id,
-            exportFormat: format,
-            exportCode,
-            durationMs: Date.now() - started,
-          });
+        const { done, failed } = exported(req, reply, format);
         const r = renderer
           ? await renderer.render({ format, doc, scripts: a.kind === "html" })
           : ({ ok: false, code: "export_unavailable" } as const);
-        if (!r.ok) {
-          done(r.code);
-          if (r.code === "export_busy") reply.header("Retry-After", "5");
-          return reply
-            .code(EXPORT_STATUS[r.code])
-            .header("Cache-Control", "no-store")
-            .send({ error: r.code });
-        }
+        if (!r.ok) return failed(r.code);
         done("export_ok");
         if (r.cut) reply.header(ARTIFACT_CUT_HEADER, "1");
         return reply
@@ -348,6 +359,45 @@ export function registerArtifactRoutes(
           .send(r.body);
       },
     );
+
+  /** A version as a moving picture, for who asks: its page with what is known now masked — or the refusal, as sent. */
+  const pictureFor = (
+    req: FastifyRequest<{ Params: { id: string; version: string } }>,
+    reply: FastifyReply,
+  ) => {
+    const a = store.get(req.params.id);
+    if (!a) return notFound(reply);
+    if (!versionAllowed(req, a, req.params.version)) return forbidden(reply);
+    const v = VERSION.test(req.params.version) ? store.version(a.id, Number(req.params.version)) : undefined;
+    if (v && isRedactedContent(v.content)) return redacted(reply);
+    const seconds = v && a.kind === "html" ? motionSeconds(v.content) : undefined;
+    const doc = seconds && exportDocument(a.kind, v!.title, v!.content);
+    return doc ? { doc, seconds, title: v!.title } : notFound(reply);
+  };
+  app.get<{ Params: { id: string; version: string } }>(
+    "/a/:id/v/:version/mp4",
+    // `auth`: who asks is named (`ACCOUNT_HEADER`) and checked, as for the API.
+    { config: { ...read, auth: "user" } },
+    async (req, reply) => {
+      const p = pictureFor(req, reply);
+      if (!("doc" in p)) return p;
+      const { done, failed } = exported(req, reply, "mp4");
+      const r = (await videos?.make(p.doc, p.seconds)) ?? { ok: false, code: "export_unavailable" };
+      if (!r.ok) return failed(r.code);
+      // It may have taken a minute and a half: everything asked at first is asked again, right before it is sent.
+      if (!app.users!.sessionUser(req.ctx.sessionToken!)) return deny(reply, 401, "unauthenticated");
+      const now = pictureFor(req, reply);
+      if (!("doc" in now)) return now;
+      if (now.doc.body !== p.doc.body) return failed("export_failed");
+      done("export_ok");
+      return reply
+        .headers(RAW_HEADERS)
+        .header("Content-Security-Policy", artifactCsp([]))
+        .header("Content-Disposition", attachment(now.title, "mp4"))
+        .type("video/mp4")
+        .send(r.body);
+    },
+  );
 }
 
 const EXPORT_STATUS: Record<Exclude<ExportCode, "export_ok">, number> = {

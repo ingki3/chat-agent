@@ -1,6 +1,10 @@
+import fs from "node:fs";
 import type { AddressInfo } from "node:net";
-import { afterEach, describe, expect, it } from "vitest";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  ACCOUNT_HEADER,
   CSRF_HEADER,
   type ArtifactDetail,
   type CreatePublicLinkResponse,
@@ -9,15 +13,18 @@ import {
   type Run,
 } from "@agentlee/shared";
 import { MOTION_GUIDE } from "@agentlee/mcp-tools/artifacts";
-import { buildApp, type BuildAppDeps } from "../src/app.js";
+import { buildApp, type BuildOptions } from "../src/app.js";
+import type { RenderJob, RenderResult } from "../src/artifacts/export.js";
 import { motionPlayer } from "../src/artifacts/motion.js";
 import { HTML_ESCAPE_BRIDGE } from "../src/artifacts/serve.js";
 import { loadConfig } from "../src/config.js";
 import { createTestDb } from "../src/db/client.js";
+import { fixtureComposer } from "../src/media/compose-run.js";
 import { RuntimeRegistry } from "../src/runtime/adapter.js";
 import { FakeRuntime, type FakeStep } from "../src/runtime/fake.js";
 import { knownSecrets } from "../src/secrets/known.js";
 import { createFamily } from "./helpers/permission-matrix.js";
+import { syntheticSecret } from "./helpers/stored-name.js";
 
 /**
  * #758, a moving picture in the app: made by the tools, served with its bar where it is watched and without it where it
@@ -33,12 +40,12 @@ const WRITE = { ...AT, origin: "http://localhost:3000", [CSRF_HEADER]: "1" };
 const picture = (text = "하나", seconds = 3) =>
   `<!doctype html><meta name="motion" content="${seconds}"><html><body><p id="n">${text}</p><script>\nwindow.motion = (t) => {\n  document.title = t;\n};\n</script></body></html>`;
 
-async function world(deps: Partial<BuildAppDeps> = {}) {
+async function world(deps: Partial<BuildOptions> = {}, env: Record<string, string> = {}) {
   let steps: FakeStep[] = [];
   const runtimes = new RuntimeRegistry();
   runtimes.register(new FakeRuntime({ runTools: true, canResume: false, script: () => steps }));
   const db = createTestDb();
-  const app = await buildApp(loadConfig({ NODE_ENV: "test", PUBLIC_LINKS_ENABLED: "1" }), {
+  const app = await buildApp(loadConfig({ NODE_ENV: "test", PUBLIC_LINKS_ENABLED: "1", ...env }), {
     db,
     runtimes,
     runs: { flushMs: 0 },
@@ -52,9 +59,12 @@ async function world(deps: Partial<BuildAppDeps> = {}) {
   await app.listen({ host: "127.0.0.1", port: 0 });
   const base = `http://127.0.0.1:${(app.server.address() as AddressInfo).port}`;
   const as = (cookie?: string) => ({
-    get: (url: string) => app.inject({ url, headers: { ...AT, ...(cookie ? { cookie } : {}) } }),
+    get: (url: string, more: Record<string, string> = {}) =>
+      app.inject({ url, headers: { ...AT, ...(cookie ? { cookie } : {}), ...more } }),
     post: (url: string, payload: object = {}) =>
       app.inject({ method: "POST", url, headers: { ...WRITE, ...(cookie ? { cookie } : {}) }, payload }),
+    remove: (url: string) =>
+      app.inject({ method: "DELETE", url, headers: { ...WRITE, ...(cookie ? { cookie } : {}) } }),
   });
   const owner = as(f.cookies.owner);
   const c = app.conversations!.create(f.users.owner.id);
@@ -175,4 +185,190 @@ it("its length in the detail and the list; a restored version and a fork's copy 
   const fork = await viewer.post(`/api/shares/${s.json<{ id: string }>().id}/fork`);
   expect(fork.statusCode, fork.body).toBe(201);
   expect(await listed(viewer)).toEqual([10]);
+});
+
+describe("its MP4", () => {
+  const drawn = (job: RenderJob): RenderResult => {
+    const { from, to, onFrame } = job.frames!;
+    for (let n = from; n < to; n++) onFrame(n, Buffer.from("png"));
+    return { ok: true, body: Buffer.from(""), type: "image/png", cut: false, next: to } as RenderResult;
+  };
+  /** An app that can make one (ffmpeg is a stand-in), once it was checked; `render`: what the browser does. */
+  async function films(
+    render: (job: RenderJob) => Promise<RenderResult> | RenderResult = drawn,
+    o: { ready?: boolean; motionLimits?: BuildOptions["motionLimits"] } = {},
+  ) {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "motion-app-"));
+    closers.push(async () => fs.rmSync(dataDir, { recursive: true, force: true }));
+    const composer = { ...fixtureComposer(dataDir), ready: async () => o.ready ?? true };
+    const calls = vi.fn(async (job: RenderJob) => render(job));
+    const w = await world(
+      {
+        renderer: { render: calls },
+        media: { compose: { composer: () => composer } },
+        motionLimits: { retryMs: 1, ...o.motionLimits },
+      },
+      { DATA_DIR: dataDir },
+    );
+    const id = w.make();
+    const offered = async (who = w.owner) =>
+      (await who.get(`/api/artifacts/${id}`)).json<ArtifactDetail>().mp4;
+    expect(await offered()).toBeUndefined();
+    if (o.ready !== false) await vi.waitFor(async () => expect(await offered()).toBe(true));
+    const mp4 = (who = w.owner, v = 1, more?: Record<string, string>) => who.get(`/a/${id}/v/${v}/mp4`, more);
+    const share = async (mode: "live" | "snapshot" = "live") => {
+      const s = await w.owner.post(`/api/artifacts/${id}/shares`, {
+        target: { audience: "users", userIds: [w.f.users.shared.id] },
+        mode,
+      });
+      expect(s.statusCode, s.body).toBe(201);
+      return s.json<{ id: string }>().id;
+    };
+    const publish = async () => {
+      const r = await w.owner.post(`/api/artifacts/${id}/public-links`, { version: 1, expiresInDays: 7 });
+      return r.json<CreatePublicLinkResponse>();
+    };
+    const left = () => fs.readdirSync(path.join(dataDir, "motion-scratch"));
+    return { ...w, id, calls, offered, mp4, share, publish, left, viewer: w.as(w.f.cookies.shared) };
+  }
+  /** A render that waits; `begun`: it has started. */
+  function gate() {
+    let go = () => {};
+    const opened = new Promise<void>((r) => (go = r));
+    const render = vi.fn(async (job: RenderJob) => (await opened, drawn(job)));
+    return { render, go: () => go(), begun: () => vi.waitFor(() => expect(render).toHaveBeenCalled()) };
+  }
+
+  it("for its owner and who it is shared with, of a version they may see; named by its title", async () => {
+    const w = await films();
+    await w.share("snapshot");
+    w.store.update(w.scope, w.id, { content: picture("둘") });
+    for (const who of [w.owner, w.viewer]) {
+      const r = await w.mp4(who);
+      expect([r.statusCode, r.headers["content-type"]]).toEqual([200, "video/mp4"]);
+      expect(r.rawPayload.subarray(4, 8).toString()).toBe("ftyp");
+      expect(r.headers["content-disposition"]).toContain(encodeURIComponent("책 읽기.mp4"));
+      expect(r.headers["cache-control"]).toBe("no-store");
+    }
+    expect((await w.mp4(w.owner, 2)).statusCode).toBe(200);
+    expect(await w.offered(w.viewer)).toBe(true);
+    for (const [r, status] of [
+      [w.mp4(w.viewer, 2), 403],
+      [w.mp4(w.as(w.f.cookies.stranger)), 403],
+      [w.mp4(w.as()), 401],
+      [w.mp4(w.owner, 3), 404],
+      [w.mp4(w.owner, 1, { [ACCOUNT_HEADER]: w.f.users.shared.id }), 409],
+      [w.owner.get(`/a/${w.make("<p>글</p>")}/v/1/mp4`), 404],
+    ] as const)
+      expect((await r).statusCode).toBe(status);
+    expect(w.calls).toHaveBeenCalledTimes(3);
+    expect(w.left()).toEqual([]);
+  });
+
+  it("this server cannot make one: not offered, and refused", async () => {
+    const w = await films(drawn, { ready: false });
+    await vi.waitFor(async () => expect((await w.mp4()).json()).toEqual({ error: "export_unavailable" }));
+    expect((await w.mp4()).statusCode).toBe(503);
+    expect(await w.offered()).toBeUndefined();
+    const { path: at } = await w.publish();
+    expect((await w.as().get(at)).body).not.toContain("MP4");
+    expect((await w.as().get(`${at}/download?format=mp4`)).statusCode).toBe(503);
+  });
+
+  /** As its owner asks, and as whoever has the public link does. */
+  const both = async (w: Awaited<ReturnType<typeof films>>) => {
+    const { path: at } = await w.publish();
+    return Promise.all([w.mp4(), w.as().get(`${at}/download?format=mp4`)]);
+  };
+
+  it("another is being made: the answer says so, of a public link too", async () => {
+    const g = gate();
+    const w = await films(g.render);
+    const making = w.owner.get(`/a/${w.make(picture("다른 것"))}/v/1/mp4`);
+    await g.begun();
+    for (const r of await both(w)) {
+      expect([r.statusCode, r.json()]).toEqual([503, { error: "export_busy" }]);
+      expect(r.headers["retry-after"]).toBe("5");
+    }
+    g.go();
+    expect((await making).statusCode).toBe(200);
+  });
+
+  it("it took too long, it is too large: the answer says which, of a public link too", async () => {
+    let code: "export_busy" | "export_limit" = "export_busy";
+    const w = await films(() => ({ ok: false, code }), { motionLimits: { timeoutMs: 50 } });
+    for (const r of await both(w))
+      expect([r.statusCode, r.json()]).toEqual([504, { error: "export_timeout" }]);
+    code = "export_limit";
+    for (const r of await both(w)) expect([r.statusCode, r.json()]).toEqual([413, { error: "export_limit" }]);
+  });
+
+  describe("asked again right before it is sent (C11)", () => {
+    it.each([
+      ["the share is turned off", 403],
+      ["signed out", 401],
+      ["the conversation is deleted", 404],
+      ["a value in its text is masked", 502],
+    ] as const)("%s", async (what, status) => {
+      const g = gate();
+      const w = await films(g.render);
+      const secret = syntheticSecret();
+      const share = await w.share();
+      const content = picture(secret);
+      w.store.update(w.scope, w.id, { content });
+      const r = w.mp4(w.viewer, 2);
+      await g.begun();
+      if (status === 403) await w.owner.remove(`/api/shares/${share}`);
+      else if (status === 401) await w.viewer.post("/api/auth/logout");
+      else if (status === 404) w.app.conversations!.delete(w.c.id);
+      else knownSecrets.add(secret);
+      g.go();
+      expect((await r).statusCode).toBe(status);
+      expect(w.left()).toEqual([]);
+    });
+
+    it("two wait for the same one, and one of them may not have it any more: the other's only", async () => {
+      const g = gate();
+      const w = await films(g.render);
+      await w.share();
+      const [mine, theirs] = [w.mp4(), w.mp4(w.viewer)];
+      await g.begun();
+      await w.viewer.post("/api/auth/logout");
+      g.go();
+      expect([(await mine).statusCode, (await theirs).statusCode]).toEqual([200, 401]);
+      expect(g.render).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it("a public link: what its page says, its file, its ten in ten minutes; turned off meanwhile, nothing", async () => {
+    const held = gate();
+    let holds = false;
+    const w = await films((job) => (holds ? held.render(job) : drawn(job)));
+    const { path: at, link } = await w.publish();
+    const page = (await w.as().get(at)).body;
+    expect(page).toContain('<span class="kind">움직이는 그림</span>');
+    expect(page).toContain(`<a href="${at}/download?format=mp4" download`);
+    expect(page).toContain("MP4 내려받기(1분쯤 걸려요)");
+    expect(page).not.toContain("<script");
+    const ask = () => w.as().get(`${at}/download?format=mp4`);
+    const r = await ask();
+    expect([r.statusCode, r.headers["content-type"]]).toEqual([200, "video/mp4"]);
+    for (let n = 2; n < 10; n++) expect((await ask()).statusCode).toBe(200);
+    holds = true;
+    const last = ask();
+    await held.begun();
+    expect((await ask()).statusCode).toBe(429);
+    await w.owner.remove(`/api/public-links/${link.id}`);
+    held.go();
+    expect((await last).statusCode).toBe(404);
+  });
+
+  it("a public link of any other page has none", async () => {
+    const w = await films();
+    const id = w.make("<p>글</p>");
+    const r = await w.owner.post(`/api/artifacts/${id}/public-links`, { version: 1, expiresInDays: 7 });
+    const { path: at } = r.json<CreatePublicLinkResponse>();
+    expect((await w.as().get(at)).body).not.toContain("MP4");
+    expect((await w.as().get(`${at}/download?format=mp4`)).statusCode).toBe(404);
+  });
 });

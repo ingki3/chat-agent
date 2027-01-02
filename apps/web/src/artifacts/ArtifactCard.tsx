@@ -204,7 +204,7 @@ export function ArtifactCard({ id, version }: { id: string; version: number | un
   );
   if (!motion || !info?.motion || info.version !== data!.latestVersion) return card;
   return (
-    <MotionCard id={id} info={info}>
+    <MotionCard id={id} info={info} mp4={!!data!.mp4}>
       {card}
     </MotionCard>
   );

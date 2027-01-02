@@ -308,6 +308,8 @@ export const ArtifactDetail = Artifact.extend({
   speech: z.literal(true).optional(),
   /** The owner's own detail, a revert's answer too (#591 ②): the page offers "발표 자료" only then. */
   mine: z.literal(true).optional(),
+  /** A moving picture's MP4 (#758) can be made on this server now: its button is offered only then. */
+  mp4: z.literal(true).optional(),
 });
 export type ArtifactDetail = z.infer<typeof ArtifactDetail>;
 

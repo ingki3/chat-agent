@@ -301,7 +301,7 @@ export const EXPORT_CODES = set([
   "export_limit",
   "export_failed",
 ]);
-export const EXPORT_FORMATS = set(["png", "pdf"]);
+export const EXPORT_FORMATS = set(["png", "pdf", "mp4"]);
 
 /** Upload outcomes (#22, files/routes.ts `FILE_CODES` — a test keeps the two equal). */
 export const FILE_CODES = set([
