@@ -10,9 +10,12 @@ import { MEDIA_LIMITS } from "./media.js";
 export type AnswerCard<Id extends string> = Omit<AnswerComponent<Id>, "message" | "tests"> & {
   /**
    * K4: a part (M1), by its job's id. A tool's result alone is a gap of the four cards that are so now, never a way for
-   * a new one.
+   * a new one. `message`: the whole message, found by the id the conversation itself gives in `field` (#724's spec).
    */
-  message: { kind: "part"; part: string } | { kind: "tool-result"; tool: string };
+  message:
+    | { kind: "part"; part: string }
+    | { kind: "tool-result"; tool: string }
+    | { kind: "message"; field: "meetingCardId" };
   /** F9: each test by its whole name; `none`: why there is no such test. */
   tests: Readonly<Record<TemplateLine | "T7" | "T8", readonly ComponentTest[] | { none: string }>>;
 };
@@ -337,6 +340,80 @@ const COMPOSE_CARD: AnswerCard<"card.compose"> = {
   },
 };
 
+const MEETING_CARD: AnswerCard<"card.meeting"> = {
+  id: "card.meeting",
+  name: "회의",
+  issue: 724,
+  message: { kind: "message", field: "meetingCardId" },
+  values: "model",
+  // Begun by the user's own button, one to a conversation.
+  policy: {
+    youth: "on",
+    scheduled: "off",
+    maxPerAnswer: 1,
+    enforcedBy: "server",
+    switchNames: ["meeting.enabled"],
+  },
+  exceptions: [],
+  tests: {
+    T1: [
+      t(
+        "e2e/meeting-system.spec.ts",
+        "#724 C1, C2, C7, C9: 🎙️ 회의 in a used conversation — refused, cancelled and started with what is written and attached kept; its card at once, nothing before it to change",
+      ),
+      t(
+        "e2e/meeting-system.spec.ts",
+        "#724 C1, C2, C3 at 390 px: from the conversation's menu; a microphone refused asks the server for nothing; the card fits, its words unfolded while it records",
+      ),
+    ],
+    T2: [
+      t(
+        `${WEB}meeting-stream.test.ts`,
+        "the look is the standard read: its refusal stops (and says why), anything else reconnects (replan after r3)",
+      ),
+    ],
+    // As a version from before the card reads it: one line of text.
+    T3: [
+      t(
+        `${SERVER}meetings-in-conversation.test.ts`,
+        "a new conversation's meeting has its card too; an older meeting has none, and its words are changed as before",
+      ),
+    ],
+    T4: NOT_WRITTEN,
+    T5: [
+      t(
+        `${SERVER}meetings-in-conversation.test.ts`,
+        "from then on it is its owner's only: no share, no copy, no public link of it or its documents — but the minutes'",
+      ),
+      t(
+        `${SERVER}meetings-live.test.ts`,
+        "a secret said across two segments, registered later: masked in the stream, the tool and the note alike",
+      ),
+    ],
+    T6: { none: "고르는 값이 정해진 목록뿐이다" },
+    T7: [
+      t(
+        "e2e/meeting-system.spec.ts",
+        "#724 C2, C5: refused after it was left — why, in the bar's place; its answer lost — said so, and its card stops it",
+      ),
+      t(
+        `${SERVER}meetings-final.test.ts`,
+        "R10: 회의록 다시 만들기 — the failed attempt seen starts the next (its own key); twice is safe; done and stopped refuse",
+      ),
+    ],
+    T8: [
+      t(
+        "e2e/meeting-system.spec.ts",
+        "#724 C2, C5: left while it starts — it records, the bar says so on every screen and brings back; out of the card's sight too; ended from there",
+      ),
+      t(
+        `${WEB}meeting-stream.test.ts`,
+        "reconnects after 1 → 3 → 9 → 30 s (then 30 s), back to 1 s once an event came",
+      ),
+    ],
+  },
+};
+
 /** The cards, in the order of the document's table. A new one is listed here, and has its column there, first. */
 export const ANSWER_CARDS = [
   RESEARCH_CARD,
@@ -345,4 +422,5 @@ export const ANSWER_CARDS = [
   MEMORY_CARD,
   VIDEO_CARD,
   COMPOSE_CARD,
+  MEETING_CARD,
 ] as const;

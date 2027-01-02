@@ -51,7 +51,7 @@ describe("the cards (#725)", () => {
     for (const line of ["**T7**", "**T8**"]) expect(lines.join("\n")).toContain(line);
   });
 
-  it("C3: the six, each once, with what F1 to F3 ask", () => {
+  it("C3: the seven, each once, with what F1 to F3 ask", () => {
     expect(ANSWER_CARDS.map((c) => c.id)).toEqual([
       "card.research",
       "card.discussion",
@@ -59,6 +59,7 @@ describe("the cards (#725)", () => {
       "card.memory",
       "card.video",
       "card.compose",
+      "card.meeting",
     ]);
     const ids = [...ANSWER_CARDS, ...ANSWER_COMPONENTS].map((c) => c.id);
     expect(new Set(ids).size).toBe(ids.length);
