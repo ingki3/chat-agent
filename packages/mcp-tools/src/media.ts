@@ -1,5 +1,11 @@
 import { z } from "zod";
-import { COMPOSE_LIMITS, ComposeTimeline, MEDIA_TOOL_LIMITS } from "@agentlee/shared";
+import {
+  COMPOSE_LIMITS,
+  ComposeTimeline,
+  FILE_LIMITS,
+  MEDIA_LIMITS,
+  MEDIA_TOOL_LIMITS,
+} from "@agentlee/shared";
 import type { ServerToolInfo } from "./index.js";
 
 /**
@@ -123,13 +129,22 @@ export const VIDEO_GENERATE_TOOL: MediaToolInfo = {
 };
 
 /**
+ * #238 (4-2): a whole story made into a video from one request — the order of the tools there are, the plan the user
+ * says yes to before anything is paid, and what to do when a call fails. Words only: no state, no tool of its own.
+ * The whole description stays under 4,096 characters (Claude Code cuts it there).
+ */
+const STORY_PICTURES = 12;
+const STORY_RULES = `A story, script or explanation to turn into a video is made with this tool, image_generate and speech_generate — not video_generate (one short clip). (1) Plan first, make nothing yet: show a table of the scenes (number, picture, words spoken, seconds), the shape, how many paid pictures and narrations, and ask for a yes. State or guess no price yet. Their yes is the explicit request for those pictures, that shape and that narration. Told to make it without asking: that is the yes, but if they named no shape, leave image_generate's aspectRatio out. Defaults: 1 minute, 16:9, about 380 Korean characters a minute, a picture per 15 seconds, at most ${STORY_PICTURES} (a reply makes ${MEDIA_LIMITS.perRunDefaults.image} by default; a conversation holds ${FILE_LIMITS.perConversation} files, the video included: check there is room). The user's own files only where they said so; music only a file they gave as background music. (2) After the yes: the whole script in ONE speech_generate call; the pictures one call at a time in scene order, same style, a character's first picture made here in referenceFileIds of the later ones; then compose_video once. Share durationSeconds out over the sentences by characters, plus 4 per sentence. A picture lasts until the next scene's first sentence plus its own transition, ${COMPOSE_LIMITS.minImageSeconds}-30 seconds in all (longer: the same picture twice), with kenBurns (pictures only); one subtitle per sentence, at most ${COMPOSE_LIMITS.subtitleChars} characters. (3) If a narration or picture call fails, make nothing more in this reply, compose_video included (only media_bad_option, refused unpaid: fix it, call once more). Say which scenes are ready, with each file's name, which are not, why, and the way on: media_quota: go on in the next message; if that kind's first call is refused there too, stop: the admin must check its per-run count; media_file_limit: a new conversation, from the start; else the hint. Going on, use a file only if this conversation shows its scene and its name matches exactly one in file_list, never by order; if unsure, ask whether to make the scene again. (4) Moving scenes only when asked: video_generate from the scene's picture, approved on its card; compose in a later message, once they say it is done. (5) At the end: the sum of the costUsd you got and what it leaves out (null, a failed call, an approved video card); that subtitle times are estimates; and ask them to check the pictures, which you cannot see.`;
+
+/**
  * Stage 4-1 (#238): one MP4 put together on this server from the conversation's own files (apps/server/src/media/
  * compose-jobs.ts). Nothing leaves the server and nothing is paid: no confirmation card — the call queues a job.
  */
 export const COMPOSE_VIDEO_TOOL: MediaToolInfo = {
   name: "compose_video",
   kind: "compose",
-  description: `Puts this conversation's own files together into ONE MP4 video on this server (no cost, nothing is sent anywhere): image and video clips in order — cuts, or a transition into the next clip —, narration audio placed at given times, background music (looped, faded, lowered under narration) and subtitles as a track the viewer can switch on and off (never burned in). Use only fileIds from file_list of this conversation: images png/jpg/webp, videos mp4/mov, audio mp3/m4a/aac/wav (a video's own sound can be narration too). Limits: at most ${COMPOSE_LIMITS.maxClips} clips and ${COMPOSE_LIMITS.maxSeconds / 60} minutes in all, 720p or 1080p, 30 fps. An image clip needs durationSec; a transition's length must be shorter than both clips it joins; subtitles in order without overlap, within the video. If narration runs past the clips, the last frame is held. ${FORBIDDEN} (Putting the user's own files together does not make them yours to misuse: never assemble a video that passes off a real person's words or deeds, or fake evidence.) Call it once per video the user asked for. It returns at once with jobId and status (queued/running): the user follows the progress and watches the result in a card under your reply — tell them to check the card; never say the video is finished. A refusal's hint says what to fix.`,
+  description: `Puts this conversation's own files together into ONE MP4 video on this server (no cost, nothing is sent anywhere): image and video clips in order — cuts, or a transition into the next clip —, narration audio placed at given times, background music (looped, faded, lowered under narration) and subtitles as a track the viewer can switch on and off (never burned in). Use only fileIds from file_list of this conversation: images png/jpg/webp, videos mp4/mov, audio mp3/m4a/aac/wav (a video's own sound can be narration too). Limits: at most ${COMPOSE_LIMITS.maxClips} clips and ${COMPOSE_LIMITS.maxSeconds / 60} minutes in all, 720p or 1080p, 30 fps. An image clip needs durationSec; a transition's length must be shorter than both clips it joins; subtitles in order without overlap, within the video. If narration runs past the clips, the last frame is held. ${FORBIDDEN} (Putting the user's own files together does not make them yours to misuse: never assemble a video that passes off a real person's words or deeds, or fake evidence.) Call it once per video the user asked for. It returns at once with jobId and status (queued/running): the user follows the progress and watches the result in a card under your reply — tell them to check the card; never say the video is finished. A refusal's hint says what to fix.
+${STORY_RULES}`,
   input: {
     timeline: ComposeTimeline.describe("The whole video: output, clips, narration, music, subtitles."),
   },

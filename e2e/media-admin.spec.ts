@@ -127,6 +127,8 @@ test("the admin registers an OpenRouter key, picks a model per kind and sets the
   await form.getByLabel("음악 모델").selectOption("fixture/music-clip");
   await expect(form.getByTestId("media-model-music")).toContainText("$0.04/request");
   await form.getByLabel("음악 모델").selectOption("");
+  // No tool makes music yet, and the screen says so (#238: music is on hold).
+  await expect(tab).toContainText("음악은 아직 만들 수 없어요");
   // Speech: its price from the general Models API (the speech list has none), its unit not asserted.
   await form.getByLabel("음성 모델").selectOption("fixture/voice-one");
   await expect(form.getByTestId("media-model-speech")).toContainText("$0.000015/입력 단위 (단위 미확정");

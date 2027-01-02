@@ -2874,7 +2874,7 @@ Gemini Deep Research·OpenAI deep research 같은 외부 백엔드는 다음 단
 - **1차 자료 우선**: 서브 연구자 프롬프트(`subagent.md` v5)가 정부·공공기관·대학·연구기관 자료를 먼저 찾게 한다. `web_fetch`·`web_search`·`sources_list` 결과와 노트에 도메인으로 정한 `sourceType`(`government`·`academic`·`organization`·`other`, `sourceTypeOf`)이 붙는다 — 판단의 참고일 뿐 검증이 아니다. 보고서 출처 목록에 표시하는 것은 #233.
 
 ## 51. 미디어 생성 — 관리자 OpenRouter 키·모델·비용 한도, 이미지·음성 도구, 영상 작업, 멀티미디어 합성 (#238 1–4단계)
-OpenRouter 모델로 이미지·음성(TTS)·음악·영상을 만드는 기능이다. 1단계는 **관리자 설정과 공통 기반**(설정·키·사용량 기록·예산·요청 정책), 2단계는 **이미지·음성 도구**(`image_generate`·`speech_generate`, §51.6)와 채팅 표시(이미지 미리보기, `<audio>` 재생기)다. 3단계는 **영상**(`video_generate` — 확인 카드·비동기 작업·카드 안 재생기, §51.8)이다. 음악(Lyria)은 요청·응답 형식과 곡당 가격이 문서로 확인되지 않아 빠졌다(별도 이슈). 코드: `apps/server/src/media/`(`openrouter.ts` 고정 URL 읽기·생성 요청, `keys.ts` 키 결정, `service.ts` 관리자 동작, `generate.ts` 도구, `settings.ts`, `budget.ts`, `policy.ts`, `fixture.ts` e2e용 가짜 OpenRouter), 도구 정의 `packages/mcp-tools/src/media.ts`, 화면 `apps/web/src/admin/MediaAdmin.tsx`·`apps/web/src/chat/Parts.tsx`(`FileRef`), 형식 `packages/shared/src/media.ts`. 근거는 `docs/decisions/media-generation.md`.
+OpenRouter 모델로 이미지·음성(TTS)·영상을 만드는 기능이다. 음악은 만들지 못하고, 사용자가 올린 음악 파일을 합성에 깔 수는 있다. 1단계는 **관리자 설정과 공통 기반**(설정·키·사용량 기록·예산·요청 정책), 2단계는 **이미지·음성 도구**(`image_generate`·`speech_generate`, §51.6)와 채팅 표시(이미지 미리보기, `<audio>` 재생기)다. 3단계는 **영상**(`video_generate` — 확인 카드·비동기 작업·카드 안 재생기, §51.8)이다. 음악(Lyria)은 요청·응답 형식과 곡당 가격이 문서로 확인되지 않아 빠졌다(별도 이슈). 코드: `apps/server/src/media/`(`openrouter.ts` 고정 URL 읽기·생성 요청, `keys.ts` 키 결정, `service.ts` 관리자 동작, `generate.ts` 도구, `settings.ts`, `budget.ts`, `policy.ts`, `fixture.ts` e2e용 가짜 OpenRouter), 도구 정의 `packages/mcp-tools/src/media.ts`, 화면 `apps/web/src/admin/MediaAdmin.tsx`·`apps/web/src/chat/Parts.tsx`(`FileRef`), 형식 `packages/shared/src/media.ts`. 근거는 `docs/decisions/media-generation.md`.
 
 ### 51.1 키 (관리자 → 미디어 생성 → OpenRouter 키)
 - **등록:** 키를 넣고 "확인하고 저장". 저장 **전에** `GET https://openrouter.ai/api/v1/key`로 확인한다 — 401/403이면 `media_key_invalid`(저장 안 함), 연결 실패·5xx면 `media_key_check_failed`(저장 안 함). 맞으면 `settings.media.openrouter_key`에 AES-256-GCM으로 암호화해 저장하고(`settings.setSecret` — 알려진 비밀로 등록돼 모든 출력에서 가려지고 egress 검사에 걸린다), 화면에는 **끝 4자리와 남은 한도**(`limit_remaining`, 제한 없는 키면 "제한 없음")만 보인다. 확인 결과(한도·사용액·시각, 끝 4자리)는 평문 `media.openrouter_key_status`에 둔다 — 키의 다른 부분은 없다. 키와 확인 결과는 **한 트랜잭션**으로 쓴다(둘째 쓰기가 실패하면 이전 키·결과가 그대로). `/key` 응답에 `limit`·`limit_remaining`이 숫자나 명시적 `null`(제한 없음)로 있어야 확인 성공이다 — 빠지거나 형식이 다르면 `media_key_check_failed`이고 아무것도 바꾸지 않는다.
@@ -3032,6 +3032,13 @@ OpenRouter 모델로 이미지·음성(TTS)·음악·영상을 만드는 기능�
 - **로그:** `compose.queued`·`started`·`done`·`failed`(작업 id `composeJobId`, 사용자·대화 id, 고정 코드 `composeCode`만), `compose.unready`(준비 확인 실패), `media.sweep_failed`. 자막·파일 이름은 남기지 않는다.
 - **저장·백업:** `compose_jobs.timeline_json`(자막 글 — 쓸 때 알려진 비밀값을 가리고 재가림 대상 `deep`), `plan_json`(숫자·고정 옵션·서버가 만든 이름뿐). 결과는 대화 파일. 대화·사용자 삭제 시 함께 지워진다.
 - **시험:** `apps/server/test/media-compose.test.ts` — 계획 순수 시험(프레임·겹침·정지 화면·오류 위치), ASS/VTT 자막 텍스트, PCM 교차, 검사 판정; 가짜 합성기로 대기열(사용자당 1·대기 상한)·파일 자리·재시작·대화 삭제·원본 삭제 뒤 완료·마감·알림·권한; **실제 로컬 ffmpeg**(샌드박스)로 이미지+영상(소리 있음/없음)+나레이션(정지 화면 연장)+음악+자막 합성 결과의 스트림·프레임 수·길이, 1080p 9:16 레터박스·크롭, 40클립 1080p 전환 RSS 측정(2GiB 아래 — 측정 약 408MiB), 준비 확인. `e2e/media-admin.spec.ts` 4단계 시험(관리자 스위치 → 카드 진행·재생·자막 트랙, 새로고침 뒤 같은 카드). e2e 서버는 `fixtureComposer`(프로그램 없이 정상 MP4)를 쓴다.
+- **이야기를 영상으로(4-2):** "이 이야기를 1분 영상으로 만들어 줘" 한 번의 부탁을 에이전트가 장면 표 → 그림과 낭독 → 합치기로 이어서 한다. 새 도구나 화면은 없고 `compose_video`의 설명에 차례를 적었다(`packages/mcp-tools/src/media.ts`의 `STORY_RULES`, 합성이 켜진 실행에만 보임). 이미지, 음성, 멀티미디어 합성이 모두 켜져 있어야 한다.
+  - **쓰는 법:** 이야기를 쓰고 부탁하면 장면 표, 화면 비율, 만들 그림과 낭독의 개수가 먼저 나온다. "좋아"라고 하면 만든다. "묻지 말고 만들어"라고 하면 바로 만든다. 말하지 않으면 1분, 16:9, 그림 4장이다. 금액은 만들기 전에 말하지 않고, 끝에 아는 비용만 더해 알린다. 비용을 받지 못한 것(제공자가 알려 주지 않음, 실패한 호출, 승인한 영상 카드)은 빠져 있다고 알린다.
+  - **더 긴 영상:** 한 답에 그림은 기본 4장이라 더 많은 장면은 다음 메시지에서 이어진다. 관리자 → 미디어 생성의 "한 번 실행에서 이미지 최대 횟수"를 올리면 한 답에 더 많은 장면을 만든다(지침은 모두 12장까지). 횟수가 0이면 다음 메시지에서도 만들 수 없다. 대화의 파일 자리(20개)가 차면 새 대화에서 처음부터 한다.
+  - **자막은 어림:** 낭독 전체 길이를 글자 수로 나눈 시각이다. 1분 영상에서 1초 안팎, 긴 영상의 가운데에서는 몇 초 어긋날 수 있다(계산한 값이고 실제 낭독으로 재지 않았다). 받아쓰기는 쓰지 않는다.
+  - **보장하지 않는 것:** 지침이라 에이전트가 늘 그대로 따르지는 않는다. 서버가 지키는 것은 전과 같다(실행당 횟수, 하루 한도, 영상의 확인 카드, 파일의 주인 확인).
+  - **설치한 뒤 해 보기(사용자, 앱에서, $0.2~0.9쯤과 3~6분쯤 — 어림):** ① 지어낸 이야기 한 문단을 쓰고 "1분 영상으로 만들어 줘" ② 만들기 전에 장면 표와 개수가 나오고 금액은 없는지 ③ "좋아" ④ 카드의 영상에서 자막이 거슬리게 어긋나는지, 인물이 이어지는지, 참고 그림 때문에 거절되지 않는지 ⑤ 끝에 비용과 자막이 어림이라는 말이 있는지.
+  - **시험:** `apps/server/test/media-story.test.ts`.
 
 ## 52. 화면 틀 — 문서는 스크롤되지 않는다 (#247)
 
