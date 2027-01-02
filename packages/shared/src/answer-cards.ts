@@ -390,7 +390,18 @@ const MEETING_CARD: AnswerCard<"card.meeting"> = {
         "a secret said across two segments, registered later: masked in the stream, the tool and the note alike",
       ),
     ],
-    T6: { none: "고르는 값이 정해진 목록뿐이다" },
+    // The one value written by hand, a speaker's name: refused by the server in a meeting with its card; said why on the
+    // page in the panel of a meeting without one (the card's own part, `SpeakerNames`).
+    T6: [
+      t(
+        `${SERVER}meetings-names.test.ts`,
+        "written, corrected, cleared: the panel, the tool and the note say the same; not before the end",
+      ),
+      t(
+        "e2e/meeting-names.spec.ts",
+        "written, corrected, cleared: one request a save; the last translation before its answer takes nothing away (C9–C12)",
+      ),
+    ],
     T7: [
       t(
         "e2e/meeting-system.spec.ts",
