@@ -5,7 +5,8 @@
  * animation frames) — and what is left is checked for known secrets by the caller (`textRuns`). Every declared
  * length is checked against the file (a truncated or padded-wrong container is refused), the required parts must
  * be there, and the number of chunks, segments and frames is capped so a small file cannot make the parser build
- * huge lists. A file that does not pass is refused (null), never sent as it is.
+ * huge lists. A file that does not pass is refused (null), never sent as it is. The note of which side is up goes with
+ * the rest: a photo stored lying down is then turned upright (`upright.ts`, #743) — the only ones written anew.
  */
 
 /** Pieces one image may have (chunks, segments, frame sub-chunks) — legitimate images have far fewer. */

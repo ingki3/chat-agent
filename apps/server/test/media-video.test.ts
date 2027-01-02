@@ -31,6 +31,7 @@ import {
   videoStatusUrl,
 } from "../src/media/openrouter.js";
 import { stripImage } from "../src/media/strip.js";
+import type { Upright } from "../src/media/upright.js";
 import { VideoError, VideoJobs } from "../src/media/video-jobs.js";
 import {
   isPlanError,
@@ -172,6 +173,7 @@ async function start(
     clock?: { t: number };
     /** A database file (WAL) instead of the in-memory one — a second connection can then hold its lock. */
     dbFile?: boolean;
+    upright?: () => Upright | undefined;
   } = {},
 ) {
   const dataDir = path.join(tmp(), "data");
@@ -201,6 +203,7 @@ async function start(
       media: {
         fetchImpl: server.fetchImpl,
         sleep: async () => {},
+        ...(o.upright ? { upright: o.upright } : {}),
         ...(clock ? { now: () => clock.t } : {}),
         video: {
           start: o.engine ?? true,
@@ -3170,7 +3173,8 @@ describe("video_generate from a picture (#238, the first frame)", () => {
 
   /** A server of its own with a model that takes a first frame, its catalog and its next picture replaceable. */
   const begin = async (
-    o: Parameters<typeof fakeServer>[0] & Pick<Parameters<typeof start>[0] & object, "limits" | "clock"> = {},
+    o: Parameters<typeof fakeServer>[0] &
+      Pick<Parameters<typeof start>[0] & object, "limits" | "clock" | "upright"> = {},
   ) => {
     const now = { model: PICTURED as Record<string, unknown>, image: undefined as Buffer | undefined };
     const server = fakeServer({ catalog: () => [now.model], image: () => now.image, ...o });
@@ -3587,7 +3591,7 @@ describe("video_generate from a picture (#238, the first frame)", () => {
 
   it(
     "a 1 MB picture (too long to ask about at once) gets through the card and the approval; others are answered meanwhile",
-    { tags: ["slow"] },
+    { tags: ["slow"], timeout: 60_000 },
     async () => {
       const t = await begin();
       const up = await t.picture(
@@ -3822,6 +3826,456 @@ describe("video_generate from a picture (#238, the first frame)", () => {
     await t.drive(pictured, 1);
     expect(polls.length).toBeGreaterThan(0);
     expect(polls.every((ms) => ms <= 30_000)).toBe(true);
+  });
+
+  describe("a photo stored lying down goes as the screen shows it (#743)", () => {
+    const tiff = (orientation: number) =>
+      Buffer.from([
+        ...[0x4d, 0x4d, 0, 42, 0, 0, 0, 8, 0, 1, 0x01, 0x12, 0, 3, 0, 0, 0, 1],
+        ...[0, orientation, 0, 0, 0, 0, 0, 0],
+      ]);
+    const note = (orientation: number) => chunk("eXIf", tiff(orientation));
+    /** There only once the picture is written as text for the request (as in the tests above). */
+    const grouped = (v: string) => chunk("IDAT", Buffer.concat([Buffer.alloc(1), Buffer.from(v, "base64")]));
+    const shaped = (width: number, height: number, ...chunks: Buffer[]) => {
+      const b = Buffer.from(png(...chunks));
+      b.writeUInt32BE(width, 16);
+      b.writeUInt32BE(height, 20);
+      b.writeUInt32BE(zlib.crc32(b.subarray(12, 29)), 29);
+      return b;
+    };
+    const INVALID = { ok: false, code: "media_reference_invalid" };
+    const SIDEWAYS = { ...INVALID, hint: expect.stringContaining("보이는 방향대로 세우지 못해") };
+    const SECRET = { ok: false, code: "media_secret_blocked" };
+    const CHANGED = { ok: false, code: "media_changed" };
+    const MONTH = 31 * 24 * 3600_000;
+
+    /** A server whose turning is this test's: what it gives (`out`), and what happens meanwhile (`during`). */
+    const world = async () => {
+      const w = {
+        out: shaped(9, 16) as Buffer | undefined,
+        has: true,
+        during: (() => {}) as (call: number) => void,
+        turned: [] as number[],
+        signals: [] as (AbortSignal | undefined)[],
+      };
+      const t = await begin({
+        upright: () =>
+          w.has
+            ? async (p, o) => {
+                w.signals.push(o.signal);
+                w.during(w.turned.push(p.orientation));
+                await new Promise((r) => setTimeout(r, 2));
+                return w.out && { mediaType: "image/png", data: w.out, width: 9, height: 16 };
+              }
+            : undefined,
+      });
+      const edits = () =>
+        t.server.requests.filter((r) => r.url === OPENROUTER_IMAGES_URL && r.body?.input_references);
+      const settings = t.app.media!.settings;
+      const limits = settings.get().perRunLimits;
+      settings.set({ ...settings.get(), perRunLimits: { ...limits, image: 20 } });
+      const scope = await t.scopeOf(t.conv);
+      const edit = (...ids: string[]) =>
+        t.app.media!.tools.run("image", scope, { prompt: "밝게", referenceFileIds: ids });
+      const sentImages = (n = -1) =>
+        (edits().at(n)!.body!.input_references as { image_url: { url: string } }[]).map((r) =>
+          Buffer.from(r.image_url.url.split(",")[1]!, "base64"),
+        );
+      const stored = (id: string) => fs.readFileSync(t.app.files!.pathOf(t.app.files!.get(id)!));
+      const show = () => void t.db.$client.prepare("UPDATE messages SET active = 1").run();
+      /** No edit went out and nothing is reserved for one. */
+      const unedited = () => {
+        expect(edits()).toHaveLength(0);
+        expect(t.usage().filter((u) => u.s !== "settled")).toEqual([]);
+      };
+      const tools = t.app.media!.tools;
+      const toolsProto = Object.getPrototypeOf(tools) as { checkBody: (...a: unknown[]) => unknown };
+      const wholeBody = () => vi.spyOn(toolsProto, "checkBody");
+      /** Runs `act` during the next check of an edit's whole body. */
+      const whileBody = (act: () => void) => {
+        const real = toolsProto.checkBody;
+        wholeBody().mockImplementationOnce(function (this: unknown, ...a) {
+          const checking = real.apply(this, a);
+          act();
+          return checking;
+        });
+      };
+      /** The `.env` values of both tools. */
+      const configure = (secrets: Record<string, string>) => {
+        for (const x of [t.video, tools])
+          (x as unknown as { o: { secrets: Record<string, string> } }).o.secrets = secrets;
+      };
+      return Object.assign(t, {
+        w,
+        edits,
+        edit,
+        sentImages,
+        stored,
+        show,
+        unedited,
+        wholeBody,
+        whileBody,
+        configure,
+      });
+    };
+
+    it("C1, C2, C3: both tools send the turned copy, the video's shape is chosen from it; the stored file stays", async () => {
+      const t = await world();
+      const lying = shaped(16, 9, note(6));
+      const up = await t.picture(lying);
+      expect((await t.edit(up)).ok).toBe(true);
+      expect(t.sentImages()).toEqual([t.w.out]);
+      const id = await t.card(up);
+      expect(t.job(id).aspectRatio).toBe("9:16");
+      t.unsent();
+      expect((await t.say(id, up)).json()).toMatchObject({ status: "pending", firstFrameFileId: up });
+      expect(t.server.posts()[0]!.body).toMatchObject({ aspect_ratio: "9:16" });
+      expect(t.sentPicture()).toEqual(t.w.out);
+      expect(t.w.turned).toEqual([6, 6, 6]);
+      expect(t.stored(up)).toEqual(lying);
+      // Asked for, or already on a card: the shape stands, the picture goes turned.
+      const input = { prompt: "x", firstFrameFileId: up, aspectRatio: "16:9" };
+      const made = await t.app.media!.tools.run("video", await t.scopeOf(t.conv), input);
+      const asked = (made as { output: { jobId: string } }).output.jobId;
+      expect((await t.say(asked, up)).json()).toMatchObject({ status: "pending" });
+      expect(t.server.posts()[1]!.body).toMatchObject({ aspect_ratio: "16:9" });
+      expect(t.sentPicture(1)).toEqual(t.w.out);
+    });
+
+    it("C4: no note, 1, one that cannot be read, a WebP, a moving one: the same bytes, nothing turned or checked anew", async () => {
+      const t = await world();
+      const riff = (type: string, data: Buffer) => {
+        const size = Buffer.alloc(4);
+        size.writeUInt32LE(data.length);
+        return Buffer.concat([Buffer.from(type), size, data]);
+      };
+      const webpBody = Buffer.concat([
+        Buffer.from("WEBP"),
+        riff("VP8X", Buffer.from([8, 0, 0, 0, 3, 0, 0, 3, 0, 0])),
+        riff("VP8L", Buffer.from([0x2f, 3, 0xc0, 0, 0, 0])),
+        riff("EXIF", tiff(6)),
+      ]);
+      const bodies = t.wholeBody();
+      const checks = vi.spyOn(
+        VideoJobs.prototype as unknown as { checkPicture: () => unknown },
+        "checkPicture",
+      );
+      for (const [name, kind, data] of [
+        ["none", "png", png()],
+        ["1", "png", png(note(1))],
+        ["9", "png", png(note(9))],
+        ["cut short", "png", png(chunk("eXIf", tiff(6).subarray(0, 19)))],
+        ["moving", "png", png(chunk("acTL", Buffer.alloc(8)))],
+        ["webp", "webp", riff("RIFF", webpBody)],
+      ] as const) {
+        const id = await t.picture(data);
+        expect((await t.edit(id)).ok, name).toBe(true);
+        expect(t.sentImages(), name).toEqual([stripImage(data, kind)]);
+        const before = t.server.posts().length;
+        const card = await t.card(id);
+        expect((await t.say(card, id)).json(), name).toMatchObject({ status: "pending" });
+        expect(t.sentPicture(before), name).toEqual(stripImage(data, kind));
+        t.db.$client.prepare("UPDATE video_jobs SET status = 'failed' WHERE id = ?").run(card);
+      }
+      expect(t.w.turned).toEqual([]);
+      expect(bodies).not.toHaveBeenCalled();
+      expect(checks).toHaveBeenCalledTimes(12); // a card and its approval each, as before
+    });
+
+    it("C5: could not be turned, or nothing here to turn it: said so, no card; a card made before ends unpaid", async () => {
+      const t = await world();
+      const { out } = t.w;
+      const up = await t.picture(png(note(6)));
+      for (const how of ["fails", "not here"]) {
+        t.now.model = PICTURED;
+        const id = await t.card(up);
+        if (how === "fails") t.w.out = undefined;
+        else t.w.has = false;
+        expect(await t.edit(up), how).toMatchObject(SIDEWAYS);
+        const made = t.cards();
+        expect(await t.propose(up), how).toMatchObject(SIDEWAYS);
+        expect(t.cards()).toBe(made);
+        // Dearer too: ended, not shown anew.
+        t.now.model = { ...PICTURED, pricing_skus: { duration_seconds: "0.9" } };
+        const r = await t.say(id, up);
+        expect([r.statusCode, r.json()], how).toMatchObject([200, { ...FRAME_GONE, version: 1 }]);
+        t.w.out = out;
+      }
+      t.unsent();
+      t.unedited();
+    });
+
+    it("C5: a turned copy too large to be a first frame is asked for within its limit", async () => {
+      const limits: number[] = [];
+      const t = await begin({
+        upright: () => async (_p, o) => (limits.push(o.maxBytes), undefined),
+      });
+      const up = await t.picture(png(note(6)));
+      expect(await t.propose(up)).toMatchObject(SIDEWAYS);
+      await t.app.media!.tools.run("image", await t.scopeOf(t.conv), { prompt: "x", referenceFileIds: [up] });
+      expect(limits).toEqual([4 * 1024 * 1024, 10 * 1024 * 1024]);
+    });
+
+    it("C5: videos cannot be checked here: 503 before anything is turned, the card stays and can be approved", async () => {
+      const t = await world();
+      const up = await t.picture(png(note(6)));
+      const id = await t.card(up);
+      const before = t.job(id);
+      const { o } = t.video as unknown as { o: { probe: () => unknown } };
+      const { probe } = o;
+      o.probe = () => undefined;
+      const r = await t.say(id, up);
+      expect([r.statusCode, r.json()]).toEqual([503, { error: "video_probe_unavailable" }]);
+      expect(t.job(id)).toEqual(before);
+      expect(t.w.turned).toHaveLength(1);
+      // Access over as well: told that alone.
+      let ahead = 0;
+      Object.assign(t.app.users!, { now: () => Date.now() + ahead });
+      o.probe = () => void (ahead = MONTH);
+      const over = await t.say(id, up);
+      expect([over.statusCode, over.json()]).toEqual(FORBIDDEN);
+      ahead = 0;
+      o.probe = probe;
+      expect((await t.say(id, up)).json()).toMatchObject({ status: "pending" });
+    });
+
+    it("C5: the total counts what goes, turned or not, each picture once; none turned: as before", async () => {
+      const t = await world();
+      const M = 1024 * 1024;
+      const TOTAL = { ...INVALID, hint: expect.stringContaining("20MB") };
+      const [a, b] = [await t.picture(png(note(6))), await t.picture(png(note(8)))];
+      const plain = await t.picture(png(noise(2 * M)));
+      const bodies = t.wholeBody();
+      t.w.out = Buffer.alloc(10 * M + 1);
+      expect(await t.edit(a, b), "both turned").toMatchObject(TOTAL);
+      t.w.out = Buffer.alloc(18 * M);
+      expect(await t.edit(a, plain), "one turned").toMatchObject(TOTAL);
+      expect(bodies).not.toHaveBeenCalled();
+      t.unedited();
+      // (The check of a body this long takes seconds: not looked at here.)
+      bodies.mockImplementation(async () => () => {});
+      t.w.out = Buffer.alloc(10 * M);
+      expect((await t.edit(a, b)).ok, "20 MB to the byte").toBe(true);
+      t.w.out = Buffer.alloc(11 * M);
+      expect((await t.edit(a, a)).ok, "the same one twice").toBe(true);
+      expect(t.sentImages()).toHaveLength(1);
+      bodies.mockClear();
+      expect((await t.edit(plain)).ok, "none turned").toBe(true);
+      expect(bodies).not.toHaveBeenCalled();
+    });
+
+    it("C6: an edit that may not go: seen before the turn, in the turned copy, in the whole body, or come meanwhile", async () => {
+      const t = await world();
+      const clean = t.w.out;
+      const inPixels = (v: string, ...more: Buffer[]) => png(...more, chunk("IDAT", Buffer.from(`\0${v}\0`)));
+      const fresh = () => {
+        const v = synthetic();
+        knownSecrets.add(v, { fresh: true });
+        return v;
+      };
+      const lying = await t.picture(png(note(6)));
+      const v = fresh();
+      const before = await t.edit(await t.picture(inPixels(v, note(6))));
+      expect(before, "the stored one").toMatchObject(SECRET);
+      expect(JSON.stringify(before)).not.toContain(v);
+      expect(t.w.turned).toEqual([]);
+      const hex = Buffer.from(fresh()).toString("hex");
+      for (const out of [inPixels(fresh()), inPixels(hex), png(grouped(fresh()))]) {
+        t.w.out = out;
+        expect(await t.edit(lying), "the turned one").toMatchObject(SECRET);
+      }
+      t.w.out = clean;
+      const late = synthetic();
+      const marked = await t.picture(inPixels(late, note(6)));
+      t.w.during = () => knownSecrets.add(late, { fresh: true });
+      expect(await t.edit(marked), "registered during the turn").toMatchObject(SECRET);
+      t.w.during = () => {};
+      t.whileBody(() => knownSecrets.add(synthetic(), { fresh: true }));
+      expect(await t.edit(lying), "registered during the check").toMatchObject(CHANGED);
+      // Configured values, too short for the registry.
+      for (const [value, out] of [
+        ["q7#Zk", inPixels("q7#Zk")],
+        ["q7aZkQ9b", png(grouped("q7aZkQ9b"))],
+      ] as const) {
+        t.configure({ SYNTHETIC: value });
+        t.w.out = out;
+        expect(await t.edit(lying), value).toMatchObject(SECRET);
+      }
+      t.configure({});
+      t.w.out = clean;
+      const beside = await t.picture(png(grouped(v)));
+      expect(await t.edit(lying, beside), "the one beside it").toMatchObject(SECRET);
+      t.unedited();
+      expect((await t.edit(lying)).ok).toBe(true);
+    });
+
+    it("C6: a body that cannot be checked to its end is refused", async () => {
+      const t = await world();
+      const lying = await t.picture(png(note(6)));
+      const long = "가".repeat(16_384);
+      knownSecrets.add(long, { fresh: true });
+      t.w.out = png(noise(200_000));
+      try {
+        const hint = expect.stringContaining("끝까지 확인하지 못해");
+        expect(await t.edit(lying)).toMatchObject({ ...INVALID, hint });
+      } finally {
+        knownSecrets.remove(long);
+      }
+      t.unedited();
+    });
+
+    it("C6: every picture of an edit is looked at again after the last turn and after the check, its stored file too", async () => {
+      const t = await world();
+      const make = async () => [
+        await t.picture(png(note(6))),
+        await t.picture(png(note(8))),
+        await t.picture(png()),
+      ];
+      const ids = await make();
+      const atLast = (act: () => void) => {
+        t.w.turned = [];
+        t.w.during = (n) => void (n === 2 && act());
+      };
+      for (const gone of ids) {
+        atLast(() => t.hide(gone));
+        expect(await t.edit(...ids)).toMatchObject(INVALID);
+        t.w.during = () => {};
+        t.show();
+        t.whileBody(() => t.hide(gone));
+        expect(await t.edit(...ids)).toMatchObject(INVALID);
+        t.show();
+      }
+      for (const n of [0, 2]) {
+        const some = await make();
+        t.whileBody(() => t.lose(some[n]!));
+        expect(await t.edit(...some), "its row still there").toMatchObject(INVALID);
+      }
+      t.unedited();
+      expect((await t.edit(...ids)).ok).toBe(true);
+      expect(t.sentImages()).toEqual([t.w.out, t.w.out, png()]);
+    });
+
+    it("C6: stopped, over or settings changed while a picture turns: nothing goes, no card", async () => {
+      const t = await world();
+      const up = await t.picture(png(note(6)));
+      const go = async (kind: "image" | "video", act: (runId: string, stop: AbortController) => void) => {
+        const scope = await t.scopeOf(t.conv);
+        const stop = new AbortController();
+        t.w.during = () => act(scope.runId, stop);
+        const input = kind === "image" ? { referenceFileIds: [up] } : { firstFrameFileId: up };
+        return t.app.media!.tools.run(kind, scope, { prompt: "x", ...input }, { signal: stop.signal });
+      };
+      for (const kind of ["image", "video"] as const) {
+        expect(await go(kind, (_, stop) => stop.abort())).toMatchObject({ code: "media_cancelled" });
+        expect(t.w.signals.at(-1)?.aborted, "handed on").toBe(true);
+        const ended = await go(kind, (runId) => {
+          t.db.$client.prepare("UPDATE runs SET ended_at = 1 WHERE id = ?").run(runId);
+        });
+        expect(ended).toMatchObject({ code: "media_cancelled" });
+        const settings = t.app.media!.settings;
+        expect(await go(kind, () => settings.set({ ...settings.get() }))).toMatchObject(CHANGED);
+      }
+      expect(t.cards()).toBe(0);
+      t.unsent();
+      t.unedited();
+    });
+
+    it("C6: a card or an approval with one that may not go: no card, the card ends", async () => {
+      const t = await world();
+      const clean = t.w.out;
+      for (const [n, where] of ["stored", "turned", "turned, come meanwhile"].entries()) {
+        const come = where.endsWith("meanwhile");
+        const arm = async () => {
+          const v = synthetic();
+          const up = await t.picture(
+            where === "stored" ? png(note(6), chunk("tEXt", Buffer.from(`C\0${v}`))) : png(note(6)),
+          );
+          const add = () => knownSecrets.add(v, { fresh: true });
+          return {
+            up,
+            /** From now on it may not go. */
+            bad: () => {
+              if (where !== "stored") t.w.out = png(grouped(v));
+              if (come) t.w.during = add;
+              else add();
+            },
+          };
+        };
+        const a = await arm();
+        const id = await t.card(a.up);
+        a.bad();
+        expect((await t.say(id, a.up)).json(), where).toMatchObject({ ...BLOCKED, version: 1 });
+        t.w.out = clean;
+        t.w.during = () => {};
+        const b = await arm();
+        b.bad();
+        expect(await t.propose(b.up), where).toMatchObject(SECRET);
+        t.w.out = clean;
+        t.w.during = () => {};
+        expect(t.cards()).toBe(n + 1);
+      }
+      t.unsent();
+    });
+
+    it("C6, C7: the picture hidden or its file gone while it turns: no card, the card ends", async () => {
+      const t = await world();
+      for (const lose of [t.hide, t.lose]) {
+        const up = await t.picture(png(note(6)));
+        const id = await t.card(up);
+        t.w.during = () => void lose(up);
+        expect((await t.say(id, up)).json()).toMatchObject({ ...FRAME_GONE, version: 1 });
+        t.w.during = () => {};
+        const other = await t.picture(png(note(6)));
+        t.w.during = () => void lose(other);
+        const made = t.cards();
+        expect(await t.propose(other)).toMatchObject(INVALID);
+        expect(t.cards()).toBe(made);
+        t.w.during = () => {};
+      }
+      t.unsent();
+    });
+
+    it("C6, C7: access over or the card closed while an approval turns the picture, turned or not", async () => {
+      const t = await world();
+      const { out } = t.w;
+      const up = await t.picture(png(note(6)));
+      let ahead = 0;
+      Object.assign(t.app.users!, { now: () => Date.now() + ahead });
+      for (const result of [out, undefined]) {
+        const closed = await t.card(up);
+        const open = await t.card(up);
+        const before = t.job(open);
+        t.w.out = result;
+        t.w.during = () => void t.video.dismiss(closed, t.f.users.owner.id, 0);
+        const r = await t.say(closed, up);
+        expect([r.statusCode, r.json()]).toMatchObject([
+          409,
+          { error: "video_job_changed", job: { status: "dismissed", version: 1 } },
+        ]);
+        t.w.during = () => void (ahead = MONTH);
+        const s = await t.say(open, up);
+        expect([s.statusCode, s.json()]).toEqual(FORBIDDEN);
+        expect(t.job(open)).toEqual(before);
+        ahead = 0;
+        t.w.during = () => {};
+        t.w.out = out;
+      }
+      t.unsent();
+    });
+
+    it("C7: another picture than the card showed is refused untouched; approved twice at once, one request goes", async () => {
+      const t = await world();
+      const up = await t.picture(png(note(6)));
+      const other = await t.picture(png(note(6)));
+      const id = await t.card(up);
+      expect((await t.say(id, other)).json()).toMatchObject({ error: "video_frame_unseen" });
+      expect(t.w.turned).toHaveLength(1);
+      const both = await Promise.all([t.say(id, up), t.say(id, up)]);
+      expect(both.map((r) => r.statusCode).sort()).toEqual([200, 409]);
+      expect(t.server.posts()).toHaveLength(1);
+      expect(t.usage().filter((u) => u.s === "video_job")).toHaveLength(1);
+    });
   });
 });
 

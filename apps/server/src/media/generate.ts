@@ -18,7 +18,7 @@ import { conversations, messages, runs } from "../db/schema.js";
 import { FileAddCancelledError, FileLimitError, type FileStore } from "../files/store.js";
 import { logEvent, type EventLogger } from "../logging.js";
 import type { ErrorLog } from "../observability/errors.js";
-import { carriesSecret } from "../secrets/egress.js";
+import { carriesSecret, longTextsCarrySecret } from "../secrets/egress.js";
 import { scrubKnown, scrubKnownDeep } from "../secrets/known.js";
 import type { UsageStore } from "../usage/store.js";
 import type { MediaBudget } from "./budget.js";
@@ -44,7 +44,8 @@ import { mediaRunKey } from "../usage/store.js";
 import type { MediaSettingsStore } from "./settings.js";
 import type { VideoJobs } from "./video-jobs.js";
 import type { ComposeJobs } from "./compose-jobs.js";
-import { imageKindOf, readReferences, PictureError, type ReferencePicture } from "./reference.js";
+import { imageKindOf, readReferences, PictureError, UNCHECKED } from "./reference.js";
+import type { Upright } from "./upright.js";
 import { removeSpeechWorkdir, type Measured, type SpeechAudio } from "./speech-audio.js";
 import {
   looksCut,
@@ -156,6 +157,8 @@ export type MediaGeneratorOptions = {
    * (then no speech is made: `media_audio_unavailable`).
    */
   speechAudio?: () => SpeechAudio | undefined;
+  /** Turns a photo upright before it is sent (#743), resolved per call (undefined: such a photo is refused). */
+  upright?: (() => Upright | undefined) | undefined;
   /** #248: the piece sizing and cut detection (tests use short pieces). */
   split?: SpeechSplitLimits;
   /** #238 stage 3: `video_generate` makes a confirmation card there (`video-jobs.ts`); absent, it is not offered. */
@@ -282,7 +285,7 @@ export class MediaGenerator {
       // The result goes to the model: every known secret out of it (file names, voices, notes).
       return { ok: true, output: scrubKnownDeep(await this.execute(kind, scope, input, o), { tail: false }) };
     } catch (e) {
-      if (e instanceof MediaToolError) {
+      if (e instanceof MediaToolError || e instanceof PictureError) {
         const hint = e.hint ?? MEDIA_TOOL_HINTS[e.code];
         return { ok: false, code: e.code, ...(hint ? { hint: scrubKnown(hint, { tail: false }) } : {}) };
       }
@@ -409,6 +412,7 @@ export class MediaGenerator {
       };
       ctx.changed = changed;
       if (changed()) throw new MediaToolError("media_changed");
+      plan.again?.(); // no `await` from here to the reservation
       if (this.secret(plan.texts)) throw new MediaToolError("media_secret_blocked");
       if (plan.bound === null) throw new MediaToolError("media_no_price");
       // A place among the conversation's files, counting the calls in flight — before anything is paid for, and
@@ -613,7 +617,11 @@ export class MediaGenerator {
       if (!outputFormat || !(RASTER_FORMATS as readonly string[]).includes(outputFormat))
         throw new MediaToolError("media_unsupported_model");
     }
-    const refs = input.referenceFileIds ? this.references(ctx, input.referenceFileIds) : [];
+    const refs = await readReferences(
+      { store: ctx.store, secrets: this.o.secrets, upright: this.o.upright, signal: ctx.signal },
+      ctx.scope,
+      input.referenceFileIds ?? [],
+    );
     const moderation = this.moderation(ctx, params);
     const body = withMediaPolicy({
       model: ctx.model,
@@ -623,9 +631,9 @@ export class MediaGenerator {
       ...(input.aspectRatio ? { aspect_ratio: input.aspectRatio } : {}),
       ...(outputFormat ? { output_format: outputFormat } : {}),
       ...(moderation ? { moderation } : {}),
-      ...(refs.length
+      ...(refs.pictures.length
         ? {
-            input_references: refs.map((r) => ({
+            input_references: refs.pictures.map((r) => ({
               type: "image_url",
               image_url: { url: `data:${r.mediaType};base64,${r.data.toString("base64")}` },
             })),
@@ -634,6 +642,7 @@ export class MediaGenerator {
     });
     return {
       body,
+      again: refs.again && (await this.checkBody(body, refs.again)),
       texts: [
         OPENROUTER_IMAGES_URL,
         ctx.model,
@@ -642,17 +651,27 @@ export class MediaGenerator {
         outputFormat ?? "",
         moderation ?? "",
       ],
-      bound: imageCostBound(endpoints, { prompt: input.prompt, references: refs.map((r) => r.megapixels) }),
+      bound: imageCostBound(endpoints, {
+        prompt: input.prompt,
+        references: refs.pictures.map((r) => r.megapixels),
+      }),
     };
   }
 
-  /** The reference pictures (`reference.ts`), a refusal as this tool's. */
-  private references(ctx: CallCtx, ids: readonly string[]): ReferencePicture[] {
-    try {
-      return readReferences({ store: ctx.store, secrets: this.o.secrets }, ctx.scope, ids);
-    } catch (e) {
-      throw e instanceof PictureError ? new MediaToolError(e.code) : e;
-    }
+  /**
+   * The whole body as it goes, by the one egress predicate (#743: with a picture turned upright; seconds for a large
+   * one). What is asked, with `again`, in the step that reserves (throws).
+   */
+  private async checkBody(body: Record<string, unknown>, again: () => void): Promise<() => void> {
+    const checked = await longTextsCarrySecret([JSON.stringify(body)], {
+      config: Object.values(this.o.secrets ?? {}),
+    });
+    return () => {
+      if (checked.grew()) throw new MediaToolError("media_changed");
+      if (checked.answer === "found") throw new MediaToolError("media_secret_blocked");
+      if (checked.answer === "unchecked") throw new MediaToolError("media_reference_invalid", UNCHECKED);
+      again();
+    };
   }
 
   private async planSpeech(ctx: CallCtx, input: SpeechInput): Promise<Plan> {
@@ -1165,6 +1184,8 @@ type Plan = {
   body: Record<string, unknown>;
   /** Every text of the request that leaves this server (the egress check). */
   texts: string[];
+  /** With a picture turned upright: whether what was checked still holds (throws), asked before the reservation. */
+  again?: (() => void) | undefined;
   /** The call's cost upper bound (USD); null = none can be given (the call is refused). */
   bound: number | null;
   voice?: string | undefined;
