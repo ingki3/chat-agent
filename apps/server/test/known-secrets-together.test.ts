@@ -143,6 +143,9 @@ describe("scrubKnownDeep: short strings looked at together (#769)", () => {
     const nul = registryOf(["left-part\0right-part"]);
     const both = ["left-part", "right-part", "x"];
     expect(scrubKnownDeep(both, { registry: nul, tail: false })).toBe(both);
+    // Half of an emoji is looked at as it is written too, U+FFFD (#297).
+    const half = registryOf(["made-up\uFFFDvalue"]);
+    expect(scrubKnownDeep(["made-up\uD83Dvalue", "a"], { registry: half, tail: false })).toEqual([M, "a"]);
   });
 
   it("[C4] a cut-off value is still masked at the end of each string when asked for (`tail`)", () => {
