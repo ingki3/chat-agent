@@ -837,6 +837,33 @@ test("확인 카드: 그사이 기본값이 바뀌면 새로 고친 카드를 �
   expect(list.schedules.map((s) => s.settings.model)).toEqual(["fake-small"]);
 });
 
+test("확인 카드: 다른 화면에서 만든 뒤 취소를 누르면 까닭을 말하고 만든 것으로 보인다 (#725)", async ({
+  page,
+  browser,
+  baseURL,
+}) => {
+  const me = await newMember(browser, baseURL!, "schedelse");
+  await signIn(page, baseURL!, me);
+  await page.goto("/");
+  const read = page.waitForResponse((r) => new URL(r.url()).pathname.startsWith("/api/schedule-proposals/"));
+  const box = page.getByRole("textbox", { name: /메시지/ });
+  await box.fill("매일 아침 8시 시장 브리핑");
+  await box.press("Enter");
+  const proposal = (await (await read).json()) as { id: string; version: string };
+  const card = page.getByTestId("schedule-card");
+  await expect(card.getByText("확인 필요")).toBeVisible();
+  // Made in another tab.
+  const made = await page.request.post(`/api/schedule-proposals/${proposal.id}/confirm`, {
+    data: { version: proposal.version },
+    headers: csrf(baseURL!),
+  });
+  expect(made.status()).toBe(201);
+  await card.getByRole("button", { name: "취소" }).click();
+  await expect(card.getByText("만들었어요", { exact: true })).toBeVisible();
+  await expect(card.getByTestId("schedule-card-error")).toHaveText("이미 만든 예약이에요.");
+  await expect(card.getByRole("button")).toHaveCount(0);
+});
+
 test("수정: 권한이 빠진 스킬은 ‘사용할 수 없어요’로 보이고, 빼고 다른 스킬로 저장된다 (review #108)", async ({
   page,
   browser,

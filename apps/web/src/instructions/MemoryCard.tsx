@@ -3,7 +3,9 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link } from "react-router";
 import type { MemoryProposal } from "@agentlee/shared";
 import { usePart } from "../closed.js";
+import { pressFailed } from "../press-failed.js";
 import {
+  answerLost,
   ApiError,
   DREAMING_KEY,
   errorText,
@@ -12,6 +14,7 @@ import {
   memoryProposals,
 } from "../api.js";
 import {
+  actedOn,
   cardFromError,
   cardGone,
   cardSummary,
@@ -19,6 +22,7 @@ import {
   decisionTitle,
   STATUS_BADGE,
   STATUS_LABEL,
+  type MemoryPress,
 } from "./memory-card.js";
 
 /**
@@ -42,25 +46,26 @@ export function MemoryCard({ id }: { id: string }) {
     if (p.origin === "dreaming") void qc.invalidateQueries({ queryKey: DREAMING_KEY });
   };
   const act = useMutation({
-    mutationFn: (a: { kind: "accept" | "reject"; indexes: number[] } | { kind: "undo" }) =>
+    mutationFn: ({ a }: { a: MemoryPress; was: string }) =>
       a.kind === "undo" ? memoryProposals.undo(id) : memoryProposals[a.kind](id, a.indexes),
     onMutate: () => {
       setError(null);
       setDone(null);
+      // A read begun before the press never covers its answer (#725 K2).
+      return qc.cancelQueries({ queryKey: memoryProposalKey(id), exact: true });
     },
-    onSuccess: (p, a) => {
+    onSuccess: (p, { a }) => {
       settle(p);
       setDone(a.kind === "undo" ? "되돌렸어요." : a.kind === "accept" ? "반영했어요." : "거절했어요.");
     },
     onError: (e) => {
-      // Gone meanwhile (its source was deleted): the cached lines go at once, the card says why.
-      if (cardGone(e)) qc.removeQueries({ queryKey: memoryProposalKey(id), exact: true });
       const fresh = e instanceof ApiError ? cardFromError(e.body) : undefined;
       if (fresh) settle(fresh);
+      else void pressFailed(qc, memoryProposalKey(id), e);
       setError(e);
     },
   });
-  if (cardGone(act.error) || cardGone(q.error))
+  if (cardGone(q.error))
     return (
       <div className="mem-card small muted" data-testid="memory-card" data-gone="true">
         출처 메시지가 지워져 이 기억 제안도 지웠어요.
@@ -87,6 +92,9 @@ export function MemoryCard({ id }: { id: string }) {
   const applied = p.decisions.some((d) => d.status === "applied");
   const busy = act.isPending;
   const summary = cardSummary(p);
+  const press = (a: MemoryPress) => act.mutate({ a, was: actedOn(p, a) });
+  const last = answerLost(error) ? act.variables : undefined;
+  const moved = last && actedOn(p, last.a) !== last.was;
   return (
     <section className="mem-card" data-testid="memory-card" aria-labelledby={headId} aria-busy={busy}>
       <div className="row">
@@ -142,7 +150,7 @@ export function MemoryCard({ id }: { id: string }) {
                     className="primary"
                     disabled={busy}
                     aria-label={pending.length > 1 ? `${title} 반영` : undefined}
-                    onClick={() => act.mutate({ kind: "accept", indexes: [d.index] })}
+                    onClick={() => press({ kind: "accept", indexes: [d.index] })}
                   >
                     반영
                   </button>
@@ -150,7 +158,7 @@ export function MemoryCard({ id }: { id: string }) {
                     type="button"
                     disabled={busy}
                     aria-label={pending.length > 1 ? `${title} 거절` : undefined}
-                    onClick={() => act.mutate({ kind: "reject", indexes: [d.index] })}
+                    onClick={() => press({ kind: "reject", indexes: [d.index] })}
                   >
                     거절
                   </button>
@@ -165,7 +173,7 @@ export function MemoryCard({ id }: { id: string }) {
           <button
             type="button"
             disabled={busy}
-            onClick={() => act.mutate({ kind: "accept", indexes: pending.map((d) => d.index) })}
+            onClick={() => press({ kind: "accept", indexes: pending.map((d) => d.index) })}
           >
             모두 반영
           </button>
@@ -173,7 +181,7 @@ export function MemoryCard({ id }: { id: string }) {
       )}
       {applied && p.canUndo && (
         <div className="row">
-          <button type="button" disabled={busy} onClick={() => act.mutate({ kind: "undo" })}>
+          <button type="button" disabled={busy} onClick={() => press({ kind: "undo" })}>
             되돌리기
           </button>
         </div>
@@ -185,7 +193,7 @@ export function MemoryCard({ id }: { id: string }) {
         {done}
       </p>
       {/* An expiry is the summary above ("다시 요청해 주세요"); anything else is said here. */}
-      {error !== null && !(error instanceof ApiError && error.code === "proposal_expired") && (
+      {error !== null && !moved && !(error instanceof ApiError && error.code === "proposal_expired") && (
         <p className="error small" role="alert" data-testid="memory-card-error">
           {errorText(error)}
         </p>
