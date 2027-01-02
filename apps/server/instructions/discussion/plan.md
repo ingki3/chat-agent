@@ -1,6 +1,6 @@
 ---
 id: plan
-version: 3
+version: 4
 ---
 # 토론: 계획 (진행자)
 
@@ -19,9 +19,10 @@ version: 3
    - 꼭 한 사람만 반대를 맡는다(`"against": true`). 나머지는 모두 `"against": false`라고 적는다.
    - 사람마다 `name`, `care`, `against` 세 칸을 모두 적고 다른 칸은 넣지 않는다. `against`는 따옴표 없는 `true`나 `false`다.
    - 하나라도 어긋나면 계획을 쓸 수 없다. 글자 수는 빈칸까지 센다.
-4. 주제를 전혀 알 수 없을 때만 확인 질문 하나를 한다. 웬만하면 그대로 계획을 세운다. 이미 답을 받았으면 다시 묻지 않는다.
+4. 토론하기 전에 웹에서 찾아볼 것(`gather`)을 다섯 줄까지 적는다. 이야기하려면 사실을 알아야 하는 것만 고르고, 한 줄에 하나씩 짧게 쓴다(200자까지). 값, 통계, 규정, 사례처럼 찾으면 나오는 것이다. 찾을 사실이 없는 주제면 `[]`로 둔다. 파일 속의 이름, 번호, 주소를 찾을 것에 적지 않는다. 주제에 있는 개인의 이름, 번호, 주소도 적지 않는다.
+5. 주제를 전혀 알 수 없을 때만 확인 질문 하나를 한다. 웬만하면 그대로 계획을 세운다. 이미 답을 받았으면 다시 묻지 않는다.
 
 ## 출력 형식
 JSON 객체 하나만 쓴다(설명·코드 블록 표시 없이).
-- 계획: `{"title": "…", "mode": "analyze", "people": [{"name": "…", "care": "…", "against": false}, {"name": "…", "care": "…", "against": false}, {"name": "…", "care": "…", "against": false}, {"name": "…", "care": "…", "against": true}]}`
+- 계획: `{"title": "…", "mode": "analyze", "people": [{"name": "…", "care": "…", "against": false}, {"name": "…", "care": "…", "against": false}, {"name": "…", "care": "…", "against": false}, {"name": "…", "care": "…", "against": true}], "gather": ["…", "…"]}`
 - 확인 질문: `{"clarify": "…"}`

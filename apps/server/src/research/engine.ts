@@ -1,12 +1,13 @@
 import crypto from "node:crypto";
 import { EventEmitter } from "node:events";
 import {
-  DISCUSSION_FAILURE_TEXT,
   DISCUSSION_LIMITS,
+  discussionFailure,
   locatorLabel,
   RESEARCH_LIMITS,
   ResearchBackendId,
   type ApproveDiscussionRequest,
+  type DiscussionMaterial,
   type FileLocator,
   type MessagePart,
   ResearchErrorCode,
@@ -45,9 +46,10 @@ import { activityOf, type LiveActivity } from "./activity.js";
 import { ResearchBackends } from "./backend.js";
 import { realClock, type Clock } from "./clock.js";
 import { anySignal, pool } from "./concurrency.js";
-import { Discussion, discussionPlanOf, firstState } from "./discussion.js";
+import { Discussion, discussionPlanOf, discussionStateOf, firstState } from "./discussion.js";
 import {
   loadDiscussionPrompts,
+  noteLine,
   planWith,
   type DiscussionPromptId,
   type DiscussionPrompts,
@@ -295,6 +297,7 @@ export class ResearchEngine {
       planMs: this.limits.planMs,
       stepCtx: (row) => this.stepCtx(row),
       step: (row, ctx, s) => this.step(row, ctx, { ...s, tools: [] }),
+      gather: (row, ctx, s) => this.gather(row, ctx, s),
       save: (id, patch, from, live) => this.save(id, patch, from, live),
       fail: (id, code, live) => this.fail(id, code, live),
       current: (id, live) => this.live.get(id) === live && !live.abort.signal.aborted,
@@ -514,7 +517,7 @@ export class ResearchEngine {
       "people" in edits
         ? edits
         : { ...plan, people: plan.people.map(({ name, care, against }) => ({ name, care, against })) };
-    const approved = planWith(plan.title, mode, people);
+    const approved = planWith(plan.title, mode, people, edits.gather);
     if (!approved) throw new ResearchError("invalid_request", 400);
     const now = this.clock.now();
     this.saveOwned(
@@ -960,7 +963,7 @@ export class ResearchEngine {
   private step(
     row: ResearchJobRow,
     ctx: RunCtx,
-    s: Pick<StepSpec, "text" | "tools" | "ms" | "toolCalls" | "signal"> & {
+    s: Pick<StepSpec, "text" | "tools" | "ms" | "toolCalls" | "apart" | "signal"> & {
       name: string;
       /** A step of the job's own kind. */
       prompt: ResearchPromptId | DiscussionPromptId;
@@ -985,6 +988,7 @@ export class ResearchEngine {
         tools: s.tools,
         ms: Math.max(1, s.ms),
         toolCalls: s.toolCalls,
+        apart: s.apart,
         signal: s.signal,
         ...this.hooks(row, s.live, s.question),
       },
@@ -1406,6 +1410,53 @@ export class ResearchEngine {
     };
   }
 
+  /**
+   * A 토론's material (#721 C15, C16): the web's notes alone, each whose passage is in its page — and the lines they say
+   * they are for (one passage may be for several).
+   */
+  private async gather(
+    row: ResearchJobRow,
+    ctx: RunCtx,
+    s: { text: () => string; ms: number; signal: AbortSignal; live: Live },
+  ) {
+    const tools = this.toolsFor(row.ownerId, toolsOf("web"));
+    if (!tools.length) return undefined;
+    const step = await this.step(row, ctx, {
+      ...s,
+      name: `gather:${this.clock.now()}`,
+      prompt: "gather",
+      tools,
+      toolCalls: DISCUSSION_LIMITS.gatherCalls,
+      question: "gather",
+      apart: true,
+    });
+    const items: DiscussionMaterial["items"] = [];
+    const lines = new Set<unknown>();
+    const seen = new Set<string>();
+    const written = step.text.split(/\r?\n/).flatMap((text) => {
+      const [raw] = parseNotesCounted(text, 1).notes;
+      return raw ? [{ raw, line: noteLine(text) }] : [];
+    });
+    for (const { raw, line } of written.slice(0, DISCUSSION_LIMITS.materials)) {
+      const [n] = (await this.verifyNotes(row, [raw], new Set())).notes;
+      const src = n && this.deps.sources.get(row.conversationId, n.sourceId!);
+      if (!src) continue;
+      lines.add(line);
+      // One passage of one page once (as `verifyNotes`).
+      if (seen.has(noteKey(n))) continue;
+      seen.add(noteKey(n));
+      items.push({
+        claim: n.claim,
+        quote: n.quote,
+        title: src.title,
+        site: src.site,
+        url: src.finalUrl ?? src.url,
+        publishedAt: this.deps.sources.writtenDay(src.id) ?? null,
+      });
+    }
+    return { items, lines, step };
+  }
+
   // ---- 3. write ----
 
   private async write(row: ResearchJobRow, live: Live, opts: { recovered?: boolean }): Promise<void> {
@@ -1812,7 +1863,7 @@ export class ResearchEngine {
         ...(row.kind === "discussion"
           ? {
               topic: discussionPlanOf(row)?.title ?? row.question,
-              reason: DISCUSSION_FAILURE_TEXT[code],
+              reason: discussionFailure(code, discussionStateOf(row).material),
               discussion: true,
             }
           : { topic: planOf(row)?.title ?? row.question, reason: RESEARCH_FAILURE_TEXT[code] }),

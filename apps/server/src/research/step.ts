@@ -46,6 +46,8 @@ export type StepSpec = {
   ms: number;
   /** Tool calls allowed (sub-researchers). */
   toolCalls?: number | undefined;
+  /** What is written before a tool call and after it are lines of their own. Default: put together as they came. */
+  apart?: boolean | undefined;
   /** The job's own stop (the owner's stop, the stage's deadline, the conversation deleted, shutdown). */
   signal: AbortSignal;
   /** Called on every tool start (progress, #232): which tool — only its name, nothing of its input. */
@@ -182,6 +184,7 @@ export async function runStep(spec: StepSpec, deps: StepDeps): Promise<StepResul
           else hook(() => spec.onText?.());
         } else if (ev.type === "tool_start") {
           toolCalls++;
+          if (spec.apart) text += "\n";
           hook(() => spec.onTool?.({ name: ev.name }));
           if (spec.toolCalls !== undefined && toolCalls > spec.toolCalls) stop("capped");
         } else if (ev.type === "tool_end") {

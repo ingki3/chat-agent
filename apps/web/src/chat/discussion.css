@@ -282,3 +282,56 @@
 .discussion-why .stays {
   color: var(--warn);
 }
+/* What is gathered first (#721): the choice, what is looked for, and each thing found. */
+.discussion-gather {
+  display: grid;
+  gap: 6px;
+  justify-items: start;
+  margin: 12px 0;
+}
+.discussion-gather p {
+  margin: 0;
+}
+.discussion-gather label {
+  display: grid;
+  gap: 4px;
+  width: 100%;
+}
+.discussion-gather textarea {
+  width: 100%;
+  resize: vertical;
+}
+.discussion-turns .discussion-material {
+  display: grid;
+  gap: 4px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg);
+  padding: 8px 10px;
+  overflow-wrap: anywhere;
+}
+.discussion-material:focus {
+  outline: 2px solid var(--accent);
+}
+.discussion-material .discussion-quote {
+  margin: 0;
+}
+.discussion-gathered {
+  overflow-wrap: anywhere;
+}
+.discussion-gathered :is(p, ul) {
+  margin: 0;
+}
+.discussion-gathered ul {
+  padding-left: 18px;
+}
+/* A material's number in someone's words: pressed, it goes there. */
+.discussion-ref {
+  display: inline;
+  border: 0;
+  border-radius: 5px;
+  background: var(--accent-weak);
+  color: var(--accent);
+  font: inherit;
+  padding: 0 3px;
+}

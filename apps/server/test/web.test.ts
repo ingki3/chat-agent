@@ -383,6 +383,22 @@ describe("text extraction", () => {
     expect(p).toEqual({ title: undefined, site: "example.co.kr", publishedAt: undefined, text: "본문" });
   });
 
+  it("the day a page writes is kept beside its UTC time, in the page's own zone (#721 C16)", () => {
+    const read = (date: string) => {
+      const html = `<meta property="article:published_time" content="${date}"><p>본문</p>`;
+      const { publishedAt, writtenDay } = extractHtml(html, new URL("https://example.co.kr/x"));
+      return [publishedAt, writtenDay];
+    };
+    expect(read("2026-11-11T08:00:00+09:00")).toEqual(["2026-11-10T23:00:00.000Z", "2026-11-11"]);
+    expect(read("2026-11-10T20:00:00-05:00")).toEqual(["2026-11-11T01:00:00.000Z", "2026-11-10"]);
+    expect(read("2026-11-11")).toEqual(["2026-11-11T00:00:00.000Z", "2026-11-11"]);
+    expect(read("Tue, 10 Nov 2026 23:30:00 -0500")[1]).toBe("2026-11-10");
+    expect(read("Nov 11, 2026 1:00 AM GMT+0900")[1]).toBe("2026-11-11");
+    expect(read("November 11, 2026")[1]).toBe("2026-11-11");
+    expect(read("Wed Nov 11 08:00:00 GMT 2026")[1]).toBe("2026-11-11");
+    expect(read("어제")).toEqual([undefined, undefined]);
+  });
+
   it("DuckDuckGo results page: links (direct and /l/?uddg=), titles, snippets; ads skipped; the bot page is a code", () => {
     const html = `
       <div class="result results_links"><a rel="nofollow" class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fwww.yna.co.kr%2Fview%2F1&amp;rut=x">연합 <b>뉴스</b></a>
@@ -416,6 +432,11 @@ describe("sources (#50)", () => {
     const a = f.sources.addPage(f.scope, page)!;
     expect(a.bodyHash).toBe(crypto.createHash("sha256").update("본문").digest("hex"));
     expect(f.sources.addPage({ ...f.scope, runId: crypto.randomUUID() }, page)!.id).toBe(a.id);
+    // The day it writes is the latest read's, of the same page too: none when that one has none (#721 C16).
+    for (const writtenDay of ["2026-11-10", "2026-11-12", undefined, "2026-11-10"]) {
+      expect(f.sources.addPage(f.scope, { ...page, writtenDay })!.id).toBe(a.id);
+      expect(f.sources.writtenDay(a.id)).toBe(writtenDay);
+    }
     const b = f.sources.addPage(f.scope, { ...page, body: "바뀐 본문" })!;
     expect(b.id).not.toBe(a.id);
     const s = f.sources.addSearchResult(f.scope, {

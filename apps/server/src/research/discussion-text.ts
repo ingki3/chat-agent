@@ -3,14 +3,19 @@ import path from "node:path";
 import {
   cast,
   DISCUSSION_LIMITS,
+  DiscussionGather,
   DiscussionMode,
   DiscussionPeople,
   estimateMinutes,
   frameExternal,
+  gatherLines,
   groupsOf,
+  materialDay,
   movedText,
   nameKey,
+  notFound,
   personName,
+  placeAsOf,
   questionsTo,
   received,
   RESEARCH_LIMITS,
@@ -18,6 +23,7 @@ import {
   unanswered,
   type DiscussionAnswer,
   type DiscussionAsk,
+  type DiscussionMaterial,
   type DiscussionPlan,
   type DiscussionTurn,
 } from "@agentlee/shared";
@@ -28,11 +34,11 @@ import { firstJson, PROMPT_HEADER } from "./prompts.js";
 import { codeSpan, previewOf } from "./report.js";
 
 /**
- * 토론 (#665): its texts — the six step prompts (`instructions/discussion/`) and turns, what the server reads of the
+ * 토론 (#665): its texts — the seven step prompts (`instructions/discussion/`) and turns, what the server reads of the
  * model's answers, and the record document. Functions of their input only; the job itself is in `discussion.ts`.
  */
 
-export const DISCUSSION_PROMPT_IDS = ["plan", "first", "ask", "answer", "revise", "close"] as const;
+export const DISCUSSION_PROMPT_IDS = ["plan", "gather", "first", "ask", "answer", "revise", "close"] as const;
 export type DiscussionPromptId = (typeof DISCUSSION_PROMPT_IDS)[number];
 export type DiscussionPrompts = Record<DiscussionPromptId, string>;
 
@@ -51,6 +57,7 @@ export function loadDiscussionPrompts(dir = path.join(INSTRUCTIONS_DIR, "discuss
 /** The first line of every turn: which step it is (the FakeRuntime's script matches it too). */
 export const DISCUSSION_MARK: Record<DiscussionPromptId, string> = {
   plan: "[토론 · 계획]",
+  gather: "[토론 · 자료 모으기]",
   first: "[토론 · 첫 의견]",
   ask: "[토론 · 묻기]",
   answer: "[토론 · 답하기]",
@@ -76,6 +83,21 @@ const PLAN_AGAIN =
 export const discussionPlanTurn = (t: Topic, again = false) =>
   [DISCUSSION_MARK.plan, ...topicLines(t), ...(again ? [PLAN_AGAIN] : [])].join("\n\n");
 
+/** The gathering (#721 C15): of all there is, the topic and what is looked for alone. */
+export const gatherTurn = (t: Topic & { plan: Pick<DiscussionPlan, "gather"> }) => {
+  const lines = gatherLines(t.plan.gather ?? "");
+  return [
+    DISCUSSION_MARK.gather,
+    ...topicLines(t),
+    lines.length
+      ? ["찾을 것:", ...lines.map((l, i) => `${i + 1}. ${l}`)].join("\n")
+      : "찾을 것: 적은 것이 없다. 주제를 이야기할 때 사실이 필요한 것을 스스로 고른다.",
+  ].join("\n\n");
+};
+/** The number of the line a note (`parseNotesCounted` has read it) says it is for, as written: any value, or none. */
+export const noteLine = (note: string): unknown =>
+  (JSON.parse(note.slice(note.indexOf("{"), note.lastIndexOf("}") + 1)) as { line?: unknown }).line;
+
 const MODE_LABEL: Record<DiscussionMode, string> = { create: "창작", analyze: "분석" };
 const STAGE_LABEL = { first: "첫 의견", ask: "묻기", answer: "답하기", revise: "고쳐 쓴 의견" } as const;
 /** What a card and the document say where a writer left no such line. */
@@ -87,7 +109,16 @@ export type Said = {
   turns: readonly DiscussionTurn[];
   asks: readonly DiscussionAsk[];
   answers: readonly DiscussionAnswer[];
+  material?: DiscussionMaterial | undefined;
 };
+/** What was gathered, each in a frame of external content of its own: the same for everyone, by the same numbers. */
+const gathered = (s: Said) =>
+  (s.material?.items ?? []).map((m, i) =>
+    frameExternal({
+      source: "web",
+      content: `[자료 ${i + 1}]\n출처: ${m.site}\n제목: ${m.title}\n쓴 날: ${materialDay(m.publishedAt)}\n내용: ${m.claim}\n원문: ${m.quote}`,
+    }),
+  );
 const nameIn = (plan: DiscussionPlan) => (id: string) =>
   personName(plan.people.find((p) => p.id === id) ?? { name: id });
 const written = (turns: readonly DiscussionTurn[], round: DiscussionTurn["round"]) =>
@@ -170,6 +201,7 @@ export function personTurn(input: Topic & Said, person: string, stage: keyof typ
     `너의 이름: ${personName(me)}`,
     `네가 중요하게 보는 것: ${me.care}`,
     ...(me.against ? ["너는 반대를 맡았다."] : []),
+    ...gathered(input),
     ...given[stage](),
   ].join("\n\n");
 }
@@ -181,6 +213,7 @@ export function closingTurn(input: Topic & Said): string {
     DISCUSSION_MARK.close,
     ...topicLines(input),
     `종류: ${MODE_LABEL[input.plan.mode]}`,
+    ...gathered(input),
     ...opinions(input, written(input.turns, 1)),
     ...talked(input),
     ...opinions(input, [...now.values()]),
@@ -228,7 +261,14 @@ export function parseDiscussionPlan(
   if (Array.isArray(v.people) && v.people.some((p) => p && typeof p === "object" && "count" in p))
     return undefined;
   const title = typeof v.title === "string" ? clip(firstLine(scrubKnown(v.title)), 120) : "";
-  const plan = planWith(title || "토론", mode.data, v.people);
+  // What cannot be a line to look for is left out of it, never the plan: the reader writes them over.
+  const gather = Array.isArray(v.gather)
+    ? gatherLines(scrubKnown(v.gather.filter((l) => typeof l === "string").join("\n")))
+        .filter((l) => DiscussionGather.safeParse(l).success)
+        .slice(0, DISCUSSION_LIMITS.gatherLines)
+        .join("\n")
+    : undefined;
+  const plan = planWith(title || "토론", mode.data, v.people, gather);
   return plan && { kind: "plan", plan };
 }
 
@@ -236,13 +276,24 @@ export function parseDiscussionPlan(
  * A plan of these people, the model's and the approved one alike, each who is several as that many (`cast`): their ids
  * and the estimate are the server's. None when they break the rule (`DiscussionPeople`), or when a name, or what someone
  * cares about, would not be stored as it was written — or a name not, with its number after it: the people that were
- * checked are the ones kept (C3).
+ * checked are the ones kept (C3). `gather`: what is looked for first, if it is.
  */
-export function planWith(title: string, mode: DiscussionMode, written: unknown): DiscussionPlan | undefined {
+export function planWith(
+  title: string,
+  mode: DiscussionMode,
+  written: unknown,
+  gather?: string,
+): DiscussionPlan | undefined {
   const people = DiscussionPeople.safeParse(written);
   if (!people.success) return undefined;
   const all = cast(people.data).map((p, i) => ({ id: `p${i + 1}`, ...p }));
-  const plan: DiscussionPlan = { title, mode, people: all, estimateMinutes: estimateMinutes(all.length) };
+  const plan: DiscussionPlan = {
+    title,
+    mode,
+    people: all,
+    estimateMinutes: estimateMinutes(all.length),
+    ...(gather !== undefined && { gather }),
+  };
   const stays = (ps: typeof all) => {
     const kept = storedJson({ ...plan, people: ps }, { column: "research_jobs.plan" });
     return kept.ok && JSON.stringify(kept.value.people) === JSON.stringify(ps);
@@ -433,6 +484,7 @@ export type DiscussionRecord = Topic &
   Said & {
     /** "2027-01-01" (Asia/Seoul). */
     date: string;
+    gatheredAt?: number | null;
     closing: string | undefined;
   };
 
@@ -443,6 +495,34 @@ export type DiscussionRecord = Topic &
 function boxed(text: string): string {
   const fence = "`".repeat(Math.max(3, ...(text.match(/`+/g) ?? []).map((r) => r.length + 1)));
   return `${fence}글\n${text}\n${fence}`;
+}
+
+/** What was gathered, whole, and what was not found (#721 C17). Its addresses as code: nothing of them is changed. */
+function materialSection(m: DiscussionMaterial, at: DiscussionRecord["gatheredAt"], gather = ""): string[] {
+  const missing = notFound(m, gather);
+  return [
+    "## 자료",
+    `토론하기 전에 웹에서 모았어요${at ? `(${placeAsOf(at)})` : ""}. ‘원문’은 서버가 그 페이지에서 확인한 구절이고, 그 위의 설명은 모델이 썼어요.`,
+    ...m.items.flatMap((x, i) => [
+      `### 자료 ${i + 1}`,
+      boxed(x.claim),
+      "**원문**",
+      boxed(x.quote),
+      [
+        `- 제목: ${codeSpan(x.title)}`,
+        `- 출처: ${codeSpan(x.site)}`,
+        `- 쓴 날: ${materialDay(x.publishedAt)}`,
+        `- 주소: ${codeSpan(x.url)}`,
+      ].join("\n"),
+    ]),
+    ...(missing.count
+      ? [
+          "**찾지 못한 것**",
+          missing.lines.map((l) => `- ${codeSpan(l)}`).join("\n") || `${missing.count}가지를 찾지 못했어요.`,
+        ]
+      : []),
+    ...(m.cut ? ["모으다가 끊겨서 그때까지 확인한 것만 썼어요."] : []),
+  ];
 }
 
 /** The whole discussion, nothing folded, in the card's order: every finished text, the closing last as written. */
@@ -527,6 +607,7 @@ export function renderDiscussion(r: DiscussionRecord): string {
     r.plan.people
       .map((p) => `- ${name(p.id)}: ${codeSpan(p.care)}${p.against ? " — 반대를 맡음" : ""}`)
       .join("\n"),
+    ...(r.material ? materialSection(r.material, r.gatheredAt, r.plan.gather) : []),
     ...section(STAGE_LABEL.first, bodies(1)),
     ...section(STAGE_LABEL.ask, asked),
     ...section(STAGE_LABEL.answer, answered),

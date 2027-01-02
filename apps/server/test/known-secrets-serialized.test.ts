@@ -430,6 +430,7 @@ describe("hand-serialized JSON columns, held to their structure (C1, C6, P1-1)",
         { id: "p2", name: "둘", care: "그대로인 글", against: true },
       ],
       estimateMinutes: 4,
+      gather: `그대로인 줄\n찾을 것 ${RAWS}`,
     };
     const turn: DiscussionTurn = { person: "p1", round: 1, status: "done", ...texts };
     const other: DiscussionTurn = {
@@ -463,10 +464,34 @@ describe("hand-serialized JSON columns, held to their structure (C1, C6, P1-1)",
       },
     ];
     const words = `@둘: ${RAWS} 뒷말`;
+    const item = {
+      claim: "그대로인 말",
+      quote: "그대로인 구절",
+      title: "제목",
+      site: "이름",
+      url: "https://a.test/1",
+      publishedAt: null,
+    };
+    const found = { status: "done" as const, after: 7, found: 0b110, cut: true };
+    const material: NonNullable<DiscussionState["material"]> = {
+      ...found,
+      items: [
+        item,
+        {
+          claim: `말 ${RAWS}`,
+          quote: `구절 ${RAWS}`,
+          title: `제목 ${RAWS}`,
+          site: `이름 ${RAWS}`,
+          url: `https://a.test/?q=${RAWS}`,
+          publishedAt: `2027 ${RAWS}`,
+        },
+      ],
+    };
     const state: DiscussionState = {
       turns: [turn, other],
       asks: asks(words),
       answers: answers(words),
+      material,
       closing: true,
       document: true,
     };
@@ -482,7 +507,16 @@ describe("hand-serialized JSON columns, held to their structure (C1, C6, P1-1)",
       ]);
       expect(p.people[1]).toEqual(plan.people[1]);
       for (const x of [p.title, p.people[0]!.name, p.people[0]!.care]) expect(x).toContain(KNOWN_PLACEHOLDER);
+      expect(p.gather).toMatch(/^그대로인 줄\n찾을 것 .*\[숨김\]/s);
       const s = discussionStateOf(row);
+      // What was gathered (C18): its words alone, each in its place; the rest to the letter.
+      const { items, ...rest } = s.material!;
+      expect(rest).toEqual(found);
+      expect(items[0]).toEqual(item);
+      for (const [k, v] of Object.entries(items[1]!)) {
+        expect(v, k).toContain(KNOWN_PLACEHOLDER);
+        expect(v!.slice(0, 2), k).toBe(material.items[1]![k as "claim"].slice(0, 2));
+      }
       expect([s.turns[1], s.closing, s.document]).toEqual([other, true, true]);
       expect(s.turns[0]).toMatchObject({ person: "p1", round: 1, status: "done" });
       for (const k of ["line", "body", "changed", "objection"] as const) {

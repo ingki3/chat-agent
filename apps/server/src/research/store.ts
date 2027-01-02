@@ -9,6 +9,7 @@ import {
   ResearchQuestionState,
   type DiscussionAnswer,
   type DiscussionAsk,
+  type DiscussionMaterial,
   type DiscussionPlan,
   type DiscussionTurn,
   type ResearchKind,
@@ -155,6 +156,8 @@ export type DiscussionState = {
   turns: DiscussionTurn[];
   asks: DiscussionAsk[] | null;
   answers: DiscussionAnswer[] | null;
+  /** Of one approved to gather first (#721 C15). */
+  material?: DiscussionMaterial | undefined;
   closing: boolean;
   document: boolean;
 };
