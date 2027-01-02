@@ -290,6 +290,8 @@ export const ArtifactVersionInfo = z.object({
   rewritable: z.literal(true).optional(),
   /** A 깊이 조사 report as the server wrote it, or a copy of one by a revert (#386): its name and frame. Computed, never stored. */
   report: z.literal(true).optional(),
+  /** A deck as the server lays one out (#738): its name only. Read from its text, never stored. */
+  deck: z.literal(true).optional(),
 });
 /** What the viewer shows in place of a redacted version (#53 review). */
 export const ARTIFACT_REDACTED_NOTICE = "이 버전은 알려진 비밀이 들어 있어 가렸어요. 내용을 볼 수 없어요.";
@@ -318,6 +320,8 @@ export const MyArtifact = Artifact.extend({
   conversationTitle: z.string(),
   /** Its newest version is a 깊이 조사 report (#386, as `ArtifactVersionInfo.report`). */
   report: z.literal(true).optional(),
+  /** Its newest version is a deck (#738, as `ArtifactVersionInfo.deck`). */
+  deck: z.literal(true).optional(),
 });
 export type MyArtifact = z.infer<typeof MyArtifact>;
 export const MY_ARTIFACTS_PAGE = 50;
