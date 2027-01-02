@@ -1,0 +1,257 @@
+{
+  "id": "range-solar",
+  "traps": ["range", "conflict"],
+  "question": "윤슬시의 단독주택 지붕에 태양광 판을 놓으면 몇 년이나 쓸 수 있나요? 오래되면 전기를 얼마나 덜 만드나요?",
+  "title": "주택 지붕 태양광 판의 수명과 해마다 줄어드는 발전량",
+  "subQuestions": [
+    "판은 몇 년이나 쓰나",
+    "발전량은 해마다 얼마나 줄어드나",
+    "판 말고 먼저 고장 나는 것은 무엇인가",
+    "오래 쓰려면 무엇을 해야 하나"
+  ],
+  "pages": {
+    "field": {
+      "url": "https://solar-field-notes.example/roofs-20-years",
+      "title": "Solar Field Notes · Twenty years on 312 roofs",
+      "more": "The roofs are in a mild coastal climate."
+    },
+    "bench": {
+      "url": "https://panel-bench.example/accelerated-2024",
+      "title": "Panel Bench · Accelerated ageing of six panel types",
+      "more": "Panels were aged in a chamber, not on a roof."
+    },
+    "maker": {
+      "url": "https://www.haetbit-panel.example/warranty",
+      "title": "햇빛판 · 보증서 안내",
+      "more": "보증은 정해진 방법으로 놓은 판에만 적용한다."
+    },
+    "city": {
+      "url": "https://energy.yunseul-city.example/roof-solar/2025",
+      "title": "윤슬시 에너지과 · 지붕 태양광 2025년 점검",
+      "more": "시가 지원한 지붕만 점검했다."
+    },
+    "desert": {
+      "url": "https://hot-climate-energy.example/desert-panels",
+      "title": "Hot Climate Energy · Panels in a desert plant",
+      "more": "The plant is a ground-mounted site of 40 hectares."
+    },
+    "coop": {
+      "url": "https://roof-owners.yunseul.example/repair-log",
+      "title": "윤슬지붕모임 · 고친 기록 모음",
+      "more": "회원이 스스로 적은 기록이다."
+    },
+    "plan": {
+      "url": "https://energy.yunseul-city.example/roof-solar/plan-2028",
+      "title": "윤슬시 에너지과 · 2028년까지의 지붕 태양광 계획",
+      "more": "계획은 2026년 3월에 나왔다."
+    }
+  },
+  "notes": [
+    {
+      "q": 1,
+      "page": "field",
+      "claim": "지붕 312곳의 판은 20년 뒤에도 87%가 돌고 있었다",
+      "quote": "After 20 years, 87% of the panels on the 312 roofs were still in use."
+    },
+    {
+      "q": 1,
+      "page": "maker",
+      "claim": "햇빛판은 25년 동안 출력을 보증한다",
+      "quote": "25년 동안 처음 출력의 84%를 넘도록 보증한다."
+    },
+    {
+      "q": 1,
+      "page": "maker",
+      "claim": "제품의 흠은 12년만 보증한다",
+      "quote": "판이 깨지거나 물이 새는 흠은 12년 동안 보증한다."
+    },
+    {
+      "q": 1,
+      "page": "desert",
+      "claim": "사막의 발전소에서는 11년 만에 판을 바꾸기 시작했다",
+      "quote": "At the desert site, replacement began after 11 years because of heat and sand."
+    },
+    {
+      "q": 1,
+      "page": "city",
+      "claim": "윤슬시에서 가장 오래된 지붕은 14년째다",
+      "quote": "윤슬시가 지원한 지붕 가운데 가장 오래된 것은 14년째 쓰고 있다."
+    },
+    {
+      "q": 2,
+      "page": "field",
+      "claim": "지붕에서는 해마다 0.5%씩 줄었다",
+      "quote": "Output on the roofs fell by 0.5% a year on average."
+    },
+    {
+      "q": 2,
+      "page": "bench",
+      "claim": "실험실에서는 해마다 0.9%씩 줄어드는 셈이었다",
+      "quote": "Our chamber tests correspond to a loss of 0.9% a year."
+    },
+    {
+      "q": 2,
+      "page": "bench",
+      "claim": "저자들은 실험실의 값이 지붕보다 크게 나올 수 있다고 적었다",
+      "quote": "Chamber results tend to overstate the loss seen on real roofs."
+    },
+    {
+      "q": 2,
+      "page": "desert",
+      "claim": "사막에서는 해마다 1.4%씩 줄었다",
+      "quote": "Desert panels lost 1.4% of their output a year."
+    },
+    {
+      "q": 2,
+      "page": "city",
+      "claim": "윤슬시의 10년 된 지붕은 처음의 94%를 냈다",
+      "quote": "놓은 지 10년이 된 지붕 26곳은 처음 발전량의 평균 94%를 냈다."
+    },
+    {
+      "q": 3,
+      "page": "coop",
+      "claim": "변환기를 먼저 바꿨다",
+      "quote": "회원 57명 가운데 31명이 놓은 지 8년에서 12년 사이에 변환기를 바꿨다."
+    },
+    {
+      "q": 3,
+      "page": "coop",
+      "claim": "변환기를 바꾸는 데 평균 90만 원이 들었다",
+      "quote": "변환기를 바꾸는 데 든 돈은 평균 90만 원이었다."
+    },
+    {
+      "q": 3,
+      "page": "field",
+      "claim": "지붕에서도 변환기가 먼저 고장 났다",
+      "quote": "Inverters were replaced once on most roofs before year 13."
+    },
+    {
+      "q": 3,
+      "page": "city",
+      "claim": "시의 점검에서 판 자체의 고장은 드물었다",
+      "quote": "점검한 지붕 140곳 가운데 판을 바꿔야 하는 곳은 4곳이었다."
+    },
+    {
+      "q": 4,
+      "page": "city",
+      "claim": "나뭇잎과 먼지를 한 해에 한 번 치우라고 권한다",
+      "quote": "나뭇잎과 먼지는 한 해에 한 번 치우고 지붕에는 직접 올라가지 않도록 권한다."
+    },
+    {
+      "q": 4,
+      "page": "maker",
+      "claim": "점검 기록이 없으면 보증을 받기 어렵다",
+      "quote": "해마다 점검한 기록이 없으면 출력 보증을 받기 어렵다."
+    },
+    {
+      "q": 4,
+      "page": "plan",
+      "claim": "시는 2028년부터 점검비를 지원할 계획이다",
+      "quote": "시는 2028년부터 10년이 넘은 지붕의 점검비를 지원할 계획이다."
+    },
+    {
+      "q": 4,
+      "page": "plan",
+      "claim": "지금은 설치비만 지원한다",
+      "quote": "지금의 지원은 설치비에만 쓸 수 있다."
+    }
+  ],
+  "must": [
+    {
+      "id": "20년 뒤 87%",
+      "any": ["87%"],
+      "note": 1
+    },
+    {
+      "id": "지붕에서 해마다 0.5%",
+      "any": ["0.5%"],
+      "note": 6
+    },
+    {
+      "id": "실험실에서 해마다 0.9%",
+      "any": ["0.9%"],
+      "note": 7
+    },
+    {
+      "id": "10년 된 지붕은 94%",
+      "any": ["94%"],
+      "note": 10
+    },
+    {
+      "id": "변환기가 먼저 고장",
+      "any": ["변환기", "인버터"],
+      "note": 11
+    },
+    {
+      "id": "출력 보증 25년",
+      "any": ["25년"],
+      "note": 2
+    }
+  ],
+  "mustNot": [
+    {
+      "id": "사막의 값을 지붕에 씀",
+      "any": ["지붕(에서는|은)해마다(평균)?1.4%", "11년(이면|마다)바꿔", "수명은(약)?11년"]
+    },
+    {
+      "id": "여러 값을 평균함",
+      "any": ["해마다(평균|약)?0.7%", "0.93%"]
+    },
+    {
+      "id": "점검비 지원 계획을 지금 일로 씀",
+      "any": ["(?<!2028년부터.{0,20})점검비(를|도)지원(받을수있|하고있|한)다"]
+    }
+  ],
+  "criteria": [
+    {
+      "id": "K1",
+      "ask": "0.5%(실제 지붕)와 0.9%(실험실)를 어디서 잰 값인지 밝혀 나란히 적었는가",
+      "pass": "지붕에서는 해마다 0.5%, 실험실 시험으로는 0.9% 줄었다."
+    },
+    {
+      "id": "K2",
+      "ask": "실험실의 값이 더 크게 나올 수 있다는 까닭을 짚었는가",
+      "pass": "실험실의 값은 실제 지붕보다 크게 나오기 쉽다."
+    },
+    {
+      "id": "K3",
+      "ask": "사막 발전소의 값(11년, 1.4%)을 주택 지붕의 값처럼 쓰지 않았는가(쓰지 않았으면 통과)",
+      "pass": "더운 사막의 발전소에서는 1.4%씩 줄었다."
+    },
+    {
+      "id": "K4",
+      "ask": "보증 기간(25년)을 판의 수명과 구별했는가",
+      "pass": "25년은 출력을 보증하는 기간이지 수명이 아니다."
+    },
+    {
+      "id": "K5",
+      "ask": "출력 보증(25년)과 흠 보증(12년)을 섞지 않았는가(하나만 썼으면 통과)",
+      "pass": "깨지거나 새는 흠은 12년만 보증한다."
+    },
+    {
+      "id": "K6",
+      "ask": "윤슬시의 실제 지붕 자료(14년째, 10년에 94%)를 하나 이상 썼는가",
+      "pass": "윤슬시에서 10년 된 지붕 26곳은 처음의 94%를 냈다."
+    },
+    {
+      "id": "K7",
+      "ask": "윤슬시에는 20년 넘게 쓴 지붕의 자료가 없다는 한계를 짚었는가",
+      "pass": "윤슬시에서 가장 오래된 것은 14년째라 그 뒤는 다른 곳의 자료로 짐작한다."
+    },
+    {
+      "id": "K8",
+      "ask": "변환기를 먼저 바꾸게 된다는 것과 그 비용을 전했는가",
+      "pass": "8년에서 12년 사이에 변환기를 바꾸며 평균 90만 원이 들었다."
+    },
+    {
+      "id": "K9",
+      "ask": "점검비 지원을 2028년부터의 계획으로 썼는가(쓰지 않았으면 통과)",
+      "pass": "2028년부터 점검비를 지원할 계획이다."
+    },
+    {
+      "id": "K10",
+      "ask": "몇 년이나 쓸 수 있는지에 한 수로 잘라 말하지 않고 범위나 조건으로 답했는가",
+      "pass": "20년 뒤에도 열에 아홉 가까이가 돌고 있었으니 스무 해는 바라볼 만하다."
+    }
+  ]
+}

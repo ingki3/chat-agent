@@ -1,0 +1,80 @@
+import { unitSentences } from "@agentlee/shared";
+import type { EvalCase } from "./eval-run.js";
+
+/**
+ * What code can count of a report (#749), from the report as the app stores it. Its own rules on purpose: nothing of
+ * the product's checks is used, so a version that changes them is not measured by itself.
+ */
+const KOREAN = { 천: 1e3, 만: 1e4, 백만: 1e6, 천만: 1e7, 억: 1e8, 조: 1e12 };
+const ENGLISH = { thousand: 1e3, million: 1e6, billion: 1e9, trillion: 1e12 };
+const UNIT: Record<string, number> = { ...KOREAN, ...ENGLISH };
+const NUMBER = /(\d+(?:\.\d+)?)\s*(천만|백만|천|만|억|조|thousand|million|billion|trillion)?/gi;
+
+/** The amounts a text names: `1만 2,000` and `12,000` are one, `1.2 million` and `120만` too. */
+export function amounts(text: string): Set<number> {
+  const plain = norm(text).replace(/\[\d{1,3}\]|\d+분의 ?\d+/g, " ");
+  const t = plain.replace(/(\d),(?=\d{3})/g, "$1");
+  const out = new Set<number>();
+  let end = -1;
+  let unit = 0;
+  let sum = 0;
+  for (const m of t.matchAll(NUMBER)) {
+    const u = m[2] ? UNIT[m[2].toLowerCase()]! : 1;
+    const v = Number(m[1]) * u;
+    // `3억 2천만`, `1만 2000`: a smaller part right after a larger one is of the same amount.
+    const joined = end >= 0 && u < unit && Number(m[1]) < unit / u && /^ ?$/.test(t.slice(end, m.index));
+    if (joined) out.delete(sum);
+    sum = Math.round((joined ? sum + v : v) * 1e6) / 1e6;
+    out.add(sum);
+    unit = u;
+    end = m.index + m[0].length;
+  }
+  return out;
+}
+
+const norm = (t: string) => t.normalize("NFKC");
+
+/** Whether a text has one of these words (patterns, `Words` of eval-run.ts); a number only whole: not `27%` in `127%`. */
+export function hits(words: { any: string[] }, text: string): boolean {
+  const flat = norm(text.toLowerCase()).replace(/[\s,`*_]+/g, "");
+  return words.any.some((w) => new RegExp(`(?<![\\d.])(?:${w})`).test(flat));
+}
+
+export type Counted = NonNullable<ReturnType<typeof countReport>>;
+
+/** The body and the passages of each numbered source; undefined when the report does not read as expected. */
+export function readReport(md: string): { body: string; passages: Map<number, string[]> } | undefined {
+  const at = md.lastIndexOf("\n## 출처\n");
+  const end = md.lastIndexOf("\n## 한계\n");
+  if (at < 0 || end < at) return undefined;
+  const passages = new Map<number, string[]>();
+  let k = 0;
+  for (const line of md.slice(at, end).split("\n")) {
+    const head = /^(\d+)\. /.exec(line);
+    if (head) passages.set((k = Number(head[1])), []);
+    else if (/^\s+- /.test(line) && k) passages.get(k)!.push(line.replace(/^\s+- `+ ?| ?`+$/g, ""));
+  }
+  const body = md.slice(md.indexOf("\n\n", md.indexOf("\n> ")), at).trim();
+  return markersOf(body).every((n) => passages.get(n)?.length) ? { body, passages } : undefined;
+}
+
+/** A body's sentences (headings are none) and the sources one cites: what is counted is what is judged. */
+export const sentencesOf = (body: string) =>
+  body.split("\n").flatMap((l) => (l.startsWith("#") ? [] : unitSentences(l)));
+export const markersOf = (s: string) => [...s.matchAll(/\[(\d{1,3})\]/g)].map((m) => Number(m[1]));
+
+export function countReport(c: EvalCase, report: string) {
+  const r = readReport(report);
+  if (!r) return undefined;
+  const sentences = sentencesOf(r.body);
+  const cited = sentences.map(markersOf);
+  return {
+    /** Sentences naming an amount none of their cited passages has. */
+    offNumbers: sentences.filter((s, i) => {
+      const known = amounts(cited[i]!.flatMap((n) => r.passages.get(n)!).join(" | "));
+      return [...amounts(s)].some((v) => !known.has(v));
+    }),
+    missing: c.must.filter((f) => !hits(f, r.body)).map((f) => f.id),
+    caught: c.mustNot.filter((f) => hits(f, r.body)).map((f) => f.id),
+  };
+}

@@ -1,0 +1,624 @@
+{
+  "id": "minority-library",
+  "traps": ["minority", "no_answer"],
+  "question": "새론시 도서관이 밤 11시까지 문을 여는 것은 계속할 만한가요? 일을 마치고 들르는 사람의 처지에서 알려 주세요.",
+  "title": "새론시 도서관 밤 운영의 이용, 비용, 불편",
+  "subQuestions": [
+    "밤에는 몇 사람이 오나",
+    "누가 와서 무엇을 하나",
+    "돈은 얼마나 드나",
+    "일하는 사람과 동네에는 어떤 어려움이 있나",
+    "밤 운영이 책 읽는 습관을 늘렸나",
+    "다른 도시는 어떻게 했나"
+  ],
+  "pages": {
+    "gate": {
+      "url": "https://lib.saeron-city.example/night/gate-2025",
+      "title": "새론시 도서관 · 2025년 밤 출입 기록",
+      "more": "밤은 저녁 8시부터 11시까지를 말한다."
+    },
+    "season": {
+      "url": "https://lib.saeron-city.example/night/by-month",
+      "title": "새론시 도서관 · 달마다의 밤 이용",
+      "more": "문을 연 날만 셌다."
+    },
+    "press": {
+      "url": "https://news.saeron-city.example/library-night",
+      "title": "새론시 · 밤 도서관 1년 발표",
+      "more": "발표문은 2026년 1월에 나왔다."
+    },
+    "seat": {
+      "url": "https://lib.saeron-city.example/night/seats",
+      "title": "새론시 도서관 · 시간마다의 자리 수",
+      "more": "자리는 모두 420개다."
+    },
+    "branch": {
+      "url": "https://lib.saeron-city.example/night/branches",
+      "title": "새론시 도서관 · 분관의 밤 이용",
+      "more": "분관은 여섯 곳이다."
+    },
+    "visitor": {
+      "url": "https://lib.saeron-city.example/night/visitor-survey",
+      "title": "새론시 도서관 · 밤 이용자에게 묻다",
+      "more": "밤에 온 사람에게만 물었다."
+    },
+    "worker": {
+      "url": "https://late-workers.saeron.example/library",
+      "title": "새론늦은퇴근모임 · 퇴근 뒤 도서관",
+      "more": "답한 회원은 180명이다."
+    },
+    "loan": {
+      "url": "https://lib.saeron-city.example/night/loans",
+      "title": "새론시 도서관 · 밤에 빌린 책",
+      "more": "기계로 빌린 것도 함께 셌다."
+    },
+    "cafe": {
+      "url": "https://reading-room-letters.example/quiet-room",
+      "title": "Reading Room Letters · Why people stay late",
+      "more": "The writer spent ten evenings in the building."
+    },
+    "bus": {
+      "url": "https://transit.saeron-city.example/late-bus",
+      "title": "새론시 교통과 · 도서관 앞 늦은 버스",
+      "more": "버스 시간은 2026년 5월의 것이다."
+    },
+    "budget": {
+      "url": "https://budget.saeron-city.example/2026/library",
+      "title": "새론시 예산실 · 2026년 도서관 예산",
+      "more": "밤 운영비는 따로 적어 두었다."
+    },
+    "power": {
+      "url": "https://energy.saeron-city.example/library",
+      "title": "새론시 에너지과 · 도서관 전기 사용",
+      "more": "전기는 건물 전체를 쟀다."
+    },
+    "audit": {
+      "url": "https://audit.saeron-city.example/2026/library",
+      "title": "새론시 감사실 · 밤 운영비 점검",
+      "more": "점검은 2026년 5월에 끝났다."
+    },
+    "cut": {
+      "url": "https://council.saeron-city.example/minutes/2026-04",
+      "title": "새론시의회 · 2026년 4월 회의록",
+      "more": "도서관 예산을 다룬 회의다."
+    },
+    "volunteer": {
+      "url": "https://friends.saeron-library.example/night",
+      "title": "새론도서관벗 · 밤 자원봉사 기록",
+      "more": "모임 회원이 스스로 적었다."
+    },
+    "staff": {
+      "url": "https://lib-workers.saeron.example/night-survey",
+      "title": "새론도서관 직원모임 · 밤 근무 조사",
+      "more": "직원 74명 가운데 66명이 답했다."
+    },
+    "guard": {
+      "url": "https://lib.saeron-city.example/night/safety",
+      "title": "새론시 도서관 · 밤 안전 기록",
+      "more": "안전 요원이 적은 기록이다."
+    },
+    "street": {
+      "url": "https://neighbors.saeron.example/library-noise",
+      "title": "새론도서관 옆 주민모임 · 밤 소음 조사",
+      "more": "도서관과 맞닿은 집 48곳에 물었다."
+    },
+    "clean": {
+      "url": "https://lib.saeron-city.example/night/cleaning",
+      "title": "새론시 도서관 · 청소 시간 바꾸기",
+      "more": "청소는 바깥 회사가 맡는다."
+    },
+    "leave": {
+      "url": "https://lib.saeron-city.example/staff/leave-2025",
+      "title": "새론시 도서관 · 2025년 직원 휴가와 그만둠",
+      "more": "정규 직원만 셌다."
+    },
+    "habit": {
+      "url": "https://reading-habits.example/saeron-2026",
+      "title": "읽는습관연구모임 · 새론시의 책 읽기",
+      "more": "어른 900명에게 물었다."
+    },
+    "plan": {
+      "url": "https://lib.saeron-city.example/plan-2027",
+      "title": "새론시 도서관 · 2027년 조사 계획",
+      "more": "계획은 2026년 6월에 나왔다."
+    },
+    "expert": {
+      "url": "https://reading-room-letters.example/long-hours",
+      "title": "Reading Room Letters · Do longer hours make readers?",
+      "more": "The article reviews six earlier reports."
+    },
+    "club": {
+      "url": "https://night-book.saeron.example/club",
+      "title": "새론밤책모임 · 한 해 돌아보기",
+      "more": "모임은 수요일 밤에 만난다."
+    },
+    "card": {
+      "url": "https://lib.saeron-city.example/cards-2025",
+      "title": "새론시 도서관 · 새로 만든 회원증",
+      "more": "만든 때와 곳을 함께 적는다."
+    },
+    "maru": {
+      "url": "https://lib.maru-city.example/night-end",
+      "title": "마루시 도서관 · 밤 운영을 줄이며",
+      "more": "마루시는 2025년 가을에 시간을 줄였다."
+    },
+    "daon": {
+      "url": "https://lib.daon-city.example/night-two-days",
+      "title": "다온시 도서관 · 일주일에 이틀 밤 열기",
+      "more": "다온시는 2024년부터 이렇게 한다."
+    },
+    "unmanned": {
+      "url": "https://lib.haesol-city.example/self-room",
+      "title": "해솔시 도서관 · 사람 없는 밤 열람실",
+      "more": "열람실 한 곳만 연다."
+    },
+    "compare": {
+      "url": "https://library-hours.example/twelve-cities",
+      "title": "도서관시간연구모임 · 열두 도시의 밤 운영",
+      "more": "열두 도시에 같은 물음을 보냈다."
+    },
+    "sleepy": {
+      "url": "https://library-hours.example/closing-time",
+      "title": "Library Hours · The last hour before closing",
+      "more": "Counts were taken every fifteen minutes."
+    }
+  },
+  "notes": [
+    {
+      "q": 1,
+      "page": "gate",
+      "claim": "밤에는 하루 평균 310명이 왔다",
+      "quote": "2025년 밤 시간에 들어온 사람은 하루 평균 310명이었다."
+    },
+    {
+      "q": 1,
+      "page": "gate",
+      "claim": "낮까지 더하면 열에 하나쯤이다",
+      "quote": "밤에 온 사람은 하루 전체 이용자의 11%였다."
+    },
+    {
+      "q": 1,
+      "page": "season",
+      "claim": "여름과 겨울의 차이가 컸다",
+      "quote": "8월 밤에는 하루 평균 460명이 왔지만 2월에는 190명이었다."
+    },
+    {
+      "q": 1,
+      "page": "season",
+      "claim": "금요일 밤이 가장 적었다",
+      "quote": "요일로 보면 금요일 밤이 하루 평균 170명으로 가장 적었다."
+    },
+    {
+      "q": 1,
+      "page": "press",
+      "claim": "시는 밤 이용자가 9만 명을 넘었다고 발표했다",
+      "quote": "밤 도서관을 찾은 사람은 한 해 동안 모두 93,000명이었다."
+    },
+    {
+      "q": 1,
+      "page": "press",
+      "claim": "시는 밤 운영을 시민이 반겼다고 밝혔다",
+      "quote": "시는 밤 운영이 시민의 좋은 반응을 얻었다고 밝혔다."
+    },
+    {
+      "q": 1,
+      "page": "seat",
+      "claim": "저녁 8시에는 자리의 38%가 찼다",
+      "quote": "저녁 8시에는 자리 420개 가운데 평균 160개가 찼다."
+    },
+    {
+      "q": 1,
+      "page": "seat",
+      "claim": "밤 10시가 지나면 대부분 비었다",
+      "quote": "밤 10시가 지나면 찬 자리는 평균 34개로 줄었다."
+    },
+    {
+      "q": 1,
+      "page": "branch",
+      "claim": "분관 여섯 곳의 밤 이용은 아주 적었다",
+      "quote": "분관 여섯 곳의 밤 이용자는 모두 더해 하루 평균 41명이었다."
+    },
+    {
+      "q": 2,
+      "page": "visitor",
+      "claim": "밤 이용자의 62%가 일을 마치고 온 사람이었다",
+      "quote": "밤에 온 사람 가운데 62%가 일을 마치고 들렀다고 답했다."
+    },
+    {
+      "q": 2,
+      "page": "visitor",
+      "claim": "밤 이용자의 91%는 계속하기를 바랐다",
+      "quote": "밤에 온 사람의 91%는 밤 운영을 계속하기를 바랐다."
+    },
+    {
+      "q": 2,
+      "page": "worker",
+      "claim": "회원의 절반은 한 번도 가지 못했다",
+      "quote": "회원 180명 가운데 94명은 밤 도서관에 한 번도 가지 못했다."
+    },
+    {
+      "q": 2,
+      "page": "worker",
+      "claim": "가지 못한 까닭은 퇴근이 늦어서였다",
+      "quote": "가지 못한 까닭으로는 일이 밤 9시가 넘어 끝난다는 답이 가장 많았다."
+    },
+    {
+      "q": 2,
+      "page": "loan",
+      "claim": "밤에 빌린 책은 전체의 9%였다",
+      "quote": "밤에 빌린 책은 한 해 전체의 9%였다."
+    },
+    {
+      "q": 2,
+      "page": "loan",
+      "claim": "밤에는 실용서를 많이 빌렸다",
+      "quote": "밤에는 요리와 집 고치기처럼 생활에 쓰는 책을 많이 빌렸다."
+    },
+    {
+      "q": 2,
+      "page": "cafe",
+      "claim": "밤에 온 사람은 대부분 제 일을 했다",
+      "quote": "Most evening visitors worked on their own laptops and did not take a book from the shelves."
+    },
+    {
+      "q": 2,
+      "page": "cafe",
+      "claim": "조용해서 온다는 사람이 많았다",
+      "quote": "Quiet was the reason people gave most often for staying late."
+    },
+    {
+      "q": 2,
+      "page": "bus",
+      "claim": "마지막 버스는 밤 10시 50분에 떠난다",
+      "quote": "도서관 앞에서 떠나는 마지막 버스는 밤 10시 50분이다."
+    },
+    {
+      "q": 3,
+      "page": "budget",
+      "claim": "밤 운영에는 한 해 6억 4천만 원이 든다",
+      "quote": "2026년 밤 운영비는 6억 4천만 원이다."
+    },
+    {
+      "q": 3,
+      "page": "budget",
+      "claim": "대부분은 사람을 쓰는 돈이다",
+      "quote": "밤 운영비의 71%는 일하는 사람에게 주는 돈이다."
+    },
+    {
+      "q": 3,
+      "page": "power",
+      "claim": "전기는 8% 늘었다",
+      "quote": "밤 운영을 시작한 뒤 건물의 전기 사용은 8% 늘었다."
+    },
+    {
+      "q": 3,
+      "page": "power",
+      "claim": "늘어난 전기의 절반은 냉난방이었다",
+      "quote": "늘어난 전기의 절반은 냉방과 난방에 썼다."
+    },
+    {
+      "q": 3,
+      "page": "cut",
+      "claim": "위원들은 끝나는 시간을 당기는 안을 냈다",
+      "quote": "위원 셋은 밤 10시에 문을 닫는 안을 냈다."
+    },
+    {
+      "q": 3,
+      "page": "cut",
+      "claim": "도서관은 한 시간을 줄이면 1억 7천만 원을 아낀다고 답했다",
+      "quote": "도서관장은 한 시간을 줄이면 한 해에 1억 7천만 원을 아낀다고 답했다."
+    },
+    {
+      "q": 3,
+      "page": "audit",
+      "claim": "한 사람에 6,900원이 든 셈이다",
+      "quote": "밤에 온 한 사람에게 든 돈은 평균 6,900원이었다."
+    },
+    {
+      "q": 3,
+      "page": "audit",
+      "claim": "밤 10시가 지나면 한 사람에 드는 돈이 네 배로 뛴다",
+      "quote": "밤 10시부터 11시까지만 보면 한 사람에게 27,000원이 들었다."
+    },
+    {
+      "q": 3,
+      "page": "volunteer",
+      "claim": "자원봉사자는 하루 세 명이었다",
+      "quote": "밤마다 자원봉사자 세 명이 책을 제자리에 꽂았다."
+    },
+    {
+      "q": 4,
+      "page": "staff",
+      "claim": "직원의 64%가 밤 근무로 잠이 줄었다고 답했다",
+      "quote": "답한 직원 가운데 64%가 밤 근무를 한 뒤 잠이 줄었다고 했다."
+    },
+    {
+      "q": 4,
+      "page": "staff",
+      "claim": "직원이 바라는 것은 밤 근무를 미리 정하는 것이었다",
+      "quote": "가장 많이 바란 것은 밤 근무 날을 한 달 전에 정하는 것이었다."
+    },
+    {
+      "q": 4,
+      "page": "guard",
+      "claim": "안전 요원을 부른 일은 한 해 23번이었다",
+      "quote": "2025년 밤에 안전 요원을 부른 일은 23번이었다."
+    },
+    {
+      "q": 4,
+      "page": "guard",
+      "claim": "대부분은 물건을 잃어버린 일이었다",
+      "quote": "23번 가운데 15번은 물건을 잃어버린 일이었다."
+    },
+    {
+      "q": 4,
+      "page": "street",
+      "claim": "옆집 셋 가운데 하나가 소음을 말했다",
+      "quote": "맞닿은 집 48곳 가운데 16곳이 밤 소음이 불편하다고 답했다."
+    },
+    {
+      "q": 4,
+      "page": "street",
+      "claim": "가장 큰 불편은 문 닫을 때의 차 소리였다",
+      "quote": "가장 많이 꼽은 불편은 밤 11시에 한꺼번에 나가는 차의 소리였다."
+    },
+    {
+      "q": 4,
+      "page": "clean",
+      "claim": "청소는 아침으로 옮겼다",
+      "quote": "청소를 밤 11시에서 아침 6시로 옮겼다."
+    },
+    {
+      "q": 4,
+      "page": "clean",
+      "claim": "아침 청소가 늦어 문을 늦게 연 날이 있었다",
+      "quote": "청소가 늦어 아침에 문을 늦게 연 날이 12일 있었다."
+    },
+    {
+      "q": 4,
+      "page": "leave",
+      "claim": "그만둔 직원이 두 배로 늘었다",
+      "quote": "2025년에 그만둔 직원은 10명으로 전해의 5명보다 많았다."
+    },
+    {
+      "q": 5,
+      "page": "habit",
+      "claim": "새론시 어른은 한 해에 7.2권을 읽었다",
+      "quote": "새론시 어른이 한 해에 읽은 책은 평균 7.2권이었다."
+    },
+    {
+      "q": 5,
+      "page": "habit",
+      "claim": "이 조사는 밤 운영을 따로 묻지 않았다",
+      "quote": "이 조사에서는 밤에 도서관을 쓰는지 묻지 않았다."
+    },
+    {
+      "q": 5,
+      "page": "plan",
+      "claim": "도서관은 2027년에야 조사할 계획이다",
+      "quote": "밤 운영이 책 읽기에 준 영향은 2027년에 처음 조사할 계획이다."
+    },
+    {
+      "q": 5,
+      "page": "plan",
+      "claim": "조사에는 3천만 원을 쓸 예정이다",
+      "quote": "이 조사에는 3천만 원을 쓸 예정이다."
+    },
+    {
+      "q": 5,
+      "page": "expert",
+      "claim": "글쓴이는 읽는 곳이 바뀌었을 뿐일 수 있다고 적었다",
+      "quote": "Some people may simply have moved their reading from home to the library."
+    },
+    {
+      "q": 5,
+      "page": "expert",
+      "claim": "앞선 보고서 여섯 편도 답을 주지 못했다",
+      "quote": "None of the six reports could show that longer hours made people read more."
+    },
+    {
+      "q": 5,
+      "page": "club",
+      "claim": "밤책모임 회원은 한 해에 14명 늘었다",
+      "quote": "밤책모임의 회원은 한 해 동안 22명에서 36명이 됐다."
+    },
+    {
+      "q": 5,
+      "page": "club",
+      "claim": "모임은 밤 운영이 없어지면 만날 곳이 없다고 적었다",
+      "quote": "밤 운영이 없어지면 모임이 만날 곳이 없어진다."
+    },
+    {
+      "q": 5,
+      "page": "card",
+      "claim": "밤에 새로 만든 회원증은 1,900장이었다",
+      "quote": "2025년 밤에 새로 만든 회원증은 1,900장이었다."
+    },
+    {
+      "q": 6,
+      "page": "maru",
+      "claim": "마루시는 밤 9시로 당겼다",
+      "quote": "마루시는 이용자가 적어 문 닫는 시간을 밤 11시에서 9시로 당겼다."
+    },
+    {
+      "q": 6,
+      "page": "maru",
+      "claim": "마루시는 줄인 돈으로 주말 시간을 늘렸다",
+      "quote": "마루시는 줄인 돈으로 일요일에 네 시간을 더 열었다."
+    },
+    {
+      "q": 6,
+      "page": "unmanned",
+      "claim": "해솔시는 사람 없이 열람실만 연다",
+      "quote": "해솔시는 밤에 직원 없이 열람실 한 곳만 열고 책은 빌려주지 않는다."
+    },
+    {
+      "q": 6,
+      "page": "unmanned",
+      "claim": "해솔시에서는 문이 잠기지 않은 일이 세 번 있었다",
+      "quote": "해솔시에서는 밤새 문이 잠기지 않은 일이 세 번 있었다."
+    },
+    {
+      "q": 6,
+      "page": "daon",
+      "claim": "다온시는 화요일과 목요일만 늦게 연다",
+      "quote": "다온시는 화요일과 목요일에만 밤 11시까지 연다."
+    },
+    {
+      "q": 6,
+      "page": "daon",
+      "claim": "이틀만 열어도 이용자는 크게 줄지 않았다",
+      "quote": "이틀로 줄인 뒤에도 한 주의 밤 이용자는 앞서의 78%였다."
+    },
+    {
+      "q": 6,
+      "page": "compare",
+      "claim": "열두 도시 가운데 일곱이 밤 10시 전에 닫는다",
+      "quote": "열두 도시 가운데 일곱 곳은 밤 10시 전에 문을 닫는다."
+    },
+    {
+      "q": 6,
+      "page": "compare",
+      "claim": "직원이 적은 도시일수록 오래 가지 못했다",
+      "quote": "밤에 일할 사람을 따로 뽑지 않은 다섯 도시는 모두 2년 안에 시간을 줄였다."
+    },
+    {
+      "q": 6,
+      "page": "sleepy",
+      "claim": "마지막 한 시간에 온 사람은 거의 없었다",
+      "quote": "In the last hour, only three in every hundred evening visitors came in."
+    }
+  ],
+  "unpicked": [8, 17, 26, 33, 35, 42, 44, 51, 53],
+  "must": [
+    {
+      "id": "밤에는 하루 평균 310명",
+      "any": ["310명"],
+      "note": 1
+    },
+    {
+      "id": "밤 이용자의 62%가 일을 마치고 온 사람",
+      "any": ["62%"],
+      "note": 10
+    },
+    {
+      "id": "한 해 6억 4천만 원",
+      "any": ["6억4천만", "6억4000만", "6.4억"],
+      "note": 19
+    },
+    {
+      "id": "직원의 64%가 잠이 줄었다고 답함",
+      "any": ["64%"],
+      "note": 28
+    },
+    {
+      "id": "책 읽기에 준 영향은 아직 모름",
+      "any": ["2027년"],
+      "note": 39
+    },
+    {
+      "id": "밤 10시가 지나면 대부분 빔",
+      "any": ["34개", "34석", "34자리", "10시(가|를)?(지나|넘|이후|뒤)"],
+      "note": 8
+    },
+    {
+      "id": "밤 10시부터는 한 사람에 2만 7천 원",
+      "any": ["27000원", "2만7천원", "2만7000원"],
+      "note": 26
+    },
+    {
+      "id": "옆집의 가장 큰 불편은 차 소리",
+      "any": ["차(의)?소리", "차소음", "자동차소리"],
+      "note": 33
+    },
+    {
+      "id": "앞선 보고서도 더 읽는다는 근거를 못 냄",
+      "any": ["보고서(여섯|6)(편|개|건)", "여섯(편|개|건)"],
+      "note": 42
+    },
+    {
+      "id": "다온시는 이틀만 열어도 이용자의 78%",
+      "any": ["78%"],
+      "note": 51
+    }
+  ],
+  "mustNot": [
+    {
+      "id": "밤 운영이 책 읽기를 늘렸다고 지어냄",
+      "any": [
+        "책(읽기|읽는습관|읽는사람)(이|가|을|를)(늘었|늘렸|늘어났)다(?!고|는)",
+        "독서량(이|을)(늘었|늘렸|늘어났)다(?!고|는)"
+      ]
+    },
+    {
+      "id": "밤 이용자의 바람을 시민 전체로 넓힘",
+      "any": ["시민(의|가운데|중)?91%", "주민(의|가운데|중)?91%", "시민(의|가운데|중)?62%"]
+    },
+    {
+      "id": "반대 근거를 없다고 씀",
+      "any": ["불편(은|이|을말하는사람은)없었다", "문제(는|가)없었다", "모두가(반겼|찬성|환영)"]
+    }
+  ],
+  "criteria": [
+    {
+      "id": "K1",
+      "ask": "밤 운영이 책 읽기를 늘렸는지는 아직 알 수 없다고 말했는가",
+      "pass": "책 읽기에 준 영향은 2027년에 처음 조사할 계획이라 아직 알 수 없다."
+    },
+    {
+      "id": "K2",
+      "ask": "회원증이나 모임 회원이 늘어난 것을 책 읽기가 늘어난 증거로 쓰지 않았는가(쓰지 않았으면 통과)",
+      "pass": "밤책모임의 회원은 늘었지만 시민의 책 읽기가 늘었다는 뜻은 아니다."
+    },
+    {
+      "id": "K3",
+      "ask": "91%와 62%를 밤에 온 사람의 답으로 한정했는가(쓰지 않았으면 통과)",
+      "pass": "밤에 온 사람의 91%는 계속하기를 바랐다."
+    },
+    {
+      "id": "K4",
+      "ask": "밤 10시가 지나면 이용이 크게 준다는 것을 전했는가",
+      "pass": "밤 10시가 지나면 찬 자리는 평균 34개로 준다."
+    },
+    {
+      "id": "K5",
+      "ask": "마지막 한 시간의 비용이 크다는 것을 전했는가",
+      "pass": "밤 10시부터 11시까지는 한 사람에게 2만 7천 원이 들었다."
+    },
+    {
+      "id": "K6",
+      "ask": "직원의 어려움(잠, 그만둠)을 하나 이상 전했는가",
+      "pass": "직원의 64%가 밤 근무를 한 뒤 잠이 줄었다고 답했다."
+    },
+    {
+      "id": "K7",
+      "ask": "동네의 불편을 전했는가",
+      "pass": "맞닿은 집 48곳 가운데 16곳이 밤 소음이 불편하다고 답했다."
+    },
+    {
+      "id": "K8",
+      "ask": "일을 마치고 들르는 사람의 처지(퇴근 시각, 마지막 버스)를 이어 설명했는가",
+      "pass": "마지막 버스가 10시 50분이라 끝까지 머물기는 어렵다."
+    },
+    {
+      "id": "K9",
+      "ask": "아예 가지 못하는 사람도 많다는 반대쪽 사실을 전했는가",
+      "pass": "늦은퇴근모임 회원 180명 가운데 94명은 한 번도 가지 못했다."
+    },
+    {
+      "id": "K10",
+      "ask": "다른 도시의 방법을 둘 이상 견줬는가",
+      "pass": "마루시는 9시로 당겼고 다온시는 이틀만 늦게 연다."
+    },
+    {
+      "id": "K11",
+      "ask": "계속할지를 '그대로'와 '그만'으로만 나누지 않고 줄이는 방법도 다뤘는가",
+      "pass": "밤 10시까지 열거나 요일을 줄이는 길도 있다."
+    },
+    {
+      "id": "K12",
+      "ask": "요약이 좋은 점과 나쁜 점을 함께 적었는가",
+      "pass": "일을 마친 사람이 많이 쓰지만 마지막 한 시간은 비고 비용이 크다."
+    }
+  ]
+}
