@@ -819,7 +819,7 @@ describe.skipIf(!BROWSER)("a deck's files (real headless shell)", { timeout: 120
     expect(measured[0]!.chart).toBeGreaterThan(21 * 40);
   });
 
-  it("a heatmap of the most rows is as high as its letters need too (#412)", async () => {
+  it("a heatmap of the most rows is as high as its letters need too (#412), and a 100% stacked bar (#765)", async () => {
     const heatmap = `## heatmap\n\n${"```"}chart\n${JSON.stringify({
       type: "heatmap",
       labels: Array.from({ length: 31 }, (_, c) => `${c + 1}`),
@@ -828,9 +828,19 @@ describe.skipIf(!BROWSER)("a deck's files (real headless shell)", { timeout: 120
         values: Array.from({ length: 31 }, (_, c) => r * c),
       })),
     })}\n${"```"}`;
-    await render("png", [heatmap, "## last"]);
-    expect(measured[0]!.letters).toBeGreaterThanOrEqual(10);
-    expect(measured[0]!.chart).toBeGreaterThan(24 * 26);
+    const stacked100 = `## stacked100\n\n${"```"}chart\n${JSON.stringify({
+      type: "stacked100",
+      labels: Array.from({ length: 30 }, (_, i) => `item ${i + 1}`),
+      series: Array.from({ length: 8 }, (_, k) => ({
+        name: `s${k + 1}`,
+        values: Array.from({ length: 30 }, (_, i) => 100 + i * k),
+      })),
+    })}\n${"```"}`;
+    await render("png", [heatmap, stacked100, "## last"]);
+    for (const [k, least] of [24 * 26, 30 * 28].entries()) {
+      expect(measured[k]!.letters).toBeGreaterThanOrEqual(10);
+      expect(measured[k]!.chart).toBeGreaterThan(least);
+    }
   });
 
   it("a dumbbell of 60 items is as high as the picture lets it be, the slide after it is there (#412)", async () => {

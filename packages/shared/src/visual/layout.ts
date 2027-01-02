@@ -24,8 +24,10 @@ import {
   type InlineChart,
   type PieChart,
   type ScatterChart,
+  type Stacked100Chart,
   type WaterfallChart,
   dumbbellChanges,
+  rowTotal,
   runningTotals,
 } from "./spec.js";
 
@@ -1244,7 +1246,7 @@ const ROW_PLOT_MIN = 96;
  * the next.
  */
 function rowsChart(
-  spec: WaterfallChart | DumbbellChart,
+  spec: WaterfallChart | DumbbellChart | Stacked100Chart,
   width: number,
   rows: {
     names: readonly string[];
@@ -1254,6 +1256,8 @@ function rowsChart(
     what: string;
     /** The most lines of the title, and of the source and the note, where not as many as in every chart. */
     most?: number;
+    /** What the axis is, on a line of its own before the values' name, where it is not the values (#765). */
+    axis?: string;
   },
   draw: (f: RowFrame, shapes: VzShape[]) => VzHit[],
 ): ChartLayout {
@@ -1330,6 +1334,7 @@ function rowsChart(
   // Under the ticks what the values are, then their unit on a line of its own: cut with a long name, it would be lost.
   let bottom = plotBottom + 22;
   for (const line of [
+    rows.axis,
     spec.yLabel && fitText(spec.yLabel, TICK, inner, true),
     spec.unit && axisCaption(undefined, spec.unit),
   ])
@@ -1352,9 +1357,9 @@ function rowsChart(
   };
 }
 
-/** What a pointer finds in row `i`: the whole row across the plot. */
-const rowHit = (f: RowFrame, i: number, tip: VzTip): VzHit => ({
-  area: { k: "rect", x: n1(f.plotL), y: n1(f.top(i)), w: n1(f.plotW), h: f.rowH },
+/** What a pointer finds in row `i`: the whole row across the plot, or across `over` (its name and its value too). */
+const rowHit = (f: RowFrame, i: number, tip: VzTip, over = { x: f.plotL, w: f.plotW }): VzHit => ({
+  area: { k: "rect", x: n1(over.x), y: n1(f.top(i)), w: n1(over.w), h: f.rowH },
   tip,
   band: { x: n1(f.plotL), y: n1(f.top(i) + f.barY - 4), w: n1(f.plotW), h: f.barH + 8 },
   at: { x: n1(f.plotL + f.plotW / 2), y: n1(f.top(i)) },
@@ -1366,6 +1371,8 @@ export const CHANGE = "변화";
 
 /** What a waterfall's total is called where the spec does not say. */
 export const WATERFALL_TOTAL = "합계";
+/** What a row of a 100% stacked bar adds up to, in a tooltip and a table's head. */
+export const ROW_TOTAL = "합계";
 
 // Up and down, not good and bad: which one is good depends on what is measured.
 const WHOLE: LegendItem = { name: "처음·합계", paint: "s0", mark: "bar" };
@@ -1484,6 +1491,70 @@ function dumbbell(spec: DumbbellChart, width: number): ChartLayout {
             ...(u === null ? [] : [{ name: CHANGE, value: withUnit(signed(u), spec.unit) }]),
           ],
         });
+      }),
+  );
+}
+
+/** 100% in exact decimal units. */
+const WHOLE_SHARE = toUnits(100);
+/** A width in whole tenths of a pixel: as doubles 67.6 - 33 is a little under 34.6. */
+const tenths = (px: number) => Math.round(px * 10);
+
+/** Each row whole, its parts as shares of it (#765); the total at the edge, since the bars no longer say it. */
+function stacked100(spec: Stacked100Chart, width: number): ChartLayout {
+  const totals = spec.labels.map((_, i) => rowTotal(spec, i));
+  return rowsChart(
+    spec,
+    width,
+    {
+      names: spec.labels,
+      ends: totals.map((t) => (t ? formatUnits(t) : "")),
+      range: [0n, WHOLE_SHARE],
+      legend: spec.series.map((s, i) => ({ name: s.name, paint: `s${i}`, mark: "bar", wide: true })),
+      what: `항목 ${spec.labels.length}개, 계열 ${spec.series.length}개`,
+      axis: "비중 (%) · 오른쪽 숫자는 합계",
+      most: Infinity,
+    },
+    (f, shapes) =>
+      spec.labels.map((title, i) => {
+        const y = f.top(i) + f.barY;
+        const base = n1(y + f.barH / 2 + 4);
+        const total = totals[i]!;
+        if (!total) smallText(shapes)(f.plotL + 6, base, total === null ? "빈 값 있음" : "합계 0", "start");
+        let sum = 0n;
+        const rows: VzTip["rows"] = spec.series.map((s, k) => {
+          const v = s.values[i] ?? null;
+          const value = formatValue(v, spec.unit);
+          if (v === null || !total) return { name: s.name, value, paint: `s${k}` };
+          // The edges, in the tenths of a pixel they are drawn in, are the shares' sums. The paint starts at the one before,
+          // or 2px after it: where something lies before this part, and this part is 3px or wider.
+          const edge = () => n1(f.x(unitsNumber((sum * WHOLE_SHARE) / total)));
+          const [before, from] = [sum, edge()];
+          sum += toUnits(v);
+          const to = edge();
+          const x = before && tenths(to - from) >= 30 ? n1(from + 2) : from;
+          const share = percent(v, total);
+          if (v)
+            shapes.push({
+              k: "path",
+              d: `M${x} ${n1(y)}H${to}V${n1(y + f.barH)}H${x}Z`,
+              fill: `s${k}`,
+            });
+          if (tenths(textWidth(share, TICK, true)) + 60 <= tenths(to - x))
+            shapes.push({
+              k: "text",
+              x: n1((x + to) / 2),
+              y: base,
+              t: share,
+              size: TICK,
+              fill: `on${k}`,
+              anchor: "middle",
+              weight: 600,
+            });
+          return { name: s.name, value: `${value} · ${share}`, paint: `s${k}` };
+        });
+        if (total !== null) rows.push({ name: ROW_TOTAL, value: withUnit(formatUnits(total), spec.unit) });
+        return rowHit(f, i, { title, rows }, { x: 0, w: width });
       }),
   );
 }
@@ -1641,6 +1712,8 @@ export function chartLayout(spec: InlineChart, width: number): ChartLayout {
       return heatmap(spec, w);
     case "dumbbell":
       return dumbbell(spec, w);
+    case "stacked100":
+      return stacked100(spec, w);
     default:
       return cartesian(spec, w);
   }

@@ -144,6 +144,15 @@ const SPECS: Record<string, unknown> = {
     ],
     unit: "만 원",
   },
+  stacked100: {
+    type: "stacked100",
+    labels: ["10월", "11월"],
+    series: [
+      { name: "식비", values: [92, 118] },
+      { name: "통신", values: [18, null] },
+    ],
+    unit: "만 원",
+  },
 };
 
 describe("visual blocks: schemas and limits (#265, R9)", () => {
@@ -769,13 +778,18 @@ describe("#265 review: precision, dense bars, missing slices, tiny and narrow ra
       const fall = type === "waterfall"; // every value there, one series
       const value = (neg: boolean) => (!fall && rnd() < 0.1 ? null : always(neg));
       const pie = type === "pie" || type === "donut";
-      const n = pie ? int(1, 8) : fall ? int(2, 20) : int(1, type === "heatmap" ? 31 : 60);
+      const whole = pie || type === "stacked100"; // no negatives
+      const n = pie
+        ? int(1, 8)
+        : fall
+          ? int(2, 20)
+          : int(1, type === "heatmap" ? 31 : type === "stacked100" ? 30 : 60);
       const m =
         pie || fall
           ? 1
           : type === "dumbbell"
             ? 2
-            : int(type === "combo" ? 2 : 1, type === "heatmap" ? 24 : 8);
+            : int(type === "combo" || type === "stacked100" ? 2 : 1, type === "heatmap" ? 24 : 8);
       const spec =
         type === "scatter"
           ? {
@@ -793,7 +807,7 @@ describe("#265 review: precision, dense bars, missing slices, tiny and narrow ra
               labels: Array.from({ length: n }, (_, i) => `분류 ${i + 1}`),
               series: Array.from({ length: m }, (_, j) => ({
                 name: `계열 ${j}`,
-                values: Array.from({ length: n }, (_, i) => (i === 0 ? always(false) : value(!pie))),
+                values: Array.from({ length: n }, (_, i) => (i === 0 ? always(false) : value(!whole))),
                 ...(type === "combo"
                   ? {
                       mark: j === 0 ? "bar" : j === 1 ? "line" : rnd() < 0.5 ? "bar" : "line",
@@ -866,7 +880,7 @@ describe("#265 review: precision, dense bars, missing slices, tiny and narrow ra
           });
         }
         // The data inside the ticks (non-stacked kinds — a stack's sums are its own).
-        if (c.type !== "stacked" && c.type !== "pie" && c.type !== "donut") {
+        if (c.type !== "stacked" && c.type !== "stacked100" && c.type !== "pie" && c.type !== "donut") {
           const sides =
             c.type === "scatter"
               ? [

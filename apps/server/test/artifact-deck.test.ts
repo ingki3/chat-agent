@@ -80,6 +80,23 @@ const dumbbell = (after: (i: number) => number | null = (i) => 99_999_990 - i * 
     note: "아".repeat(300),
   })}\n${FENCE}`;
 
+/** The largest 100% stacked bar: 30 rows of 8 parts, every text as long as it may be (#765). */
+const stacked100 = (last: (i: number) => number | null = (i) => 7_000_003 + i) =>
+  `${FENCE}chart\n${JSON.stringify({
+    type: "stacked100",
+    title: "가".repeat(100),
+    labels: Array.from({ length: 30 }, (_, i) => `${i + 10}${"가".repeat(38)}`),
+    series: Array.from({ length: 8 }, (_, k) => ({
+      name: `${k}${"나".repeat(39)}`,
+      values: Array.from({ length: 30 }, (_, i) => (k === 7 ? last(i) : 9_000_001 + i * 1000 + k)),
+    })),
+    xLabel: "라".repeat(40),
+    yLabel: "마".repeat(40),
+    unit: "바".repeat(20),
+    source: "사".repeat(200),
+    note: "아".repeat(300),
+  })}\n${FENCE}`;
+
 /** The largest heatmap there may be: 24 rows, 31 columns, numbers short enough to be written in every cell (#412). */
 const heatmap = (value: (i: number) => number | null = (i) => i % 100) =>
   `${FENCE}chart\n${JSON.stringify({
@@ -274,6 +291,8 @@ describe("a deck's slides over the real MCP path (#478 C3)", () => {
       "Too big",
     ],
     ["over 512 KB of dumbbells", { slides: Array(6).fill(dumbbell()) }, "artifact_too_large"],
+    // #765 C11: three of the largest.
+    ["over 512 KB of 100% stacked bars", { slides: Array(3).fill(stacked100()) }, "artifact_too_large"],
     // #591 C2: a style is one of the list's, and only of slides.
     ["an unknown style", { slides: ["# 둘"], style: "poster" }, "style"],
     ["a style with content", { content: "<p>둘</p>", style: "conclusion" }, "artifact_bad_input"],
@@ -359,6 +378,22 @@ describe("a deck's slides over the real MCP path (#478 C3)", () => {
     // Its unit is whole on a line of its own in both widths (#412 C5).
     expect(content.split(`>단위: ${"바".repeat(20)}</text>`)).toHaveLength(3);
     expect(Buffer.byteLength(deckHtml("발표", [dumbbell()]))).toBeLessThan(ARTIFACT_LIMITS.contentBytes / 2);
+  });
+
+  it("#765: the largest 100% stacked bar, 30 rows of 8: drawn, a deck under half of what one may be; one with no shares stays code", async () => {
+    const w = await world();
+    const id = await w.make("발표", [stacked100(), stacked100((i) => (i ? null : -1))]);
+    const { content } = w.store.version(id, 1)!;
+    expect(content.split('data-chart="stacked100"')).toHaveLength(2);
+    expect(content).toContain(
+      "차트를 그리지 못했어요: series[7].values[0]: 100% 누적 막대 차트에는 음수를 쓸 수 없어요",
+    );
+    // What the axis is, and the unit, whole on a line of their own in both widths.
+    for (const t of ["비중 (%) · 오른쪽 숫자는 합계", `단위: ${"바".repeat(20)}`])
+      expect(content.split(`>${t}</text>`)).toHaveLength(3);
+    expect(Buffer.byteLength(deckHtml("발표", [stacked100()]))).toBeLessThan(
+      ARTIFACT_LIMITS.contentBytes / 2,
+    );
   });
 
   it("#575: a stored slide has each axis' own unit whole in both widths, however long the names", async () => {
@@ -988,6 +1023,7 @@ describe("what the model is told of decks (#478 C9)", () => {
       `a heatmap: ${VISUAL_LIMITS.heatmapColumns} labels and ${VISUAL_LIMITS.heatmapRows} series`,
     ],
     ["a dumbbell's limit", `a dumbbell: ${VISUAL_LIMITS.dumbbellSeries} series`],
+    ["a 100% stacked bar's limit (#765)", `stacked100: ${VISUAL_LIMITS.stacked100} labels`],
     [
       "too large (#412)",
       "If a call is refused with Too big or artifact_too_large, nothing was saved: make it again with that slide or its large charts smaller or split up, and if that is refused too, tell the user.",
@@ -1017,6 +1053,7 @@ describe("what the model is told of decks (#478 C9)", () => {
       "세로 막대는 12개에 3계열",
       "꺾은선은 12개에 4계열",
       "가로 막대·폭포·덤벨은 8줄",
+      "100% 누적 막대는 8줄에 4계열",
       "히트맵은 8줄 7칸",
       "원·도넛은 4조각",
       "단계와 숫자 카드는 4개",

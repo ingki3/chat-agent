@@ -173,15 +173,19 @@ describe("the registry (#367 F9 — C12)", () => {
     expect(lineStarting(common, "- **적합할 때만**")).toContain("mermaid 다이어그램은 이 개수에 넣지 않는다");
   });
 
-  it("the document gives the fields and limits of the three chart types of #412; all are drawn", () => {
+  it("the document gives the fields and limits of the chart types of #412 and #765; all are drawn", () => {
     const doc = read("docs/decisions/answer-components.md");
-    for (const type of ["waterfall", "heatmap", "dumbbell"]) expect(doc).toContain(`| \`${type}\` `);
+    for (const type of ["waterfall", "heatmap", "dumbbell", "stacked100"])
+      expect(doc).toContain(`| \`${type}\` `);
     expect(doc).toContain(`| 2~${VISUAL_LIMITS.waterfall}개`);
     expect(doc).toContain(`| 열 1~${VISUAL_LIMITS.heatmapColumns}개 | 행 1~${VISUAL_LIMITS.heatmapRows}개 |`);
     expect(doc).toContain(
       `| \`dumbbell\` 덤벨 | 1~${VISUAL_LIMITS.labels}개 | ${VISUAL_LIMITS.dumbbellSeries}개.`,
     );
-    expect(CHART_TYPES.slice(-3)).toEqual(["waterfall", "heatmap", "dumbbell"]);
+    expect(doc).toContain(
+      `| \`stacked100\` 100% 누적 막대 | 1~${VISUAL_LIMITS.stacked100}개 | 2~${VISUAL_LIMITS.series}개.`,
+    );
+    expect(CHART_TYPES.slice(-4)).toEqual(["waterfall", "heatmap", "dumbbell", "stacked100"]);
   });
 
   it("the map's limits and policies are the ones the server enforces", () => {
@@ -347,7 +351,7 @@ function lineStarting(t: string, start: string): string {
 }
 
 describe("the earlier components' instructions are unchanged (#367 C8, #362 C17)", () => {
-  it("common.md: '다이어그램' and '시각 요소' (mermaid, visual blocks) — the section as at common@21, but for the lines of common@22 to common@25", () => {
+  it("common.md: '다이어그램' and '시각 요소' (mermaid, visual blocks) — the section as at common@21, but for the lines of common@22 to common@26", () => {
     const t = read("apps/server/instructions/common.md");
     // common@14 (#383) and common@15 (#386) changed the '출처' and '아티팩트' sections only; common@16 (#391, on dev)
     // added one line to '시각 요소' (a report's notes in a `[!NOTE]` box) — dev's, not this PR's: pinned as dev has it.
@@ -362,7 +366,9 @@ describe("the earlier components' instructions are unchanged (#367 C8, #362 C17)
     // common@25 (#765) adds one line (charts asked for by name) and changes a few words of three (a combo of one axis, the
     // shares of a Pareto chart): without the line and with those words as they were, the section is common@24's. In all,
     // at most 350 characters more.
-    expect(versionOf(t)).toBe("25");
+    // common@26 (#765) adds one line (when a 100% stacked bar is right) and names the type and its limits in the line of
+    // the types: at most 260 characters, and without them the section is common@25's.
+    expect(versionOf(t)).toBe("26");
     const lines = section(t, "## 다이어그램", "## 출처").split("\n");
     const added = lines.findIndex((l) => l.startsWith("- **일반 답변에 말하지 않아도"));
     expect(added).toBeGreaterThan(-1);
@@ -370,7 +376,20 @@ describe("the earlier components' instructions are unchanged (#367 C8, #362 C17)
     const diagram = lines.findIndex((l) => l.startsWith("- **일반 답변에 다이어그램을 넣는 때.**"));
     expect(diagram).toBeGreaterThan(-1);
     lines.splice(diagram, 2);
+    const whole = lines.join("\n");
+    const share = lines.findIndex((l) => l.startsWith("  - 100% 누적 막대: "));
+    expect(share).toBeGreaterThan(-1);
+    lines.splice(share, 1);
+    for (const added of [
+      "·`stacked100`(100% 누적 막대 — 때나 묶음마다의 비중)",
+      ` 100% 누적 막대는 항목 ${VISUAL_LIMITS.stacked100}개까지, 계열 2~${VISUAL_LIMITS.series}개다.`,
+    ]) {
+      const at = lines.findIndex((l) => l.includes(added));
+      expect(at, added).toBeGreaterThan(-1);
+      lines[at] = lines[at]!.replace(added, "");
+    }
     const now = lines.join("\n");
+    expect(whole.length - now.length).toBeLessThanOrEqual(260);
     const named = lines.findIndex((l) => l.startsWith("  - 이름으로 부탁하면 이렇게 그린다: "));
     expect(named).toBeGreaterThan(-1);
     lines.splice(named, 1);

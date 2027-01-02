@@ -2,6 +2,7 @@ import { formatNumber, formatUnits, withUnit } from "./format.js";
 import {
   CHANGE,
   CHART_FONT,
+  ROW_TOTAL,
   WATERFALL_TOTAL,
   percent,
   type ChartLayout,
@@ -10,7 +11,7 @@ import {
   type VzShape,
 } from "./layout.js";
 import { chartColors, diagramPalette, inkOn, CHART_SERIES_MAX } from "./palette.js";
-import { dumbbellChanges, runningTotals, type InlineChart } from "./spec.js";
+import { dumbbellChanges, rowTotal, runningTotals, type InlineChart } from "./spec.js";
 import { exactSum, unitsText } from "./decimal.js";
 
 /** An exact decimal as a table cell: a number when the double is it exactly, else its text. */
@@ -178,7 +179,29 @@ export function chartTable(spec: InlineChart): ChartTable {
       numeric: [false, true, true, true],
     };
   }
-  const c = spec as Exclude<InlineChart, { type: "pie" | "donut" | "scatter" | "waterfall" | "dumbbell" }>;
+  if (spec.type === "stacked100") {
+    const totals = spec.labels.map((_, i) => rowTotal(spec, i));
+    return {
+      columns: [
+        spec.xLabel ?? "항목",
+        ...spec.series.flatMap((s) => [head(s.name, spec.unit), `${s.name} 비중`]),
+        head(ROW_TOTAL, spec.unit),
+      ],
+      rows: spec.labels.map((l, i): Cell[] => {
+        const total = totals[i]!;
+        const parts = spec.series.flatMap((s): Cell[] => {
+          const v = s.values[i]!;
+          return [v, v === null || !total ? null : percent(v, total)];
+        });
+        return [l, ...parts, total];
+      }),
+      numeric: [false, ...spec.series.flatMap(() => [true, true]), true],
+    };
+  }
+  const c = spec as Exclude<
+    InlineChart,
+    { type: "pie" | "donut" | "scatter" | "waterfall" | "dumbbell" | "stacked100" }
+  >;
   const unitOf = (s: (typeof c.series)[number]) =>
     c.type === "combo" && "axis" in s && s.axis === "right" ? c.unit2 : c.unit;
   return {

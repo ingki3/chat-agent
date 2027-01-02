@@ -203,7 +203,7 @@ export const FINANCE_CHART_COMPONENT: AnswerComponent<"finance-chart"> = {
 
 /**
  * `visual` — 시각 블록 (#265): charts and cards the model writes as JSON in a fenced block, one component whatever the
- * block's language. A chart type (the waterfall, the heatmap, the dumbbell, #412) is a part of it: a new one adds its tests to T1 and T6 here.
+ * block's language. A chart type (the waterfall, the heatmap, the dumbbell, #412; the 100% stacked bar, #765) is a part of it: a new one adds its tests to T1 and T6 here.
  */
 export const VISUAL_COMPONENT: AnswerComponent<"visual"> = {
   id: "visual",
@@ -228,6 +228,7 @@ export const VISUAL_COMPONENT: AnswerComponent<"visual"> = {
       { file: "e2e/visual.spec.ts", test: "waterfall: no letter on another at the narrowest" },
       { file: "e2e/visual.spec.ts", test: "heatmap: no letter on another at the narrowest" },
       { file: "e2e/visual.spec.ts", test: "dumbbell: no letter on another at the narrowest" },
+      { file: "e2e/visual.spec.ts", test: "100% stacked bar: no letter on another at three widths" },
       { file: "e2e/visual.spec.ts", test: "only answers and markdown artifacts draw" },
       { file: "e2e/visual.spec.ts", test: "public link and PDFs draw the same blocks" },
       {
@@ -254,6 +255,12 @@ export const VISUAL_COMPONENT: AnswerComponent<"visual"> = {
       },
       { file: "apps/server/test/artifact-deck.test.ts", test: "the largest dumbbell, 60 items" },
       { file: "apps/server/test/artifact-deck-export.test.ts", test: "a dumbbell of 60 items is as high" },
+      {
+        file: "apps/server/test/visual-blocks-runs.test.ts",
+        test: "a 100% stacked bar in a Markdown artifact's original and its public link",
+      },
+      { file: "apps/server/test/artifact-deck.test.ts", test: "the largest 100% stacked bar, 30 rows of 8" },
+      { file: "apps/server/test/artifact-deck-export.test.ts", test: "and a 100% stacked bar (#765)" },
     ],
     // T2 the code and why in its place: refused, left open, masked. A block is text: no access or load of its own.
     T2: [
@@ -263,7 +270,8 @@ export const VISUAL_COMPONENT: AnswerComponent<"visual"> = {
       { file: "apps/server/test/artifact-deck.test.ts", test: "a block that is not drawn refuses no deck" },
       { file: "apps/server/test/visual-blocks-runs.test.ts", test: "is masked in the answer" },
     ],
-    // T3 a build from before the waterfall, the heatmap and the dumbbell: the message is text to it, the types none of its nine.
+    // T3 a build from before the waterfall, the heatmap and the dumbbell: the message is text to it, the types none of its nine (nor the 100%
+    // stacked bar one of the twelve of the build right before it).
     T3: [
       {
         file: "apps/server/test/visual-blocks-runs.test.ts",
@@ -297,6 +305,7 @@ export const VISUAL_COMPONENT: AnswerComponent<"visual"> = {
       { file: "packages/shared/test/visual-waterfall.test.ts", test: "2 to 20 items" },
       { file: "packages/shared/test/visual-heatmap.test.ts", test: "up to 24 rows and 31 columns" },
       { file: "packages/shared/test/visual-dumbbell.test.ts", test: "1 to 60 items" },
+      { file: "packages/shared/test/visual-stacked100.test.ts", test: "1 to 30 items, 2 to 8 series" },
     ],
   },
 };

@@ -69,6 +69,18 @@ const dumbbell = {
   ],
   unit: "만 원",
 };
+/** Amounts as shares of their row (#765): one row whole, one with a part not known. */
+const stacked100 = {
+  type: "stacked100",
+  title: "달마다 쓴 돈의 구성",
+  labels: ["10월", "11월"],
+  series: [
+    { name: "식비", values: [90, 80] },
+    { name: "주거", values: [60, null] },
+    { name: "교통", values: [30, 25] },
+  ],
+  unit: "만 원",
+};
 const fence = (spec: unknown) => `\`\`\`chart\n${JSON.stringify(spec)}\n\`\`\``;
 const diagram = (label = "답변") => `\`\`\`mermaid\nflowchart LR\n  A["질문"] --> B["${label}"]\n\`\`\``;
 
@@ -133,7 +145,7 @@ const textOf = (parts: readonly { type: string; text?: unknown }[]) =>
 describe("a visual block is text of the answer (#412 C3, C9)", () => {
   it("the same block in a live share and a fork; a build from before the waterfall reads each and says it cannot draw it", async () => {
     const w = await world();
-    const block = [waterfall(), heatmap, dumbbell].map(fence).join("\n\n");
+    const block = [waterfall(), heatmap, dumbbell, stacked100].map(fence).join("\n\n");
     expect(textOf(await w.ask(`/mdecho\n${block}`))).toBe(block);
     const viewer = w.as(w.f.cookies.shared);
     const share = await w.owner.post(`/api/conversations/${w.c.id}/shares`, {
@@ -157,6 +169,8 @@ describe("a visual block is text of the answer (#412 C3, C9)", () => {
     });
     const BeforeMessage = Message.extend({ parts: z.array(BeforeText) });
     const BEFORE = ["bar", "hbar", "stacked", "line", "area", "pie", "donut", "scatter", "combo"];
+    // …and the twelve of `b64559d8`, the build right before the 100% stacked bar (#765).
+    const TWELVE = [...BEFORE, "waterfall", "heatmap", "dumbbell"];
     const answers = [
       ...lists.map((r) => BeforeMessage.array().parse(r.json<{ items: unknown }>().items)),
       SharedView.extend({ messages: z.array(BeforeMessage) }).parse(view.json()).messages,
@@ -168,12 +182,19 @@ describe("a visual block is text of the answer (#412 C3, C9)", () => {
       const sources = textOf(parts)
         .split("\n")
         .filter((l) => l.startsWith("{"));
-      expect(sources).toHaveLength(3);
+      expect(sources).toHaveLength(4);
+      const types = sources.map((s) => (JSON.parse(s) as { type: string }).type);
+      expect(types.filter((t) => !TWELVE.includes(t))).toEqual(["stacked100"]);
       for (const source of sources) {
         expect(parseVisualBlock("chart", source)).toMatchObject({ ok: true });
         expect(BEFORE).not.toContain((JSON.parse(source) as { type: string }).type);
       }
     }
+    // What a tab of the build before says of a type it does not know: the words are this build's too, but for the list.
+    expect(parseVisualBlock("chart", JSON.stringify({ ...stacked100, type: "stacked200" }))).toEqual({
+      ok: false,
+      reason: `지원하지 않는 차트 종류예요: "stacked200" — ${[...TWELVE, "stacked100"].join(", ")} 중 하나`,
+    });
   });
 
   it("a Markdown artifact's original and its public link draw it: two drawings, the table with the total, no script", async () => {
@@ -328,19 +349,59 @@ describe("a visual block is text of the answer (#412 C3, C9)", () => {
     const check = await w.owner.get(`/api/artifacts/${id}/public-links/check?version=1`);
     expect(check.json<PublicLinkCheck>()).toMatchObject({ secret: false, externalHosts: [] });
   });
+
+  it("#765: a 100% stacked bar in a Markdown artifact's original and its public link: the shares, the total, a row without a bar, the table", async () => {
+    const w = await world();
+    const id = await w.artifact("구성", fence(stacked100));
+    const { status, body } = await w.link(id);
+    expect(status).toBe(201);
+    for (const r of [await w.owner.get(`/a/${id}/v/1/raw`), await w.as().get(`${body.path}/raw`)]) {
+      expect(r.statusCode).toBe(200);
+      const figure =
+        /<figure class="vz vz-chart" data-kind="chart" data-chart="stacked100">.*?<\/figure>/s.exec(
+          r.body,
+        )![0];
+      // In both widths: what the axis is and the unit, each on its own line, the shares on the bars, the total.
+      for (const t of [
+        "비중 (%) · 오른쪽 숫자는 합계",
+        "단위: 만 원",
+        "50%",
+        "33.3%",
+        "16.7%",
+        "180",
+        "빈 값 있음",
+      ])
+        expect(figure.split(`>${t}</text>`), t).toHaveLength(3);
+      expect(figure).toContain(
+        "<title>10월\n식비: 90만 원 · 50%\n주거: 60만 원 · 33.3%\n교통: 30만 원 · 16.7%\n합계: 180만 원</title>",
+      );
+      expect(figure).toContain("<title>11월\n식비: 80만 원\n주거: 값 없음\n교통: 25만 원</title>");
+      const cells = (...v: string[]) => v.map((x) => `<td class="n">${x}</td>`).join("");
+      expect(figure).toContain(
+        `<tr><td>10월</td>${cells("90", "50%", "60", "33.3%", "30", "16.7%", "180")}</tr>` +
+          `<tr><td>11월</td>${cells("80", "—", "—", "—", "25", "—", "—")}</tr>`,
+      );
+      expect(figure).not.toMatch(/<script|<a |<img|src=|url\(/i);
+    }
+    const check = await w.owner.get(`/api/artifacts/${id}/public-links/check?version=1`);
+    expect(check.json<PublicLinkCheck>()).toMatchObject({ secret: false, externalHosts: [] });
+  });
 });
 
 describe("a registered value in a visual block (#412 C8)", () => {
-  // The names of a heatmap's rows and columns, and of a dumbbell's two sides, are in its table too.
-  const named = (spec: typeof heatmap | typeof dumbbell, name: string) => ({
+  // The names of a heatmap's rows and columns, of a dumbbell's two sides and of a 100% stack's parts are in its table too.
+  const named = (spec: typeof heatmap | typeof dumbbell | typeof stacked100, name: string) => ({
     ...spec,
     labels: [name, spec.labels[1]!],
-    series: [{ ...spec.series[0]!, name }, spec.series[1]!],
+    series: [{ ...spec.series[0]!, name }, ...spec.series.slice(1)],
   });
   it("is masked in the answer, a Markdown artifact and a deck; one registered later stops the public link", async () => {
     const secret = `SynthChart${crypto.randomUUID().slice(0, 8)}`;
     const later = `SynthLater${crypto.randomUUID().slice(0, 8)}`;
-    const drawn = (name: string) => [waterfall(name), named(heatmap, name), named(dumbbell, name)];
+    const drawn = (name: string) => [
+      waterfall(name),
+      ...[heatmap, dumbbell, stacked100].map((spec) => named(spec, name)),
+    ];
     const block = drawn(secret).map(fence).join("\n\n");
     // The model writes it: in the user's own message it would be masked before a run is asked anything.
     const w = await world({ "차트로 그려 줘": block, "나중 것도": fence(named(dumbbell, later)) });
@@ -350,7 +411,7 @@ describe("a registered value in a visual block (#412 C8)", () => {
     expect(answer).toBe(block.replaceAll(secret, KNOWN_PLACEHOLDER));
     // Still charts: the masked name is a name.
     const sources = answer.split("\n").filter((l) => l.startsWith("{"));
-    expect(sources.map((s) => parseVisualBlock("chart", s).ok)).toEqual([true, true, true]);
+    expect(sources.map((s) => parseVisualBlock("chart", s).ok)).toEqual([true, true, true, true]);
     expect(textOf(await w.ask("나중 것도"))).toContain(later);
 
     const scope = { userId: w.f.users.owner.id, conversationId: w.c.id, runId: "none" };
@@ -373,6 +434,9 @@ describe("a registered value in a visual block (#412 C8)", () => {
       const own = raw.body.split('data-chart="dumbbell"')[1]!;
       expect(own).toContain(`<title>${KNOWN_PLACEHOLDER}\n${KNOWN_PLACEHOLDER}: 92만 원\n11월: 118.5만 원`);
       expect(own.split("<table>")[1]).toContain(`${KNOWN_PLACEHOLDER} (만 원)</th>`);
+      const parts = raw.body.split('data-chart="stacked100"')[1]!;
+      expect(parts).toContain(`<title>${KNOWN_PLACEHOLDER}\n${KNOWN_PLACEHOLDER}: 90만 원 · 50%\n`);
+      expect(parts.split("<table>")[1]).toContain(`${KNOWN_PLACEHOLDER} 비중</th>`);
     }
 
     const open: { id: string; path: string }[] = [];
