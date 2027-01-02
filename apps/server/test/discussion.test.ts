@@ -7,7 +7,9 @@ import {
   CSRF_HEADER,
   DISCUSSION_FAILURE_TEXT,
   DiscussionJob,
+  gatheredAt,
   personName,
+  placeAsOf,
   RuntimeOption,
   type DiscussionTurn,
   type MessagePart,
@@ -2517,7 +2519,7 @@ describe("토론: 자료를 먼저 모으기 (#721 C14–C18)", () => {
     const { material, plan } = await t.view(id);
     expect(plan!.gather).toBe(SOUGHT);
     // The second line's was said, but is in no page: nothing was found for it (C17).
-    expect(material).toEqual({ status: "done", after: 0, items: ITEMS, found: [true, false], cut: false });
+    expect(material).toEqual({ status: "done", after: 0, items: ITEMS, found: 0b110, cut: false });
     // Each in a frame of its own, the same to the letter in every turn after it.
     const frames = (x: string) =>
       x.split("\n\n").filter((p) => p.includes("[자료 1]\n") || p.includes("[자료 2]\n"));
@@ -2561,10 +2563,60 @@ describe("토론: 자료를 먼저 모으기 (#721 C14–C18)", () => {
     for (const gather of ["줄\n".repeat(6), "가".repeat(201), "두\u2028줄", " ".repeat(4001), ["줄"]])
       expect((await t.act(id, "approve", { gather })).statusCode).toBe(400);
     const people = DISCUSSION_FIXTURE.people.map((p, i) => ({ ...p, count: i ? 1 : 2 }));
-    expect((await t.act(id, "approve", { mode: "create", people, gather: " \n" })).statusCode).toBe(200);
+    const body = { mode: "create", people, gather: " 가 \n\n나\n" };
+    expect((await t.act(id, "approve", body)).statusCode).toBe(200);
     await statusIs(t.app, id, "done");
-    expect(gathers(t)[0]).toMatch(/찾을 것: 적은 것이 없다/);
-    expect((await t.view(id)).plan).toMatchObject({ mode: "create", gather: " \n" });
+    expect(gathers(t)[0]).toMatch(/찾을 것:\n1\. 가\n2\. 나$/);
+    expect((await t.view(id)).plan).toMatchObject({ mode: "create", gather: body.gather });
+  });
+
+  it("nothing said to look for — emptied, blank, or proposed so: gathered by the topic, and nothing is said not to be found", async () => {
+    const PROPOSED = { title: "t", mode: "create", people: DISCUSSION_FIXTURE.people, gather: [] };
+    for (const gather of ["", " \n ", undefined]) {
+      const by = gatherThen(FOUND);
+      answered((input, memory) =>
+        gather === undefined && input.text.startsWith(MARK.plan)
+          ? [{ text: JSON.stringify(PROPOSED) }]
+          : by(input, memory),
+      );
+      const { c, id } = await begin(t);
+      await statusIs(t.app, id, "awaiting_approval");
+      // What was proposed is sent as it is (`DiscussionCard`).
+      const sent = gather ?? (await t.view(id)).plan!.gather;
+      expect(sent).toBe(gather ?? "");
+      expect((await t.act(id, "approve", { gather: sent })).statusCode).toBe(200);
+      await statusIs(t.app, id, "done");
+      expect(gathers(t)).toEqual([expect.stringMatching(/찾을 것: 적은 것이 없다/)]);
+      const { material, plan } = await t.view(id);
+      expect([plan!.gather, material]).toMatchObject([sent, { status: "done", items: ITEMS, found: 0b1 }]);
+      expect(t.sent("first")[0]).toContain(QUOTE);
+      expect(docText(t, c)).not.toContain("찾지 못한");
+    }
+  });
+
+  it("when it was gathered is the very second it was, over a minute's end and a day's (C16)", async () => {
+    // Approved `before` the end of a minute, or of a day there (UTC+9), and gathered 0.4 s later: after it, or not yet.
+    for (const [unit, before] of [
+      [MIN, 200],
+      [MIN, 900],
+      [24 * 60 * MIN, 200],
+    ] as const) {
+      const gate = `d-when-${unit}-${before}`;
+      answered(gatherThen([...FOUND, { gate }]));
+      const end = Math.ceil((clock.now() + 9 * 60 * MIN + before) / unit) * unit - 9 * 60 * MIN;
+      clock.advance(end - before - clock.now());
+      const { c, id } = await gathering(t);
+      await reading(t, id);
+      clock.advance(400);
+      releaseGate(gate);
+      await statusIs(t.app, id, "done");
+      const { approvedAt, material } = await t.view(id);
+      expect(approvedAt).toBe(end - before);
+      const at = gatheredAt(approvedAt, material)!;
+      expect(Math.floor(at / 1000)).toBe(Math.floor(clock.now() / 1000));
+      expect(placeAsOf(at)).toBe(placeAsOf(before === 200 ? end : end - 1));
+      expect(docText(t, c)).toContain(`웹에서 모았어요(${placeAsOf(at)})`);
+    }
   });
 
   it("only the tools the account has; with none the model is not asked", async () => {
@@ -2609,7 +2661,7 @@ describe("토론: 자료를 먼저 모으기 (#721 C14–C18)", () => {
   it("four minutes, or twelve calls: what was found by then is gone on with", async () => {
     const some = [FETCH, { textRefs: note("메모리 가격이 올랐다", QUOTE, 0, 1) }];
     // The second line was not come to, and nobody was left to say so: counted all the same (C17).
-    const cut = { cut: true, items: [{ quote: QUOTE }], found: [true, false] };
+    const cut = { cut: true, items: [{ quote: QUOTE }], found: 0b110 };
     answered(gatherThen([...some, { gate: "d-gather" }]));
     const { c, id } = await gathering(t);
     await until(() => gathers(t).length === 1, "gathering");
@@ -2642,7 +2694,7 @@ describe("토론: 자료를 먼저 모으기 (#721 C14–C18)", () => {
     );
     const { id } = await gathering(t);
     await statusIs(t.app, id, "done", "failed");
-    expect((await t.view(id)).material).toMatchObject({ items: ITEMS, found: [true, true] });
+    expect((await t.view(id)).material).toMatchObject({ items: ITEMS, found: 0b111 });
   });
 
   it("a step's text is as it came unless it is asked to keep the calls apart: a 깊이 조사's is the same to the letter", async () => {
@@ -2685,7 +2737,7 @@ describe("토론: 자료를 먼저 모으기 (#721 C14–C18)", () => {
     await statusIs(t.app, id, "done");
     const { material } = await t.view(id);
     expect(material!.items.map((x) => x.claim)).toEqual(["하나", "틀린 번호"]);
-    expect(material!.found).toEqual([true, true, false]);
+    expect(material!.found).toBe(0b1110);
   });
 
   it("what is looked for goes through the same masking as the first opinions: as it is kept, shared and given to the model", async () => {
@@ -2731,7 +2783,7 @@ describe("토론: 자료를 먼저 모으기 (#721 C14–C18)", () => {
     await statusIs(t.app, id, "done");
     const before = await t.view(id);
     const at = String(t.app.research!.get(id)!.approvedAt! + 61_000);
-    for (const v of [at, at.slice(0, 9)]) register(v);
+    for (const v of [at, at.slice(0, 9), "true,false", "false,true"]) register(v);
     await t.app.storedRescrub!.idle();
     const state = JSON.parse(t.app.research!.get(id)!.state);
     expect(state).toMatchObject({ turns: before.turns, asks: before.asks, material: before.material });

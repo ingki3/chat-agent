@@ -188,7 +188,7 @@ export const DiscussionPlan = z.object({
   estimateMinutes: z.number().int().min(1),
   /**
    * What is looked for first (#721 C14). Before the approval, what the moderator proposes; after it, what was approved —
-   * without it nothing is gathered. (A plan from before has none.)
+   * without it nothing is gathered, an empty one is gathered by the topic. (A plan from before has none.)
    */
   gather: z.string().optional(),
 });
@@ -238,7 +238,7 @@ export type DiscussionAnswer = z.infer<typeof DiscussionAnswer>;
  */
 export const DiscussionMaterial = z.object({
   status: z.enum(["waiting", "running", "done"]),
-  /** When it was gathered, in seconds from the approval (`gatheredAt`); the rest is empty until then. */
+  /** When it was gathered, in seconds of the clock from the approval's (`gatheredAt`); the rest is empty until then. */
   after: z.number().int().nullable(),
   items: z.array(
     z.object({
@@ -252,25 +252,29 @@ export const DiscussionMaterial = z.object({
       publishedAt: z.string().nullable(),
     }),
   ),
-  /** Of each line that was looked for (`gatherLines`), whether one of `items` is for it. */
-  found: z.array(z.boolean()),
+  /** Which of the lines that were looked for (`gatherLines`) one of `items` is for (`foundAs`); 0 until then. */
+  found: z.number().int(),
   /** Ended by the time, the calls or an error: it may not have come to all of it. */
   cut: z.boolean(),
 });
 export type DiscussionMaterial = z.infer<typeof DiscussionMaterial>;
 
-/** When it was gathered. */
+/** When it was gathered, to the second. */
 export const gatheredAt = (approvedAt: number | null, m: DiscussionMaterial | undefined) =>
   approvedAt === null || !m || m.after === null ? null : approvedAt + m.after * 1000;
+/** Whether each line was found, as one number: in binary a 1, then a digit a line. */
+export const foundAs = (lines: readonly boolean[]) => lines.reduce((n, f) => n * 2 + Number(f), 1);
 /**
  * What nothing was found for (#721 C17), of `gather`: how many, and which they are — none of them when it has other
- * lines by now than were looked for: one is never named for another.
+ * lines by now than were looked for: one is never named for another. Nothing of a number `foundAs` does not give.
  */
 export function notFound(m: DiscussionMaterial, gather = ""): { count: number; lines: string[] } {
+  const known = m.found > 0 && m.found < 2 ** (DISCUSSION_LIMITS.gatherLines + 1);
+  const each = known ? m.found.toString(2).slice(1) : "";
   const lines = gatherLines(gather);
   return {
-    count: m.found.filter((f) => !f).length,
-    lines: lines.length === m.found.length ? lines.filter((_, i) => !m.found[i]) : [],
+    count: each.replaceAll("1", "").length,
+    lines: lines.length === each.length ? lines.filter((_, i) => each[i] === "0") : [],
   };
 }
 

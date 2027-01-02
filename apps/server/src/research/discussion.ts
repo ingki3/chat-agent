@@ -5,6 +5,7 @@ import {
   DiscussionMaterial,
   DiscussionPlan,
   DiscussionTurn,
+  foundAs,
   gatheredAt,
   gatherLines,
   knownRefs,
@@ -144,7 +145,7 @@ const json = (text: string | null): unknown => {
   }
 };
 
-const nothing = { after: null, items: [], found: [], cut: false };
+const nothing = { after: null, items: [], found: 0, cut: false };
 /** Everyone's texts, in the order they are read, none written yet; and what is to be gathered before them. */
 export const firstState = (plan: DiscussionPlan): DiscussionState => ({
   turns: ([1, 3] as const).flatMap((round) =>
@@ -160,7 +161,7 @@ export const firstState = (plan: DiscussionPlan): DiscussionState => ({
   ),
   asks: plan.people.map((p) => ({ person: p.id, status: "waiting", parts: [] })),
   answers: plan.people.map((p) => ({ person: p.id, status: "waiting", parts: [] })),
-  ...(plan.gather && { material: { status: "waiting", ...nothing } }),
+  ...(plan.gather !== undefined && { material: { status: "waiting", ...nothing } }),
   closing: false,
   document: false,
 });
@@ -276,10 +277,10 @@ export class Discussion {
         status: "done",
         after: Math.min(
           DISCUSSION_LIMITS.totalMs / 1000,
-          Math.max(0, Math.floor((this.h.clock.now() - row.approvedAt!) / 1000)),
+          Math.max(0, Math.floor(this.h.clock.now() / 1000) - Math.floor(row.approvedAt! / 1000)),
         ),
         items: made?.items ?? [],
-        found: sought.map((_, i) => !!made?.lines.has(i + 1)),
+        found: foundAs(sought.map((_, i) => !!made?.lines.has(i + 1))),
         cut: !!made && made.step.ended !== "done",
       };
       if (!save()) return fail("runtime_error");

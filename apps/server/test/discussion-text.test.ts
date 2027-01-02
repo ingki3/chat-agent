@@ -5,9 +5,11 @@ import {
   DISCUSSION_LIMITS,
   DiscussionPeople,
   estimateMinutes,
+  foundAs,
   groupsOf,
   knownRefs,
   movedText,
+  notFound,
   personName,
   questionsOf,
   received,
@@ -991,6 +993,27 @@ describe("what is gathered before anyone writes (#721 C14–C18)", () => {
       expect(prompts[id]).toContain("`[자료 2]`");
   });
 
+  it("what was found, line by line, is one small number; of one that is none of these nothing is said (C17)", () => {
+    const LINES = ["가", "나", "다", "라", "마"];
+    const of = (found: number, lines: string[]) =>
+      notFound({ status: "done", after: 1, items: [], found, cut: false }, lines.join("\n"));
+    const all = new Set<number>();
+    for (let n = 0; n <= LINES.length; n++)
+      for (let bits = 0; bits < 2 ** n; bits++) {
+        const lines = LINES.slice(0, n);
+        const each = lines.map((_, i) => ((bits >> i) & 1) === 1);
+        const found = foundAs(each);
+        all.add(found);
+        const lacking = lines.filter((_, i) => !each[i]);
+        expect(of(found, lines)).toEqual({ count: lacking.length, lines: lacking });
+        // Other lines by now: how many alone.
+        expect(of(found, [...lines, "바"])).toEqual({ count: lacking.length, lines: [] });
+      }
+    expect([all.size, Math.min(...all), Math.max(...all)]).toEqual([63, 1, 63]);
+    for (const none of [0, -1, -6, 64, 2 ** 40])
+      for (const lines of [[], ["가"], LINES]) expect(of(none, lines)).toEqual({ count: 0, lines: [] });
+  });
+
   it("a number that is there stays as it was written, any other is none; only this form is one", () => {
     expect(knownRefs("[자료 1] [자료2] [자료 3] [자료 0] [자료 01]", 2)).toBe(
       "[자료 1] [자료2] [없는 자료] [없는 자료] [자료 01]",
@@ -1466,8 +1489,8 @@ describe("the record document (C14)", () => {
       url: "https://a.test/1",
       publishedAt: "2026-11-11",
     };
-    const found = [false, true, false];
-    const gathered = (over: { found?: boolean[]; gather?: string } = {}) =>
+    const found = 0b1010;
+    const gathered = (over: { found?: number; gather?: string } = {}) =>
       record({
         plan: { ...PLAN, gather: over.gather ?? gather },
         material: { status: "done", after: 60, items: [item], found: over.found ?? found, cut: false },
@@ -1481,7 +1504,7 @@ describe("the record document (C14)", () => {
     const fewer = gathered({ gather: "[숨김]\n월세" });
     expect(fewer).toContain("**찾지 못한 것**\n\n2가지를 찾지 못했어요.\n\n");
     expect(fewer).not.toContain("월세");
-    expect(gathered({ found: [true, true, true] })).not.toContain("찾지 못한");
+    expect(gathered({ found: 0b1111 })).not.toContain("찾지 못한");
   });
 
   it("everything, in the order it was written, the closing last", () => {

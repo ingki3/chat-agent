@@ -158,8 +158,9 @@ export class SourceStore {
   /** Stores a fetched page. Undefined when the scope does not own the conversation. */
   addPage(scope: SourceScope, { writtenDay, ...raw }: PageInput): SourceRow | undefined {
     const row = this.pageRow(scope, raw);
+    // Of a page read before too: this read's day, or none.
+    if (row) this.days.delete(row.id);
     if (row && writtenDay) {
-      this.days.delete(row.id);
       this.days.set(row.id, writtenDay);
       if (this.days.size > SourceStore.DAYS) this.days.delete(this.days.keys().next().value!);
     }

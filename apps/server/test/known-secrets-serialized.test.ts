@@ -472,7 +472,7 @@ describe("hand-serialized JSON columns, held to their structure (C1, C6, P1-1)",
       url: "https://a.test/1",
       publishedAt: null,
     };
-    const found = { status: "done" as const, after: 7, found: [true, false], cut: true };
+    const found = { status: "done" as const, after: 7, found: 0b110, cut: true };
     const material: NonNullable<DiscussionState["material"]> = {
       ...found,
       items: [

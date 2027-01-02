@@ -432,6 +432,11 @@ describe("sources (#50)", () => {
     const a = f.sources.addPage(f.scope, page)!;
     expect(a.bodyHash).toBe(crypto.createHash("sha256").update("본문").digest("hex"));
     expect(f.sources.addPage({ ...f.scope, runId: crypto.randomUUID() }, page)!.id).toBe(a.id);
+    // The day it writes is the latest read's, of the same page too: none when that one has none (#721 C16).
+    for (const writtenDay of ["2026-11-10", "2026-11-12", undefined, "2026-11-10"]) {
+      expect(f.sources.addPage(f.scope, { ...page, writtenDay })!.id).toBe(a.id);
+      expect(f.sources.writtenDay(a.id)).toBe(writtenDay);
+    }
     const b = f.sources.addPage(f.scope, { ...page, body: "바뀐 본문" })!;
     expect(b.id).not.toBe(a.id);
     const s = f.sources.addSearchResult(f.scope, {
