@@ -48,8 +48,9 @@ export function hits(words: { any: string[] }, text: string): boolean {
 export type Counted = NonNullable<ReturnType<typeof countReport>>;
 
 /**
- * The body and the passages of each numbered source; undefined when the report does not read as expected, or has no
- * sentence with a source: one with nothing to count is not one without errors.
+ * The body and the passages of each numbered source; undefined when the report does not read as expected, has no
+ * sentence with a source (one with nothing to count is not one without errors), or has a line or a sentence of markers
+ * alone: whose they are cannot be told.
  */
 export function readReport(md: string): { body: string; passages: Map<number, string[]> } | undefined {
   const [head, at, end] = [md.indexOf("\n> "), md.lastIndexOf("\n## 출처\n"), md.lastIndexOf("\n## 한계\n")];
@@ -63,21 +64,21 @@ export function readReport(md: string): { body: string; passages: Map<number, st
   }
   const body = md.slice(md.indexOf("\n\n", head), at).trim();
   const known = markersOf(body).every((n) => passages.get(n)?.length);
-  return known && sentencesOf(body).some((s) => markersOf(s).length) ? { body, passages } : undefined;
+  const cited = sentencesOf(body).filter((s) => markersOf(s).length);
+  const marked = [...cited, ...body.split("\n").filter((l) => markersOf(l).length)];
+  const alone = marked.some((s) => !/[\p{L}\p{N}]/u.test(s.replace(/\[\d{1,3}\]/g, "")));
+  return known && cited.length && !alone ? { body, passages } : undefined;
 }
 
 /**
- * A body's sentences (headings are none) and the sources one cites: what is counted is what is judged. Cut as the app
- * cuts them, a marker after the period with a space or a line break between being that sentence's.
+ * A body's sentences (headings are none) and the sources one cites: what is counted is what is judged. Each line by
+ * itself, cut as the app cuts it: a marker after the period, with a space between too, is that sentence's.
  */
 export const sentencesOf = (body: string) =>
-  body
-    .replace(/(?<=\S)[ \t]*\n[ \t]*(?=\[\d{1,3}\])/g, " ")
-    .split("\n")
-    .flatMap((l) => {
-      const line = l.startsWith("#") ? "" : unitSentences(l).join(" ");
-      return sentenceSpans(line, true).map((r) => line.slice(r.start, r.end));
-    });
+  body.split("\n").flatMap((l) => {
+    const line = l.startsWith("#") ? "" : unitSentences(l).join(" ");
+    return sentenceSpans(line, true).map((r) => line.slice(r.start, r.end));
+  });
 export const markersOf = (s: string) => [...s.matchAll(/\[(\d{1,3})\]/g)].map((m) => Number(m[1]));
 
 export function countReport(c: EvalCase, report: string) {

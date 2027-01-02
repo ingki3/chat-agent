@@ -33,6 +33,11 @@ export type Seams = { adapter?: RuntimeAdapter; claude?: Partial<ClaudeAdapterOp
 const say = (line: string) => void process.stdout.write(`${scrubKnown(line)}\n`);
 /** As typed: pnpm runs this from apps/server. */
 const at = (file: string) => path.resolve(process.env.INIT_CWD ?? "", file);
+/** Which folder a path leads to now; undefined when there is none. A link is not what it leads to. */
+const folderAt = (p: string) => {
+  const s = fs.lstatSync(p, { throwIfNoEntry: false });
+  return s && `${s.dev}:${s.ino}`;
+};
 const refuse = (line: string) => (process.stderr.write(`${scrubKnown(line)}\n`), 2);
 
 /** Fewer is better; the version with the smaller sum of them is the better one of a case. */
@@ -111,6 +116,7 @@ export async function main(args: string[], seams: Seams = {}): Promise<number> {
     return refuse("CLAUDE_OAUTH_TOKEN에 claude setup-token의 토큰(sk-ant-oat…)이 온전히 들어 있지 않아요.");
   const [folder, cwd] = [at(files[0]!), process.cwd()];
   const dir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "agentlee-run-"));
+  const ours = folderAt(dir);
   const egress = new EgressService({ allow: CLAUDE_EGRESS_HOSTS });
   const auth = { kind: "oauth_token" as const, token };
   const connection = () => ({ id: "eval", dir: path.join(dir, "conn"), auth });
@@ -125,12 +131,17 @@ export async function main(args: string[], seams: Seams = {}): Promise<number> {
     } catch {
       return refuse("결과 폴더를 새로 만들 수 없어요 (같은 이름이 있거나 윗폴더가 없어요).");
     }
-    // Written from inside: what is made here is in the folder just made wherever it is moved, and nowhere once it is
-    // deleted. Each save is a new file named by the questions in it, and nothing is ever written over or deleted.
+    // Looked at before each save and at the end: another folder in its place, or none, ends the run. Written from
+    // inside, a new file each time named by the questions in it: nothing is ever written over or deleted.
+    const made = folderAt(folder);
+    const inPlace = () => {
+      if (folderAt(folder) !== made) throw new Error("결과 폴더가 바뀌어 멈췄어요.");
+    };
     process.chdir(folder);
     const r: Results = { cases: hash, ...WRITER, written: [], micros: 0 };
     const save = () => {
       Object.assign(r, { micros: guard.micros, stopped: guard.stopped });
+      inPlace();
       const text = `${scrubKnown(JSON.stringify(r, null, 1))}\n`;
       fs.writeFileSync(`${r.written.length}.json`, text, { flag: "wx", mode: 0o600 });
     };
@@ -148,6 +159,7 @@ export async function main(args: string[], seams: Seams = {}): Promise<number> {
         `${r.written.length}/${cases.length} ${c.id}: ${w.error ?? "끝"} (지금까지 $${toUsd(guard.micros).toFixed(2)})`,
       );
     }
+    inPlace();
     const file = path.join(folder, `${r.written.length}.json`);
     say(`${guard.stopped ? `멈춤(${guard.stopped}). ` : ""}결과 파일: ${file}`);
     return guard.stopped || r.written.some((w) => w.error) ? 3 : 0;
@@ -157,7 +169,8 @@ export async function main(args: string[], seams: Seams = {}): Promise<number> {
     for (const s of signals) process.off(s, stop);
     guard.close();
     await egress.close();
-    fs.rmSync(dir, { recursive: true, force: true });
+    if (folderAt(dir) === ours) fs.rmSync(dir, { recursive: true, force: true });
+    else say(`연결용 임시 폴더가 바뀌어 지우지 않았어요: ${dir}`);
     process.chdir(cwd);
   }
 }

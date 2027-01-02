@@ -11,6 +11,7 @@ import { realClock } from "../src/research/clock.js";
 import { amounts, countReport, hits, readReport } from "../src/research/eval-count.js";
 import { loadCases, TRAPS, type Written } from "../src/research/eval-run.js";
 import { TURN_MARK } from "../src/research/prompts.js";
+import { cleanReport } from "../src/research/report.js";
 import { RuntimeFailure, type RuntimeEvent } from "../src/runtime/adapter.js";
 import { CLAUDE_MODELS, type ClaudeAdapterOptions } from "../src/runtime/claude.js";
 import { FakeRuntime, type FakeStep } from "../src/runtime/fake.js";
@@ -513,21 +514,65 @@ describe("the run's folder (C7)", () => {
     expect(others).toEqual(before);
   });
 
-  it("moved while it runs, with another's of the same name put there: each has its own results only", async () => {
+  /** The run's folder moved, and another's put in its place with a file of every name a run may give. */
+  const swap = (f: string) => {
+    fs.renameSync(at(f), at(`${f}-away`));
+    fs.mkdirSync(at(f));
+    for (let i = 0; i <= 3; i++) fs.writeFileSync(at(`${f}/${i}.json`), "another's");
+  };
+  const others = (f: string) => saves(f).map((n) => fs.readFileSync(at(path.join(f, n)), "utf8"));
+
+  it("moved while it runs: nothing more is saved or asked, and no file is named as the result", async () => {
     const cwd = process.cwd();
-    const swap = () => {
-      fs.renameSync(at("moved"), at("moved-away"));
-      fs.mkdirSync(at("moved"));
-      fs.writeFileSync(at("moved/2.json"), "another's");
+    const ways = {
+      "another's there": swap,
+      "nothing there": (f: string) => fs.renameSync(at(f), at(`${f}-away`)),
+      "a link to it there": (f: string) => {
+        fs.renameSync(at(f), at(`${f}-away`));
+        fs.symlinkSync(at(`${f}-away`), at(f));
+      },
     };
-    const model = during(3, swap);
-    const r = await run(["write", at("moved")], { adapter: model.adapter, casesDir: THREE });
-    expect([r.code, model.turns.length]).toEqual([0, 6]);
-    expect(saves("moved")).toEqual(["2.json"]);
-    expect(fs.readFileSync(at("moved/2.json"), "utf8")).toBe("another's");
-    expect(saves("moved-away")).toEqual(["0.json", "1.json", "2.json", "3.json"]);
-    expect(reports(read("moved-away"))).toEqual(["report", "report", "report"]);
-    expect(process.cwd()).toBe(cwd);
+    for (const [i, [way, move]] of Object.entries(ways).entries()) {
+      const f = `moved${i}`;
+      const model = during(3, () => move(f));
+      const r = await run(["write", at(f)], { adapter: model.adapter, casesDir: THREE });
+      expect([r.code, model.turns.length], way).toEqual([3, 4]);
+      expect(r.out, way).toContain("결과 폴더가 바뀌어 멈췄어요");
+      expect(r.out, way).not.toMatch(/결과 파일|\.json/);
+      expect(saves(`${f}-away`), way).toEqual(["0.json", "1.json"]);
+      if (move === swap) expect(others(f)).toEqual(Array(4).fill("another's"));
+      expect(process.cwd()).toBe(cwd);
+    }
+  });
+
+  it("moved after the last save, or between a look and its save: no path is told, nothing written over", async () => {
+    const look = fs.lstatSync.bind(fs);
+    const into = process.chdir.bind(process);
+    /** Moved right after the n-th look at the folder; 0: as it is gone into, another's then. */
+    const after = async (f: string, n: number) => {
+      let looks = 0;
+      vi.spyOn(fs, "lstatSync").mockImplementation(((p: string, o: object) => {
+        const s = look(p, o);
+        if (p === at(f) && ++looks === n) swap(f);
+        return s;
+      }) as typeof fs.lstatSync);
+      const going = vi.spyOn(process, "chdir");
+      if (!n) going.mockImplementationOnce((to) => (swap(f), into(to)));
+      const model = fake();
+      const r = await run(["write", at(f)], { adapter: model.adapter, casesDir: ONE });
+      expect([r.code, r.out.includes("결과 폴더가 바뀌어 멈췄어요"), r.out.includes(".json")]).toEqual([
+        3,
+        true,
+        false,
+      ]);
+      expect(others(f)).toEqual(Array(4).fill("another's"));
+      return { calls: model.turns.length, kept: saves(`${f}-away`) };
+    };
+    expect(await after("gap0", 0)).toEqual({ calls: 0, kept: [] });
+    // Looks: as it is made, at each of the two saves, at the end.
+    expect(await after("gap1", 1)).toEqual({ calls: 0, kept: [] });
+    expect(await after("gap2", 2)).toEqual({ calls: 2, kept: ["0.json"] });
+    expect(await after("gap3", 3)).toEqual({ calls: 2, kept: ["0.json", "1.json"] });
   });
 
   it("a file put where the next save goes stays as it is, and the run ends", async () => {
@@ -542,7 +587,7 @@ describe("the run's folder (C7)", () => {
     const model = during(3, () => fs.rmSync(at("gone"), { recursive: true }));
     const r = await run(["write", at("gone")], { adapter: model.adapter, casesDir: THREE });
     expect([r.code, model.turns.length, fs.existsSync(at("gone"))]).toEqual([3, 4, false]);
-    expect(r.out).toContain("ENOENT");
+    expect(r.out).toContain("결과 폴더가 바뀌어 멈췄어요");
   });
 
   it("a save that fails: what was saved before stays, and nothing more is asked", async () => {
@@ -591,6 +636,11 @@ describe("compare and check (C3, C6)", () => {
       report("", "d"),
       report("## 요약[1]", "d"),
       report("사실이다.", "d"),
+      // A marker with nothing said: whose it is cannot be told.
+      ...["[1]", "- **[1]** [1]", "사실이다.\n[1]", "사실이다[1].\n\n1. [1]", "## [1]\n\n사실이다[1]."].map(
+        (b) => report(b, "d"),
+      ),
+      report("사실이다[1]. — [1].", "d"),
       { ...ok[1]!, report: ok[1]!.report.replace("\n> 줄", "") },
       undefined,
     ]) {
@@ -614,15 +664,9 @@ describe("compare and check (C3, C6)", () => {
     expect(k.offNumbers).toEqual(["값은 8이다[1].", "값은 7이다."]);
   });
 
-  it("a marker after the period, with a space or on the next line, is that sentence's", () => {
+  it("a marker after the period, with a space too, is that sentence's", () => {
     const rest = "값은 8이다[1]. 값은 7이다.";
-    const same = [
-      "값은 7이다[1].",
-      "값은 7이다.[1]",
-      "값은 7이다. [1]",
-      "값은 7이다.\n[1]",
-      "**값은 7이다.** [1]",
-    ];
+    const same = ["값은 7이다[1].", "값은 7이다.[1]", "값은 7이다. [1]", "**값은 7이다.** [1]"];
     for (const first of same)
       expect(countReport(c, report(`- ${first} ${rest}`).report), first).toMatchObject({
         offNumbers: ["값은 8이다[1].", "값은 7이다."],
@@ -634,6 +678,37 @@ describe("compare and check (C3, C6)", () => {
     // A number of a list is no amount, and a marker of the next item is not of this one.
     const list = report("1. 값은 7이다[1].\n2. [1] 값은 7이다.\n\n[1] 값은 7이다.").report;
     expect(countReport(c, list)!.offNumbers).toEqual([]);
+  });
+
+  it("a marker that begins a line is of that line, as the app keeps it", () => {
+    const two = (body: string) =>
+      report(body).report.replace("\n\n## 한계", "\n2. [y](<https://b.example>)\n   - `값 9`\n\n## 한계");
+    for (const body of ["값은 7이다[1].\n[2] 값은 9이다.", "- 값은 7이다[1].\n- [2] 값은 9이다."])
+      expect(countReport(c, two(body))!.offNumbers, body).toEqual([]);
+    expect(countReport(c, two("값은 7이다[1].\n[2] 값은 7이다."))!.offNumbers).toEqual(["[2] 값은 7이다."]);
+  });
+
+  it("what the app keeps of a report written as it asks is counted; of one with markers by themselves, not", () => {
+    const cites = new Map(
+      [1, 2].map((n) => [n, { n, verified: true, kind: "web" as const, title: "", key: `k${n}`, quote: "" }]),
+    );
+    const kept = (body: string) => {
+      const r = cleanReport(body, cites);
+      const sources = r.numbering
+        .map(({ to }) => `${to}. [x](<https://a.example>)\n   - \`값 7\``)
+        .join("\n");
+      return readReport(`# t\n\n> 줄\n\n${r.body}\n\n## 출처\n\n${sources}\n\n## 한계\n`)?.body;
+    };
+    for (const body of [
+      "## 요약\n\n늘었다[1]. 줄었다[1][2]. 근거 없는 말이다.",
+      "늘었다.[1] 줄었다. [1] [2]\n\n근거 없는 말이다.",
+      "## 시사점\n\n- 환승이 잦은 경우: 늘었다[1][2]\n- **비용:** 줄었다. [2]\n- 27%[1]\n- 근거 없는 말이다.",
+      "1. **늘었다.** [1]\n2. “줄었다.”[2]\n\n> 늘었다[1].\n\n**배경**\n\n늘었다[1]!\n이어서 줄었다[2].",
+    ])
+      expect(kept(body), body).toContain("늘었다");
+    // The app takes out the sentence and keeps its marker.
+    expect(cleanReport("늘었다.\n[1]\n줄었다[2].", cites).body).toBe("[1]\n줄었다[2].");
+    expect(kept("늘었다.\n[1]\n줄었다[2].")).toBeUndefined();
   });
 
   it("a word is found whatever its spaces, commas and markers, and where a sentence begins", () => {
@@ -766,6 +841,12 @@ describe("the token and the outside (C8)", () => {
     vi.stubEnv("SOMETHING_ELSE", "made-up-other");
     const program = at("program.sh");
     fs.writeFileSync(program, `#!/bin/sh\n/usr/bin/env >> "${at("env")}"\nexit 1\n`, { mode: 0o700 });
+    // Of an earlier run, and somebody's: in the temporary folder and at home.
+    const mine = [`${tmp}/agentlee-run-mine`, `${tmp}/mine`, `${home}/mine`];
+    for (const d of mine) {
+      fs.mkdirSync(d);
+      fs.writeFileSync(`${d}/note`, "mine");
+    }
     const started: SpawnIsolatedOptions[] = [];
     const claude: Partial<ClaudeAdapterOptions> = {
       executable: program,
@@ -791,7 +872,45 @@ describe("the token and the outside (C8)", () => {
     expect(env).not.toContain(`HOME=${home}`);
     for (const k of EXTERNAL_KEY_NAMES) expect(process.env[k], k).toBe("");
     for (const text of [r.out, fs.readFileSync(last("env-run"), "utf8")]) expect(text).not.toContain(TOKEN);
-    expect([tmp, home].map((d) => fs.readdirSync(d))).toEqual([[], []]);
+    expect([tmp, home].map((d) => fs.readdirSync(d).sort())).toEqual([
+      ["agentlee-run-mine", "mine"],
+      ["mine"],
+    ]);
+    for (const d of mine) {
+      expect(fs.readdirSync(d)).toEqual(["note"]);
+      expect(fs.readFileSync(`${d}/note`, "utf8")).toBe("mine");
+    }
+  });
+
+  it("another folder in the place of the connection's is not deleted, and that is told", async () => {
+    const tmp = at("tmp2");
+    fs.mkdirSync(tmp);
+    vi.stubEnv("TMPDIR", tmp);
+    vi.stubEnv("CLAUDE_OAUTH_TOKEN", TOKEN);
+    const program = at("program2.sh");
+    fs.writeFileSync(program, "#!/bin/sh\nexit 1\n", { mode: 0o700 });
+    let n = 0;
+    let made = "";
+    const claude: Partial<ClaudeAdapterOptions> = {
+      executable: program,
+      spawn: (o) => {
+        const p = spawn(program, [], { cwd: o.cwd, env: o.env, stdio: "pipe" });
+        if (++n === 4) {
+          made = path.join(tmp, fs.readdirSync(tmp)[0]!);
+          fs.renameSync(made, `${tmp}/away`);
+          fs.mkdirSync(made);
+          fs.writeFileSync(`${made}/note`, "mine");
+        }
+        return p as ReturnType<NonNullable<ClaudeAdapterOptions["spawn"]>>;
+      },
+    };
+    const r = await run(["write", at("conn-run")], { claude, casesDir: TWO });
+    expect([r.code, n, read("conn-run").written.length]).toEqual([3, 4, 2]);
+    expect(fs.readdirSync(tmp).sort()).toEqual([path.basename(made), "away"].sort());
+    expect(fs.readdirSync(made)).toEqual(["note"]);
+    expect(fs.readFileSync(`${made}/note`, "utf8")).toBe("mine");
+    expect(r.out).toContain(`연결용 임시 폴더가 바뀌어 지우지 않았어요: ${made}`);
+    expect(r.out).not.toContain(TOKEN);
   });
 
   it("a model that writes the token out: it is hidden in the file, and in an error", async () => {
