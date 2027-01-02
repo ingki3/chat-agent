@@ -3111,20 +3111,57 @@ describe("토론: 주제에 붙인 파일 (#721 C19, C20)", () => {
     await t.act(d.id, "cancel");
   });
 
-  it("one whose text was not all taken out is given as far as it was, and those after it still are", async () => {
+  /** What became of a file's text when it was taken out. */
+  const extracted = (fileId: string, set: string) =>
+    expect(
+      t.db.$client.prepare(`update file_extracts set ${set} where file_id = ?`).run(fileId).changes,
+    ).toBe(1);
+
+  it.each([
+    "truncated = 1",
+    // Scanned pages of it past the limit, or on a server that reads none.
+    "ocr = 'partial'",
+    "ocr = 'unavailable'",
+  ])(
+    "one whose text was not all taken out (%s) is given as far as it was, and those after it still are",
+    async (set) => {
+      const d = await planned(TWO);
+      t.counting.turns.length = 0;
+      extracted(d.fileIds[0]!, set);
+      await t.act(d.id, "approve");
+      await statusIs(t.app, d.id, "done");
+      for (const x of t.counting.turns.filter(reads)) {
+        expect(framesOf(x)).toEqual([FIRST, SECOND]);
+        expect(x).toContain("1개는 글을 끝까지 꺼내지 못해");
+        expect(x).not.toContain("글이 길어");
+      }
+      expect((await t.view(d.id)).files).toEqual({ count: 2, ...ALL_READ, part: 1 });
+      expect(docText(t, d.c)).toContain("1개는 글을 끝까지 꺼내지 못해서 꺼낸 데까지만 봐요.");
+      expect(docText(t, d.c)).not.toContain("글이 길어");
+    },
+  );
+
+  it("one whose scanned pages were all read is given with nothing said of it; one with no text at all could not be read", async () => {
     const d = await planned(TWO);
     t.counting.turns.length = 0;
-    t.db.$client.prepare("update file_extracts set truncated = 1 where file_id = ?").run(d.fileIds[0]!);
+    extracted(d.fileIds[0]!, "ocr = 'done'");
     await t.act(d.id, "approve");
     await statusIs(t.app, d.id, "done");
     for (const x of t.counting.turns.filter(reads)) {
       expect(framesOf(x)).toEqual([FIRST, SECOND]);
-      expect(x).toContain("1개는 글을 끝까지 꺼내지 못해");
-      expect(x).not.toContain("글이 길어");
+      expect(x).not.toContain("꺼내지 못해");
     }
-    expect((await t.view(d.id)).files).toEqual({ count: 2, ...ALL_READ, part: 1 });
-    expect(docText(t, d.c)).toContain("1개는 글을 끝까지 꺼내지 못해서 꺼낸 데까지만 봐요.");
-    expect(docText(t, d.c)).not.toContain("글이 길어");
+    expect((await t.view(d.id)).files).toEqual({ count: 2, ...ALL_READ });
+    expect(docText(t, d.c)).not.toContain("꺼내지 못해");
+
+    const none = await planned(TWO);
+    t.counting.turns.length = 0;
+    extracted(none.fileIds[0]!, "ocr = 'unavailable', updated_at = updated_at + 1");
+    t.db.$client.prepare("delete from file_segments where file_id = ?").run(none.fileIds[0]!);
+    await t.act(none.id, "approve");
+    await statusIs(t.app, none.id, "done");
+    for (const x of t.counting.turns.filter(reads)) expect(framesOf(x)).toEqual([SECOND]);
+    expect((await t.view(none.id)).files).toEqual({ count: 2, ...ALL_READ, unread: 1 });
   });
 
   const LATE = crypto.randomBytes(60).toString("hex");
@@ -3135,7 +3172,7 @@ describe("토론: 주제에 붙인 파일 (#721 C19, C20)", () => {
     [LATE, LINES],
     [`[2번째 줄]\n${COSTS}`, [COSTS]],
   ])(
-    "given as reading the file gives it at the moment the turn is sent, not as it was before that (%#)",
+    "given as reading the file gives it at the moment the turn is sent, not as it was when its text was waited for (%#)",
     async (value, lines) => {
       t.counting.beforeStart = async () => register(value);
       const d = await planned([["메모.txt", [NOTE[0], ...lines, NOTE[1]].join("\n")]]);
@@ -3151,11 +3188,11 @@ describe("토론: 주제에 붙인 파일 (#721 C19, C20)", () => {
     },
   );
 
-  it.each(["before it is read", "after"])(
+  it.each(["before its text is waited for", "after that, before it is read"])(
     "masked first, then cut: nothing is left of a value that lies over the end, registered %s",
     async (when) => {
       const value = `over-${crypto.randomBytes(12).toString("hex")}`;
-      if (when === "after") t.counting.beforeStart = async () => register(value);
+      if (when.startsWith("after")) t.counting.beforeStart = async () => register(value);
       else register(value);
       const d = await planned([
         ["메모.txt", `${long(19_900, "가")}\n${"가".repeat(90)}${value} 뒤 ${"나".repeat(90)}`],
@@ -3167,6 +3204,21 @@ describe("토론: 주제에 붙인 파일 (#721 C19, C20)", () => {
       await t.act(d.id, "cancel");
     },
   );
+
+  it("never more than 20,000 characters, and the end is said to be missing only when it is", async () => {
+    register(`[2번째 줄]\n${COSTS}`);
+    const sent = async (n: number) => {
+      const d = await planned([["메모.txt", [NOTE[0], COSTS, "가".repeat(n)].join("\n")]]);
+      const [[, text]] = framesOf(t.counting.turns.splice(0)[0]!) as [[string, string]];
+      const { cut } = (await t.view(d.id)).files!;
+      await t.act(d.id, "cancel");
+      return [text.length, cut];
+    };
+    const [some] = (await sent(100)) as [number];
+    const most = 20_000 - some + 100;
+    expect(await sent(most)).toEqual([20_000, 0]);
+    expect(await sent(most + 1)).toEqual([20_000, 1]);
+  });
 
   it("one that cannot be read is said to be, and they go on — with none of them read too", async () => {
     const broken: Attached = ["깨진.pdf", "%PDF-1.4 이것은 문서가 아니다"];
@@ -3198,7 +3250,7 @@ describe("토론: 주제에 붙인 파일 (#721 C19, C20)", () => {
     const d = await planned(TWO);
     await t.act(d.id, "approve");
     await until(() => t.sent("first").length === 4, "the last first opinion");
-    // Read already for the next turn, which is not sent yet.
+    // Its text was waited for already; it is read right before the next turn is sent, which is after this.
     let left = 1;
     t.counting.beforeStart = async () => void (left-- > 0 && gone(t, d.fileIds[0]!));
     releaseGate("d-gone");

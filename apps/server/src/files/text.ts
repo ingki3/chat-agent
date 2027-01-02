@@ -515,6 +515,7 @@ export class FileTools {
   /**
    * The text `read` gives from the file's start, as it is at this very moment and with no wait (#721 C19): part by part,
    * where a part is apart from its text, so that how much is the file's own is known. `more`: the file goes on.
+   * `truncated`: not all of its text was taken out, scanned pages not read among it (as a web PDF's, `web/pdf.ts`).
    * Undefined: there is no text to read now.
    */
   textNow(
@@ -532,7 +533,7 @@ export class FileTools {
     return {
       parts: masked === text ? parts : [{ text: masked }],
       more: !!r.next,
-      truncated: extract!.truncated,
+      truncated: extract!.truncated || extract!.ocr === "partial" || extract!.ocr === "unavailable",
     };
   }
 
