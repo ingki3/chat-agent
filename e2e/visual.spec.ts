@@ -821,11 +821,22 @@ test("a combo of one unit: bars and the goal on one scale with 0 in it, a Pareto
   );
   const svg = (await saved(page, chart, "svg")).bytes.toString("utf8");
   for (const t of [">모은 책</text>", ">목표</text>"]) expect(svg).toContain(t);
-  // Both the bars and the line are in the picture (light: blue and orange).
+  // Both the first bar and the line's first dot are in the picture, each in its colour at its place (light: blue and
+  // orange) — in the drawing they come after the key's.
   await page.emulateMedia({ colorScheme: "light" });
   const png = await saved(page, chart, "png");
-  for (const colour of [THEME.light.s0, "#e0682e"])
-    expect(await pngColumn(browser, png.bytes, colour), colour).not.toBeNull();
+  const marks = await chart.getByTestId("chart-svg").evaluate((el) => {
+    const box = el.getBoundingClientRect();
+    return ["path", "circle"].map((of) => {
+      const b = el.querySelectorAll(of)[1]!.getBoundingClientRect();
+      return { x: b.x + b.width / 2 - box.x, y: b.y + b.height / 2 - box.y, width: box.width };
+    });
+  });
+  const { width: wide } = await pngPixel(browser, png.bytes, 1, 1);
+  for (const [i, colour] of [THEME.light.s0, "#e0682e"].entries()) {
+    const [x, y] = [marks[i]!.x, marks[i]!.y].map((v) => Math.round((v * wide) / marks[i]!.width));
+    expect((await pngPixel(browser, png.bytes, x!, y!)).rgb, i ? "line" : "bar").toBe(rgb(colour));
+  }
   expect(problems).toEqual([]);
 
   const viewer = await newMember(browser, baseURL!, "vz-combo");

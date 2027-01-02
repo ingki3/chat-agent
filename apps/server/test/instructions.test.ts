@@ -7,6 +7,7 @@ import {
   EXTERNAL_TAG,
   frameExternal,
   VISUAL_LIMITS,
+  chartLayout,
   parseVisualBlock,
   WEB_IMAGE_LIMITS,
   type InlineChart,
@@ -616,6 +617,8 @@ describe("templates", () => {
       const labels = ["ㄱ", "ㄴ", "ㄷ"].slice(0, series[0]!.values.length);
       const r = parseVisualBlock("chart", JSON.stringify({ type, labels, series, unit: "%" }));
       expect(r.ok ? "ok" : r.reason, name).toBe("ok");
+      if (r.ok && r.block.lang === "chart")
+        expect(chartLayout(r.block.spec, 320).shapes.length, name).toBeGreaterThan(0);
     }
     // No type but those six.
     expect([...names.matchAll(/`(\w+)`/g)].map((m) => m[1])).toEqual([
