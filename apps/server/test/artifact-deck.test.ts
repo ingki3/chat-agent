@@ -768,11 +768,15 @@ describe("registered values and the page of a deck (#478 C7)", () => {
 });
 
 describe("which page is called a deck (#738 C8, C9)", () => {
-  /** What the list says of its newest version, and the detail of each, oldest first. */
+  /**
+   * What the list says of its newest version, and the detail of each, oldest first. An item that is not in the list at
+   * all is no answer of `deck`: it is said apart.
+   */
   async function decks(w: Awaited<ReturnType<typeof world>>, id: string, who = w.owner) {
     const list = (await who.get("/api/artifacts?limit=100")).json<MyArtifactsResponse>().items;
     const detail = (await who.get(`/api/artifacts/${id}`)).json<ArtifactDetail>();
-    return { list: list.find((a) => a.id === id)?.deck, versions: detail.versions.map((v) => v.deck) };
+    const item = list.find((a) => a.id === id);
+    return { list: item ? item.deck : "not listed", versions: detail.versions.map((v) => v.deck) };
   }
   const setup = async () => {
     const w = await world();
@@ -844,13 +848,25 @@ describe("which page is called a deck (#738 C8, C9)", () => {
       expect(r.statusCode, r.body).toBe(201);
       return w.store.list(r.json<{ conversation: { id: string } }>().conversation.id)[0]!.id;
     };
-    expect(await decks(w, id, viewer)).toEqual({ list: undefined, versions: [true] });
+    expect(await decks(w, id, viewer)).toEqual({ list: "not listed", versions: [true] });
     expect(await decks(w, await copy(), viewer)).toEqual({ list: true, versions: [true] });
 
     // Withheld now, the original keeps its name; what is copied of it holds nothing to tell it by.
     knownSecrets.add(secret);
     expect(await decks(w, id)).toEqual({ list: true, versions: [true] });
     expect(await decks(w, await copy(), viewer)).toEqual({ list: undefined, versions: [undefined] });
+  });
+
+  it("an original with no text left to tell it by is HTML too, and opens as before", async () => {
+    const { w, scope } = await setup();
+    const start = /<main.*?<section[^>]*>/.exec(deckHtml("발표", SLIDES))![0];
+    knownSecrets.add(start.slice(6, 14));
+    const { id } = w.store.create(scope, { kind: "html", title: "발표", slides: SLIDES }).artifact;
+    expect(w.store.version(id, 1)!.content).toContain(KNOWN_PLACEHOLDER);
+    expect(await decks(w, id)).toEqual({ list: undefined, versions: [undefined] });
+    const page = await w.owner.get(`/a/${id}/v/1/raw`);
+    expect(page.statusCode).toBe(200);
+    expect(page.body).toContain("둘</h2>");
   });
 });
 

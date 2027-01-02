@@ -3,7 +3,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ARTIFACT_REDACTED_NOTICE } from "@agentlee/shared";
-import { ApiError } from "../src/api.js";
+import { ApiError, artifacts } from "../src/api.js";
 import {
   ViewerBody,
   artifactErrorText,
@@ -28,6 +28,7 @@ import {
   pinnedVersion,
 } from "../src/artifacts/ArtifactCard.js";
 import { MemoryRouter } from "react-router";
+import { FakeElement, stage } from "./helpers/fake-page.js";
 
 const viewer = (v: Partial<ArtifactViewer>) =>
   ({ revoked: false, data: undefined, error: null, ...v }) as ArtifactViewer;
@@ -903,5 +904,139 @@ describe("a 깊이 조사 report: its name and its frame (#386)", () => {
       );
     expect(card(1)).toContain(">발표 자료 · v1 만듦<");
     expect(card(2)).toContain(">HTML 아티팩트 · v2 새 버전<");
+  });
+});
+
+// Last here: the fake page's globals stay for the rest of the file (helpers/fake-page.ts).
+describe("a card on screen whose version is stored later (#738, review 1 of #752)", () => {
+  const ver = (version: number, deck: boolean) => ({
+    version,
+    contentHash: `h${version}`,
+    bytes: 1,
+    title: "쪽",
+    language: null,
+    runId: null,
+    revertedFrom: null,
+    createdAt: 1,
+    ...(deck ? { deck: true as const } : {}),
+  });
+  /** The detail with these versions, oldest first: whether each is a deck. */
+  const detail = (...decks: boolean[]) => ({
+    id: "a1",
+    conversationId: "c1",
+    messageId: null,
+    runId: null,
+    kind: "html" as const,
+    title: "쪽",
+    language: null,
+    latestVersion: decks.length,
+    createdAt: 1,
+    updatedAt: 1,
+    versions: decks.map((deck, i) => ver(i + 1, deck)),
+  });
+  type Node = FakeElement & { kids: Node[]; nodeValue?: string };
+  let page: ReturnType<typeof stage> | undefined;
+  afterEach(() => {
+    page?.unmount();
+    vi.restoreAllMocks();
+  });
+
+  /**
+   * Cards of one artifact on a page that stays, the server's answers read from `server.now` — each a moment later, so
+   * the page is drawn while a read is on its way, as with a real one.
+   */
+  function cards(first: ReturnType<typeof detail>, ...versions: number[]) {
+    const server: { now: unknown } = { now: first };
+    const get = vi.spyOn(artifacts, "get").mockImplementation(async () => {
+      await new Promise((r) => setTimeout(r, 1));
+      if (server.now instanceof Error) throw server.now;
+      return structuredClone(server.now) as never;
+    });
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: 1, staleTime: 5000 } } });
+    const at = { versions };
+    const mine = (page = stage(() =>
+      createElement(
+        QueryClientProvider,
+        { client: qc },
+        createElement(
+          MemoryRouter,
+          null,
+          ...at.versions.map((version, key) => createElement(ArtifactCard, { key, id: "a1", version })),
+        ),
+      ),
+    ));
+    (mine.win.document as unknown as { createTextNode: (s: string) => unknown }).createTextNode = (s) =>
+      Object.assign(new FakeElement("span", mine.win.document as never), { nodeType: 3, nodeValue: s });
+    const all = (n: Node): Node[] => [n, ...n.kids.flatMap(all)];
+    const text = () =>
+      all(mine.box as unknown as Node)
+        .map((n) => n.nodeValue ?? n.textContent)
+        .join("");
+    /** Every read it starts has come back and is on screen. */
+    const settled = async () => {
+      for (let i = 0; i < 6; i++) {
+        await mine.caughtUp();
+        await new Promise((r) => setTimeout(r, 2));
+      }
+    };
+    return { server, get, at, text, settled };
+  }
+
+  it.each([
+    ["a page of one's own, then a deck", false, true, "HTML 아티팩트 · v1 만듦", "발표 자료 · v2 새 버전"],
+    ["a deck, then a page of one's own", true, false, "발표 자료 · v1 만듦", "HTML 아티팩트 · v2 새 버전"],
+  ])("is called what that version is: %s", async (_what, one, two, before, after) => {
+    const c = cards(detail(one), 1);
+    await c.settled();
+    expect(c.text()).toContain(before);
+    expect(c.get).toHaveBeenCalledTimes(1);
+
+    c.server.now = detail(one, two);
+    c.at.versions = [2];
+    await c.settled();
+    expect(c.text()).toContain(after);
+    expect(c.get).toHaveBeenCalledTimes(2);
+  });
+
+  it("reads nothing more for a version it has", async () => {
+    const c = cards(detail(false, true), 2);
+    await c.settled();
+    c.at.versions = [1];
+    await c.settled();
+    expect(c.text()).toContain("HTML 아티팩트 · v1 만듦");
+    expect(c.get).toHaveBeenCalledTimes(1);
+  });
+
+  it("asks once for a version that is not there, and once more only for another", async () => {
+    const c = cards(detail(true), 1);
+    await c.settled();
+    c.at.versions = [2];
+    await c.settled();
+    await c.settled();
+    expect(c.text()).toContain("HTML 아티팩트 · v2 새 버전");
+    expect(c.get).toHaveBeenCalledTimes(2);
+    c.at.versions = [3];
+    await c.settled();
+    expect(c.get).toHaveBeenCalledTimes(3);
+  });
+
+  it("cards of the same artifact share that one read", async () => {
+    const c = cards(detail(true), 1, 1);
+    await c.settled();
+    c.server.now = detail(true, true);
+    c.at.versions = [2, 2];
+    await c.settled();
+    expect(c.text().match(/발표 자료 · v2 새 버전/g)).toHaveLength(2);
+    expect(c.get).toHaveBeenCalledTimes(2);
+  });
+
+  it("no longer theirs to see: the refusal, asked once", async () => {
+    const c = cards(detail(true), 1);
+    await c.settled();
+    c.server.now = new ApiError(403, "forbidden");
+    c.at.versions = [2];
+    await c.settled();
+    expect(c.text()).toContain("이 아티팩트를 볼 권한이 없어요.");
+    expect(c.get).toHaveBeenCalledTimes(2);
   });
 });

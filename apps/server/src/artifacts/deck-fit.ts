@@ -9,7 +9,8 @@ const DECK =
 
 /**
  * Whether a page's text, from its first `<main` on, starts as a deck does (#738). For its name on screen only, never for
- * access or trust: the same text in a page of one's own would be called a deck too.
+ * access or trust: the same text in a page of one's own would be called a deck too. One with none of that text left to
+ * tell it by, an original or a copy, is called HTML (and the export takes it for a page too).
  */
 export const startsDeck = (main: string): boolean => new RegExp(`^${DECK}`).test(main);
 /** As many characters of it as that looks at, and more. */
