@@ -1218,6 +1218,10 @@ export function errorText(e: unknown): string {
   return `요청을 처리하지 못했어요. 잠시 뒤 다시 확인해 주세요.${named ? ` (${code})` : ""}`;
 }
 
+/** No word of the server's on what was asked — it may have been done: no answer, an unreadable one, its own error. */
+export const answerLost = (e: unknown): boolean =>
+  !(e instanceof ApiError) || e.code === "unknown" || e.code === "internal_error";
+
 /** A zip's refusal said with what its answer carries (#372 C11(a)): the places left and the files it holds. */
 export function zipRefusalText(e: unknown): string {
   if (e instanceof ApiError && e.code === "zip_no_room") {

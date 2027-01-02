@@ -2,7 +2,7 @@ import { useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link } from "react-router";
 import type { ScheduleProposal } from "@agentlee/shared";
-import { ApiError, errorText, schedules, SCHEDULES_KEY } from "../api.js";
+import { answerLost, ApiError, errorText, schedules, SCHEDULES_KEY } from "../api.js";
 import { chipLabel } from "../chat/chip.js";
 import { usePart } from "../closed.js";
 import {
@@ -34,27 +34,40 @@ export function ScheduleCard({ id }: { id: string }) {
   // new action starts without the previous one's message.
   const [notice, setNotice] = useState<CardNotice>(null);
   const on = (e: CardEvent) => setNotice((n) => cardNotice(n, e));
+  const [pressed, setPressed] = useState<ScheduleProposal>();
+  const start = (p: ScheduleProposal) => {
+    on({ type: "start" });
+    setPressed(p);
+    // A read begun before the press never covers its answer (#725 K2).
+    return qc.cancelQueries({ queryKey: proposalKey(id), exact: true });
+  };
+  const failed = (error: unknown) => {
+    // Refused without the card, or its answer lost: what it is now is read again (#725 K2).
+    void qc.invalidateQueries({ queryKey: proposalKey(id), exact: true });
+    on({ type: "error", error });
+  };
   const confirm = useMutation({
-    mutationFn: (version: string) => schedules.confirm(id, version),
-    onMutate: () => on({ type: "start" }),
+    mutationFn: (p: ScheduleProposal) => schedules.confirm(id, p.version),
+    onMutate: start,
     onSuccess: (r) => {
       on({ type: "ok" });
       done(r.proposal);
     },
     onError: (e) => {
       const fresh = e instanceof ApiError ? changedProposal(e.body) : undefined;
-      if (fresh) qc.setQueryData(proposalKey(id), fresh);
-      on(fresh ? { type: "changed" } : { type: "error", error: e });
+      if (!fresh) return failed(e);
+      qc.setQueryData(proposalKey(id), fresh);
+      on({ type: "changed" });
     },
   });
-  const dismiss = useMutation({
+  const dismiss = useMutation<ScheduleProposal, Error, ScheduleProposal>({
     mutationFn: () => schedules.dismiss(id),
-    onMutate: () => on({ type: "start" }),
+    onMutate: start,
     onSuccess: (p) => {
       on({ type: "ok" });
       done(p);
     },
-    onError: (e) => on({ type: "error", error: e }),
+    onError: failed,
   });
   const p = q.data;
   const busy = confirm.isPending || dismiss.isPending;
@@ -71,6 +84,8 @@ export function ScheduleCard({ id }: { id: string }) {
         예약 제안을 불러오는 중…
       </div>
     );
+  // A lost answer is said only while the card is as it was when pressed (#725 K2).
+  const moved = pressed?.status !== p.status || pressed.version !== p.version;
   return (
     <section className="sched-card" data-testid="schedule-card" aria-labelledby={headId}>
       <div className="row">
@@ -115,11 +130,11 @@ export function ScheduleCard({ id }: { id: string }) {
             type="button"
             className="primary"
             disabled={busy || p.next.length === 0}
-            onClick={() => confirm.mutate(p.version)}
+            onClick={() => confirm.mutate(p)}
           >
             {confirm.isPending ? "만드는 중…" : "예약 만들기"}
           </button>
-          <button type="button" disabled={busy} onClick={() => dismiss.mutate()}>
+          <button type="button" disabled={busy} onClick={() => dismiss.mutate(p)}>
             취소
           </button>
         </div>
@@ -136,7 +151,7 @@ export function ScheduleCard({ id }: { id: string }) {
           주세요.
         </p>
       )}
-      {notice?.kind === "error" && (
+      {notice?.kind === "error" && !(moved && answerLost(notice.error)) && (
         <p className="error small" role="alert" data-testid="schedule-card-error">
           {errorText(notice.error)}
         </p>

@@ -74,6 +74,13 @@ export function cardFromError(body: unknown): MemoryProposal | undefined {
   return r.success ? r.data : undefined;
 }
 
+export type MemoryPress = { kind: "accept" | "reject"; indexes: number[] } | { kind: "undo" };
+/** What a press acts on, as it is now (#725 K2): its own decisions; 되돌리기: every one, and whether it still can. */
+export const actedOn = (p: Pick<MemoryProposal, "decisions" | "canUndo">, a: MemoryPress): string =>
+  a.kind === "undo"
+    ? [p.canUndo, ...p.decisions.map((d) => d.status)].join()
+    : a.indexes.map((i) => p.decisions.find((d) => d.index === i)?.status).join();
+
 /** What the card says on top, from its decisions. */
 export function cardSummary(
   p: Pick<MemoryProposal, "decisions" | "mode" | "forced"> & { origin?: MemoryProposal["origin"] },

@@ -31,6 +31,11 @@ const NO_STREAM = t(
   `${WEB}discussion-card.test.ts`,
   "실시간 연결이 아예 없으면 도는 동안 3초마다 다시 읽고, 끝나면 멈춘다",
 );
+/** One test over every press of 예약 확인, 기억 확인 and 영상 만들기. */
+const ANSWER_LOST = t(
+  `${WEB}card-answers.test.ts`,
+  "%s: done, its answer lost — read again, the card shows it done and nothing of the connection",
+);
 const NOT_WRITTEN = { none: "카드를 만들 때 시험을 두지 않았다" };
 
 const RESEARCH_CARD: AnswerCard<"card.research"> = {
@@ -185,6 +190,7 @@ const SCHEDULE_CARD: AnswerCard<"card.schedule"> = {
         "e2e/schedules.spec.ts",
         "확인 카드: 그사이 기본값이 바뀌면 새로 고친 카드를 보이고 다시 눌러야 만든다 (review #108)",
       ),
+      ANSWER_LOST,
     ],
     T8: NOT_WRITTEN,
   },
@@ -223,6 +229,7 @@ const MEMORY_CARD: AnswerCard<"card.memory"> = {
         `${SERVER}memory-tool.test.ts`,
         "card → manual edit → 반영: the card expires (다시 요청해 주세요), the edit stays",
       ),
+      ANSWER_LOST,
     ],
     T8: NOT_WRITTEN,
   },
@@ -274,6 +281,7 @@ const VIDEO_CARD: AnswerCard<"card.video"> = {
         `${SERVER}media-video.test.ts`,
         "double approval: the second (same version) is refused, one POST only; dismiss needs the version too",
       ),
+      ANSWER_LOST,
     ],
     T8: [
       t(
