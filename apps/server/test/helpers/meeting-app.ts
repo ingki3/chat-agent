@@ -11,6 +11,7 @@ import {
   type MeetingTranscript,
   type MeetingView,
 } from "@agentlee/shared";
+import { meetingNote } from "../../src/meetings/live.js";
 import { buildApp } from "../../src/app.js";
 import type { AudioEnv, AudioState } from "../../src/audio/packages.js";
 import { workFolders, type AudioRunner, type Segment } from "../../src/audio/runner.js";
@@ -278,6 +279,17 @@ export async function signInAgain(app: Awaited<ReturnType<typeof buildApp>>, f: 
   }
   return { app, users: f.users, cookies };
 }
+
+/**
+ * A note with the transcript's lines in it, to see how names are written there: made here, of the meeting as it is read
+ * now with its status set to `finalizing` (over, its note is the state alone, #724 C13). No run was given this text:
+ * what the minutes' run really got is in the fake runtime's `turnLog` ("the minutes failed: the state alone; made
+ * again…", meetings-in-conversation.test.ts).
+ */
+export const noteWithLines = (app: Awaited<ReturnType<typeof buildApp>>, id: string) => {
+  const { view, transcript } = app.meetings!.snapshot(id, { original: true })!;
+  return meetingNote({ ...view, status: "finalizing" }, transcript);
+};
 
 export async function start(o: Opts = {}) {
   const dataDir = o.dataDir ?? path.join(tmp(), "data");

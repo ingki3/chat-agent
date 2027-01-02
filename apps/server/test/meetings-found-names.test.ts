@@ -8,7 +8,7 @@ import {
 } from "@agentlee/shared";
 import { defaultScript, FakeRuntime, type FakeStep } from "../src/runtime/fake.js";
 import { knownSecrets } from "../src/secrets/known.js";
-import { closers, piece, start } from "./helpers/meeting-app.js";
+import { closers, noteWithLines, piece, start } from "./helpers/meeting-app.js";
 
 vi.setConfig({ testTimeout: 60_000 });
 afterEach(async () => {
@@ -92,7 +92,7 @@ async function meeting(attempts: Attempt[], o: { question?: Attempt; texts?: Rec
         .map(meetingLineText)
         .join("\n"),
     tool: () => JSON.stringify(t.app.meetings!.readTool(reader, {})),
-    note: () => t.app.meetings!.turnNote(reader)!,
+    note: () => noteWithLines(t.app, id),
     minutes: () =>
       t.db.$client.prepare("select content from artifact_versions order by rowid").pluck().all() as string[],
     put: async (speaker: number, name: string) =>
@@ -124,7 +124,7 @@ const names = async (x: Meeting) =>
     (n) => `${n.speaker + 1}:${n.name}${n.foundMs === undefined ? "" : "?"}`,
   );
 
-it("C1, C4: found at the minutes — the page, the tool, the note and the minutes say the same names", async () => {
+it("C1, C4: found at the minutes — the page, the tool, a note with the lines and the minutes say the same names", async () => {
   const x = await meeting([(of) => [call({ speakers: [KIM(of), HONG(of)] }), MINUTES]]);
   // Recorded, not over: no names.
   expect(await names(x)).toEqual([]);

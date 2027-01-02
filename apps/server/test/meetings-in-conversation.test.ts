@@ -2,6 +2,8 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Conversation, CreateMeetingResponse, Message, Run, Share } from "@agentlee/shared";
+import { MEETING_MINUTES_PROMPT } from "@agentlee/shared";
+import { defaultScript, FakeRuntime } from "../src/runtime/fake.js";
 import { knownSecrets } from "../src/secrets/known.js";
 import { closers, piece, SPEECH, start } from "./helpers/meeting-app.js";
 
@@ -156,6 +158,81 @@ describe("starting in a used conversation (C2, C4, C6, C12)", () => {
         await t.api(who, "GET", `/api/meetings/${c.id}/transcript`),
       ])
         expect(r.statusCode).toBe(403);
+  });
+});
+
+describe("questions once the meeting is over (C13)", () => {
+  const WORDS = "천막은 네 개";
+  const inputOf = async (t: App, id: string, text: string) => {
+    await ask(t, id, text);
+    const { input } = t.runtime.turnLog.findLast((x) => x.input.startsWith(text))!;
+    return input.slice(text.length);
+  };
+  /** One line of its state, that says the transcript can be read — and nothing said in the meeting. */
+  const stateAlone = (note: string, state: string) => {
+    expect(note).toMatch(
+      new RegExp(
+        `^\\n\\n<meeting_status>\\n회의 상태: ${state} · [^\\n]*meeting_transcript[^\\n]*\\n</meeting_status>$`,
+      ),
+    );
+    expect(note).not.toContain("external_content");
+    expect(note).not.toContain("천막");
+  };
+  const heard = async (t: App) => {
+    const c = await used(t);
+    const m = await started(t, c.id);
+    await t.upload(m, 1, piece(SPEECH(100)));
+    await t.idle();
+    return { id: c.id, m };
+  };
+
+  it("done and stopped: the state alone, the transcript read with its tool; while it records, as ever", async () => {
+    const t = await start({ script: { texts: { 100: WORDS } } });
+    const a = await heard(t);
+    expect(await inputOf(t, a.id, "몇 개야?")).toContain(
+      `최근 받아쓴 구간:\n<external_content source="meeting">`,
+    );
+    await t.finish(a.m, 1);
+    expect((await t.settle(a.id))?.status).toBe("done");
+    stateAlone(await inputOf(t, a.id, "끝나고 묻기"), "완료");
+    await ask(t, a.id, "/meeting search 천막");
+    expect(textOf(messages(t, a.id).at(-1)!)).toContain("[00:00]");
+    const b = await heard(t);
+    await t.api(t.f.cookies.owner, "POST", `/api/meetings/${b.id}/stop`, { reason: "user" });
+    stateAlone(await inputOf(t, b.id, "멈춘 뒤 묻기"), "멈춤");
+  });
+
+  it("the minutes failed: the state alone; made again, their own request has the newest lines as before", async () => {
+    const failing = new FakeRuntime({
+      runTools: true,
+      script: (input, memory) =>
+        input.text === MEETING_MINUTES_PROMPT ? [{ fail: "boom" }] : defaultScript(input, memory),
+    });
+    const t = await start({ script: { texts: { 100: WORDS } }, runtime: failing });
+    const a = await heard(t);
+    await t.finish(a.m, 1);
+    expect((await t.settle(a.id))?.status).toBe("failed");
+    stateAlone(await inputOf(t, a.id, "실패한 뒤 묻기"), "실패");
+    await t.api(t.f.cookies.owner, "POST", `/api/meetings/${a.id}/minutes`, { attempt: 0 });
+    await t.settle(a.id);
+    const requests = t.runtime.turnLog.filter((x) => x.input.startsWith(MEETING_MINUTES_PROMPT));
+    expect(requests).toHaveLength(2);
+    for (const r of requests) {
+      expect(r.input).toContain("회의 상태: 정리 중");
+      expect(r.input).toContain(WORDS);
+    }
+  });
+
+  it("a meeting from before the card: the same", async () => {
+    const t = await start();
+    for (const [end, state] of [
+      ["stopped", "멈춤"],
+      ["failed", "실패"],
+    ] as const) {
+      const id = t.app.meetings!.recordStopped(t.f.users.owner.id, end);
+      expect(await read(t, id)).not.toHaveProperty("meetingCardId");
+      stateAlone(await inputOf(t, id, "옛 회의에 묻기"), state);
+    }
   });
 });
 

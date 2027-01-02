@@ -26,6 +26,9 @@ const NOTE_LINE_UNITS = 1500;
 /** Pieces without words named in a status (more: only how many). */
 const UNTRANSCRIBED_NAMED = 20;
 export const MEETING_NOTE_TAG = "meeting_status";
+/** Over for good (#724 C13): questions after it get the note's status line alone. */
+const OVER: ReadonlySet<MeetingView["status"]> = new Set(["done", "stopped", "failed"]);
+const READ_WITH_TOOL = "끝난 회의라 최근 구간은 붙이지 않음, 대본은 meeting_transcript로 읽을 수 있음";
 /** Said instead of the note when a permitted read failed (never blocks the run). */
 export const MEETING_NOTE_FAILED = `<${MEETING_NOTE_TAG}>\n회의 상태를 읽지 못함\n</${MEETING_NOTE_TAG}>`;
 
@@ -253,10 +256,13 @@ function keepEnd(t: string, keep: number): string {
  * The note at the end of a meeting turn's input (review R2): the state and the newest lines (at most 20 and 1,500
  * units: the oldest go first, a last line too long alone keeps its end after "…"), framed as outside content, the
  * note's own tag defused inside. At most `MEETING_NOTE_MAX` units: past it (a long status, defused tags), older lines
- * go, then the last one is shortened.
+ * go, then the last one is shortened. Of a meeting that is over (#724 C13): the state alone, and that the transcript can
+ * be read.
  */
 export function meetingNote(view: MeetingView, transcript: MeetingTranscript): string {
   const lines = meetingLines(transcript, view.names);
+  if (OVER.has(view.status))
+    return `<${MEETING_NOTE_TAG}>\n${statusLine(view, lines)} · ${READ_WITH_TOOL}\n</${MEETING_NOTE_TAG}>`;
   const recent: string[] = [];
   let units = 0;
   for (const l of [...lines].reverse().slice(0, NOTE_LINES)) {

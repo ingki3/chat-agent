@@ -307,13 +307,18 @@ test(
     });
     await expect(late.getByTestId("assistant").last().getByTestId("artifact-card")).toHaveCount(1);
     await late.close();
-    // One notification of the minutes.
+    // One notification of the minutes, at their reply (#724 C14).
+    const minutesId = await minutesReply.getAttribute("id");
+    expect(minutesId).toMatch(/^m-/);
     const inbox = (await (await page.request.get("/api/notifications")).json()) as {
       items: { kind: string; url: string; body: string }[];
     };
     const told = inbox.items.filter((x) => x.kind === "meeting_done");
     expect(told).toHaveLength(1);
-    expect(told[0]).toMatchObject({ url: `/c/${id}`, body: "회의록이 완성됐어요. 눌러서 대화에서 보세요." });
+    expect(told[0]).toMatchObject({
+      url: `/c/${id}#${minutesId}`,
+      body: "회의록이 완성됐어요. 눌러서 대화에서 보세요.",
+    });
     // Done: the stream said so and closed — nothing opened or read again.
     const after = streams.length;
     await page.waitForTimeout(2500);

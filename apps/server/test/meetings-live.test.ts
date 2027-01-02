@@ -649,6 +649,35 @@ describe("the lines and the tool's answers (review R7, R8, R10)", () => {
     expect(typedText(`안녕\n\n[첨부 파일: a.txt (file:abc)]\n\n${note}`)).toBe("안녕");
     expect(typedText(note)).toBe("");
   });
+
+  it("#724 C13: the note letter for letter as it was until the meeting is over; then its state alone, and how to read it", () => {
+    const { view, transcript } = sample();
+    const names = [{ speaker: 0, name: "한서윤" }];
+    const rest =
+      "00:30(30초)까지 받아씀 · 처리 대기 2개 · 아직 안 온 조각 1개 · 도착하지 않은 조각 1개 · 받아쓰기 실패 조각 0개 · 받아쓰기 없는 조각 2, 4번 · 화자 번호는 임시";
+    const open = { recording: "녹음 중", finishing: "마무리 중", ended: "녹음 끝", finalizing: "정리 중" };
+    for (const [status, text] of Object.entries(open))
+      expect(meetingNote({ ...view, status: status as MeetingView["status"] }, transcript)).toBe(
+        `<meeting_status>\n회의 상태: ${text} · ${rest}\n최근 받아쓴 구간:\n<external_content source="meeting">
+[00:00] 화자 1: 예산 회의를 시작합니다
+[00:05] 화자 2: Budget  는 3억입니다
+[--:--] (조각 2 받아쓰기 없음: 이 구간의 녹음이 도착하지 않았어요)
+[01:02] 일정은 다음 주 화요일
+[01:10] 화자 2: 예산 초과는 없습니다
+[1:01:40] 화자 1: 마지막 예산 정리
+[1:01:45] 화자 1:  이어서
+[--:--] (조각 4 끝부분 받아쓰기 없음: 이 구간은 받아쓰지 못했어요)
+</external_content>\n</meeting_status>`,
+      );
+    const over = { done: "완료", stopped: "멈춤", failed: "실패" };
+    for (const [status, text] of Object.entries(over)) {
+      const note = meetingNote({ ...view, names, status: status as MeetingView["status"] }, transcript);
+      expect(note).toBe(
+        `<meeting_status>\n회의 상태: ${text} · ${rest} · 끝난 회의라 최근 구간은 붙이지 않음, 대본은 meeting_transcript로 읽을 수 있음\n</meeting_status>`,
+      );
+      expect(typedText(`안녕\n\n${note}`)).toBe("안녕");
+    }
+  });
 });
 
 /** A real MCP call with a token of this scope: `listed` (tools/list) and the call's answer. */

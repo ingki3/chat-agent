@@ -395,7 +395,7 @@ const MEETING_CARD: AnswerCard<"card.meeting"> = {
     T6: [
       t(
         `${SERVER}meetings-names.test.ts`,
-        "written, corrected, cleared: the panel, the tool and the note say the same; not before the end",
+        "written, corrected, cleared: the panel, the tool and a note with the lines say the same; not before the end",
       ),
       t(
         "e2e/meeting-names.spec.ts",
