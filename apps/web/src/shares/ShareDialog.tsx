@@ -1,13 +1,23 @@
 import { useEffect, useId, useRef, useState, type FormEvent } from "react";
-import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  useInfiniteQuery,
+  useMutation,
+  useQuery,
+  useQueryClient,
+  type QueryClient,
+} from "@tanstack/react-query";
 import { SHARE_REVOKE_NOTICE, type Message, type Share, type ShareAudience } from "@agentlee/shared";
 import { conversations, errorText, shares, SHARES_KEY } from "../api.js";
+import { rereadQuery } from "../chat/reread.js";
 import "./shares.css";
 
 export const MODE_LABEL = { live: "살아 있는 공유", snapshot: "이 메시지까지" } as const;
 const KIND_LABEL = { conversation: "대화", artifact: "아티팩트" } as const;
 
 export const when = (t: number) => new Date(t).toLocaleString("ko-KR");
+
+/** After a share is made, changed or turned off, wherever: every list of shares anew, a first read on its way too (#738). */
+export const sharesChanged = (qc: QueryClient) => rereadQuery(qc, SHARES_KEY);
 
 /**
  * Who a share is for while it is being edited: the whole family, or the accounts ticked — possibly none yet. None is
@@ -114,7 +124,7 @@ export function MyShare({ s }: { s: Share }) {
       ? { audience: "users", userIds: s.targets.map((t) => t.id) }
       : { audience: "family" },
   );
-  const done = () => qc.invalidateQueries({ queryKey: SHARES_KEY });
+  const done = () => sharesChanged(qc);
   const audience = targetOf(target);
   const change = useMutation({ mutationFn: () => shares.setTarget(s.id, audience!), onSuccess: done });
   const revoke = useMutation({ mutationFn: () => shares.revoke(s.id), onSuccess: done });
@@ -262,7 +272,7 @@ function NewShare({ item, shownAbove }: { item: ShareItem; shownAbove?: string |
         : shares.shareArtifact(item.id, { target: audience!, mode: "live" }),
     onSuccess: () => {
       setTarget({ audience: "users", userIds: [] });
-      return qc.invalidateQueries({ queryKey: SHARES_KEY });
+      return sharesChanged(qc);
     },
   });
   const onSubmit = (e: FormEvent) => {

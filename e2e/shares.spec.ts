@@ -286,6 +286,11 @@ test.describe("the lists of /shared, to their ends (#738)", () => {
     });
     return { go: () => end(false), lose: () => end(true), held: () => held };
   };
+  /** Holds the first of them only. */
+  const first = (page: Page, url: RegExp) => {
+    let n = 0;
+    return hold(page, url, () => n++ === 0);
+  };
   /** In the sidebar's ⋯ menu of a conversation; on a narrow screen the sidebar is opened for it, and closed. */
   const act = async (
     page: Page,
@@ -469,6 +474,140 @@ test.describe("the lists of /shared, to their ends (#738)", () => {
     await expect(options(page)).toHaveText([PICK, c.title]);
   });
 
+  test("back while the read of the visit before is on its way: read again, and that one changes nothing (C7)", async ({
+    page,
+    browser,
+    baseURL,
+  }) => {
+    const to = await newMember(browser, baseURL!, "again-to");
+    await ownAccount(page, baseURL!, "again");
+    const held = async () => [await hold(page, LIST), await hold(page, MINE)] as const;
+    const before = await held();
+    await page.goto("/shared");
+    // The sidebar reads conversations too.
+    await expect.poll(() => before.map((r) => r.held())).toEqual([2, 1]);
+    await away(page);
+    await expect(page.getByTestId("shares-page")).toHaveCount(0);
+    const c = await newConversation(page.request, baseURL!, "그사이 만든 대화");
+    await share(page, baseURL!, to, `conversations/${c.id}`);
+    const after = await held();
+    await back(page);
+    await expect.poll(() => after.map((r) => r.held())).toEqual([1, 1]);
+    // The read given up is neither a failure nor an empty list.
+    for (const [at, none] of [
+      [form(page), NO_CONV],
+      [mine(page), NONE],
+    ] as const) {
+      await expect(at.getByText(READING)).toBeVisible();
+      await expect(at.getByRole("alert")).toHaveCount(0);
+      await expect(at.getByText(none)).toHaveCount(0);
+    }
+    for (const r of after) r.go();
+    const read = async () => {
+      await expect(things(page)).toHaveText([c.title]);
+      await expect(options(page)).toHaveText([PICK, c.title]);
+    };
+    await read();
+    for (const r of before) r.go();
+    await page.waitForTimeout(300);
+    await read();
+  });
+
+  test("shared, and turned off, in the sidebar's window while the list is first read: it follows (C4, C7)", async ({
+    page,
+    browser,
+    baseURL,
+    isMobile,
+  }) => {
+    const to = await newMember(browser, baseURL!, "window-to");
+    await ownAccount(page, baseURL!, "window");
+    const c = await newConversation(page.request, baseURL!, "창에서 나눌 대화");
+    const dialog = page.getByTestId("share-dialog");
+    const openWindow = async () => {
+      if (isMobile) await page.getByRole("button", { name: "메뉴 열기" }).click();
+      const side = page.getByTestId("sidebar");
+      await side.getByRole("button", { name: `${c.title} 메뉴`, exact: true }).click();
+      await side.getByRole("menuitem", { name: "가족에게 공유" }).click();
+    };
+    const made = mine(page).getByTestId("my-share");
+    const off = mine(page).getByTestId("share-revoked-notice");
+
+    const none = await first(page, MINE);
+    await page.goto("/shared");
+    await expect.poll(none.held).toBe(1);
+    await openWindow();
+    await dialog.getByTestId("share-targets").getByLabel(to.name).check();
+    await dialog.getByRole("button", { name: "공유하기" }).click();
+    await expect(dialog).toContainText("공유했어요.");
+    await expect(things(page)).toHaveText([c.title]);
+    none.go();
+    await page.waitForTimeout(300);
+    await expect(made).toHaveCount(1);
+
+    const live = await first(page, MINE);
+    await page.reload();
+    await expect.poll(live.held).toBe(1);
+    await openWindow();
+    await dialog.getByRole("button", { name: "공유 끄기" }).click();
+    await expect(dialog.getByTestId("share-revoked-notice")).toBeVisible();
+    await expect(off).toHaveCount(1);
+    live.go();
+    await page.waitForTimeout(300);
+    await expect(off).toHaveCount(1);
+  });
+
+  test("a copy made of a share is in the sidebar, its first read still on its way", async ({
+    page,
+    browser,
+    baseURL,
+    isMobile,
+  }) => {
+    const reader = await newMember(browser, baseURL!, "copy-reader");
+    await ownAccount(page, baseURL!, "copy");
+    const c = await newConversation(page.request, baseURL!, "복사할 대화");
+    const id = await share(page, baseURL!, reader, `conversations/${c.id}`);
+    await page.context().clearCookies();
+    await signIn(page, baseURL!, reader);
+    const none = await first(page, LIST);
+    await page.goto(`/shared/${id}`);
+    await expect.poll(none.held).toBe(1);
+    await page.getByTestId("fork").click();
+    await expect(page).toHaveURL(/\/c\/[0-9a-f-]+$/);
+    none.go();
+    // Off its own page, where the sidebar would have it anyway.
+    await away(page);
+    if (isMobile) await page.getByRole("button", { name: "메뉴 열기" }).click();
+    await expect(
+      page.getByTestId("sidebar").getByRole("button", { name: /^복사할 대화.* 메뉴$/ }),
+    ).toBeVisible();
+  });
+
+  test("a thing whose shares have two titles goes by its most recent one (C4)", async ({
+    page,
+    browser,
+    baseURL,
+  }) => {
+    const to = await newMember(browser, baseURL!, "title-to");
+    await ownAccount(page, baseURL!, "title");
+    const c = await newConversation(page.request, baseURL!, "표를 만든 대화");
+    await sayAndWait(page.request, baseURL!, c.id, "/artifact html 새 표\n<p>내용</p>");
+    const made = (await (await page.request.get(`/api/conversations/${c.id}/artifacts`)).json()) as {
+      items: { id: string }[];
+    };
+    const old = await share(page, baseURL!, to, `artifacts/${made.items[0]!.id}`);
+    await share(page, baseURL!, to, `artifacts/${made.items[0]!.id}`);
+    // As a snapshot from before it was renamed is answered (shares.test.ts): no reply of the test runtime renames one.
+    await page.route(MINE, async (route) => {
+      const response = await route.fetch();
+      const body = (await response.json()) as { items: { id: string; title: string }[] };
+      const items = body.items.map((s) => (s.id === old ? { ...s, title: "옛 표" } : s));
+      await route.fulfill({ response, json: { ...body, items } });
+    });
+    await page.goto("/shared");
+    await expect(mine(page).getByTestId("my-share")).toHaveCount(2);
+    await expect(things(page)).toHaveText(["🧩 새 표"]);
+  });
+
   test("renamed or deleted in the sidebar: both lists follow, and the one picked, searched away or not (C3, C10)", async ({
     page,
     browser,
@@ -518,12 +657,8 @@ test.describe("the lists of /shared, to their ends (#738)", () => {
     const gone = await newConversation(page.request, baseURL!, "지울 대화");
     await share(page, baseURL!, to, `conversations/${c.id}`);
     // Only the first answer of each is held: it has the old name.
-    const first = async (url: RegExp) => {
-      let n = 0;
-      return hold(page, url, () => n++ === 0);
-    };
-    const list = await first(MINE);
-    const one = await first(new RegExp(`/api/conversations/${c.id}$`));
+    const list = await first(page, MINE);
+    const one = await first(page, new RegExp(`/api/conversations/${c.id}$`));
     await page.goto("/shared");
     await picker(page).selectOption({ label: "첫 이름" });
     await expect.poll(() => [list.held(), one.held()]).toEqual([1, 1]);
@@ -537,7 +672,7 @@ test.describe("the lists of /shared, to their ends (#738)", () => {
     await expect(options(page)).toHaveText([PICK, "새 이름", "지울 대화"]);
     await expect(things(page)).toHaveText(["새 이름"]);
 
-    const last = await first(new RegExp(`/api/conversations/${gone.id}$`));
+    const last = await first(page, new RegExp(`/api/conversations/${gone.id}$`));
     await picker(page).selectOption({ label: "지울 대화" });
     await expect.poll(last.held).toBe(1);
     await act(page, isMobile, "지울 대화", "삭제");

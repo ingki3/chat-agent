@@ -2422,12 +2422,13 @@ describe("내가 공유한 것 — every share I made, in pages (#738)", () => {
   it("is the signed-in account's own: no one else's, none without a sign-in, never stored", async () => {
     const w = await start();
     const c = w.app.conversations!.create(w.f.users.owner.id, { title: "대화" });
-    await w.share(c.id, family);
+    await w.share(c.id, { target: { audience: "users", userIds: [w.f.users.shared.id] }, mode: "live" });
     const r = await w.owner.get("/api/shared-by-me");
     expect(r.headers["cache-control"]).toBe("no-store");
     expect(r.json().items).toHaveLength(1);
-    // The one it reaches, and the rest of the family.
-    expect((await w.viewer.get("/api/shared-with-me")).json().items).toHaveLength(1);
+    // The one it reaches, and one it does not.
+    const reached = async (who: W["owner"]) => (await who.get("/api/shared-with-me")).json().items.length;
+    expect([await reached(w.viewer), await reached(w.stranger)]).toEqual([1, 0]);
     for (const who of [w.viewer, w.stranger])
       expect(await page(who)).toEqual({ items: [], nextCursor: null });
     const bare = await w.app.inject({ url: "/api/shared-by-me", headers: { host: "localhost:3000" } });
@@ -2444,6 +2445,26 @@ describe("내가 공유한 것 — every share I made, in pages (#738)", () => {
     expect([stale.statusCode, stale.json().error]).toEqual([409, "account_mismatch"]);
     for (const bad of ["x", "1", "1:", ":a", "1:a b", "1:a:b"])
       expect((await w.owner.get(`/api/shared-by-me?cursor=${encodeURIComponent(bad)}`)).statusCode).toBe(400);
+  });
+
+  it("gives each share the title of what it shows: an artifact renamed since a snapshot of it has both", async () => {
+    const w = await start();
+    const c = w.app.conversations!.create(w.f.users.owner.id, { title: "대화" });
+    const t = await w.say(c.id, "질문");
+    const at = w.artifactScope(c.id, t.run.id);
+    const { artifact } = w.app.artifacts!.create(at, { kind: "html", title: "옛 표", content: "<p>1</p>" });
+    const share = async (mode: string) =>
+      (await w.owner.send("POST", `/api/artifacts/${artifact.id}/shares`, { ...family, mode })).json<Share>();
+    const old = await share("snapshot");
+    w.app.artifacts!.update(at, artifact.id, { title: "새 표", content: "<p>2</p>" });
+    const now = await share("live");
+    const { items } = await page(w.owner);
+    expect(new Map(items.map((s) => [s.id, s.title]))).toEqual(
+      new Map([
+        [old.id, "옛 표"],
+        [now.id, "새 표"],
+      ]),
+    );
   });
 
   it("masks a secret registered after the share in the titles of conversations and artifacts", async () => {

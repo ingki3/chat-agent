@@ -720,12 +720,13 @@ export const settings = {
 
 export const conversations = {
   /** One page of the list; pass the returned cursor for the next one. Says the page's account, as a write does. */
-  list: async (q = "", cursor?: string) => {
+  list: async (q = "", cursor?: string, signal?: AbortSignal) => {
     const a = await ask(
       "GET",
       `/api/conversations?limit=50${q ? `&q=${enc(q)}` : ""}${cursor ? `&cursor=${enc(cursor)}` : ""}`,
       undefined,
       accountHeader(pageAccount),
+      signal,
     );
     return readWith(a, (body) => ({
       items: Conversation.array().parse(field(body, "items")),
@@ -1690,7 +1691,7 @@ export const shares = {
       ),
     ).items,
   /** A page of the shares I made, newest first (#738). Says the page's account too. */
-  mine: async (cursor?: string) =>
+  mine: async (cursor?: string, signal?: AbortSignal) =>
     read(
       SharedByMeResponse,
       await ask(
@@ -1698,6 +1699,7 @@ export const shares = {
         `/api/shared-by-me${cursor ? `?cursor=${enc(cursor)}` : ""}`,
         undefined,
         accountHeader(pageAccount),
+        signal,
       ),
     ),
   view: async (id: string) => read(SharedView, await ask("GET", `/api/shares/${enc(id)}/view`)),

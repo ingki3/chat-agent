@@ -23,6 +23,7 @@ import {
   MyShare,
   TargetPicker,
   TargetsError,
+  sharesChanged,
   targetOf,
   when,
   type TargetDraft,
@@ -57,7 +58,7 @@ function ShareForm() {
   const qc = useQueryClient();
   const [q, setQ] = useState("");
   const query = useDeferredValue(q.trim());
-  const list = useAllConversations(query, { refetchOnMount: "always" });
+  const list = useAllConversations(query, true);
   const found = onceEach(list.data?.pages.flatMap((p) => p.items) ?? []);
   // Only its id is kept: it stays picked whatever is found, under the name it has now, read on its own (#738).
   const [conversationId, setConversationId] = useState("");
@@ -83,7 +84,7 @@ function ShareForm() {
         mode,
         ...(mode === "snapshot" ? { boundaryMessageId: boundary } : {}),
       }),
-    onSuccess: () => rereadQuery(qc, SHARES_KEY),
+    onSuccess: () => sharesChanged(qc),
   });
   const pick = (id: string) => {
     setConversationId(id);
@@ -165,7 +166,8 @@ function ShareForm() {
 function MyShares() {
   const list = useInfiniteQuery({
     queryKey: MY_SHARES_KEY,
-    queryFn: ({ pageParam }) => shares.mine(pageParam),
+    // Given up with the screen (its signal): the next visit would join it, and miss what changed since (#738).
+    queryFn: ({ pageParam, signal }) => shares.mine(pageParam, signal),
     initialPageParam: undefined as string | undefined,
     getNextPageParam: (last) => last.nextCursor ?? undefined,
     refetchOnMount: "always",
@@ -270,7 +272,7 @@ function ForkBar({ id, d }: { id: string; d: SharedView }) {
   const fork = useMutation({
     mutationFn: () => shares.fork(id),
     onSuccess: async (c) => {
-      await qc.invalidateQueries({ queryKey: CONVERSATIONS_KEY });
+      await rereadQuery(qc, CONVERSATIONS_KEY);
       void navigate(`/c/${encodeURIComponent(c.id)}`);
     },
   });
