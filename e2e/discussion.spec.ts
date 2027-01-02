@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import { expect, test, type Locator, type Page } from "@playwright/test";
 import type { DiscussionJob } from "../packages/shared/src/discussion.js";
+import { KITCHEN_PAGES } from "../apps/server/src/runtime/fake-citations.js";
 import { DISCUSSION_FIXTURE, fixtureText } from "../apps/server/src/runtime/fake-discussion.js";
 import { csrf, newConversation, newMember, signIn } from "./helpers.js";
 import { still } from "./thread-follow-helpers.js";
@@ -129,8 +130,8 @@ test("from the topic to the record: the plan edited and approved, each text as i
   await expect(box(page)).toHaveValue("");
   await expect(card.getByTestId("discussion-title")).toHaveText(DISCUSSION_FIXTURE.title);
   await expect(card.getByTestId("discussion-person")).toHaveCount(4);
-  await expect(card).toContainText("예상 2분 · 최대 15분");
-  await expect(card).toContainText("승인하면 모델을 많아야 17번 불러요.");
+  await expect(card).toContainText("예상 5분 · 최대 15분");
+  await expect(card).toContainText("승인하면 모델을 많아야 18번 불러요.");
 
   // 고치기: another kind, a name, one person fewer.
   await card.getByTestId("discussion-edit").click();
@@ -138,7 +139,7 @@ test("from the topic to the record: the plan edited and approved, each text as i
   await card.getByRole("textbox", { name: "1번째 사람의 이름" }).fill("살림하는 사람");
   await card.getByRole("button", { name: "2번째 사람 빼기" }).click();
   await expect(card.getByRole("button", { name: "3번째 사람 빼기" })).toBeDisabled(); // (the one who objects)
-  await expect(card).toContainText("승인하면 모델을 많아야 13번 불러요.");
+  await expect(card).toContainText("승인하면 모델을 많아야 14번 불러요.");
   const approved = page.waitForRequest((r) => r.method() === "POST" && /\/approve$/.test(r.url()));
   await pressAtEnd(page, card.getByRole("button", { name: "고친 계획으로 승인" }));
   expect((await approved).postDataJSON()).toEqual({
@@ -148,6 +149,7 @@ test("from the topic to the record: the plan edited and approved, each text as i
       { ...DISCUSSION_FIXTURE.people[2], count: 1 },
       { ...DISCUSSION_FIXTURE.people[3], count: 1 },
     ],
+    gather: DISCUSSION_FIXTURE.gather,
   });
 
   // Written one under the other, each whole as it comes; who is writing is said once, under them.
@@ -177,6 +179,105 @@ test("from the topic to the record: the plan edited and approved, each text as i
   for (const name of ["살림하는 사람", NAMES[2]!, NAMES[3]!])
     for (const stage of ["first", "revise"] as const) expect(source).toContain(fixtureText(name, stage));
   for (const s of ["질문이에요", "답이에요"]) expect(source).toContain(s);
+});
+
+test("자료를 먼저 모으기: what is looked for edited, what is found under its number, and gone to from a text that names it (#721 C14–C18)", async ({
+  page,
+  browser,
+  baseURL,
+}) => {
+  const c = await open(page, baseURL!, "disc-gather");
+  const card = await start(page, "느린 토론: 작은 부엌");
+  await expect(card.getByRole("button", { name: "자료를 먼저 모으기" })).toHaveAttribute(
+    "aria-pressed",
+    "true",
+  );
+  await expect(card).toContainText("모델을 한 번 더 부르고, 그 안에서 검색 도구를 최대 12번 써요.");
+  const sought = card.getByRole("textbox", { name: "웹에서 찾을 것" });
+  await expect(sought).toHaveValue(DISCUSSION_FIXTURE.gather.join("\n"));
+  await sought.fill("줄\n".repeat(6));
+  await expect(card.getByTestId("discussion-gather-rule")).toContainText("찾을 것은 5줄까지");
+  await expect(card.getByTestId("discussion-approve")).toBeDisabled();
+  await sought.fill("덮인 조리대의 비율\n벽 선반의 값\n옆집의 사례");
+  const approved = page.waitForRequest((r) => r.method() === "POST" && /\/approve$/.test(r.url()));
+  await pressAtEnd(page, card.getByTestId("discussion-approve"));
+  expect((await approved).postDataJSON()).toEqual({
+    gather: ["덮인 조리대의 비율", "벽 선반의 값", "옆집의 사례"],
+  });
+
+  // Nobody writes until it is there; then it stands first, and the texts come under it.
+  await expect(card.getByTestId("discussion-gathering")).toBeVisible();
+  await expect(card.getByTestId("discussion-stage")).toContainText("자료 모으기");
+  await expect(textsOf(card)).toHaveCount(0);
+  const found = card.getByTestId("discussion-material");
+  await expect(found).toHaveCount(2);
+  await expect(found.nth(1)).toContainText("부엌 선반 값 비교 · 가나다 신문 · 날짜 없음");
+  await expect(found.nth(0).getByRole("link")).toHaveAttribute("href", KITCHEN_PAGES[0]!.url);
+  await expect(card.getByTestId("discussion-lacking")).toHaveText("찾지 못한 것: 옆집의 사례");
+  await expect(textsOf(card, "first").first()).toContainText("값은 달라요 [자료 2]. 길이도요 [없는 자료].");
+  await at(card, "done", 20_000);
+
+  // `[자료 2]`: open it is gone to as it stands, folded it is opened first.
+  const pressed = async (ref: Locator) => {
+    await ref.click();
+    await expect(found.nth(1)).toBeInViewport();
+    await expect(found.nth(1)).toBeFocused();
+  };
+  await pressed(textsOf(card, "revise").last().getByRole("button", { name: "[자료 2]" }));
+  await page.reload();
+  await expect(card.getByRole("button", { name: "자료 2개" })).toHaveAttribute("aria-expanded", "false");
+  await expect(found).toHaveCount(0);
+  await card.getByRole("button", { name: "고쳐 쓴 의견 4개" }).click();
+  await pressed(textsOf(card, "revise").last().getByRole("button", { name: "[자료 2]" }));
+  await card.getByTestId("discussion-all").click();
+  for (const width of [1280, 390]) {
+    await page.setViewportSize({ width, height: 844 });
+    expect(await sideways(page), `at ${width}`).toEqual([]);
+  }
+
+  // Who it is shared with reads the same, and goes to it the same way.
+  const viewer = await newMember(browser, baseURL!, "disc-viewer");
+  const share = await page.request.post(`/api/conversations/${c.id}/shares`, {
+    data: { target: { audience: "users", userIds: [viewer.id] }, mode: "live" },
+    headers: csrf(baseURL!),
+  });
+  const ctx = await browser.newContext({ baseURL: baseURL! });
+  const theirs = await ctx.newPage();
+  await signIn(theirs, baseURL!, viewer);
+  await theirs.goto(`/shared/${((await share.json()) as { id: string }).id}`);
+  const seen = cardOf(theirs);
+  await seen.getByRole("button", { name: "고쳐 쓴 의견 4개" }).click();
+  await textsOf(seen, "revise").first().getByRole("button", { name: "[자료 2]" }).click();
+  await expect(seen.getByTestId("discussion-material").nth(1)).toBeFocused();
+  await expect(seen.getByTestId("discussion-material").nth(0).getByRole("link")).toHaveAttribute(
+    "href",
+    KITCHEN_PAGES[0]!.url,
+  );
+  await ctx.close();
+});
+
+test("nothing found: ended before anyone writes, and said so; 주어진 것만으로 then goes as ever (#721 C14, C17)", async ({
+  page,
+  baseURL,
+}) => {
+  await open(page, baseURL!, "disc-none");
+  const none = await start(page, "자료 없이 작은 부엌");
+  await pressAtEnd(page, none.getByTestId("discussion-approve"));
+  await at(none, "failed");
+  await expect(none.getByTestId("discussion-ended")).toHaveText("쓸 만한 자료를 찾지 못했어요.");
+  await expect(textsOf(none)).toHaveCount(0);
+
+  const card = await start(page, "자료 없이 작은 부엌");
+  await card.getByRole("button", { name: "주어진 것만으로" }).click();
+  await expect(card.getByRole("textbox")).toHaveCount(0);
+  for (const s of ["예상 2분 · 최대 15분", "웹이나 파일은 찾지 않아요", "많아야 17번"])
+    await expect(card).toContainText(s);
+  const approved = page.waitForRequest((r) => r.method() === "POST" && /\/approve$/.test(r.url()));
+  await pressAtEnd(page, card.getByTestId("discussion-approve"));
+  expect((await approved).postDataJSON()).toEqual({});
+  await at(card, "done");
+  await expect(card.getByRole("navigation")).not.toContainText("자료");
+  await expect(card.getByTestId("discussion-ended")).toContainText("네 사람 · 질문 4개");
 });
 
 test("read again once over: what changed alone; the rest opened stage by stage, all at once, and gone to (#721 C6, C9)", async ({
@@ -454,7 +555,7 @@ test("approved as it is and refused (400): the card stays, asks for the people a
   await first.fill("다시 적은 이름");
   // … and one of them several, ten in all (#721 C11–C13).
   for (let n = 1; n < 7; n++) await card.getByRole("button", { name: "1번째 사람 늘리기" }).click();
-  await expect(card).toContainText("승인하면 모델을 많아야 41번 불러요.");
+  await expect(card).toContainText("승인하면 모델을 많아야 42번 불러요.");
   await pressAtEnd(page, card.getByTestId("discussion-approve"));
   await at(card, "done");
   await expect(textsOf(card, "first")).toHaveCount(10);

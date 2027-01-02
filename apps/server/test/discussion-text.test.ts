@@ -6,6 +6,7 @@ import {
   DiscussionPeople,
   estimateMinutes,
   groupsOf,
+  knownRefs,
   movedText,
   personName,
   questionsOf,
@@ -20,6 +21,7 @@ import {
 import {
   closingTurn,
   cutText,
+  gatherTurn,
   loadDiscussionPrompts,
   parseDiscussionPlan,
   personTurn,
@@ -951,6 +953,48 @@ describe("one person as several (#721 C11–C13)", () => {
 
   it("the time it is said to take grows with them", () =>
     expect([3, 4, 5, 6, 7, 9, 10].map(estimateMinutes)).toEqual([2, 2, 2, 2, 3, 3, 4]));
+});
+
+describe("what is gathered before anyone writes (#721 C14–C18)", () => {
+  it("the plan's lines to look for: those that can be one, five at most; none of its own, none said", () => {
+    const plan = (gather?: unknown) => {
+      const r = parseDiscussionPlan(
+        JSON.stringify({ title: "t", mode: "create", people: people(), gather }),
+        {
+          mayClarify: true,
+        },
+      );
+      return r?.kind === "plan" && r.plan.gather;
+    };
+    expect(plan()).toBeUndefined();
+    expect(plan("줄")).toBeUndefined();
+    expect(plan([])).toEqual([]);
+    expect(plan([" 집값 ", 3, "", "가".repeat(201), "두\n줄", "전셋값"])).toEqual(["집값", "전셋값"]);
+    expect(plan(["1", "2", "3", "4", "5", "6"])).toEqual(["1", "2", "3", "4", "5"]);
+  });
+
+  it("its turn has the topic, the answer given and the lines — and nothing else", () => {
+    const t = { question: "주제", clarify: { question: "누가?", answer: "셋이요" } };
+    expect(gatherTurn({ ...t, plan: { ...PLAN, gather: ["집값"] } })).toBe(
+      "[토론 · 자료 모으기]\n\n주제: 주제\n\n확인 질문: 누가?\n\n사용자의 답: 셋이요 (다시 묻지 않는다)\n\n찾을 것:\n1. 집값",
+    );
+  });
+
+  it("what each step is told of it", () => {
+    const prompts = loadDiscussionPrompts();
+    expect(prompts.plan).toContain("파일 속의 이름, 번호, 주소를 찾을 것에 적지 않는다");
+    expect(prompts.gather).toContain(`최대 ${DISCUSSION_LIMITS.gatherCalls}번`);
+    expect(prompts.gather).toContain(`최대 ${DISCUSSION_LIMITS.materials}개`);
+    for (const id of ["first", "ask", "answer", "revise"] as const)
+      expect(prompts[id]).toContain("`[자료 2]`");
+  });
+
+  it("a number that is there stays as it was written, any other is none; only this form is one", () => {
+    expect(knownRefs("[자료 1] [자료2] [자료 3] [자료 0] [자료 01]", 2)).toBe(
+      "[자료 1] [자료2] [없는 자료] [없는 자료] [자료 01]",
+    );
+    expect(knownRefs("자료 9, [자료 1, 9], [자료  9], [1]", 2)).toBe("자료 9, [자료 1, 9], [자료  9], [1]");
+  });
 });
 
 describe("names that had changed before it is asked: each name given is of who gets it (#721 C12, C13)", () => {

@@ -8,6 +8,7 @@ import {
   type DiscussionAnswer,
   type DiscussionAsk,
   type DiscussionJob,
+  type DiscussionMaterial,
   type DiscussionTurn,
   type ResearchJob,
   type RuntimeOption,
@@ -61,6 +62,26 @@ const ASKS: DiscussionAsk[] = [
     ],
   },
   { person: "p3", status: "done", parts: [{ to: [], text: "다온은 묻지 않는다" }] },
+];
+/** What is looked for first, and what was found (#721 C14, C16). */
+const GATHER = ["선반의 값", "이웃집의 사례"];
+const ITEMS: DiscussionMaterial["items"] = [
+  {
+    claim: "선반의 값은 다르다",
+    quote: "값이 세 배까지 차이 난다",
+    title: "값 비교",
+    site: "가나다 신문",
+    url: "https://a.test/1",
+    publishedAt: "2026-10-02T09:00:00+09:00",
+  },
+  {
+    claim: "다른 말",
+    quote: "다른 구절",
+    title: "다른 자료",
+    site: "다른 누리집",
+    url: "https://b.test/2",
+    publishedAt: null,
+  },
 ];
 const ANSWERS: DiscussionAnswer[] = [
   { person: "p1", status: "done", parts: [{ q: "p2-1", text: "가람의 답" }] },
@@ -448,6 +469,91 @@ describe("the card", () => {
     );
   });
 
+  const gathered = (over: Partial<DiscussionMaterial> = {}): Partial<DiscussionJob> => ({
+    plan: { ...job().plan!, gather: GATHER },
+    material: { status: "done", at: 1, items: ITEMS, missing: [2], dropped: 1, cut: false, ...over },
+  });
+  /** Each thing that was gathered, as it is read. */
+  const materials = (html: string) =>
+    [...html.matchAll(/<li class="discussion-material".*?<\/li>/gs)].map((m) => m[0]);
+  it("what was gathered: its number, what it says, the passage, where it is from and its day; what was not found (#721 C16, C17)", () => {
+    const over = words(render(job(gathered())));
+    expect(over).toContain("세 사람 · 자료 2개 · 질문 3개");
+    expect(over).toContain("자료 2개펼치기");
+    const html = render(upTo(1, gathered()));
+    const [one, two] = materials(html);
+    expect(words(one!)).toBe(
+      "자료 1선반의 값은 다르다값이 세 배까지 차이 난다값 비교 · 가나다 신문 · 2026-10-02",
+    );
+    expect(one).toContain('<a href="https://a.test/1" target="_blank" rel="noopener noreferrer">값 비교</a>');
+    expect(words(two!)).toContain("다른 자료 · 다른 누리집 · 날짜 없음");
+    expect(words(html)).toContain("찾지 못한 것: 이웃집의 사례");
+    expect(words(html)).not.toContain("끊겨서");
+    expect(words(render(upTo(1, gathered({ cut: true, missing: [] }))))).toMatch(
+      /날짜 없음모으다가 끊겨서 그때까지 확인한 것만 썼어요\.(?!.*찾지 못한 것)/,
+    );
+    // An address with a part of it masked goes nowhere, nor one that is no page's.
+    for (const url of ["https://a.test/?q=[숨김]", "javascript:alert(1)"]) {
+      const [only] = materials(render(upTo(1, gathered({ items: [{ ...ITEMS[0]!, url }] }))));
+      expect(only).not.toContain("<a");
+      expect(words(only!)).toContain("값 비교");
+    }
+  });
+  it("its words are words too, never markup, and no name or number in them is marked (#721 C16)", () => {
+    const bad = "<img src=x> **값** @나루 [자료 1]";
+    const item = { ...ITEMS[0]!, claim: bad, quote: bad, title: bad, site: bad };
+    const [only] = materials(render(upTo(1, gathered({ items: [item] }))));
+    expect(only!.match(/&lt;img src=x&gt; \*\*값\*\* @나루 \[자료 1\]/g)).toHaveLength(4);
+    expect(only).not.toMatch(/<img|<button|discussion-at/);
+  });
+  it("`[자료 2]` is pressed wherever it stands in someone's words; a number of nothing is words (#721 C16)", () => {
+    const said = "값은 [자료 2], @나루 [자료1] [없는 자료] [자료 3]";
+    const over = { body: said, line: said, changed: said, objection: said };
+    const j = {
+      turns: [turn("p1", 1, over), turn("p1", 3, over)],
+      asks: [{ person: "p1", status: "done" as const, parts: [{ to: ["p2"], text: said }] }],
+      answers: [{ person: "p2", status: "done" as const, parts: [{ q: "p1-1", text: said }] }],
+    };
+    const refs = (html: string) =>
+      [...html.matchAll(/<button type="button" class="discussion-ref">([^<]*)</g)].map((m) => m[1]);
+    const html = render(upTo(12, { ...j, ...gathered(), status: "writing" }));
+    expect(refs(html)).toEqual(Array(9).fill(["[자료 2]", "[자료1]"]).flat());
+    expect(words(html).split(said)).toHaveLength(10);
+    expect(html).toContain('<span class="discussion-at">@나루</span>');
+    expect(refs(render(upTo(12, { ...j, status: "writing" })))).toEqual([]);
+  });
+  it("while it is gathered: that alone is going, what is read now for its owner; none found, ended there (#721 C15, C17)", () => {
+    const going = {
+      ...upTo(-1),
+      ...gathered({ status: "running", at: null, items: [], missing: [], dropped: 0 }),
+    };
+    const activity = { kind: "fetch" as const, label: "페이지 읽는 중 · 2번째 페이지", at: 1 };
+    const mine = words(render({ ...going, activity }));
+    expect(mine).toContain("자료 모으기 · ");
+    expect(mine).toContain("페이지 읽는 중 · 2번째 페이지");
+    expect(mine).toContain("중지");
+    for (const over of [{}, { owned: false, open: undefined }]) {
+      const html = render({ ...going, ...over });
+      expect(words(html)).toContain("웹에서 자료를 찾고 있어요");
+      expect(words(html)).not.toMatch(/쓰고 있어요|첫 의견 0|찾지 못한/);
+      expect(html).not.toContain('data-stage="first"');
+    }
+    const failed = endedAt(going, {
+      status: "failed",
+      errorCode: "no_findings",
+      ...gathered({ items: [], missing: [1, 2] }),
+    });
+    const html = render(failed);
+    expect(words(html)).toContain("쓸 만한 자료를 찾지 못했어요.");
+    expect(words(html)).not.toMatch(/첫 의견|쓰지 못했어요|달라진 점/);
+  });
+  it("shared with someone: what was gathered and where it is from, as its owner sees it (#721 C18)", () => {
+    const theirs = render(upTo(1, { ...gathered(), owned: false, open: undefined }));
+    expect(materials(theirs)).toEqual(materials(render(upTo(1, gathered()))));
+    const plan = words(render(job({ ...waiting, ...gathered(), material: undefined, owned: false })));
+    expect(plan).toContain("자료를 먼저 모을지는 승인할 때 정해요.선반의 값이웃집의 사례");
+  });
+
   const waiting: Partial<DiscussionJob> = {
     status: "awaiting_approval",
     turns: [],
@@ -458,10 +564,10 @@ describe("the card", () => {
     const html = render(job(waiting));
     for (const p of PEOPLE) expect(html).toContain(`중요하게 보는 것: ${p.care}`);
     expect(html.match(/반대 맡음/g)).toHaveLength(1);
-    expect(html).toContain("예상 2분 · 최대 15분");
-    expect(html).toContain("첫 의견 → 묻기 → 답하기 → 고쳐 쓰기 → 달라진 점 → 정리");
+    expect(html).toContain("예상 5분 · 최대 15분");
+    expect(html).toContain("자료 모으기 → 첫 의견 → 묻기 → 답하기 → 고쳐 쓰기 → 달라진 점 → 정리");
     expect(html).toContain(
-      "세 사람이 저마다 의견을 쓰고, 서로 묻고 답한 뒤 고쳐 쓰고, 처음과 무엇이 달라졌는지 말해요. 더 나은 답 하나를 약속하지는 않아요. 주제에 적은 글과 모델이 아는 것만으로 쓰고, 웹이나 파일은 찾지 않아요. 승인하면 모델을 많아야 13번 불러요.",
+      "세 사람이 저마다 의견을 쓰고, 서로 묻고 답한 뒤 고쳐 쓰고, 처음과 무엇이 달라졌는지 말해요. 더 나은 답 하나를 약속하지는 않아요. 주제에 적은 글과 모은 자료, 모델이 아는 것으로 써요. 모두가 같은 자료를 봐요. 승인하면 모델을 많아야 14번 불러요.",
     );
     expect(html).toContain("discussion-approve");
   });
@@ -715,7 +821,7 @@ describe("the card as it is used", () => {
       value: string;
       disabled?: boolean;
       onChange: (e: object) => void;
-      onClick: () => void;
+      onClick: (e?: object) => void;
       onSubmit: (e: object) => void;
     };
     const props = (n: Node | undefined) =>
@@ -735,6 +841,15 @@ describe("the card as it is used", () => {
         nodes()
           .filter((n) => n.nodeName === "INPUT")
           .map((n) => props(n).value),
+      /** What is looked for on the web, as it stands in its box; typed over. */
+      sought: () =>
+        nodes()
+          .filter((n) => n.nodeName === "TEXTAREA")
+          .map((n) => props(n).value),
+      seek: async (value: string) => {
+        props(nodes().find((n) => n.nodeName === "TEXTAREA")).onChange({ target: { value } });
+        await tick();
+      },
       type: async (i: number, value: string) => {
         props(nodes().filter((n) => n.nodeName === "INPUT")[i]).onChange({ target: { value } });
         await tick();
@@ -892,7 +1007,7 @@ describe("the card as it is used", () => {
     expect(t.disabled()).toEqual(expect.arrayContaining(["1번째 사람 줄이기", "1번째 사람 빼기"]));
     for (let i = 0; i < 6; i++) await t.press("1번째 사람 늘리기");
     await t.press("3번째 사람 늘리기");
-    for (const s of ["함께 이야기할 사람 · 10명 (10명까지)", "열 사람이", "많아야 41번", "예상 4분"])
+    for (const s of ["함께 이야기할 사람 · 10명 (10명까지)", "열 사람이", "많아야 42번", "예상 7분"])
       expect(t.text()).toContain(s);
     expect(t.disabled()).toEqual([
       "1번째 사람 늘리기",
@@ -903,7 +1018,7 @@ describe("the card as it is used", () => {
     ]);
     expect(t.buttons()).not.toContain("+ 사람 추가");
     await t.press("1번째 사람 줄이기");
-    expect(t.text()).toContain("많아야 37번");
+    expect(t.text()).toContain("많아야 38번");
     expect(t.buttons()).toContain("+ 사람 추가");
 
     // A name that cannot be, with its number: why, and it is not approved.
@@ -926,7 +1041,56 @@ describe("the card as it is used", () => {
     expect(approve).toHaveBeenCalledWith("j1", {
       mode: "analyze",
       people: PEOPLE.map(({ name, care, against }, i) => ({ name, care, against, count: [6, 1, 2][i] })),
+      gather: [],
     });
+  });
+  it("gathered first unless the reader says not to, and what is looked for as they write it (#721 C14)", async () => {
+    const plan = { ...job().plan!, gather: GATHER };
+    vi.spyOn(discussion, "get").mockResolvedValue(job({ ...waiting, plan }));
+    const approve = vi.spyOn(discussion, "approve").mockReturnValue(new Promise(() => {}));
+    const t = await show();
+    expect(t.sought()).toEqual([GATHER.join("\n")]);
+    expect(t.text()).toContain("모델을 한 번 더 부르고, 그 안에서 검색 도구를 최대 12번 써요.");
+    for (const [lines, ok] of [
+      [Array(5).fill("줄"), true],
+      [Array(6).fill("줄"), false],
+      [["가".repeat(200)], true],
+      [["가".repeat(201)], false],
+    ] as [string[], boolean][]) {
+      await t.seek(lines.join("\n"));
+      expect(t.text().includes("찾을 것은 5줄까지, 한 줄에 200자까지 적어 주세요.")).toBe(!ok);
+      expect(t.disabled().includes("승인")).toBe(!ok);
+    }
+    await t.seek("  벽 선반의 값 \n\n조리대의 크기\n");
+    await t.press("승인");
+    expect(approve).toHaveBeenLastCalledWith("j1", { gather: ["벽 선반의 값", "조리대의 크기"] });
+  });
+  it("주어진 것만으로: said and asked for as before there was any gathering (#721 C14)", async () => {
+    const plan = { ...job().plan!, gather: GATHER };
+    vi.spyOn(discussion, "get").mockResolvedValue(job({ ...waiting, plan }));
+    const approve = vi.spyOn(discussion, "approve").mockResolvedValue(job({ ...waiting, plan }));
+    const t = await show();
+    await t.seek("줄\n".repeat(6));
+    await t.press("주어진 것만으로");
+    expect(t.sought()).toEqual([]);
+    for (const s of [
+      "예상 2분 · 최대 15분",
+      "세 사람이 저마다 의견을 쓰고, 서로 묻고 답한 뒤 고쳐 쓰고, 처음과 무엇이 달라졌는지 말해요. 더 나은 답 하나를 약속하지는 않아요. 주제에 적은 글과 모델이 아는 것만으로 쓰고, 웹이나 파일은 찾지 않아요. 승인하면 모델을 많아야 13번 불러요.",
+    ])
+      expect(t.text()).toContain(s);
+    expect(t.text()).toMatch(/(?<!→ )첫 의견 → 묻기 → 답하기 → 고쳐 쓰기 → 달라진 점 → 정리/);
+    expect(t.text()).not.toMatch(/검색 도구|줄까지/);
+    await t.press("승인");
+    expect(approve).toHaveBeenLastCalledWith("j1", {});
+    await t.press("고치기");
+    await t.press("고친 계획으로 승인");
+    expect(approve).toHaveBeenLastCalledWith("j1", {
+      mode: "analyze",
+      people: PEOPLE.map(({ name, care, against }) => ({ name, care, against, count: 1 })),
+    });
+    // What was written is there again.
+    await t.press("자료를 먼저 모으기");
+    expect(t.sought()).toEqual(["줄\n".repeat(6)]);
   });
   it("known to be off: the plan being edited is shown, 취소 alone; known to be on again, edited on from there (C21)", async () => {
     const get = vi.spyOn(discussion, "get").mockResolvedValue(job(waiting));

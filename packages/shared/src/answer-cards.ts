@@ -124,11 +124,19 @@ const DISCUSSION_CARD: AnswerCard<"card.discussion"> = {
         "e2e/discussion.spec.ts",
         "a new chat starts with a 토론; 390 and 1280 px wide, nothing is wider than the screen (C20)",
       ),
+      t(
+        "e2e/discussion.spec.ts",
+        "자료를 먼저 모으기: what is looked for edited, what is found under its number, and gone to from a text that names it (#721 C14–C18)",
+      ),
     ],
     T2: [
       t(
         "e2e/discussion.spec.ts",
         "without a closing, a person without a first thought, no document: each is said",
+      ),
+      t(
+        "e2e/discussion.spec.ts",
+        "nothing found: ended before anyone writes, and said so; 주어진 것만으로 then goes as ever (#721 C14, C17)",
       ),
     ],
     T3: NOT_WRITTEN,
@@ -145,9 +153,17 @@ const DISCUSSION_CARD: AnswerCard<"card.discussion"> = {
         `${SERVER}discussion.test.ts`,
         "a known value is not kept; one registered later leaves the card, the message and the document, the rest stays",
       ),
+      t(
+        `${SERVER}discussion.test.ts`,
+        "who it is shared with sees what was gathered and its addresses, never what is being read now",
+      ),
     ],
-    // Names of people that cannot be: said why, and not approved.
+    // Names of people, or lines to look for, that cannot be: said why, and not approved.
     T6: [
+      t(
+        `${WEB}discussion-card.test.ts`,
+        "gathered first unless the reader says not to, and what is looked for as they write it (#721 C14)",
+      ),
       t(
         "e2e/discussion.spec.ts",
         "asked back once, the answer makes a new plan; an edit undone; people who cannot be are not approved; 취소",

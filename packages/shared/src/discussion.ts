@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { ResearchErrorCode, ResearchStatus } from "./research.js";
+import { ResearchActivity, ResearchErrorCode, ResearchStatus } from "./research.js";
 
 /**
  * 토론 (#665, #721, docs/decisions/discussion.md): three to ten people, each caring about something else, write a first
@@ -30,6 +30,14 @@ export const DISCUSSION_LIMITS = {
   noteChars: 500,
   lineChars: 120,
   closingChars: 4000,
+  /** Gathering (#721 C14, C15): what is looked for, the tools' calls and the time of its one step, and what is kept. */
+  gatherLines: 5,
+  gatherLineChars: 200,
+  gatherCalls: 12,
+  gatherMs: 4 * 60_000,
+  materials: 12,
+  /** Added to the estimate (a guess). */
+  gatherMinutes: 3,
 } as const;
 
 /** What it is for: making something, or weighing something. */
@@ -59,6 +67,12 @@ const line = (n: number, why: string) =>
     .refine((s) => nameKey(s) !== "" && Array.from(s).length <= n, why);
 const NAME_RULE = `이름은 ${DISCUSSION_LIMITS.nameChars}자까지 한 줄로 적어 주세요. @와 콜론(:)은 쓸 수 없어요.`;
 const CARE_RULE = `중요하게 보는 것은 ${DISCUSSION_LIMITS.careChars}자까지 한 줄로 적어 주세요.`;
+
+const GATHER_RULE = `찾을 것은 ${DISCUSSION_LIMITS.gatherLines}줄까지, 한 줄에 ${DISCUSSION_LIMITS.gatherLineChars}자까지 적어 주세요.`;
+/** What is looked for on the web before anyone writes (#721 C14), one thing a line; none: what the topic asks for. */
+export const DiscussionGather = z
+  .array(line(DISCUSSION_LIMITS.gatherLineChars, GATHER_RULE))
+  .max(DISCUSSION_LIMITS.gatherLines, GATHER_RULE);
 
 /** How many one may be. */
 const Count = z.number().int().min(1).max(DISCUSSION_LIMITS.maxPeople);
@@ -161,7 +175,13 @@ export const DiscussionPlan = z.object({
       no: Count.optional(),
     }),
   ),
+  /** Of the people alone. */
   estimateMinutes: z.number().int().min(1),
+  /**
+   * What is looked for first (#721 C14). Before the approval, what the moderator proposes; after it, what was approved —
+   * without it nothing is gathered. (A plan from before has none.)
+   */
+  gather: z.array(z.string()).optional(),
 });
 export type DiscussionPlan = z.infer<typeof DiscussionPlan>;
 export type DiscussionPerson = DiscussionPlan["people"][number];
@@ -203,6 +223,45 @@ export const DiscussionAnswer = z.object({
 });
 export type DiscussionAnswer = z.infer<typeof DiscussionAnswer>;
 
+/**
+ * What was gathered (#721 C15, C16): each thing with the passage the server found in the page as it was fetched. Its
+ * number is its place from 1 — the same for everyone, and never another's later.
+ */
+export const DiscussionMaterial = z.object({
+  status: z.enum(["waiting", "running", "done"]),
+  /** When it was gathered; the rest is empty until then. */
+  at: z.number().int().nullable(),
+  items: z.array(
+    z.object({
+      /** In the model's words: only `quote` was looked for in the page. */
+      claim: z.string(),
+      quote: z.string(),
+      title: z.string(),
+      site: z.string(),
+      url: z.string(),
+      /** As the page says; null: it does not. */
+      publishedAt: z.string().nullable(),
+    }),
+  ),
+  /** Which lines of the plan's `gather` nothing was found for, by number, as the one who looked says. */
+  missing: z.array(z.number().int().min(1)),
+  /** How many were left out: their passage is not in the page. */
+  dropped: z.number().int().min(0),
+  /** Ended by the time, the calls or an error: it may not have come to all of it. */
+  cut: z.boolean(),
+});
+export type DiscussionMaterial = z.infer<typeof DiscussionMaterial>;
+
+/** How a text points at one (#721 C16): this form alone. */
+export const MATERIAL_REF = /\[자료 ?(\d+)\]/g;
+/** `text` with each number nothing was gathered under said to be none. */
+export const knownRefs = (text: string, count: number) =>
+  text.replace(MATERIAL_REF, (ref, n: string) => (+n >= 1 && +n <= count ? ref : "[없는 자료]"));
+
+/** The day a page says it is of, or none (also of one that cannot be read, or was masked). */
+export const materialDay = (publishedAt: string | null) =>
+  /^\d{4}-\d{2}-\d{2}/.exec(publishedAt ?? "")?.[0] ?? "날짜 없음";
+
 /** A discussion as the API returns it, to its owner and to who its conversation is shared with. */
 export const DiscussionJob = z.object({
   kind: z.literal("discussion"),
@@ -217,6 +276,10 @@ export const DiscussionJob = z.object({
   /** Null: one from before people asked each other (#721), or not approved yet. */
   asks: z.array(DiscussionAsk).nullable(),
   answers: z.array(DiscussionAnswer).nullable(),
+  /** None: approved to be written from what was given (or not approved yet). */
+  material: DiscussionMaterial.optional(),
+  /** The owner only, while it is gathered: the latest call of a tool. */
+  activity: ResearchActivity.nullable().optional(),
   /** Once done: whether the closing was written (it is the message's text), and the record document made. */
   closing: z.boolean(),
   document: z.boolean(),
@@ -307,10 +370,13 @@ export function movedText(turns: readonly DiscussionTurn[]): string {
     : `${n} 가운데 ${m}${moved === 1 ? "가" : "이"} 달라졌어요`;
 }
 
-export type DiscussionStage = "first" | "argue" | "ask" | "answer" | "revise" | "close";
+export type DiscussionStage = "gather" | "first" | "argue" | "ask" | "answer" | "revise" | "close";
 /** What an approved one is at, or was last. */
-export function stageOf(job: Pick<DiscussionJob, "status" | "turns" | "asks" | "answers">): DiscussionStage {
+export function stageOf(
+  job: Pick<DiscussionJob, "status" | "turns" | "asks" | "answers" | "material">,
+): DiscussionStage {
   if (job.status === "writing" || job.status === "done") return "close";
+  if (job.material && job.material.status !== "done") return "gather";
   const at = (list: readonly { status: DiscussionTurn["status"] }[]) => shownOf(list) < list.length;
   const round = (n: number) => job.turns.filter((t) => t.round === n);
   if (at(round(1))) return "first";
@@ -318,10 +384,13 @@ export function stageOf(job: Pick<DiscussionJob, "status" | "turns" | "asks" | "
   return at(job.asks ?? []) ? "ask" : at(job.answers ?? []) ? "answer" : "revise";
 }
 
-/** `POST /api/research/:id/approve` of a discussion: the plan as it is, or the kind and the people as edited. */
+/**
+ * `POST /api/research/:id/approve` of a discussion: the plan as it is, or the kind and the people as edited. `gather`:
+ * what is looked for first — without it (a page from before #721 C14 too) nothing is.
+ */
 export const ApproveDiscussionRequest = z.union([
-  z.object({ mode: DiscussionMode, people: DiscussionPeople }).strict(),
-  z.object({}).strict(),
+  z.object({ mode: DiscussionMode, people: DiscussionPeople, gather: DiscussionGather.optional() }).strict(),
+  z.object({ gather: DiscussionGather.optional() }).strict(),
 ]);
 export type ApproveDiscussionRequest = z.infer<typeof ApproveDiscussionRequest>;
 
@@ -340,3 +409,12 @@ export const DISCUSSION_FAILURE_TEXT: Record<ResearchErrorCode | "stopped", stri
   runtime_policy: "런타임이 허용된 범위를 벗어나 실행을 멈췄어요",
   stopped: "중지했어요",
 };
+
+/** … of this one (`code`: why it failed): with nothing gathered it did not come to the first opinions (#721 C17). */
+export const discussionFailure = (
+  code: ResearchErrorCode | "stopped",
+  material: DiscussionMaterial | undefined,
+): string =>
+  code === "no_findings" && material && !material.items.length
+    ? "쓸 만한 자료를 찾지 못했어요"
+    : DISCUSSION_FAILURE_TEXT[code];

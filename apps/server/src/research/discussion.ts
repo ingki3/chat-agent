@@ -2,8 +2,10 @@ import {
   DISCUSSION_LIMITS,
   DiscussionAnswer,
   DiscussionAsk,
+  DiscussionMaterial,
   DiscussionPlan,
   DiscussionTurn,
+  knownRefs,
   nameKey,
   personName,
   received,
@@ -25,6 +27,8 @@ import {
   CLOSING_MISSING,
   closingTurn,
   discussionPlanTurn,
+  gatherTurn,
+  missingLines,
   parseDiscussionPlan,
   personTurn,
   readAnswer,
@@ -36,13 +40,21 @@ import {
 } from "./discussion-text.js";
 import type { Live, RunCtx } from "./engine.js";
 import type { StepResult } from "./step.js";
-import type { DiscussionState, JobPatch, ResearchJobRow, ResearchStore } from "./store.js";
+import {
+  shown as activityShown,
+  type DiscussionState,
+  type JobPatch,
+  type LiveProgress,
+  type ResearchJobRow,
+  type ResearchStore,
+} from "./store.js";
 
 /**
  * 토론 (#665, docs/decisions/discussion.md): the stages of a job of `kind: "discussion"`, run by the 깊이 조사 engine (its
- * deadline, its stop, its restart, its saves). `planning`: the plan, or one question back. `researching`: the first
- * opinions, asking, answering and revising (#721), each person once per stage, a stage only once the one before it is
- * over. `writing`: the closing, then the record document, the card's message and `done` in one transaction. No step has a tool. Only a text whose step ended by itself
+ * deadline, its stop, its restart, its saves). `planning`: the plan, or one question back. `researching`: what is
+ * gathered on the web, if it was approved so (#721 C14), then the first opinions, asking, answering and revising, each
+ * person once per stage, a stage only once the one before it is over. `writing`: the closing, then the record document,
+ * the card's message and `done` in one transaction. No step but the gathering has a tool. Only a text whose step ended by itself
  * is one: what a limit, an error or a stop cut off is not written (`missing`). A page is told of nothing that is not
  * saved.
  */
@@ -58,8 +70,20 @@ export type DiscussionHost = {
   step(
     row: ResearchJobRow,
     ctx: RunCtx,
-    s: { name: string; prompt: DiscussionPromptId; text: () => string; ms: number; signal: AbortSignal },
+    s: {
+      name: string;
+      prompt: Exclude<DiscussionPromptId, "gather">;
+      text: () => string;
+      ms: number;
+      signal: AbortSignal;
+    },
   ): Promise<StepResult>;
+  /** The one step with tools (#721 C15): the web's that the owner has. None of them: it is not asked. */
+  gather(
+    row: ResearchJobRow,
+    ctx: RunCtx,
+    s: { text: () => string; ms: number; signal: AbortSignal; live: Live },
+  ): Promise<(Pick<DiscussionMaterial, "items" | "dropped"> & { step: StepResult }) | undefined>;
   save(id: string, patch: JobPatch, from: readonly ResearchStatus[], live: Live): boolean;
   fail(id: string, code: ResearchErrorCode, live: Live): void;
   /** Whether `live` is still the job's own execution, not stopped. */
@@ -97,10 +121,12 @@ export function discussionStateOf(row: Pick<ResearchJobRow, "state">): Discussio
   const asks = DiscussionAsk.array().safeParse(s?.asks);
   const answers = DiscussionAnswer.array().safeParse(s?.answers);
   const talked = asks.success && answers.success;
+  const found = DiscussionMaterial.safeParse(s?.material);
   return {
     turns: turns.success ? turns.data : [],
     asks: talked ? asks.data : null,
     answers: talked ? answers.data : null,
+    ...(found.success && { material: found.data }),
     closing: s?.closing === true,
     document: s?.document === true,
   };
@@ -115,7 +141,8 @@ const json = (text: string | null): unknown => {
   }
 };
 
-/** Everyone's texts, in the order they are read, none written yet. */
+const nothing = { at: null, items: [], missing: [], dropped: 0, cut: false };
+/** Everyone's texts, in the order they are read, none written yet; and what is to be gathered before them. */
 export const firstState = (plan: DiscussionPlan): DiscussionState => ({
   turns: ([1, 3] as const).flatMap((round) =>
     plan.people.map((p): DiscussionTurn => ({
@@ -130,6 +157,7 @@ export const firstState = (plan: DiscussionPlan): DiscussionState => ({
   ),
   asks: plan.people.map((p) => ({ person: p.id, status: "waiting", parts: [] })),
   answers: plan.people.map((p) => ({ person: p.id, status: "waiting", parts: [] })),
+  ...(plan.gather && { material: { status: "waiting", ...nothing } }),
   closing: false,
   document: false,
 });
@@ -141,7 +169,7 @@ export const firstState = (plan: DiscussionPlan): DiscussionState => ({
 function material(row: ResearchJobRow | undefined) {
   const plan = row && discussionPlanOf(row);
   if (!plan) throw new Error("the discussion is gone");
-  const { turns, asks, answers } = discussionStateOf(row);
+  const { turns, asks, answers, material: found } = discussionStateOf(row);
   const masked = storedJson({
     question: row.question,
     clarify:
@@ -152,6 +180,7 @@ function material(row: ResearchJobRow | undefined) {
     turns,
     asks: asks ?? [],
     answers: answers ?? [],
+    ...(found && { material: found }),
   });
   if (!masked.ok) throw new SecretBlocked();
   return masked.value;
@@ -207,7 +236,48 @@ export class Discussion {
     this.h.fail(row.id, "plan_failed", live);
   }
 
-  /** The four stages before the closing. */
+  /** The gathering, once (#721 C15–C17); whether the discussion goes on after it. */
+  private async gather(
+    row: ResearchJobRow,
+    live: Live,
+    state: DiscussionState,
+    left: number,
+    signal: AbortSignal,
+  ): Promise<boolean> {
+    const fail = (code: ResearchErrorCode) => {
+      this.h.fail(row.id, code, live);
+      return false;
+    };
+    const save = () => this.h.save(row.id, { state }, ["researching"], live);
+    let error: ResearchErrorCode | undefined;
+    // Gathered before a restart: as it was.
+    if (state.material?.status !== "done") {
+      const ctx = this.h.stepCtx(row);
+      if (typeof ctx === "string") return fail(ctx);
+      state.material = { status: "running", ...nothing };
+      if (!save()) return fail("runtime_error");
+      const made = await this.h.gather(row, ctx, {
+        text: () => gatherTurn(material(this.h.store.get(row.id))),
+        ms: Math.min(DISCUSSION_LIMITS.gatherMs, left),
+        signal,
+        live,
+      });
+      if (live.abort.signal.aborted) return false;
+      error = made?.step.error;
+      state.material = {
+        status: "done",
+        at: this.h.clock.now(),
+        items: made?.items ?? [],
+        missing: missingLines(made?.step.text ?? "", discussionPlanOf(row)?.gather?.length ?? 0),
+        dropped: made?.dropped ?? 0,
+        cut: !!made && made.step.ended !== "done",
+      };
+      if (!save()) return fail("runtime_error");
+    }
+    return state.material.items.length > 0 || fail(error ?? "no_findings");
+  }
+
+  /** The gathering and the four stages before the closing. */
   async talk(row: ResearchJobRow, live: Live): Promise<void> {
     const { clock } = this.h;
     const plan = discussionPlanOf(row);
@@ -221,6 +291,22 @@ export class Discussion {
     const end = row.deadlineAt - DISCUSSION_LIMITS.closingMs;
     const halt = new AbortController();
     const signal = anySignal(live.abort.signal, halt.signal, live.cap!.signal);
+    if (state.material && !(await this.gather(row, live, state, end - clock.now(), signal))) return;
+    /** What one wrote, its numbers of nothing that was gathered told as that (#721 C16). */
+    const refs = (text: string) => (state.material ? knownRefs(text, state.material.items.length) : text);
+    const inParts = <P extends { text: string }>(parts: P[]) =>
+      parts.map((p) => ({ ...p, text: refs(p.text) }));
+    const opinion = (n: 1 | 3) => (text: string) => {
+      const t = readTurn(text, n);
+      return (
+        t && {
+          line: refs(t.line),
+          body: refs(t.body),
+          changed: refs(t.changed),
+          objection: refs(t.objection),
+        }
+      );
+    };
     const save = () => this.h.save(row.id, { state }, ["researching"], live);
     /** Why the job cannot go on (its connection gone, the conversation switched, a text that could not be saved). */
     let broken: ResearchErrorCode | undefined;
@@ -278,7 +364,7 @@ export class Discussion {
       return !live.abort.signal.aborted && !broken;
     };
     const round = (n: 1 | 3) => turns.filter((t) => t.round === n);
-    if (!(await run("first", round(1), (text) => readTurn(text, 1)))) return;
+    if (!(await run("first", round(1), opinion(1)))) return;
     const has = new Set(
       round(1)
         .filter((t) => t.status === "done")
@@ -301,8 +387,8 @@ export class Discussion {
       const parts = readAsk(text, t.person, now, out);
       // Anyone's name is not by now as the writer was given it: sent to nobody, all of it the writer's own word.
       if (parts && calledBy(now) !== calledBy(given))
-        return { parts: [{ to: [], text: parts.map((p) => p.text).join("\n") }] };
-      return parts && { parts };
+        return { parts: inParts([{ to: [], text: parts.map((p) => p.text).join("\n") }]) };
+      return parts && { parts: inParts(parts) };
     });
     if (!asked) return;
     // Nobody asked them anything: nothing to write.
@@ -313,10 +399,10 @@ export class Discussion {
         text,
         received(asks, t.person).mine.map((q) => q.id),
       );
-      return parts && { parts };
+      return parts && { parts: inParts(parts) };
     });
     if (!answered) return;
-    if (!(await run("revise", round(3), (text) => readTurn(text, 3)))) return;
+    if (!(await run("revise", round(3), opinion(3)))) return;
     this.h.save(row.id, { status: "writing", state }, ["researching"], live);
   }
 
@@ -344,7 +430,8 @@ export class Discussion {
         signal: anySignal(live.abort.signal, live.cap!.signal),
       });
       if (live.abort.signal.aborted) return;
-      if (r.ended === "done") closing = readClosing(r.text);
+      const wrote = r.ended === "done" ? readClosing(r.text) : undefined;
+      closing = wrote && state.material ? knownRefs(wrote, state.material.items.length) : wrote;
     }
     let ok: boolean;
     try {
@@ -417,7 +504,10 @@ export class Discussion {
  * goes out; a text still being written when the job ended is one that was not written, and one that was not begun is
  * told as that: how far it came is seen in it.
  */
-export function toDiscussionJob(row: ResearchJobRow, opts: { owned: boolean; open: boolean }): DiscussionJob {
+export function toDiscussionJob(
+  row: ResearchJobRow,
+  opts: { owned: boolean; open: boolean; live?: LiveProgress | undefined },
+): DiscussionJob {
   const plan = discussionPlanOf(row);
   const state = discussionStateOf(row);
   const ended = RESEARCH_ENDED.has(row.status);
@@ -436,6 +526,11 @@ export function toDiscussionJob(row: ResearchJobRow, opts: { owned: boolean; ope
     turns: shown(state.turns),
     asks: state.asks && shown(state.asks),
     answers: state.answers && shown(state.answers),
+    ...(state.material && { material: state.material }),
+    // What is being read is the owner's to see (as a 깊이 조사's).
+    ...(opts.owned &&
+      !ended &&
+      state.material?.status === "running" && { activity: activityShown(opts.live?.activity.get("gather")) }),
     closing: state.closing,
     document: state.document,
     errorCode: (row.errorCode as ResearchErrorCode | null) ?? null,

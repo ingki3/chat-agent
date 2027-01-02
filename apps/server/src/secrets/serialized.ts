@@ -449,12 +449,16 @@ const SEGMENT = accepts(
 
 /**
  * A research checkpoint's body text (`JobState`): questions, notes' claims, quotes, titles and places, the outline. A
- * 토론's (`DiscussionState`, #665): each text's four fields, and the words alone of what was asked and answered (#721).
+ * 토론's (`DiscussionState`, #665): each text's four fields, and the words alone of what was asked, answered and
+ * gathered (#721).
  */
 const STATE_FREE: Free = {
   turns: [{ line: "text", body: "text", changed: "text", objection: "text" }],
   asks: [{ parts: [{ text: "text" }] }],
   answers: [{ parts: [{ text: "text" }] }],
+  material: {
+    items: [{ claim: "text", quote: "text", title: "text", site: "text", url: "text", publishedAt: "text" }],
+  },
   questions: [
     {
       question: "text",
@@ -474,7 +478,12 @@ const COLUMN: Readonly<Record<string, ColumnSpec>> = {
   "run_events.data": { schema: accepts(StreamEvent), free: EVENT_FREE },
   "research_jobs.plan": {
     schema: accepts(z.union([ResearchPlan, DiscussionPlan])),
-    free: { title: "text", subQuestions: [{ question: "text" }], people: [{ name: "text", care: "text" }] },
+    free: {
+      title: "text",
+      subQuestions: [{ question: "text" }],
+      people: [{ name: "text", care: "text" }],
+      gather: ["text"],
+    },
   },
   "research_jobs.state": { free: STATE_FREE },
   "compose_jobs.timeline_json": { schema: accepts(ComposeTimeline), free: { subtitles: [{ text: "text" }] } },

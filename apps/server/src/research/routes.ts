@@ -59,7 +59,8 @@ export function registerResearchRoutes(
 
   const view = (req: FastifyRequest, row: ResearchJobRow) => {
     const owned = row.ownerId === req.ctx.user!.id;
-    if (row.kind === "discussion") return toDiscussionJob(row, { owned, open: engine.discussionOpen });
+    if (row.kind === "discussion")
+      return toDiscussionJob(row, { owned, open: engine.discussionOpen, live: engine.progressOf(row.id) });
     return toResearchJob(row, {
       owned,
       now: now(),

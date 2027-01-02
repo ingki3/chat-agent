@@ -1,12 +1,17 @@
 import { useContext, useEffect, useRef, useState, type ReactNode } from "react";
+import { flushSync } from "react-dom";
 import {
-  DISCUSSION_FAILURE_TEXT,
   DISCUSSION_LIMITS,
+  discussionFailure,
+  DiscussionGather,
   DiscussionJob,
   DiscussionPeople,
   estimateMinutes,
   groupsOf,
+  hasMask,
   headcount,
+  MATERIAL_REF,
+  materialDay,
   movedText,
   nameKey,
   personName,
@@ -17,12 +22,15 @@ import {
   stageOf,
   unanswered,
   unchanged,
+  type ApproveDiscussionRequest,
   type DiscussionAnswer,
+  type DiscussionMaterial,
   type DiscussionMode,
   type DiscussionStage,
   type DiscussionTurn,
 } from "@agentlee/shared";
 import { ApiError, discussion, DISCUSSION_OFF_TEXT } from "../api.js";
+import { safeHref } from "../citations/segments.js";
 import { askErrorText } from "./discussion.js";
 import { Actions, Clarify, minutes, useAction, useJob, type JobKind } from "./ResearchCard.js";
 import { ThreadFollow } from "./scroll.js";
@@ -56,6 +64,7 @@ const STATUS_TEXT: Record<DiscussionJob["status"], string> = {
 /** A part of the card: a stage's texts, or what changed (written with the revised ones, shown after them). */
 type Section = Exclude<DiscussionStage, "close"> | "changed";
 const TITLE: Record<Section | "close", string> = {
+  gather: "자료 모으기",
   first: "첫 의견",
   ask: "묻기",
   answer: "답하기",
@@ -65,7 +74,14 @@ const TITLE: Record<Section | "close", string> = {
   close: "정리",
 };
 /** … of what is folded, with how many. */
-const FOLDED = { ...TITLE, ask: "질문", answer: "답", argue: "서로 따진 것", revise: "고쳐 쓴 의견" };
+const FOLDED = {
+  ...TITLE,
+  gather: "자료",
+  ask: "질문",
+  answer: "답",
+  argue: "서로 따진 것",
+  revise: "고쳐 쓴 의견",
+};
 const STEPS: Section[] = ["first", "ask", "answer", "revise", "changed"];
 /** One from before people asked each other. */
 const OLD_STEPS: Section[] = ["first", "argue", "revise", "changed"];
@@ -129,7 +145,12 @@ function PlanReview({ job, off }: { job: DiscussionJob; off: string | undefined 
       ...cur,
       ...d,
     }));
-  const approve = useAction(DISCUSSION, job, (d: Draft | null) => discussion.approve(job.id, d ?? {}));
+  /** Whether it is gathered first, and what is looked for, one a line (#721 C14): beside the draft, no edit of it. */
+  const [gather, setGather] = useState(true);
+  const [sought, setSought] = useState(plan.gather?.join("\n") ?? "");
+  const lines = sought.split("\n").flatMap((l) => l.trim() || []);
+  const unfit = gather ? DiscussionGather.safeParse(lines).error?.issues[0]?.message : undefined;
+  const approve = useAction(DISCUSSION, job, (d: ApproveDiscussionRequest) => discussion.approve(job.id, d));
   const refused = approve.error instanceof ApiError && approve.error.status === 400;
   const mode = (draft ?? plan).mode;
   const people: DiscussionPeople = draft?.people ?? plan.people;
@@ -150,8 +171,8 @@ function PlanReview({ job, off }: { job: DiscussionJob; off: string | undefined 
   return (
     <>
       <p className="small">
-        <strong data-testid="discussion-title">{plan.title}</strong> · 예상 {estimateMinutes(all)}분 · 최대
-        15분
+        <strong data-testid="discussion-title">{plan.title}</strong> · 예상{" "}
+        {estimateMinutes(all) + (gather ? DISCUSSION_LIMITS.gatherMinutes : 0)}분 · 최대 15분
       </p>
       {job.owned && !off ? (
         <div className="discussion-mode" role="group" aria-label="종류">
@@ -243,11 +264,70 @@ function PlanReview({ job, off }: { job: DiscussionJob; off: string | undefined 
           {issue.message}
         </p>
       )}
-      <p className="muted small">{[...STEPS, "close" as const].map((s) => TITLE[s]).join(" → ")}</p>
+      {job.owned && !off ? (
+        <div className="discussion-gather">
+          <div className="discussion-mode" role="group" aria-label="자료">
+            {[true, false].map((on) => (
+              <button
+                key={String(on)}
+                type="button"
+                className="small"
+                aria-pressed={gather === on}
+                onClick={() => setGather(on)}
+              >
+                {on ? "자료를 먼저 모으기" : "주어진 것만으로"}
+              </button>
+            ))}
+          </div>
+          {gather && (
+            <>
+              <label className="small">
+                웹에서 찾을 것{" "}
+                <span className="muted">(한 줄에 하나, 다섯 줄까지. 비우면 주제에 맞게 골라요)</span>
+                <textarea
+                  rows={Math.max(3, lines.length)}
+                  value={sought}
+                  onChange={(e) => setSought(e.target.value)}
+                  data-testid="discussion-sought"
+                />
+              </label>
+              <p className="muted small">
+                모델을 한 번 더 부르고, 그 안에서 검색 도구를 최대 {DISCUSSION_LIMITS.gatherCalls}번 써요. 쓸
+                만한 자료를 하나도 찾지 못하면 토론을 시작하지 않아요.
+              </p>
+            </>
+          )}
+          {unfit && (
+            <p className="small" role="status" data-testid="discussion-gather-rule">
+              {unfit}
+            </p>
+          )}
+        </div>
+      ) : (
+        <>
+          <p className="small">자료를 먼저 모을지는 승인할 때 정해요.</p>
+          {lines.length > 0 && (
+            <ul className="small" data-testid="discussion-sought">
+              {lines.map((l, i) => (
+                <li key={i}>{l}</li>
+              ))}
+            </ul>
+          )}
+        </>
+      )}
+      <p className="muted small">
+        {[...(gather ? (["gather"] as const) : []), ...STEPS, "close" as const]
+          .map((s) => TITLE[s])
+          .join(" → ")}
+      </p>
       <p className="muted small">
         {COUNT[all]} 사람이 저마다 의견을 쓰고, 서로 묻고 답한 뒤 고쳐 쓰고, 처음과 무엇이 달라졌는지 말해요.
-        더 나은 답 하나를 약속하지는 않아요. 주제에 적은 글과 모델이 아는 것만으로 쓰고, 웹이나 파일은 찾지
-        않아요. 승인하면 모델을 많아야 {all * 4 + 1}번 불러요. 화면을 닫아도 계속하고, 끝나면 알려 드려요.
+        더 나은 답 하나를 약속하지는 않아요.{" "}
+        {gather
+          ? "주제에 적은 글과 모은 자료, 모델이 아는 것으로 써요. 모두가 같은 자료를 봐요."
+          : "주제에 적은 글과 모델이 아는 것만으로 쓰고, 웹이나 파일은 찾지 않아요."}{" "}
+        승인하면 모델을 많아야 {all * 4 + 1 + Number(gather)}번 불러요. 화면을 닫아도 계속하고, 끝나면 알려
+        드려요.
       </p>
       {job.owned && (
         <div className="research-actions">
@@ -268,12 +348,13 @@ function PlanReview({ job, off }: { job: DiscussionJob; off: string | undefined 
             <button
               type="button"
               className="primary small"
-              disabled={approve.isPending || !!issue}
+              disabled={approve.isPending || !!issue || !!unfit}
               // Refused as written — edited or not (the plan's own people too): they are to be written again.
               onClick={() =>
-                approve.mutate(draft, {
-                  onError: (e) => void (e instanceof ApiError && e.status === 400 && edit()),
-                })
+                approve.mutate(
+                  { ...draft, ...(gather && { gather: lines }) },
+                  { onError: (e) => void (e instanceof ApiError && e.status === 400 && edit()) },
+                )
               }
               data-testid="discussion-approve"
             >
@@ -333,7 +414,14 @@ function Talk({ job, whole }: { job: DiscussionJob; whole: boolean }) {
   const people = job.plan?.people ?? [];
   const nameOf = (id: string) => personName(people.find((p) => p.id === id) ?? { name: "사람" });
   const groups = groupsOf(people);
-  const says = mentions([...people, ...groups].map(personName));
+  const { material } = job;
+  const items = material?.items ?? [];
+  const says = mentions([...people, ...groups].map(personName), items.length, (n, from) => {
+    release?.();
+    // Folded, it is not there to go to until this is drawn.
+    flushSync(() => setChosen((cur) => new Map([...cur, ["gather", 0]])));
+    jump(from.closest(".research-card")?.querySelector(`[data-material="${n}"]`), "center");
+  });
   /** One letter of the name, and for one of several the place among them. */
   const faceOf = (id: string) => {
     const turn = groups.map((g) => g.of.findIndex((p) => p.id === id) + 1).find((n) => n > 0);
@@ -367,6 +455,12 @@ function Talk({ job, whole }: { job: DiscussionJob; whole: boolean }) {
   const asks = job.asks ?? [];
   const answers = job.answers ?? [];
   const parts: Record<Section, () => Part> = {
+    gather: () => ({
+      id: "gather",
+      texts: items.map(() => ({ person: "", status: "done" })),
+      count: () => 1,
+      draw: (i) => <Material key={i} n={i + 1} m={items[i]!} />,
+    }),
     first: () => opinions("first", 1),
     argue: () => opinions("argue", 2),
     revise: () => opinions("revise", 3),
@@ -412,19 +506,21 @@ function Talk({ job, whole }: { job: DiscussionJob; whole: boolean }) {
   const idle = (id: Section, t: Text) =>
     noFirst.has(t.person) ? id !== "first" : id === "answer" && !received(asks, t.person).mine.length;
 
-  const steps = job.asks || !round(2).length ? STEPS : OLD_STEPS;
+  const talked = job.asks || !round(2).length ? STEPS : OLD_STEPS;
+  const steps: Section[] = material ? ["gather", ...talked] : talked;
   const at = now === "close" ? steps.length : now ? steps.indexOf(now) : -1;
   const wrote = (t: Text) => t.status === "done" && (!("parts" in t) || (t.parts as unknown[]).length > 0);
   /**
    * The last stage it came to, going or ended alike: one with a text that was begun, by who is not out (theirs are
-   * `missing` from the first stage's end on). The first, once approved, with none too: whose are missing (C15).
+   * `missing` from the first stage's end on). The first, once approved, with none too: whose are missing (C15) — but
+   * not before there is material to begin with (#721 C17).
    */
   const last = steps.reduce(
     (n, id, i) =>
       id !== "changed" && parts[id]().texts.some((t) => t.status !== "waiting" && !noFirst.has(t.person))
         ? i
         : n,
-    0,
+    material && material.status === "done" && items.length ? 1 : 0,
   );
   /** What changed is there once all have revised — or it ended, with a first line to show (#721 C6). */
   const compared = ended ? round(1).some(wrote) : now === "close";
@@ -450,11 +546,8 @@ function Talk({ job, whole }: { job: DiscussionJob; whole: boolean }) {
       step === "close"
         ? card.current?.closest(".research-card")?.nextElementSibling
         : card.current?.querySelector(`[data-stage="${step}"]`);
-    if (!(to instanceof HTMLElement)) return;
     release?.();
-    to.tabIndex = -1;
-    to.scrollIntoView({ block: "start" });
-    to.focus({ preventScroll: true });
+    jump(to, "start");
   };
 
   const going = now && now !== "close" ? parts[now]() : undefined;
@@ -474,14 +567,14 @@ function Talk({ job, whole }: { job: DiscussionJob; whole: boolean }) {
         ) : (
           <p data-testid="discussion-ended">
             {done
-              ? `${COUNT[people.length] ?? ""} 사람 · ${
+              ? `${COUNT[people.length] ?? ""} 사람 · ${items.length ? `자료 ${items.length}개 · ` : ""}${
                   job.asks
                     ? `질문 ${count("ask")}개 · 답 ${count("answer")}개`
                     : `글 ${job.turns.filter(wrote).length}개`
                 }`
               : job.status === "cancelled"
                 ? "취소했어요."
-                : `${DISCUSSION_FAILURE_TEXT[job.status === "stopped" ? "stopped" : (job.errorCode ?? "runtime_error")]}.`}
+                : `${discussionFailure(job.status === "stopped" ? "stopped" : (job.errorCode ?? "runtime_error"), material)}.`}
             {done && job.approvedAt && job.endedAt ? ` · ${minutes(job.endedAt - job.approvedAt)}` : ""}
           </p>
         )}
@@ -542,6 +635,7 @@ function Talk({ job, whole }: { job: DiscussionJob; whole: boolean }) {
             </h4>
             <ul className={p.id === "changed" ? "discussion-changes" : "discussion-turns"}>
               {p.texts.slice(folded, p.size).map((t, k) => {
+                if (p.id === "gather") return p.draw(folded + k);
                 const i = people.findIndex((x) => x.id === t.person);
                 const lost = t.status !== "done" && p.id !== "changed" && p.id !== "answer";
                 const alone = p.id === "answer" && !noFirst.has(t.person) && idle(p.id, t);
@@ -582,9 +676,15 @@ function Talk({ job, whole }: { job: DiscussionJob; whole: boolean }) {
                 );
               })}
             </ul>
+            {p.id === "gather" && <Lacking m={material!} lines={job.plan?.gather ?? []} />}
           </section>
         );
       })}
+      {now === "gather" && (
+        <p className="muted small" data-testid="discussion-gathering">
+          {job.activity?.label ?? "웹에서 자료를 찾고 있어요"}
+        </p>
+      )}
       {(left.length > 0 || now === "close") && (
         <p className="discussion-beside muted small" data-testid="discussion-writing">
           {left[0] && <strong>{nameOf(left[0].person)}</strong>}
@@ -603,13 +703,76 @@ function Talk({ job, whole }: { job: DiscussionJob; whole: boolean }) {
   );
 }
 
+/** Shown and focused: a part of the card, or what is after it. */
+function jump(to: Element | null | undefined, block: "start" | "center") {
+  if (!(to instanceof HTMLElement)) return;
+  to.tabIndex = -1;
+  to.scrollIntoView({ block });
+  to.focus({ preventScroll: true });
+}
+
+/** One thing that was gathered (#721 C16): what it says in the model's words, the page's own, and where it is from. */
+function Material({ n, m }: { n: number; m: DiscussionMaterial["items"][number] }) {
+  const href = hasMask(m.url) ? null : safeHref(m.url);
+  const title = m.title || m.site || "웹 페이지";
+  return (
+    <li className="discussion-material" data-material={n} data-testid="discussion-material">
+      <strong className="small">자료 {n}</strong>
+      <div className="md plain">{m.claim}</div>
+      <div className="discussion-quote small md plain">{m.quote}</div>
+      <span className="muted small">
+        {href ? (
+          <a href={href} target="_blank" rel="noopener noreferrer">
+            {title}
+          </a>
+        ) : (
+          title
+        )}{" "}
+        · {[m.site, materialDay(m.publishedAt)].filter(Boolean).join(" · ")}
+      </span>
+    </li>
+  );
+}
+/** What was not found, and that it was cut short. */
+function Lacking({ m, lines }: { m: DiscussionMaterial; lines: readonly string[] }) {
+  const missing = m.missing.flatMap((n) => lines[n - 1] ?? []);
+  return (
+    <div data-testid="discussion-lacking">
+      {missing.length > 0 && <Muted>찾지 못한 것: {missing.join(" / ")}</Muted>}
+      {m.cut && <Muted>모으다가 끊겨서 그때까지 확인한 것만 썼어요.</Muted>}
+    </div>
+  );
+}
+
 type Says = (text: string) => ReactNode;
 /**
- * Someone's words as they were written (no markup of theirs), each `@이름` of these people in them marked: found as names
+ * Someone's words as they were written (no markup of theirs), each `[자료 N]` of what was gathered a button that goes
+ * there (`open`), and each `@이름` of these people in them marked: found as names
  * are told apart (`nameKey`), the longest there is on its line, and never a part of a letter.
  * Everything they wrote is drawn by this, wherever it stands in the card.
  */
-function mentions(names: string[]): Says {
+function mentions(names: string[], count: number, open: (n: number, from: Element) => void): Says {
+  const refs = (text: string): ReactNode => {
+    const out: ReactNode[] = [];
+    let at = 0;
+    for (const m of text.matchAll(MATERIAL_REF)) {
+      const n = Number(m[1]);
+      if (n < 1 || n > count) continue;
+      out.push(
+        text.slice(at, m.index),
+        <button
+          key={m.index}
+          type="button"
+          className="discussion-ref"
+          onClick={(e) => open(n, e.currentTarget)}
+        >
+          {m[0]}
+        </button>,
+      );
+      at = m.index + m[0].length;
+    }
+    return out.length ? [...out, text.slice(at)] : text;
+  };
   const keys = new Set(names.map(nameKey));
   const most = Math.max(0, ...[...keys].map((k) => k.length));
   /** Where the name that begins at `from` ends; `from` when none does. */
@@ -630,7 +793,7 @@ function mentions(names: string[]): Says {
       const end = endOf(text, i + 1);
       if (end === i + 1) continue;
       out.push(
-        text.slice(at, i),
+        refs(text.slice(at, i)),
         <span key={i} className="discussion-at">
           {text.slice(i, end)}
         </span>,
@@ -640,7 +803,7 @@ function mentions(names: string[]): Says {
     return (
       <div className="md plain">
         {out}
-        {text.slice(at)}
+        {refs(text.slice(at))}
       </div>
     );
   };
