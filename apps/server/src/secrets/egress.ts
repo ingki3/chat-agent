@@ -98,8 +98,11 @@ export async function longTextsCarrySecret(
     allow(v);
     if (v.includes("\uFFFD")) inForms.fill(1); // what any broken sequence is read as
     shortest = Math.min(shortest, windowed(v).length);
-    longest = Math.max(longest, 2 * Buffer.byteLength(v.slice(0, MAX_KNOWN_LENGTH), "utf8"));
   }
+  const held = registry.copy(); // every value as it is matched: a long one in pieces
+  for (const v of config) held.add(v, { fresh: true });
+  for (const v of [...config, ...held.list()])
+    longest = Math.max(longest, 2 * Buffer.byteLength(v.slice(0, MAX_KNOWN_LENGTH), "utf8"));
   const overlap = longest + 64; // and the alignments of a run
   const piece = o.piece ?? PIECE;
   let batch: string[] = [];
@@ -128,7 +131,10 @@ export async function longTextsCarrySecret(
           if (end - from >= piece / 2) return { answer: "unchecked", grew };
           if (t[--from] !== "+") n++;
         }
-        if (/[\s\\%]/.test(t.slice(from, end))) return { answer: "unchecked", grew };
+        // In each reading the predicate takes of it (`carriesSecret`: as given, and as on the wire).
+        const shared = t.slice(from, end);
+        if (/[\s\\%]/.test(shared) || /\s/.test(Buffer.from(shared, "latin1").toString("utf8")))
+          return { answer: "unchecked", grew };
       }
     }
   return { answer: (await found()) ? "found" : "clean", grew };

@@ -31,9 +31,9 @@ export function registerVideoRoutes(
   const write = { config: { resource: { kind: KIND, action: "write" as const } } };
   const gone = (reply: FastifyReply) =>
     reply.code(403).header("Cache-Control", "no-store").send({ error: "forbidden" });
-  /** A refusal; with the card in it only for a caller still allowed to see it now (`allowed`). */
+  /** A refusal, whatever it says, only for a caller still allowed to see the card now (`allowed`). */
   const refused = (reply: FastifyReply, e: unknown, allowed?: () => boolean) => {
-    if (e instanceof VideoError && e.job && allowed && !allowed()) return gone(reply);
+    if (e instanceof VideoError && allowed && !allowed()) return gone(reply);
     if (e instanceof VideoError)
       return reply
         .code(e.status)

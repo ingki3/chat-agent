@@ -20,7 +20,7 @@ import { sanitizeRecord } from "../src/logging.js";
 import { McpService, SKILL_NET_BOOT, skillPolicy } from "../src/mcp/service.js";
 import type { SkillResult } from "@agentlee/mcp-tools";
 import { carriesSecret, EGRESS_WINDOW, longTextsCarrySecret, SEARCH_DECOY } from "../src/secrets/egress.js";
-import { KnownSecrets, knownSecrets } from "../src/secrets/known.js";
+import { KnownSecrets, knownSecrets, MAX_KNOWN_LENGTH } from "../src/secrets/known.js";
 import {
   blockedByEgress,
   duckDuckGoProvider,
@@ -1108,6 +1108,42 @@ describe("a text too long to ask about at once (#238): answered as the one predi
         expect([r.whole, r.answer !== "clean"], `${enc} ${part}`).toEqual([true, true]);
       }
     expect([...answers].sort()).toEqual(["found", "unchecked"]);
+  });
+
+  it("a boundary inside a form, however it is broken up: found, or unchecked — never clean", async () => {
+    const blanks = Array.from({ length: 0x10000 }, (_, c) => String.fromCharCode(c)).filter((c) =>
+      /\s/.test(c),
+    );
+    expect(blanks.length).toBeGreaterThan(20);
+    for (const [n, blank] of blanks.entries())
+      for (const gap of [
+        blank,
+        Buffer.from(blank).toString("latin1"),
+        `${Buffer.from(blank).toString("latin1")}+`,
+      ])
+        for (const part of [0.3, 0.5, 0.7]) {
+          const enc = ["hex", "base64", "base64url"][n % 3]!;
+          const form = ENCODINGS[enc]!(TOKEN.slice(10, 10 + EGRESS_WINDOW));
+          const half = form.length >> 1;
+          const broken = form.slice(0, half) + gap.repeat(400) + form.slice(half);
+          const text = base64(2 * piece - Math.floor(broken.length * part)) + broken + base64(1500);
+          const label = `U+${blank.charCodeAt(0).toString(16)} ${enc} ${gap.length} ${part}`;
+          const r = await judge(text, n % 2 ? HOLDERS.registered : HOLDERS.configured);
+          expect([r.whole, r.answer !== "clean"], label).toEqual([true, true]);
+        }
+  });
+
+  it("a boundary inside a part of a very long value: found, or unchecked — never clean", async () => {
+    const registry = new KnownSecrets();
+    const doc = JSON.stringify({ note: "a".repeat(MAX_KNOWN_LENGTH), more: "가나다라마바사아".repeat(2048) });
+    registry.addCredential(doc);
+    const form = Buffer.from(doc.slice(-MAX_KNOWN_LENGTH)).toString("hex");
+    const size = 256 * 1024;
+    for (const part of [0.4, 0.5, 0.6]) {
+      const text = base64(size - Math.floor(form.length * part)) + form + base64(1500);
+      const { answer } = await longTextsCarrySecret([text], { registry, piece: size });
+      expect([carriesSecret([text], { registry }), answer !== "clean"], String(part)).toEqual([true, true]);
+    }
   });
 
   it("an ordinary picture's text is checked to the end at the real size; what cannot be is unchecked", async () => {

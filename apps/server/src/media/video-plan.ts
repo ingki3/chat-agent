@@ -104,8 +104,8 @@ export type VideoPlanError =
  * - length: asked for — the shortest listed one at least that long, else the longest; not asked — the longest listed
  *   one at most the admin's default (8 s), else the shortest;
  * - resolution: asked for — it must be listed and ≤ 1080p; not asked — 720p if listed, else the lowest listed;
- * - aspect ratio: asked for — it must be listed (a model listing none takes none); not asked — 16:9 if listed, else
- *   the first listed, else none (the model's default).
+ * - aspect ratio: asked for — it must be listed (a model listing none takes none); not asked — with a first frame the
+ *   listed one closest to it, else 16:9 if listed, else the first listed; none listed — none (the model's default).
  * Then the bound for that length and resolution — none is `media_no_price`.
  */
 export function planVideo(

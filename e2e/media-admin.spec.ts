@@ -48,8 +48,15 @@ const saveKinds = async (
   });
   expect(saved.status(), await saved.text()).toBe(200);
 };
-/** A key of its own and these kinds on, by the admin's own requests. */
-async function mediaOn(admin: BrowserContext, baseURL: string, kinds: Record<string, unknown>) {
+/** A key of its own and these kinds on, by the admin's own requests — back off however the test ends (`afterEach`). */
+async function mediaOn(admin: BrowserContext, baseURL: string, kinds: Record<string, object>) {
+  closeOther = async () => {
+    try {
+      await mediaOff(admin, baseURL, kinds);
+    } finally {
+      await admin.close();
+    }
+  };
   const put = await admin.request.put("/api/admin/media/key", {
     headers: csrf(baseURL),
     data: {
@@ -60,12 +67,10 @@ async function mediaOn(admin: BrowserContext, baseURL: string, kinds: Record<str
   expect(put.status()).toBe(200);
   await saveKinds(admin, baseURL, (await put.json()) as MediaStatus, kinds);
 }
-/** Back off for the other specs: image and video off, the key removed. */
-async function mediaOff(admin: BrowserContext, baseURL: string) {
-  await saveKinds(admin, baseURL, await mediaStatus(admin), {
-    image: { enabled: false, model: "fixture/image-one" },
-    video: { enabled: false, model: "fixture/video-one" },
-  });
+/** Back off for the other specs: these kinds only, the key removed. */
+async function mediaOff(admin: BrowserContext, baseURL: string, kinds: Record<string, object>) {
+  const off = Object.entries(kinds).map(([k, v]) => [k, { ...v, enabled: false }]);
+  await saveKinds(admin, baseURL, await mediaStatus(admin), Object.fromEntries(off));
   const gone = await admin.request.delete("/api/admin/media/key", {
     headers: csrf(baseURL),
     data: { expectedGeneration: (await mediaStatus(admin)).key.generation },
@@ -453,7 +458,6 @@ test("stage 3: a video card is approved, follows its job and plays the video in 
 }, info) => {
   test.skip(info.project.name !== "desktop", "server-wide settings: one project writes them");
   const admin = await browser.newContext({ storageState: authFile(ADMIN), baseURL: baseURL! });
-  closeOther = () => admin.close();
   await mediaOn(admin, baseURL!, { video: { enabled: true, model: "fixture/video-one" } });
 
   await signIn(page, baseURL!, await newMember(browser, baseURL!, "media-video"));
@@ -507,8 +511,6 @@ test("stage 3: a video card is approved, follows its job and plays the video in 
   await expect(second.getByTestId("video-card-status")).toHaveText("승인을 기다려요");
   await second.getByTestId("video-card-dismiss").click();
   await expect(second.getByTestId("video-card-status")).toHaveText("닫았어요");
-
-  await mediaOff(admin, baseURL!);
 });
 
 /**
@@ -522,7 +524,6 @@ test("stage 3: a video from a picture — approved only with the picture on show
 }, info) => {
   test.skip(info.project.name !== "desktop", "server-wide settings: one project writes them");
   const admin = await browser.newContext({ storageState: authFile(ADMIN), baseURL: baseURL! });
-  closeOther = () => admin.close();
   await mediaOn(admin, baseURL!, {
     image: { enabled: true, model: "fixture/image-one" },
     video: { enabled: true, model: "fixture/video-one" },
@@ -570,8 +571,6 @@ test("stage 3: a video from a picture — approved only with the picture on show
   await expect(card.getByTestId("video-card-status")).toHaveText("완성됐어요", { timeout: 15_000 });
   await expect(frame).toHaveAttribute("data-state", "shown");
   await expect(frame).not.toContainText("승인하면");
-
-  await mediaOff(admin, baseURL!);
 });
 
 test("stage 3: the admin cannot choose a video model priced in tokens (no bound from a length)", async ({

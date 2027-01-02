@@ -649,7 +649,7 @@ export class MediaGenerator {
   /** The reference pictures (`reference.ts`), a refusal as this tool's. */
   private references(ctx: CallCtx, ids: readonly string[]): ReferencePicture[] {
     try {
-      return readReferences({ db: this.o.db, store: ctx.store, secrets: this.o.secrets }, ctx.scope, ids);
+      return readReferences({ store: ctx.store, secrets: this.o.secrets }, ctx.scope, ids);
     } catch (e) {
       throw e instanceof PictureError ? new MediaToolError(e.code) : e;
     }

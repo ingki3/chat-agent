@@ -10,6 +10,7 @@ import {
   FILE_LIMITS,
   type MediaSettings,
   type Run,
+  VIDEO_JOB_CODE_TEXT,
   type VideoJob,
 } from "@agentlee/shared";
 import { MEDIA_TOOLS, VIDEO_GENERATE_TOOL } from "@agentlee/mcp-tools/media";
@@ -3198,6 +3199,7 @@ describe("video_generate from a picture (#238, the first frame)", () => {
       t.db.$client
         .prepare("UPDATE messages SET active = 0 WHERE id = (SELECT message_id FROM files WHERE id = ?)")
         .run(fileId);
+    const lose = (fileId: string) => fs.rmSync(t.app.files!.pathOf(t.app.files!.get(fileId)!));
     /** Nothing went out and nothing was reserved (the image calls' own records aside). */
     const unsent = () => {
       expect(server.posts()).toHaveLength(0);
@@ -3209,7 +3211,22 @@ describe("video_generate from a picture (#238, the first frame)", () => {
       const frames = server.posts()[n]!.body!.frame_images as { image_url: { url: string } }[];
       return Buffer.from(frames[0]!.image_url.url.split(",")[1]!, "base64");
     };
-    return { ...t, server, now, conv, picture, card, card0, propose, say, hide, unsent, cards, sentPicture };
+    return {
+      ...t,
+      server,
+      now,
+      conv,
+      picture,
+      card,
+      card0,
+      propose,
+      say,
+      hide,
+      lose,
+      unsent,
+      cards,
+      sentPicture,
+    };
   };
   /** Runs `act` during the next check of a picture. */
   const whileChecking = (act: () => void) => {
@@ -3392,6 +3409,7 @@ describe("video_generate from a picture (#238, the first frame)", () => {
         job: { status: "expired", errorCode: "video_options_changed" },
       });
     }
+    expect(VIDEO_JOB_CODE_TEXT.video_options_changed).toContain("첫 장면");
     t.unsent();
   });
 
@@ -3537,6 +3555,9 @@ describe("video_generate from a picture (#238, the first frame)", () => {
     expect(await t.propose(up)).toMatchObject({ ok: false, code: "media_changed" });
     whileChecking(() => void t.hide(up));
     expect(await t.propose(up)).toMatchObject({ ok: false, code: "media_reference_invalid" });
+    const lost = await t.picture();
+    whileChecking(() => t.lose(lost));
+    expect(await t.propose(lost)).toMatchObject({ ok: false, code: "media_reference_invalid" });
     expect(t.cards()).toBe(0);
   });
 
@@ -3556,6 +3577,11 @@ describe("video_generate from a picture (#238, the first frame)", () => {
     const hidden = await t.card(up);
     whileChecking(() => void t.hide(up));
     expect((await t.say(hidden, up)).json()).toMatchObject(FRAME_GONE);
+    // Its stored file gone, its row still there.
+    const other = await t.picture();
+    const lost = await t.card(other);
+    whileChecking(() => t.lose(other));
+    expect((await t.say(lost, other)).json()).toMatchObject(FRAME_GONE);
     t.unsent();
   });
 
@@ -3611,11 +3637,13 @@ describe("video_generate from a picture (#238, the first frame)", () => {
   });
 
   it("C7-3b: access is looked at again before the approval ends: 403 without the card, the card as it was", async () => {
-    for (const how of ["dearer", "gone", "blocked", "added"]) {
-      const t = await begin();
+    for (const how of ["dearer", "gone", "blocked", "added", "not looked up", "not looked up, no picture"]) {
+      let onLookup = () => {};
+      const t = await begin({ catalog: () => (onLookup(), [t.now.model]) });
       const value = synthetic();
       const up = await t.picture(png(chunk("tEXt", Buffer.from(`Comment\0${value}`))));
-      const id = await t.card(up);
+      const pictured = how !== "not looked up, no picture";
+      const id = pictured ? await t.card(up) : (await t.card0()).jobId;
       const before = t.job(id);
       if (how === "dearer") t.now.model = { ...PICTURED, pricing_skus: { duration_seconds: "0.9" } };
       if (how === "blocked") knownSecrets.add(value, { fresh: true });
@@ -3626,7 +3654,19 @@ describe("video_generate from a picture (#238, the first frame)", () => {
         if (how === "added") knownSecrets.add(value, { fresh: true });
         ahead = 31 * 24 * 3600_000;
       });
-      const r = await t.say(id, up);
+      if (how.startsWith("not looked up")) {
+        onLookup = () => {
+          throw new TypeError("fetch failed");
+        };
+        const seen = pictured ? up : undefined;
+        // Still allowed: told that the lookup failed.
+        expect((await t.approve(id, 0, undefined, seen)).json(), how).toEqual({
+          error: "video_lookup_failed",
+        });
+        const fail = onLookup;
+        onLookup = () => ((ahead = 31 * 24 * 3600_000), fail());
+      }
+      const r = await t.approve(id, 0, undefined, pictured ? up : undefined);
       expect([r.statusCode, r.json()], how).toEqual(FORBIDDEN);
       expect(t.job(id), how).toEqual(before);
       t.unsent();
@@ -3674,9 +3714,9 @@ describe("video_generate from a picture (#238, the first frame)", () => {
     expect(t.usage().filter((u) => u.s === "video_job")).toHaveLength(1);
   });
 
-  it("the submit with a picture: a 4xx releases the bound; a 5xx or no answer keeps it — never sent again", async () => {
-    let status = 400;
-    const t = await begin({ submit: () => Response.json({ error: { code: status } }, { status }) });
+  it("the submit with a picture: a 4xx releases the bound; a 5xx, a lost answer or none in time keeps it — never sent again", async () => {
+    let answer = (): Response => Response.json({ error: { code: 400 } }, { status: 400 });
+    const t = await begin({ submit: () => answer() });
     const up = await t.picture();
     const refused = await t.card(up);
     expect((await t.say(refused, up)).json()).toMatchObject({
@@ -3684,20 +3724,35 @@ describe("video_generate from a picture (#238, the first frame)", () => {
       errorCode: "video_rejected",
     });
     expect(t.usage().filter((u) => u.s !== "settled")).toEqual([]);
-    status = 503;
-    const lost = await t.card(up);
-    expect((await t.say(lost, up)).json()).toMatchObject({
-      status: "failed",
-      errorCode: "video_unconfirmed",
-    });
-    await t.drive(lost);
-    expect(
-      t
-        .usage()
-        .filter((u) => u.s === "unconfirmed")
-        .map((u) => u.e),
-    ).toEqual([VEO_8S_MICROS]);
-    expect(t.server.posts()).toHaveLength(2);
+    const kept: number[] = [];
+    for (const lose of [
+      () => Response.json({ error: { code: 503 } }, { status: 503 }),
+      () => {
+        throw new TypeError("fetch failed");
+      },
+      () => {
+        throw new DOMException("The operation was aborted due to timeout", "TimeoutError");
+      },
+    ]) {
+      answer = lose;
+      const lost = await t.card(up);
+      expect((await t.say(lost, up)).json()).toMatchObject({
+        status: "failed",
+        errorCode: "video_unconfirmed",
+      });
+      t.dueNow();
+      await t.drive(lost);
+      // The same card again: refused, nothing goes.
+      expect((await t.say(lost, up, t.job(lost).version)).statusCode).toBe(409);
+      kept.push(VEO_8S_MICROS);
+      expect(
+        t
+          .usage()
+          .filter((u) => u.s === "unconfirmed")
+          .map((u) => u.e),
+      ).toEqual(kept);
+      expect(t.server.posts()).toHaveLength(1 + kept.length);
+    }
   });
 
   it("restart while a picture is being sent: never sent again, the bound kept", async () => {

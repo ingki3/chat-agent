@@ -1,9 +1,6 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
-import { and, eq } from "drizzle-orm";
 import { MEDIA_TOOL_LIMITS, type FileKind } from "@agentlee/shared";
-import type { Db } from "../db/client.js";
-import { messages } from "../db/schema.js";
 import type { FileRow, FileStore } from "../files/store.js";
 import { carriesSecret } from "../secrets/egress.js";
 import { MIN_KNOWN_LENGTH } from "../secrets/known.js";
@@ -59,24 +56,18 @@ export type ReferencePicture = {
   megapixels: number;
 };
 
-type Source = { db: Db; store: FileStore };
+type Source = { store: FileStore };
 type Who = { userId: string; conversationId: string };
 const bad = () => new PictureError("media_reference_invalid");
 
 /** The file when it is this user's and conversation's sent png·jpg·webp picture on show (never a web picture's copy). */
 export function usablePicture(o: Source, who: Who, id: string, maxBytes: number): FileRow | undefined {
   const f = o.store.get(id);
-  if (!f || f.userId !== who.userId || f.conversationId !== who.conversationId || !f.messageId)
-    return undefined;
-  const m = o.db
-    .select({ active: messages.active })
-    .from(messages)
-    .where(and(eq(messages.id, f.messageId), eq(messages.conversationId, who.conversationId)))
-    .get();
-  if (!m?.active || !REFERENCE_KINDS.has(f.kind) || f.bytes > maxBytes) return undefined;
+  if (!f || f.userId !== who.userId || f.conversationId !== who.conversationId) return undefined;
+  if (!o.store.isActiveAttachment(f) || !REFERENCE_KINDS.has(f.kind) || f.bytes > maxBytes) return undefined;
   // A web picture's copy (#307 확정 4, `web_images`): never sent on to an outside generation model — in a fork
   // too (the copy keeps the mark).
-  return o.db.$client.prepare("SELECT 1 FROM web_images WHERE file_id = ?").get(f.id) ? undefined : f;
+  return o.store.isWebImage(f.id) ? undefined : f;
 }
 
 /** A usable picture read, hash-checked and stripped (`strip.ts`) — not yet checked for secrets: the caller's. */

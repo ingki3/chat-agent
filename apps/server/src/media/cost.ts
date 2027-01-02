@@ -229,7 +229,7 @@ export type VideoPricing =
 
 /**
  * One SKU read: a per-second price (USD) and the resolution tier it is for (null: every tier, the unsuffixed one), or
- * `ignored` (an input never sent), or `unknown` (a unit this server cannot bound: `video_tokens`, megapixels, …).
+ * `ignored` (an input never sent), `image` (a per-picture price), or `unknown` (a unit this server cannot bound: `video_tokens`, megapixels, …).
  */
 function videoSku(
   key: string,
@@ -271,8 +271,9 @@ export function videoRates(skus: unknown): { usdPerSec: number; tier: string | n
 /**
  * A video job's upper bound (USD) from its model's `pricing_skus` (user decision 1: only models priced per second):
  * the dearest per-second SKU that can apply to the resolution asked for — its own tier's and the unsuffixed ones,
- * every sound and long-length variant (the server never says whether to make sound) — times the length, at least the
- * model's `minimum_cents_per_generation`, times `COST_MARGIN`. SKUs of inputs never sent are left out. Any other SKU
+ * every sound and long-length variant (the server never says whether to make sound) — times the length, with a first
+ * frame (`firstFrame`) plus every per-picture SKU, at least the model's `minimum_cents_per_generation`, times
+ * `COST_MARGIN`. SKUs of inputs never sent are left out (without a first frame the per-picture ones too). Any other SKU
  * this server cannot read (`video_tokens*`, per megapixel, a price that is not a number or negative) means no bound
  * (null): the model is refused when chosen and before any request.
  */

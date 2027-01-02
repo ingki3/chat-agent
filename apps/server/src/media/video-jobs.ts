@@ -583,18 +583,21 @@ export class VideoJobs {
     const store = this.o.files();
     if (!store) throw new VideoError("video_engine_unavailable", 503);
     try {
-      return loadPicture({ db: this.o.db, store }, who, fileId, VIDEO_LIMITS.frameBytes);
+      return loadPicture({ store }, who, fileId, VIDEO_LIMITS.frameBytes);
     } catch (e) {
       if (e instanceof PictureError) return undefined;
       throw e;
     }
   }
 
-  /** Whether the picture read before is still a usable one of this conversation, the same bytes. */
+  /** Whether the picture read before is still a usable one of this conversation, its stored file there too. */
   private stillUsable(who: { userId: string; conversationId: string }, fileId: string, sha256: string) {
     const store = this.o.files();
     if (!store) throw new VideoError("video_engine_unavailable", 503);
-    return usablePicture({ db: this.o.db, store }, who, fileId, VIDEO_LIMITS.frameBytes)?.sha256 === sha256;
+    const f = usablePicture({ store }, who, fileId, VIDEO_LIMITS.frameBytes);
+    const fd = f?.sha256 === sha256 ? store.open(f) : undefined;
+    if (fd !== undefined) fs.closeSync(fd);
+    return fd !== undefined;
   }
 
   /** The submit's body: exactly what is checked and sent. */

@@ -159,7 +159,7 @@ export const VIDEO_JOB_CODE_TEXT: Record<VideoJobCode, string> = {
   video_card_expired: "24시간 안에 승인하지 않아 카드가 만료됐어요. 다시 요청해 주세요.",
   video_settings_changed: "그사이 관리자가 영상 설정·모델·키를 바꿔 카드가 만료됐어요. 다시 요청해 주세요.",
   video_options_changed:
-    "모델이 이 길이·해상도·화면비를 더 지원하지 않거나 비용 상한을 정할 수 없게 돼 카드가 만료됐어요.",
+    "모델이 이 길이·해상도·화면비나 첫 장면 그림을 더 지원하지 않거나 비용 상한을 정할 수 없게 돼 카드가 만료됐어요.",
   video_blocked: "보낼 수 없는 내용(비밀값)이 들어 있어 보내지 않았어요.",
   video_frame_unavailable: "첫 장면으로 고른 그림을 지금은 쓸 수 없어 보내지 않았어요. 다시 요청해 주세요.",
   video_rejected: "OpenRouter가 이 요청을 받지 않았어요.",
