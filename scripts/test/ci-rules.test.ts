@@ -103,9 +103,10 @@ const HEAVY = "--project=desktop-heavy --project=mobile-heavy";
 const E2E_ROWS = [
   ...Array.from({ length: E2E_SPLIT }, (_, k) => [
     `${k + 1}-of-${E2E_SPLIT}`,
-    `${PLAIN} --grep-invert @slow --shard=${k + 1}/${E2E_SPLIT}`,
+    `${PLAIN} --grep-invert '@slow|motion.spec' --shard=${k + 1}/${E2E_SPLIT}`,
   ]),
   ["slow", `${PLAIN} --grep @slow`],
+  ["motion", `${PLAIN} --grep-invert @slow --grep motion.spec`],
   ["heavy", `${HEAVY} --grep-invert @big-upload`],
   ["big-upload", `${HEAVY} --grep @big-upload --retries=0`],
   ["meeting-tab", "--project=meeting-tab --project=meeting-system"],
@@ -258,11 +259,13 @@ describe("ci.yml (#377)", () => {
   });
 
   it("T6: the e2e shards of desktop and mobile leave the @slow tests out; the slow shards take only those", () => {
-    for (const row of job("e2e-shard").match(
-      /\{ id: "[^"]+", args: "--project=desktop --project=mobile[^"]*"/g,
-    ) ?? []) {
+    const rows = job("e2e-shard").match(
+      /\{\s+id: "[^"]+",\s+args: "--project=desktop --project=mobile [^"]*"/g,
+    );
+    expect(rows).toHaveLength(E2E_SPLIT + 2);
+    for (const row of rows!) {
       if (/id: "slow/.test(row)) expect(row).toContain("--grep @slow");
-      else expect(row).toContain("--grep-invert @slow");
+      else expect(row).toMatch(/--grep-invert '?@slow[ |]/);
     }
     expect(job("e2e-shard")).toContain(
       '{ id: "slow", args: "--project=desktop --project=mobile --grep @slow" }',
@@ -273,9 +276,14 @@ describe("ci.yml (#377)", () => {
     expect(e2eRows(ci)).toEqual(E2E_ROWS);
   });
 
-  const row = (id: string) => new RegExp(`\\n {10}- \\{ id: "${id}",[^\\n]*`);
+  it("C10/T5: what the motion row takes by name, and the others leave out, is one file", () => {
+    const files = execFileSync("git", ["ls-files", "e2e"], { cwd: root }).toString().split("\n");
+    expect(files.filter((f) => /motion.spec/.test(f))).toEqual(["e2e/motion.spec.ts"]);
+  });
+
+  const row = (id: string) => new RegExp(`\\n {10}- \\{\\s+id: "${id}",[^}]*\\}`);
   it.each([
-    ["a part left out as a comment", row("3-of-14"), (r: string) => r.replace("- {", "# - {")],
+    ["a part left out as a comment", row("3-of-14"), (r: string) => r.replace(/\n {10}/g, "$&# ")],
     ["the slow row left out as a comment", row("slow"), (r: string) => r.replace("- {", "# - {")],
     ["a part gone", row("3-of-14"), () => ""],
     ["a part twice", row("3-of-14"), (r: string) => r.replace("3/14", "4/14")],

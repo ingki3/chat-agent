@@ -168,23 +168,71 @@ jobs:
       # A new row: docs/ops.md §57.2.
       matrix:
         include:
-          # desktop and mobile, without the tests over 20 s (T6, tag `@slow`), a fourteenth each.
-          - { id: "1-of-14", args: "--project=desktop --project=mobile --grep-invert @slow --shard=1/14" }
-          - { id: "2-of-14", args: "--project=desktop --project=mobile --grep-invert @slow --shard=2/14" }
-          - { id: "3-of-14", args: "--project=desktop --project=mobile --grep-invert @slow --shard=3/14" }
-          - { id: "4-of-14", args: "--project=desktop --project=mobile --grep-invert @slow --shard=4/14" }
-          - { id: "5-of-14", args: "--project=desktop --project=mobile --grep-invert @slow --shard=5/14" }
-          - { id: "6-of-14", args: "--project=desktop --project=mobile --grep-invert @slow --shard=6/14" }
-          - { id: "7-of-14", args: "--project=desktop --project=mobile --grep-invert @slow --shard=7/14" }
-          - { id: "8-of-14", args: "--project=desktop --project=mobile --grep-invert @slow --shard=8/14" }
-          - { id: "9-of-14", args: "--project=desktop --project=mobile --grep-invert @slow --shard=9/14" }
-          - { id: "10-of-14", args: "--project=desktop --project=mobile --grep-invert @slow --shard=10/14" }
-          - { id: "11-of-14", args: "--project=desktop --project=mobile --grep-invert @slow --shard=11/14" }
-          - { id: "12-of-14", args: "--project=desktop --project=mobile --grep-invert @slow --shard=12/14" }
-          - { id: "13-of-14", args: "--project=desktop --project=mobile --grep-invert @slow --shard=13/14" }
-          - { id: "14-of-14", args: "--project=desktop --project=mobile --grep-invert @slow --shard=14/14" }
+          # desktop and mobile, without the tests over 20 s (T6, tag `@slow`) and the file with a shard of its own below,
+          # a fourteenth each.
+          - {
+              id: "1-of-14",
+              args: "--project=desktop --project=mobile --grep-invert '@slow|motion.spec' --shard=1/14",
+            }
+          - {
+              id: "2-of-14",
+              args: "--project=desktop --project=mobile --grep-invert '@slow|motion.spec' --shard=2/14",
+            }
+          - {
+              id: "3-of-14",
+              args: "--project=desktop --project=mobile --grep-invert '@slow|motion.spec' --shard=3/14",
+            }
+          - {
+              id: "4-of-14",
+              args: "--project=desktop --project=mobile --grep-invert '@slow|motion.spec' --shard=4/14",
+            }
+          - {
+              id: "5-of-14",
+              args: "--project=desktop --project=mobile --grep-invert '@slow|motion.spec' --shard=5/14",
+            }
+          - {
+              id: "6-of-14",
+              args: "--project=desktop --project=mobile --grep-invert '@slow|motion.spec' --shard=6/14",
+            }
+          - {
+              id: "7-of-14",
+              args: "--project=desktop --project=mobile --grep-invert '@slow|motion.spec' --shard=7/14",
+            }
+          - {
+              id: "8-of-14",
+              args: "--project=desktop --project=mobile --grep-invert '@slow|motion.spec' --shard=8/14",
+            }
+          - {
+              id: "9-of-14",
+              args: "--project=desktop --project=mobile --grep-invert '@slow|motion.spec' --shard=9/14",
+            }
+          - {
+              id: "10-of-14",
+              args: "--project=desktop --project=mobile --grep-invert '@slow|motion.spec' --shard=10/14",
+            }
+          - {
+              id: "11-of-14",
+              args: "--project=desktop --project=mobile --grep-invert '@slow|motion.spec' --shard=11/14",
+            }
+          - {
+              id: "12-of-14",
+              args: "--project=desktop --project=mobile --grep-invert '@slow|motion.spec' --shard=12/14",
+            }
+          - {
+              id: "13-of-14",
+              args: "--project=desktop --project=mobile --grep-invert '@slow|motion.spec' --shard=13/14",
+            }
+          - {
+              id: "14-of-14",
+              args: "--project=desktop --project=mobile --grep-invert '@slow|motion.spec' --shard=14/14",
+            }
           # desktop and mobile, the tests over 20 s (T6, tag `@slow`, each with its own time limit).
           - { id: "slow", args: "--project=desktop --project=mobile --grep @slow" }
+          # Moving pictures in the chat and their MP4 (#758).
+          - {
+              id: "motion",
+              args: "--project=desktop --project=mobile --grep-invert @slow --grep motion.spec",
+            }
           # The @heavy tests on a server of their own (they never share it with the timing-sensitive specs, #150).
           - {
               id: "heavy",
