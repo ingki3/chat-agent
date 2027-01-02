@@ -243,6 +243,10 @@ it("the conversation read again has no page of a picture in it, other documents'
   expect(again.body).not.toContain("지어낸 글");
   const answer = again.json<{ items: Message[] }>().items.at(-1)!;
   expect(inputs(answer.parts)).toEqual(["[숨김]", "[숨김]", ...others]);
+  // With no value registered at all, the same (the app registers its sessions').
+  knownSecrets.clear();
+  const alone = w.app.conversations!.read(w.app.conversations!.messageById(answer.id)!);
+  expect(inputs(alone.parts)).toEqual(["[숨김]", "[숨김]", ...others]);
   // Nor has an answer under way, as a screen that comes back to it reads it.
   const run = w.db.$client.prepare("select id from runs").get() as { id: string };
   const replay = w.app.runs!.eventsAfter(run.id, 0);
