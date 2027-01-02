@@ -13,13 +13,16 @@ import { inCell, rng } from "../../server/test/helpers/cell-breaks.js";
 const app = (text: string, props: object = {}) =>
   renderToStaticMarkup(createElement(Markdown, { text, ...props }));
 const server = (text: string) => markdownHtml(text, false, true);
-/** The last body cell, with what the two renderers only write differently made the same. */
-const td = (html: string) =>
-  [...html.matchAll(/<td>([^]*?)<\/td>/g)]
-    .at(-1)![1]!
-    .replace(/<br ?\/?>/gi, "<br>")
-    .replace(/ (target|rel|class)="[^"]*"/g, "")
-    .replace(/&#x27;/g, "'");
+/** The last cell of each body row, with what the two renderers only write differently made the same. */
+const lastCells = (html: string) =>
+  [...html.matchAll(/<td>([^]*?)<\/td>\s*<\/tr>/g)].map((m) =>
+    m[1]!
+      .replace(/^[^]*<td>/, "")
+      .replace(/<br ?\/?>/gi, "<br>")
+      .replace(/ (target|rel|class)="[^"]*"/g, "")
+      .replace(/&#x27;/g, "'"),
+  );
+const td = (html: string) => lastCells(html).at(-1)!;
 
 /** [what is written in the cell, what the cell holds]. */
 const BREAKS: [string, string][] = [
@@ -98,12 +101,20 @@ describe("a table cell's <br> (#598)", () => {
     const pieces = ["<br>", "<br/>", "<BR />", "<br >", "`", "`", " ", "  ", "\t", "가", "**", "["];
     pieces.push("](https://e.com/a)", "![", "<b>", "&lt;br&gt;");
     let broken = 0;
-    for (let k = 0; k < 1000; k++) {
-      let cell = "x";
-      for (let j = 2 + next(8); j; j--) cell += pieces[next(pieces.length)];
-      const page = td(server(inCell(`${cell}y`)));
-      expect(td(app(inCell(`${cell}y`))), JSON.stringify(cell)).toBe(page);
-      if (page.includes("<br>")) broken++;
+    // 50 rows to a table: most of the time goes to setting up a render, not to a cell (#325).
+    for (let k = 0; k < 1000; k += 50) {
+      const cells = Array.from({ length: 50 }, () => {
+        let cell = "x";
+        for (let j = 2 + next(8); j; j--) cell += pieces[next(pieces.length)];
+        return `${cell}y`;
+      });
+      const table = inCell(cells.join(" |\n| x | "));
+      const [inApp, onPage] = [lastCells(app(table)), lastCells(server(table))];
+      expect([inApp.length, onPage.length]).toEqual([50, 50]);
+      for (const [i, cell] of cells.entries()) {
+        expect(inApp[i], JSON.stringify(cell)).toBe(onPage[i]);
+        if (onPage[i]!.includes("<br>")) broken++;
+      }
     }
     expect(broken).toBeGreaterThan(300);
   });

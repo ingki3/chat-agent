@@ -966,6 +966,8 @@ describe("compose_video: the call and the queue", () => {
     });
     t.app.media!.settings.set(composeOn());
     expect(names()).toContain("compose_video");
+    // A scheduled run (a skill scope) never has it, nor the story rules in its description (#238 4-2).
+    expect(t.app.mcp!.toolNamesFor(t.f.users.owner.id, [])).not.toContain("compose_video");
     // A stored settings row from before stage 4 (no compose fields) reads with the defaults.
     new SettingsStore(t.db, crypto.randomBytes(32)).set(
       MEDIA_SETTINGS_KEY,
