@@ -3,6 +3,7 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link } from "react-router";
 import type { MemoryProposal } from "@agentlee/shared";
 import { usePart } from "../closed.js";
+import { pressFailed } from "../press-failed.js";
 import {
   answerLost,
   ApiError,
@@ -58,16 +59,13 @@ export function MemoryCard({ id }: { id: string }) {
       setDone(a.kind === "undo" ? "되돌렸어요." : a.kind === "accept" ? "반영했어요." : "거절했어요.");
     },
     onError: (e) => {
-      // Gone meanwhile (its source was deleted): the cached lines go at once, the card says why.
-      if (cardGone(e)) qc.removeQueries({ queryKey: memoryProposalKey(id), exact: true });
       const fresh = e instanceof ApiError ? cardFromError(e.body) : undefined;
       if (fresh) settle(fresh);
-      // Refused without the card, or its answer lost: what it is now is read again (#725 K2).
-      else void qc.invalidateQueries({ queryKey: memoryProposalKey(id), exact: true });
+      else void pressFailed(qc, memoryProposalKey(id), e);
       setError(e);
     },
   });
-  if (cardGone(act.error) || cardGone(q.error))
+  if (cardGone(q.error))
     return (
       <div className="mem-card small muted" data-testid="memory-card" data-gone="true">
         출처 메시지가 지워져 이 기억 제안도 지웠어요.
@@ -95,7 +93,6 @@ export function MemoryCard({ id }: { id: string }) {
   const busy = act.isPending;
   const summary = cardSummary(p);
   const press = (a: MemoryPress) => act.mutate({ a, was: actedOn(p, a) });
-  // A lost answer is said only while what was pressed is as it was then (#725 K2).
   const last = answerLost(error) ? act.variables : undefined;
   const moved = last && actedOn(p, last.a) !== last.was;
   return (

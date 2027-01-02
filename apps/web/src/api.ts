@@ -1218,7 +1218,10 @@ export function errorText(e: unknown): string {
   return `요청을 처리하지 못했어요. 잠시 뒤 다시 확인해 주세요.${named ? ` (${code})` : ""}`;
 }
 
-/** No word of the server's on what was asked — it may have been done: no answer, an unreadable one, its own error. */
+/**
+ * No word of the server's on what was asked — it may have been done: no answer, an unreadable one, its own error. A card
+ * says so only while what was pressed is as it was then (#725 K2).
+ */
 export const answerLost = (e: unknown): boolean =>
   !(e instanceof ApiError) || e.code === "unknown" || e.code === "internal_error";
 

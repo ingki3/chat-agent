@@ -5,6 +5,7 @@ import { answerLost, ApiError, errorText, files, videoJobs } from "../api.js";
 import { audioText, canPlayMp4, newestJob, usdText, VIDEO_STATUS_TEXT, videoPollMs } from "./video-card.js";
 import { onStreamOpen } from "../build-version.js";
 import { usePart } from "../closed.js";
+import { pressFailed } from "../press-failed.js";
 
 const key = (id: string) => ["video-job", id] as const;
 type Notice = { kind: "changed" | "error"; error: unknown; pressed: VideoJob };
@@ -74,8 +75,7 @@ export function VideoCard({ jobId }: { jobId: string }) {
   const settle = (e: unknown, pressed: VideoJob) => {
     const body = e instanceof ApiError ? VideoJobRefusal.safeParse(e.body) : undefined;
     if (body?.success && body.data.job) qc.setQueryData<VideoJob>(key(jobId), body.data.job);
-    // Refused without the card, or its answer lost: what it is now is read again (#725 K2).
-    else void qc.invalidateQueries({ queryKey: key(jobId), exact: true });
+    else void pressFailed(qc, key(jobId), e);
     const changed =
       e instanceof ApiError &&
       (e.code === "video_job_changed" ||
@@ -112,7 +112,6 @@ export function VideoCard({ jobId }: { jobId: string }) {
       </div>
     );
   const busy = approve.isPending || dismiss.isPending;
-  // A lost answer is said only while the card is as it was when pressed (#725 K2).
   const pressed = notice && answerLost(notice.error) ? notice.pressed : job;
   const moved = pressed.status !== job.status || pressed.version !== job.version;
   const waiting = job.status === "awaiting_approval";

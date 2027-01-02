@@ -5,6 +5,7 @@ import type { ScheduleProposal } from "@agentlee/shared";
 import { answerLost, ApiError, errorText, schedules, SCHEDULES_KEY } from "../api.js";
 import { chipLabel } from "../chat/chip.js";
 import { usePart } from "../closed.js";
+import { pressFailed } from "../press-failed.js";
 import {
   cardNotice,
   changedProposal,
@@ -42,8 +43,7 @@ export function ScheduleCard({ id }: { id: string }) {
     return qc.cancelQueries({ queryKey: proposalKey(id), exact: true });
   };
   const failed = (error: unknown) => {
-    // Refused without the card, or its answer lost: what it is now is read again (#725 K2).
-    void qc.invalidateQueries({ queryKey: proposalKey(id), exact: true });
+    void pressFailed(qc, proposalKey(id), error);
     on({ type: "error", error });
   };
   const confirm = useMutation({
@@ -84,7 +84,6 @@ export function ScheduleCard({ id }: { id: string }) {
         예약 제안을 불러오는 중…
       </div>
     );
-  // A lost answer is said only while the card is as it was when pressed (#725 K2).
   const moved = pressed?.status !== p.status || pressed.version !== p.version;
   return (
     <section className="sched-card" data-testid="schedule-card" aria-labelledby={headId}>

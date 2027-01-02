@@ -5,6 +5,7 @@ import {
   type MemoryDecisionStatus,
   type PublicPart,
 } from "@agentlee/shared";
+import { isClosed } from "../closed.js";
 
 /** A `memory_propose` call's tool name as each runtime reports it (bare, or `mcp__agentlee__…`). */
 export const isMemoryTool = (name: string) => name === "memory_propose" || name.endsWith("__memory_propose");
@@ -62,11 +63,10 @@ export function decisionDiff(
 }
 
 /**
- * The card is gone (404): its source message — or the item it would change — was deleted (spec §10.3), and its lines
+ * The card is gone (our 404): its source message — or the item it would change — was deleted (spec §10.3), and its lines
  * with it. Whatever was cached is not shown any more.
  */
-export const cardGone = (e: unknown) =>
-  !!e && typeof e === "object" && (e as { status?: unknown }).status === 404;
+export const cardGone = (e: unknown) => isClosed(e) && (e as { status?: unknown }).status === 404;
 
 /** The card as it is now from a refused action's answer (409 carries it), or undefined. */
 export function cardFromError(body: unknown): MemoryProposal | undefined {

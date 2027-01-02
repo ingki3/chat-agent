@@ -281,7 +281,10 @@ const PRESSES: Record<string, Press> = {
 };
 const LOST = "서버에 연결하지 못했어요.";
 const STALE = "part-read-failed";
+const DELETED = "지워져";
 const lost = () => new TypeError("Failed to fetch");
+/** The server's own word that the card is not there, or not for this account (`isClosed`). */
+const CLOSED = [new ApiError(403, "forbidden"), new ApiError(404, "not_found")] as const;
 
 /** The card of a press before it, its read and its act as fakes to answer. */
 async function opened(p: Press, qc?: QueryClient) {
@@ -426,20 +429,76 @@ describe("a press on a card that did not end well (#725)", () => {
     },
   );
 
+  it.each(Object.entries(PRESSES).flatMap(([name, p]) => CLOSED.map((e) => [name, e.status, p, e] as const)))(
+    "%s: its answer lost, and read again it is closed (%i) — its words go",
+    async (_name, _status, p, e) => {
+      const t = await opened(p);
+      t.act.mockRejectedValue(lost());
+      t.read.mockRejectedValue(e);
+      await t.press(p.button);
+      expect([t.text().includes(p.words), t.text().includes(LOST)]).toEqual([false, false]);
+      expect(t.qc.getQueryData(p.key)).toBeUndefined();
+    },
+  );
+
   it.each(
     Object.entries(PRESSES).flatMap(([name, p]) =>
-      [new ApiError(403, "forbidden"), new ApiError(404, "not_found")].map(
-        (e) => [name, e.status, p, e] as const,
-      ),
+      [404, 403, 502, 504].map((status) => [name, status, p] as const),
     ),
-  )("%s: its answer lost, and read again it is closed (%i) — its words go", async (_name, _status, p, e) => {
-    const t = await opened(p);
-    t.act.mockRejectedValue(lost());
-    t.read.mockRejectedValue(e);
-    await t.press(p.button);
-    expect([t.text().includes(p.words), t.text().includes(LOST)]).toEqual([false, false]);
-    expect(t.qc.getQueryData(p.key)).toBeUndefined();
-  });
+  )(
+    "%s: answered by something in front of the server (%i), its read too — the card stays, never said to be deleted",
+    async (_name, status, p) => {
+      const t = await opened(p);
+      const e = new ApiError(status, "unknown", {});
+      t.act.mockRejectedValue(e);
+      t.read.mockRejectedValue(e);
+      await t.press(p.button);
+      expect(t.read).toHaveBeenCalled();
+      expect([t.text().includes(p.words), t.text().includes(p.was), t.text().includes(DELETED)]).toEqual([
+        true,
+        true,
+        false,
+      ]);
+      expect([t.has(p.error), t.has(STALE)]).toEqual([true, true]);
+      t.read.mockResolvedValue(p.after);
+      await t.again();
+      expect([t.text().includes(p.now), t.has(p.error), t.has(STALE)]).toEqual([true, false, false]);
+    },
+  );
+
+  it.each(Object.entries(PRESSES).flatMap(([name, p]) => CLOSED.map((e) => [name, e.status, p, e] as const)))(
+    "%s: refused as closed (%i) — the card is closed at once",
+    async (_name, _status, p, e) => {
+      const t = await opened(p);
+      t.act.mockRejectedValue(e);
+      t.read.mockRejectedValue(new ApiError(502, "unknown"));
+      await t.press(p.button);
+      const gone = () => [t.text().includes(p.words), t.text().includes(p.was), t.qc.getQueryData(p.key)];
+      expect(t.read).not.toHaveBeenCalled();
+      expect(gone()).toEqual([false, false, undefined]);
+      await t.again();
+      expect(t.read).toHaveBeenCalled();
+      expect(gone()).toEqual([false, false, undefined]);
+    },
+  );
+
+  it.each(Object.entries(PRESSES))(
+    "%s: refused as closed while it is read — the card is closed",
+    async (_name, p) => {
+      const t = await opened(p);
+      const answer = held<never>();
+      t.act.mockImplementationOnce(() => answer.promise);
+      await t.press(p.button);
+      const late = t.readHeld();
+      await t.again();
+      expect(t.read).toHaveBeenCalledTimes(1);
+      answer.no(CLOSED[1]);
+      await t.tick();
+      late.yes(p.before);
+      await t.tick();
+      expect([t.text().includes(p.words), t.qc.getQueryData(p.key)]).toEqual([false, undefined]);
+    },
+  );
 
   it.each(Object.entries(PRESSES))(
     "%s: left before its answer, which is lost — come back to, the card is read anew and says nothing of before",
@@ -535,6 +594,22 @@ describe("…each card's own (#725)", () => {
     await t.press(p.button);
     expect(t.text()).toContain("출처 메시지가 지워져 이 기억 제안도 지웠어요.");
     expect(t.text()).not.toContain("기억할 글");
+  });
+
+  it("기억: first read — deleted only by the server's own word, not by a 404 of something in front of it", async () => {
+    for (const [code, deleted] of [
+      ["unknown", false],
+      ["not_found", true],
+    ] as const) {
+      vi.spyOn(memoryProposals, "get").mockRejectedValue(new ApiError(404, code, {}));
+      const t = await show(MEMORY.view);
+      expect([t.text().includes(DELETED), t.text().includes("불러오지 못했어요")], code).toEqual([
+        deleted,
+        !deleted,
+      ]);
+      page!.unmount();
+      vi.restoreAllMocks();
+    }
   });
 
   it("기억, in 설정's 기억 정리: its answer lost, the card there shows it done", async () => {

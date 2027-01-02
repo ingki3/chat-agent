@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { MemoryProposal, PublicPart } from "@agentlee/shared";
+import { ApiError } from "../src/api.js";
 import {
   cardFromError,
   cardGone,
@@ -87,7 +88,8 @@ describe("memory card (#145)", () => {
   });
 
   it("a 404 (its source was deleted, spec §10.3) means gone — the cached lines are not shown any more", () => {
-    expect(cardGone({ status: 404, code: "not_found" })).toBe(true);
+    expect(cardGone(new ApiError(404, "not_found"))).toBe(true);
+    expect(cardGone(new ApiError(404, "unknown"))).toBe(false);
     expect(cardGone({ status: 409, code: "proposal_expired" })).toBe(false);
     expect(cardGone({ status: 403 })).toBe(false);
     expect(cardGone(null)).toBe(false);

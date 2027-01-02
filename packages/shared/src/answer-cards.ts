@@ -31,10 +31,14 @@ const NO_STREAM = t(
   `${WEB}discussion-card.test.ts`,
   "실시간 연결이 아예 없으면 도는 동안 3초마다 다시 읽고, 끝나면 멈춘다",
 );
-/** One test over every press of 예약 확인, 기억 확인 and 영상 만들기. */
+/** One test each over every press of 예약 확인, 기억 확인 and 영상 만들기. */
 const ANSWER_LOST = t(
   `${WEB}card-answers.test.ts`,
   "%s: done, its answer lost — read again, the card shows it done and nothing of the connection",
+);
+const LEFT_WAITING = t(
+  `${WEB}card-answers.test.ts`,
+  "%s: left before its answer, which is lost — come back to, the card is read anew and says nothing of before",
 );
 const NOT_WRITTEN = { none: "카드를 만들 때 시험을 두지 않았다" };
 
@@ -192,7 +196,7 @@ const SCHEDULE_CARD: AnswerCard<"card.schedule"> = {
       ),
       ANSWER_LOST,
     ],
-    T8: NOT_WRITTEN,
+    T8: [LEFT_WAITING],
   },
 };
 
@@ -231,7 +235,7 @@ const MEMORY_CARD: AnswerCard<"card.memory"> = {
       ),
       ANSWER_LOST,
     ],
-    T8: NOT_WRITTEN,
+    T8: [LEFT_WAITING],
   },
 };
 
