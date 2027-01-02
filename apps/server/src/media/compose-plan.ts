@@ -747,7 +747,7 @@ export const H264 = [
 ];
 const LOSSLESS = ["-c:v", "ffv1", "-threads", String(FF_THREADS), "-an", "-sn", "-dn", "-f", "nut"];
 const PCM = ["-c:a", "pcm_s16le", "-ar", String(RATE), "-ac", "2", "-vn", "-sn", "-dn", "-f", "s16le"];
-const PROGRESS = ["-progress", "pipe:1"];
+export const PROGRESS = ["-progress", "pipe:1"];
 
 /** The file names of a clip's pieces in `work/`. */
 export const pieces = (i: number) => ({
@@ -1075,18 +1075,18 @@ export function audioArgs(plan: Plan, o: { narration: boolean; music: string | n
 }
 
 /** The file: the picture's pieces copied in order, the AAC, the subtitles as `mov_text` (cwd `work/`). */
-export function muxArgs(o: { subtitles: boolean; out: string; maxBytes: number }): string[] {
+export function muxArgs(o: {
+  subtitles: boolean;
+  burned?: boolean;
+  out: string;
+  maxBytes: number;
+}): string[] {
   return [
     ...FF_COMMON,
     ...PROGRESS,
     "-protocol_whitelist",
     "file,pipe",
-    "-f",
-    "concat",
-    "-safe",
-    "1",
-    "-i",
-    "list.ffconcat",
+    ...(o.burned ? ["-f", "mov", "-i", "burned.mp4"] : ["-f", "concat", "-safe", "1", "-i", "list.ffconcat"]),
     "-protocol_whitelist",
     "file,pipe",
     "-f",

@@ -3,7 +3,13 @@ import { useQueryClient } from "@tanstack/react-query";
 import { COMPOSE_ENDED, COMPOSE_JOB_CODE_TEXT, ComposeJob } from "@agentlee/shared";
 import { ApiError, composeJobs, errorText, files } from "../api.js";
 import { canPlayMp4 } from "./video-card.js";
-import { COMPOSE_STATUS_TEXT, composePollMs, durationText, newestComposeJob } from "./compose-card.js";
+import {
+  COMPOSE_STATUS_TEXT,
+  composePollMs,
+  durationText,
+  newestComposeJob,
+  subtitlesText,
+} from "./compose-card.js";
 import { onStreamOpen } from "../build-version.js";
 import { usePart } from "../closed.js";
 
@@ -101,7 +107,7 @@ export function ComposeCard({ jobId }: { jobId: string }) {
         <dt>클립</dt>
         <dd>{job.clips}개</dd>
         <dt>자막</dt>
-        <dd>{job.subtitles ? "있음 (켜고 끌 수 있어요)" : "없음"}</dd>
+        <dd>{subtitlesText(job)}</dd>
       </dl>
       {job.status === "queued" && (
         <p className="small" role="status" data-testid="compose-card-queue">

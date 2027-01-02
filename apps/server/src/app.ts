@@ -817,6 +817,8 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
     // video_generate (#238 stage 3): its cards and jobs (made below; the generator and the admin's writes ask for it).
     const videoRef: { jobs?: VideoJobs } = {};
     const composeRef: { jobs?: ComposeJobs } = {};
+    // Made further down (the artifact export's): it also draws the subtitles of a `burnSubtitles` video.
+    let renderer = opts.renderer;
     const mediaAdmin = new MediaAdminService({
       // Stage 4: the composition's local readiness, shown next to its switch.
       composeReadiness: () => composeRef.jobs?.readiness(),
@@ -932,7 +934,12 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
               const c = fixtureComposer(config.dataDir);
               return () => c;
             })()
-          : () => sandboxedComposer({ dataDir: config.dataDir, ffmpegPath: config.audioFfmpeg }));
+          : () =>
+              sandboxedComposer({
+                dataDir: config.dataDir,
+                ffmpegPath: config.audioFfmpeg,
+                renderer: () => renderer,
+              }));
     const compose = new ComposeJobs({
       db: opts.db!,
       files: () => app.files,
@@ -1911,7 +1918,6 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
     // Reference export (#26): the history's cited sources as APA / MLA / school entries; `.docx` by the #49 worker.
     registerReferenceRoutes(app, { db: opts.db!, conversations: app.conversations!, slots: docSlots });
     // PNG/PDF export (#51): one fresh sandboxed browser per render, behind its own CDN-only egress proxy.
-    let renderer = opts.renderer;
     if (!renderer) {
       const own = new Renderer({
         browser: config.env === "test" ? undefined : findBrowser(config.exportBrowser),

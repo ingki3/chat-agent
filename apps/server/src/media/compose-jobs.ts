@@ -44,6 +44,7 @@ import {
   type Plan,
 } from "./compose-plan.js";
 import { removeComposeWorkdir, sweepComposeScratch, type Composer } from "./compose-run.js";
+import { captionHint, drawnText } from "./compose-captions.js";
 import type { MediaSettingsStore } from "./settings.js";
 
 /**
@@ -141,6 +142,9 @@ const WAITING: ComposeJobStatus[] = ["preparing", "queued"];
 
 /** `20261126-153012` (UTC) for a file name. */
 const stamp = (t: number) => new Date(t).toISOString().replace(/[-:]/g, "").replace("T", "-").slice(0, 15);
+
+const frameOf = (t: ComposeTimeline) =>
+  composeFrame(t.output?.resolution ?? "720p", t.output?.aspectRatio ?? "16:9");
 
 /** The first problems of a timeline that does not parse, as `path: message` (for the model's hint). */
 function zodHint(e: z.ZodError): string {
@@ -275,6 +279,8 @@ export class ComposeJobs {
         height: row.height,
         clips: row.clips,
         subtitles: row.subtitles,
+        // The timeline's own key (`JSON.stringify`'s form): in a subtitle's text its quotes are escaped.
+        ...(row.timelineJson.includes('"burnSubtitles":true') ? { burned: true } : {}),
         version: row.version,
         createdAt: row.createdAt,
         startedAt: row.startedAt,
@@ -448,10 +454,18 @@ export class ComposeJobs {
     if (!parsed.success) throw new ToolError("compose_invalid_timeline", zodHint(parsed.error));
     const timeline = (parsed.data as { timeline: ComposeTimeline }).timeline;
     // The user's own texts first — before any other check answers about them (review R12).
-    if (this.secret((timeline.subtitles ?? []).map((s) => s.text)))
+    // Subtitles are drawn into the picture only after this check and the mask (`sheetBody`).
+    const forms = (s: string) => (timeline.burnSubtitles ? [s, drawnText(s)] : [s]);
+    if (this.secret((timeline.subtitles ?? []).flatMap((s) => forms(s.text))))
       throw new ToolError("media_secret_blocked");
     const early = checkTimeline(timeline);
     if (early) throw new ToolError(early.code, early.hint);
+    if (timeline.burnSubtitles) {
+      const hint = composer.draws?.()
+        ? captionHint(timeline, frameOf(timeline))
+        : "burnSubtitles: this server cannot draw subtitles into the picture now. Do not make the video with a track instead by yourself: tell the user and ask — subtitles they can switch on and off, or try again later";
+      if (hint) throw new ToolError("compose_invalid_timeline", hint);
+    }
     if (!this.callsLeft(scope.runId, settings.perRunLimits.compose)) throw new ToolError("media_quota");
     const files = this.o.files();
     if (!files) throw new ToolError("compose_disabled");
@@ -508,7 +522,7 @@ export class ComposeJobs {
     // The call's plan is an estimate (ffprobe's lengths — re-plan after review r3): the job keeps its inputs and is
     // planned again from their decoded lengths when it runs.
     const { plan, inputs: probed } = outcome;
-    const frame = composeFrame(timeline.output?.resolution ?? "720p", timeline.output?.aspectRatio ?? "16:9");
+    const frame = frameOf(timeline);
     let queued: { changes: number };
     try {
       queued = this.o.db
@@ -520,7 +534,7 @@ export class ComposeJobs {
           width: frame.width,
           height: frame.height,
           clips: timeline.clips.length,
-          subtitles: (timeline.subtitles ?? []).some((s) => cueText(s.text)),
+          subtitles: !timeline.burnSubtitles && (timeline.subtitles ?? []).some((s) => cueText(s.text)),
           version: sql`${composeJobs.version} + 1`,
           updatedAt: this.now(),
         })

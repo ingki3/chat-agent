@@ -8,6 +8,7 @@ import {
   isComposeTool,
   newestComposeJob,
   secondsText,
+  subtitlesText,
 } from "../src/chat/compose-card.js";
 
 describe("compose card (#238 stage 4)", () => {
@@ -54,6 +55,17 @@ describe("compose card (#238 stage 4)", () => {
     expect(durationText({ durationSec: 0, status: "queued" })).toBe("계산 중");
     expect(durationText({ durationSec: 0, status: "failed" })).toBe("확인할 수 없음");
     expect(durationText({ durationSec: 2, status: "failed" })).toBe("2초");
+  });
+
+  it("C2: subtitles drawn into the picture: to come, done, or not done — never said to be switched on and off", () => {
+    const text = (status: ComposeJob["status"], o: Partial<ComposeJob> = { burned: true }) =>
+      subtitlesText({ subtitles: false, status, ...o });
+    for (const s of ["preparing", "queued", "running"] as const)
+      expect(text(s)).toBe("화면에 새길 예정 (끌 수 없어요)");
+    expect(text("done")).toBe("화면에 새김 (끌 수 없어요)");
+    expect(text("failed")).toBe("화면에 새기지 못함");
+    expect(text("done", { subtitles: true })).toBe("있음 (켜고 끌 수 있어요)");
+    expect(text("done", {})).toBe("없음");
   });
 
   it("review r8: a one-frame video is not '0초'; minutes come from the rounded whole length", () => {

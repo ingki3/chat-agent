@@ -45,6 +45,8 @@ import {
 } from "./compose-plan.js";
 import { decodeVerdict, makeScratchDir, speechTools, sweepScratch } from "./speech-audio.js";
 import { KNOWN_GOOD_MP4, MP4_BRANDS } from "./video-probe.js";
+import type { Renderer } from "../artifacts/export.js";
+import { burnArgs, captionSheets, sheetFits, sheetJob, type CaptionSheet } from "./compose-captions.js";
 
 /**
  * 멀티미디어 합성's programs (#238 stage 4-1): `audio_transcribe`'s ffmpeg (`AUDIO_FFMPEG`, default Homebrew's) and the
@@ -64,6 +66,8 @@ export type ProbeOutcome =
   | { ok: false; reason: "unreadable" | "kind" | "failed" | "animated" | "edited" };
 
 export type Composer = {
+  /** Whether it can draw subtitles into the picture (`burnSubtitles`): the isolated browser is there. */
+  draws?(): boolean;
   /** A fresh job folder with `in/`, `work/` and `out/` (its name is the job's id). */
   workdir(): string;
   /** One input copy (`in/<name>`) probed: its kind (as its file row says, read with that demuxer), streams, length. */
@@ -624,6 +628,8 @@ export function sandboxedComposer(o: {
   run?: typeof runIsolated;
   /** Tests: every run's peak memory. */
   onPeakRss?: (bytes: number) => void;
+  /** The export's isolated browser (`burnSubtitles`); none: subtitles are only a track. */
+  renderer?: () => (Pick<Renderer, "render"> & { available?: boolean }) | undefined;
 }): Composer | undefined {
   const tools = speechTools(o.ffmpegPath, o.dataDir, o.platform);
   if (!tools) return undefined;
@@ -817,12 +823,26 @@ export function sandboxedComposer(o: {
         ok: false,
         code: plan.code === "compose_too_long" ? "compose_too_long" : "compose_timeline_mismatch",
       };
+    // The subtitles to draw in (`burnSubtitles`) first: what cannot be drawn fails before the long work.
+    // The browser's own queue is the only wait: no place there, no answer or a cue on a third line ends the job.
+    const sheets: CaptionSheet[] | undefined = t.burnSubtitles ? captionSheets(t, plan) : [];
+    if (!sheets) return { ok: false, code: "compose_captions_failed" };
+    for (const [i, s] of sheets.entries()) {
+      if (job.signal.aborted) return { ok: false, code: "compose_failed" };
+      const r = await o.renderer?.()?.render(sheetJob(s, plan));
+      if (job.signal.aborted) return { ok: false, code: "compose_failed" };
+      if (!r?.ok || r.cut || !sheetFits(r.body, s, plan))
+        return { ok: false, code: "compose_captions_failed" };
+      fs.writeFileSync(path.join(work, `captions-${i}.png`), r.body, { flag: "wx", mode: 0o600 });
+    }
     const units = workUnits(plan);
+    const burn = sheets.length ? plan.frames : 0;
     totalUnits =
       done +
       units.clips.reduce((a, b) => a + b, 0) +
       units.transitions.reduce((a, b) => a + b, 0) +
       units.audio +
+      burn +
       units.mux;
     // 3. Every clip's picture pieces.
     for (const [i, c] of plan.clips.entries()) {
@@ -848,6 +868,12 @@ export function sandboxedComposer(o: {
       fs.rmSync(path.join(work, pieces(i + 1).head), { force: true });
     }
     fs.writeFileSync(path.join(work, "list.ffconcat"), concatList(plan), { flag: "wx", mode: 0o600 });
+    if (burn) {
+      const code = await step(burnArgs(plan, sheets), burn, plan.frames / FPS, local);
+      if (code) return { ok: false, code };
+      if (plainSize(path.join(work, "burned.mp4")) === undefined)
+        return { ok: false, code: "compose_failed" };
+    }
     // 5. The sound: each clip's slice of its input's PCM (from the trim's start, sample-exact; silence where it has
     //    none), crossfaded where its picture is; the narration placed at its samples; the music — then one graph.
     try {
@@ -899,16 +925,17 @@ export function sandboxedComposer(o: {
       return { ok: false, code: "compose_failed" };
     }
     // 6. The file (the subtitles cut to the real length — `timedCues`).
-    const subs = (t.subtitles ?? []).length ? toAss(t.subtitles ?? [], plan.frames / FPS) : null;
+    const subs =
+      (t.subtitles ?? []).length && !t.burnSubtitles ? toAss(t.subtitles ?? [], plan.frames / FPS) : null;
     const hasSubs = !!subs && subs.includes("\nDialogue:");
     // Review r4: every cue asked for is in the track (none lost to rounding) — else the result is not what was asked.
-    const asked = (t.subtitles ?? []).filter((x) => cueText(x.text)).length;
+    const asked = t.burnSubtitles ? 0 : (t.subtitles ?? []).filter((x) => cueText(x.text)).length;
     if (asked !== (subs?.split("\nDialogue:").length ?? 1) - 1)
       return { ok: false, code: "compose_verify_failed" };
     if (hasSubs) fs.writeFileSync(path.join(work, "subs.ass"), subs!, { flag: "wx", mode: 0o600 });
     const result = path.join(outDir, "result.mp4");
     const code = await step(
-      muxArgs({ subtitles: hasSubs, out: result, maxBytes: COMPOSE_LIMITS.maxBytes }),
+      muxArgs({ subtitles: hasSubs, burned: burn > 0, out: result, maxBytes: COMPOSE_LIMITS.maxBytes }),
       units.mux,
       plan.frames / FPS,
       { read: [work], write: [outDir] },
@@ -935,6 +962,10 @@ export function sandboxedComposer(o: {
   };
 
   const composer: Composer = {
+    draws: () => {
+      const r = o.renderer?.();
+      return !!r && r.available !== false;
+    },
     workdir: () => makeComposeWorkdir(o.dataDir),
     probe,
     compose,
@@ -1000,6 +1031,7 @@ export function fixtureComposer(
         },
       };
     },
+    draws: () => true,
     async compose(job) {
       for (const f of [0.25, 0.5, 0.75]) {
         if (job.signal.aborted) return { ok: false, code: "compose_failed" };
