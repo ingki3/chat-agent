@@ -1157,6 +1157,44 @@ describe("what was not measured (C5)", () => {
         9, 1,
       ]);
     }
+    // Asked old, new and then new, old. K1, K2: of one report only, both times. K3, K4: the same of one report only.
+    const first: Record<string, unknown> = {
+      K1: [null, true],
+      K2: ["false", true],
+      K3: [false, true],
+      K4: [false, true],
+    };
+    const second: Record<string, unknown> = {
+      K1: [true, null],
+      K2: [true, "false"],
+      K3: [false, false],
+      K4: [true, true],
+    };
+    const half = await judging(
+      many(1),
+      judge((t, n) =>
+        n > 2
+          ? undefined
+          : [
+              answer(
+                criteriaOf(t),
+                (k) => (n === 1 ? first : second)[k] ?? (n === 1 ? [false, true] : [true, false]),
+              ),
+            ],
+      ),
+    );
+    expect(scoresOf(half.f)[0]).toMatchObject({
+      failed: [["K5", "K6", "K7", "K8", "K9", "K10"], []],
+      out: 4,
+    });
+  });
+
+  it("what a call said before it failed is no answer", async () => {
+    const r = await judging(
+      many(1),
+      judge((t, n) => (n === 2 ? [answer(criteriaOf(t), () => [true, false]), { fail: "boom" }] : undefined)),
+    );
+    expect([r.calls, scoresOf(r.f)[0]!.failed, scoresOf(r.f)[0]!.out]).toEqual([4, undefined, 10]);
   });
 
   it("one sentence of one report with no answer, asked twice: the sentences of both are taken out", async () => {
