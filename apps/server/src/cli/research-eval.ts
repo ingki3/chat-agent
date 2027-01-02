@@ -174,7 +174,7 @@ export async function main(args: string[], seams: Seams = {}): Promise<number> {
       else say(`연결용 임시 폴더가 바뀌어 지우지 않았어요: ${dir}`);
     } catch {
       // The run ended as it did: this is told beside it.
-      say(`연결용 임시 폴더를 지우지 못했으니 직접 지워 주세요: ${dir}`);
+      say(`연결용 임시 폴더를 지우지 못했어요. 이번에 만든 그 폴더가 맞는지 보고 직접 지워 주세요: ${dir}`);
     }
     process.chdir(cwd);
   }

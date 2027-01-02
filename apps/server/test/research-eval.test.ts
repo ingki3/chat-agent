@@ -981,7 +981,9 @@ describe("the token and the outside (C8)", () => {
         const [left, ...others] = fs.readdirSync(tmp);
         expect([r.code, failed, others, process.cwd()], name).toEqual([code, 2, [], cwd]);
         expect(r.out).toContain(said);
-        expect(r.out).toContain(`연결용 임시 폴더를 지우지 못했으니 직접 지워 주세요: ${tmp}/${left}\n`);
+        expect(r.out).toContain(
+          `연결용 임시 폴더를 지우지 못했어요. 이번에 만든 그 폴더가 맞는지 보고 직접 지워 주세요: ${tmp}/${left}\n`,
+        );
         expect(r.out).not.toContain("EACCES");
         rmSync(path.join(tmp, left!), { recursive: true });
       }
