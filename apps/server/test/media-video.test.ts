@@ -3855,20 +3855,24 @@ describe("video_generate from a picture (#238, the first frame)", () => {
       const w = {
         out: shaped(9, 16) as Buffer | undefined,
         has: true,
+        /** Looking for the tool fails. */
+        lost: false,
         during: (() => {}) as (call: number) => void,
         turned: [] as number[],
         signals: [] as (AbortSignal | undefined)[],
       };
       const t = await begin({
-        upright: () =>
-          w.has
+        upright: () => {
+          if (w.lost) throw new Error("EACCES");
+          return w.has
             ? async (p, o) => {
                 w.signals.push(o.signal);
                 w.during(w.turned.push(p.orientation));
                 await new Promise((r) => setTimeout(r, 2));
                 return w.out && { mediaType: "image/png", data: w.out, width: 9, height: 16 };
               }
-            : undefined,
+            : undefined;
+        },
       });
       const edits = () =>
         t.server.requests.filter((r) => r.url === OPENROUTER_IMAGES_URL && r.body?.input_references);
@@ -3983,15 +3987,16 @@ describe("video_generate from a picture (#238, the first frame)", () => {
       expect(checks).toHaveBeenCalledTimes(12); // a card and its approval each, as before
     });
 
-    it("C5: could not be turned, or nothing here to turn it: said so, no card; a card made before ends unpaid", async () => {
+    it("C5: could not be turned, nothing here to turn it, or looking for that fails: said so, no card; a card made before ends unpaid", async () => {
       const t = await world();
       const { out } = t.w;
       const up = await t.picture(png(note(6)));
-      for (const how of ["fails", "not here"]) {
+      for (const how of ["fails", "not here", "lookup fails"]) {
         t.now.model = PICTURED;
         const id = await t.card(up);
         if (how === "fails") t.w.out = undefined;
-        else t.w.has = false;
+        t.w.has = how !== "not here";
+        t.w.lost = how === "lookup fails";
         expect(await t.edit(up), how).toMatchObject(SIDEWAYS);
         const made = t.cards();
         expect(await t.propose(up), how).toMatchObject(SIDEWAYS);
@@ -4000,10 +4005,30 @@ describe("video_generate from a picture (#238, the first frame)", () => {
         t.now.model = { ...PICTURED, pricing_skus: { duration_seconds: "0.9" } };
         const r = await t.say(id, up);
         expect([r.statusCode, r.json()], how).toMatchObject([200, { ...FRAME_GONE, version: 1 }]);
-        t.w.out = out;
+        Object.assign(t.w, { out, has: true, lost: false });
       }
       t.unsent();
       t.unedited();
+    });
+
+    it("C1, C5: a JPEG with its note far behind fill bytes is turned; one that is refused is not", async () => {
+      const t = await world();
+      const part = (marker: number, ...data: number[]) => [0xff, marker, 0, data.length + 2, ...data];
+      const fill = (n: number) => Array<number>(n).fill(0xff);
+      const jpg = (...before: number[]) =>
+        Buffer.from([
+          ...[0xff, 0xd8, ...before, ...part(0xe1, ...Buffer.from("Exif\0\0"), ...tiff(6))],
+          ...part(0xc0, 8, 0, 9, 0, 16, 1, 1, 0x11, 0),
+          ...[...part(0xda, 1, 1, 0, 0, 63, 0), 0x12, 0xff, 0xd9],
+        ]);
+      const filled = Array.from({ length: 64 }, () => [...fill(63), ...part(0xfe)]).flat();
+      expect(await t.edit(await t.picture(jpg(...fill(65))))).toMatchObject(INVALID);
+      expect(t.w.turned).toEqual([]);
+      const up = await t.picture(jpg(...filled));
+      expect((await t.edit(up)).ok).toBe(true);
+      expect(t.sentImages()).toEqual([t.w.out]);
+      expect(t.job(await t.card(up)).aspectRatio).toBe("9:16");
+      expect(t.w.turned).toEqual([6, 6]);
     });
 
     it("C5: a turned copy too large to be a first frame is asked for within its limit", async () => {
@@ -4040,28 +4065,36 @@ describe("video_generate from a picture (#238, the first frame)", () => {
       expect((await t.say(id, up)).json()).toMatchObject({ status: "pending" });
     });
 
-    it("C5: the total counts what goes, turned or not, each picture once; none turned: as before", async () => {
+    it("C5: the total counts what goes, turned or not, each picture once", async () => {
       const t = await world();
       const M = 1024 * 1024;
       const TOTAL = { ...INVALID, hint: expect.stringContaining("20MB") };
-      const [a, b] = [await t.picture(png(note(6))), await t.picture(png(note(8)))];
-      const plain = await t.picture(png(noise(2 * M)));
+      const lying = (n: number) => t.picture(png(note(n)));
+      const [a, b, c] = [await lying(6), await lying(8), await lying(3)];
+      const plain = await t.picture(png());
       const bodies = t.wholeBody();
-      t.w.out = Buffer.alloc(10 * M + 1);
-      expect(await t.edit(a, b), "both turned").toMatchObject(TOTAL);
-      t.w.out = Buffer.alloc(18 * M);
-      expect(await t.edit(a, plain), "one turned").toMatchObject(TOTAL);
+      // Each picture within its own 10 MB.
+      t.w.out = Buffer.alloc((20 * M + 1) / 3);
+      expect(await t.edit(a, b, c), "all turned, a byte over").toMatchObject(TOTAL);
+      t.w.out = Buffer.alloc(10 * M);
+      expect(await t.edit(a, b, plain), "over by the one not turned").toMatchObject(TOTAL);
       expect(bodies).not.toHaveBeenCalled();
       t.unedited();
       // (The check of a body this long takes seconds: not looked at here.)
       bodies.mockImplementation(async () => () => {});
-      t.w.out = Buffer.alloc(10 * M);
-      expect((await t.edit(a, b)).ok, "20 MB to the byte").toBe(true);
-      t.w.out = Buffer.alloc(11 * M);
-      expect((await t.edit(a, a)).ok, "the same one twice").toBe(true);
-      expect(t.sentImages()).toHaveLength(1);
-      bodies.mockClear();
-      expect((await t.edit(plain)).ok, "none turned").toBe(true);
+      expect((await t.edit(a, b, a)).ok, "20 MB to the byte, one of them named twice").toBe(true);
+      expect(t.sentImages()).toHaveLength(2);
+    });
+
+    it("C4: two with no note, 12 MB together, go as before", async () => {
+      const t = await world();
+      // No text in them: as little to look through as may be.
+      const large = [0, 1].map((n) => png(chunk("IDAT", Buffer.alloc(6 * 1024 * 1024, n))));
+      const ids = [await t.picture(large[0]), await t.picture(large[1])];
+      const bodies = t.wholeBody();
+      expect((await t.edit(...ids)).ok).toBe(true);
+      expect(t.sentImages().map((x, n) => x.equals(large[n]!))).toEqual([true, true]);
+      expect(t.w.turned).toEqual([]);
       expect(bodies).not.toHaveBeenCalled();
     });
 

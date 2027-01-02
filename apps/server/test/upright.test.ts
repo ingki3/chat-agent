@@ -141,6 +141,34 @@ describe("orientationOf: read where the browsers read it (#743)", () => {
     expect(orientationOf(jpgHead(app1(long)), "jpg")).toBe(8);
     expect(orientationOf(png([chunk("gAMA", u32(45455)), chunk("eXIf", long)]), "png")).toBe(8);
   });
+
+  it("walked as the stripping walks it: found in all that it takes, not past where it refuses", () => {
+    const sof = segment(0xc0, Buffer.from([8, 0, H, 0, W, 1, 1, 0x11, 0]));
+    const whole = (...parts: Buffer[]) =>
+      Buffer.concat([jpgHead(...parts, app1(note(6)), sof), Buffer.from([0x12, 0xff, 0xd9])]);
+    const fill = (n: number) => Buffer.alloc(n, 0xff);
+    const times = (n: number, ...part: Buffer[]) => Array<Buffer>(n).fill(Buffer.concat(part));
+    const comment = segment(0xfe, Buffer.alloc(0));
+    const text = chunk("tEXt", Buffer.from("a\0b"));
+    const noted = (n: number) => png([...times(n, text), chunk("eXIf", note(6))]);
+    // At most 4096 parts, three of them after the note in the JPEG, two after it and one before in the PNG.
+    for (const [name, kind, b, taken] of [
+      ["64 parts behind 63 fill bytes each", "jpg", whole(...times(64, fill(63), comment)), true],
+      ["64 fill bytes", "jpg", whole(fill(64)), true],
+      ["65 fill bytes", "jpg", whole(fill(65)), false],
+      ["65 fill bytes, further on", "jpg", whole(comment, fill(65), comment), false],
+      ["as many parts as may be, each filled", "jpg", whole(...times(4092, fill(64), comment)), true],
+      ["as many, without data", "jpg", whole(...times(4092, Buffer.from([0xff, 0x01]))), true],
+      ["the note past the last part", "jpg", whole(...times(4096, comment)), false],
+      ["as many chunks as may be", "png", noted(4092), true],
+      ["the note past the last chunk", "png", noted(4095), false],
+    ] as const) {
+      expect(stripImage(b, kind) !== null, `${name}: taken`).toBe(taken);
+      expect(orientationOf(b, kind), name).toBe(taken ? 6 : 1);
+    }
+    for (const b of [whole(...times(4093, comment)), noted(4093)])
+      expect(stripImage(b, b[0] === 0xff ? "jpg" : "png"), "one part more").toBeNull();
+  });
 });
 
 describe("the run of one turn (#743)", () => {
@@ -200,8 +228,12 @@ describe("the run of one turn (#743)", () => {
 
 const real = speechTools(undefined, "/nonexistent");
 describe.runIf(real)("the real ffmpeg, sandboxed (macOS only) (#743)", () => {
-  const ffmpeg = (cwd: string, ...args: string[]) =>
-    spawnSync(real!.ffmpeg.exe, ["-nostdin", "-v", "error", ...args], { cwd, maxBuffer: 1e8 });
+  const ffmpeg = (cwd: string, ...args: string[]) => {
+    const limits = { maxBuffer: 1e8, timeout: 10_000, killSignal: "SIGKILL" } as const;
+    const r = spawnSync(real!.ffmpeg.exe, ["-nostdin", "-v", "error", ...args], { cwd, ...limits });
+    if (r.error || r.status !== 0) throw r.error ?? new Error(`ffmpeg ${r.signal ?? r.status}: ${r.stderr}`);
+    return r;
+  };
   const made = (name: string, ...args: string[]) => {
     const d = tmp();
     fs.writeFileSync(path.join(d, "in.png"), png());

@@ -3,7 +3,7 @@ import path from "node:path";
 import zlib from "node:zlib";
 import { runIsolated, type RunIsolatedOptions } from "../isolation/sandbox.js";
 import { decodeVerdict, makeSpeechWorkdir, removeSpeechWorkdir, speechTools } from "./speech-audio.js";
-import { imageSize, MAX_PARTS, stripImage } from "./strip.js";
+import { imageSize, jpegPart, MAX_PARTS, stripImage } from "./strip.js";
 
 /**
  * A phone's photo is often stored lying down, with a note of which side is up (EXIF orientation, 1–8). `strip.ts`
@@ -42,19 +42,15 @@ export function orientationOf(b: Buffer, kind: Kind): number {
 
 /** The first EXIF segment before the pixels (one too short for a TIFF head is none). */
 function jpegExif(b: Buffer): Buffer | undefined {
-  let p = 2;
-  for (let n = 0; n < MAX_PARTS && b[p] === 0xff; n++) {
-    const m = b[p + 1]!;
-    if (m === 0xda || m === 0xd9) return undefined;
-    if (m === 0xff || m === 0x01 || (m >= 0xd0 && m <= 0xd7)) {
-      p += m === 0xff ? 1 : 2; // a fill byte, a marker without data
-      continue;
-    }
-    const end = p + 2 + b.readUInt16BE(p + 2);
-    if (m === 0xe1 && end - p >= 18 && b.subarray(p + 4, p + 9).equals(EXIF)) return b.subarray(p + 10, end);
+  const counter = { n: 0 };
+  for (let p = 2; ;) {
+    const part = jpegPart(b, p, counter);
+    if (!part || part.m === 0xda || part.m === 0xd9) return undefined;
+    const { m, at, end } = part;
+    if (m === 0xe1 && end - at >= 18 && b.subarray(at + 4, at + 9).equals(EXIF))
+      return b.subarray(at + 10, end);
     p = end;
   }
-  return undefined;
 }
 
 /** The first `eXIf` chunk before the pixels, its checksum right (the browsers drop another). */

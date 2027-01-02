@@ -59,40 +59,46 @@ export function stripPng(b: Buffer): Buffer | null {
   return ended && idat ? Buffer.concat(out) : null;
 }
 
+/**
+ * The JPEG part at `p`, its marker (`m`, at `at`) and its end; null where the file is refused: cut short, too many
+ * parts, too many fill bytes before one (those count as none). The one way both the stripping and the reading of the
+ * orientation (`upright.ts`) go through a file, so that neither stops where the other goes on.
+ */
+export function jpegPart(
+  b: Buffer,
+  p: number,
+  counter: { n: number },
+): { m: number; at: number; end: number } | null {
+  if (++counter.n > MAX_PARTS || p + 2 > b.length || b[p] !== 0xff) return null;
+  let at = p;
+  while (b[at + 1] === 0xff && at + 2 < b.length) if (++at - p > 64) return null;
+  const m = b[at + 1]!;
+  // Without data: EOI, TEM, RSTn.
+  if (m === 0xd9 || m === 0x01 || (m >= 0xd0 && m <= 0xd7)) return { m, at, end: at + 2 };
+  if (at + 4 > b.length) return null;
+  const end = at + 2 + b.readUInt16BE(at + 2);
+  return end < at + 4 || end > b.length ? null : { m, at, end };
+}
+
 /** JPEG: every APPn segment but a plain JFIF / Adobe header, and every comment, dropped; nothing after EOI. */
 export function stripJpeg(b: Buffer): Buffer | null {
   if (b.length < 4 || b[0] !== 0xff || b[1] !== 0xd8) return null;
   const out: Buffer[] = [b.subarray(0, 2)];
   let p = 2;
-  let parts = 0;
+  const counter = { n: 0 };
   let frame = false;
   let scan = false;
   for (;;) {
-    if (++parts > MAX_PARTS) return null;
-    if (p + 2 > b.length || b[p] !== 0xff) return null;
-    let m = b[p + 1]!;
-    // Fill bytes before a marker (bounded like everything else).
-    let fill = 0;
-    while (m === 0xff && p + 2 < b.length) {
-      if (++fill > 64) return null;
-      p++;
-      m = b[p + 1]!;
-    }
+    const part = jpegPart(b, p, counter);
+    if (!part) return null;
+    const { m, at, end } = part;
+    const seg = b.subarray(at, end);
     if (m === 0xd9) {
-      out.push(b.subarray(p, p + 2));
+      out.push(seg);
       return frame && scan ? Buffer.concat(out) : null;
     }
-    if (m === 0x01 || (m >= 0xd0 && m <= 0xd7)) {
-      out.push(b.subarray(p, p + 2));
-      p += 2;
-      continue;
-    }
-    if (p + 4 > b.length) return null;
-    const len = b.readUInt16BE(p + 2);
-    const end = p + 2 + len;
-    if (len < 2 || end > b.length) return null;
-    const seg = b.subarray(p, end);
-    const id = b.toString("latin1", p + 4, Math.min(end, p + 10));
+    const len = end - at - 2;
+    const id = b.toString("latin1", at + 4, Math.min(end, at + 10));
     if (m >= 0xc0 && m <= 0xcf && m !== 0xc4 && m !== 0xc8 && m !== 0xcc) frame = true;
     const keep =
       m === 0xe0

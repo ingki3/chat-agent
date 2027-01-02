@@ -125,15 +125,22 @@ export function loadPicture(
   };
 }
 
-/** The picture as the screen shows it: itself, or turned upright; undefined: it could not be (never sent lying). */
+/**
+ * The picture as the screen shows it: itself, or turned upright; undefined: it could not be, the search for the tool
+ * included (never sent lying).
+ */
 export async function asShown(
   p: LoadedPicture,
   upright: (() => Upright | undefined) | undefined,
   o: { maxBytes: number; signal?: AbortSignal | undefined },
 ): Promise<ReferencePicture | undefined> {
   if (p.orientation === 1) return p;
-  const turned = await upright?.()?.(p, o);
-  return turned && { ...turned, megapixels: p.megapixels };
+  try {
+    const turned = await upright?.()?.(p, o);
+    return turned && { ...turned, megapixels: p.megapixels };
+  } catch {
+    return undefined;
+  }
 }
 
 /**
