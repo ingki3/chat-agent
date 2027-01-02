@@ -1858,6 +1858,8 @@ describe("토론: one person as several, ten in all (#721 C11–C13)", () => {
       const M = KNOWN_PLACEHOLDER;
       /** One discussion whose first person is this; what is kept, given and shown of it since. */
       const talked = async (count: number) => {
+        // The value of the one before can begin as this one's name does.
+        knownSecrets.clear();
         const v = nameValue();
         // One alone has the number in the name.
         const name = numbered && count === 1 ? `${nameOf(v)} 2` : nameOf(v);
