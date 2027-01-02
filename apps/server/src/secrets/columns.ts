@@ -530,6 +530,9 @@ export const TEXT_COLUMNS: Record<string, ColumnRule> = {
     exempt: "a model id from OpenRouter's video catalog (the admin's choice, checked there)",
   },
   "video_jobs.prompt": { write: "VideoJobs.card (carriesSecret, scrubKnown)", rescrub: "text" },
+  "video_jobs.lengths": {
+    exempt: "numbers only, checked as they are stored (VideoJobs.lengths: carriesSecret, jsonHolds)",
+  },
   "video_jobs.resolution": { exempt: "a resolution from the model's record (`<n>p`)" },
   "video_jobs.aspect_ratio": { exempt: "an aspect ratio from the model's record (`w:h`)" },
   "video_jobs.settings_revision": { exempt: "a random token the server made (media.settings_revision)" },

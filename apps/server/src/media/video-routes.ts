@@ -1,6 +1,11 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import type { z } from "zod";
-import { VIDEO_ENDED, VideoJobActionRequest, VideoJobApproveRequest } from "@agentlee/shared";
+import {
+  VIDEO_ENDED,
+  VideoJobActionRequest,
+  VideoJobApproveRequest,
+  VideoJobLengthRequest,
+} from "@agentlee/shared";
 import { deny, passwordChangePending } from "../auth/plugin.js";
 import { can } from "../authz/policy.js";
 import { watchAccess } from "../authz/resources.js";
@@ -13,8 +18,8 @@ type IdParams = { id: string };
 
 /**
  * The video cards (#238 stage 3, review item 6). A job belongs to its conversation's owner, who alone reads it, follows
- * it and approves or dismisses it (resource kind "video-job" — no shared viewer: the card names the cost and the
- * prompt). An open stream closes when access ends (a session ended, the account deactivated).
+ * it, changes its length (#772) and approves or dismisses it (resource kind "video-job" — no shared viewer: the card
+ * names the cost and the prompt). An open stream closes when access ends (a session ended, the account deactivated).
  */
 export function registerVideoRoutes(
   app: FastifyInstance,
@@ -97,6 +102,18 @@ export function registerVideoRoutes(
       return reply.header("Cache-Control", "no-store").send(jobs.view(row));
     } catch (e) {
       return refused(reply, e, allowed);
+    }
+  });
+
+  app.post<{ Params: IdParams }>("/api/video-jobs/:id/length", write, async (req, reply) => {
+    const b = parse(VideoJobLengthRequest, req, reply);
+    if (!b) return reply;
+    try {
+      return reply
+        .header("Cache-Control", "no-store")
+        .send(jobs.view(jobs.setLength(req.params.id, req.ctx.user!.id, b.version, b.durationSec)));
+    } catch (e) {
+      return refused(reply, e);
     }
   });
 

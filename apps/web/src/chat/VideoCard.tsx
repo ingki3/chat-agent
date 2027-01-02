@@ -2,7 +2,15 @@ import { useEffect, useState, type ReactNode } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { VIDEO_ENDED, videoEndText, VideoJob, VideoJobRefusal } from "@agentlee/shared";
 import { answerLost, ApiError, errorText, files, videoJobs } from "../api.js";
-import { audioText, canPlayMp4, newestJob, usdText, VIDEO_STATUS_TEXT, videoPollMs } from "./video-card.js";
+import {
+  audioText,
+  canPlayMp4,
+  lengthText,
+  newestJob,
+  usdText,
+  VIDEO_STATUS_TEXT,
+  videoPollMs,
+} from "./video-card.js";
 import { onStreamOpen } from "../build-version.js";
 import { usePart } from "../closed.js";
 import { pressFailed } from "../press-failed.js";
@@ -63,9 +71,10 @@ function useVideoJob(id: string) {
 
 /**
  * The confirmation card of `video_generate` (#238 stage 3): what would be made — model, length, resolution, aspect
- * ratio, sound, the most it may cost — and 승인 / 닫기. Nothing is made or paid until the owner approves it here (their
- * own request names the card's version); then its progress, live, and the video in a player (an old browser gets the
- * download). The job runs on the server: leaving the page changes nothing. Offline, 승인 is disabled.
+ * ratio, sound, the most it may cost — and 승인 / 닫기; the length can be changed here to another the model makes, each
+ * with the most it may cost (#772). Nothing is made or paid until the owner approves it here (their own request names
+ * the card's version); then its progress, live, and the video in a player (an old browser gets the download). The job
+ * runs on the server: leaving the page changes nothing. Offline, 승인 is disabled.
  */
 export function VideoCard({ jobId }: { jobId: string }) {
   const qc = useQueryClient();
@@ -95,6 +104,12 @@ export function VideoCard({ jobId }: { jobId: string }) {
     onSuccess: (j) => qc.setQueryData<VideoJob>(key(jobId), (old) => newestJob(old, j)),
     onError: settle,
   });
+  const setLength = useMutation({
+    mutationFn: (p: { job: VideoJob; to: number }) => videoJobs.setLength(jobId, p.job.version, p.to),
+    onMutate: () => setNotice(null),
+    onSuccess: (j) => qc.setQueryData<VideoJob>(key(jobId), (old) => newestJob(old, j)),
+    onError: (e, p) => settle(e, p.job),
+  });
   /** The picture this card has on show (its file id): an approval sends it, so it must have been seen. */
   const [shown, setShown] = useState<string | null>(null);
   const job = q.data;
@@ -113,7 +128,11 @@ export function VideoCard({ jobId }: { jobId: string }) {
         영상 확인 카드를 불러오는 중…
       </div>
     );
-  const busy = approve.isPending || dismiss.isPending;
+  const acting = approve.isPending || dismiss.isPending;
+  const busy = acting || setLength.isPending;
+  /** The length and its bound on show: while another is being saved, that one's (승인 waits until it is). */
+  const to = setLength.isPending ? setLength.variables.to : undefined;
+  const { durationSec, estimateUsd } = job.lengths.find((l) => l.durationSec === to) ?? job;
   const pressed = notice && answerLost(notice.error) ? notice.pressed : job;
   const moved = pressed.status !== job.status || pressed.version !== job.version;
   const waiting = job.status === "awaiting_approval";
@@ -150,7 +169,31 @@ export function VideoCard({ jobId }: { jobId: string }) {
         <dt>모델</dt>
         <dd>{job.model}</dd>
         <dt>길이</dt>
-        <dd data-testid="video-card-duration">{job.durationSec}초</dd>
+        <dd data-testid="video-card-duration">
+          {waiting && job.lengths.length > 0 ? (
+            <select
+              className="video-length"
+              aria-label="영상 길이"
+              value={durationSec}
+              disabled={acting || !online}
+              onChange={(e) => !busy && setLength.mutate({ job, to: Number(e.target.value) })}
+              data-testid="video-card-length"
+            >
+              {job.lengths.map((l) => (
+                <option key={l.durationSec} value={l.durationSec}>
+                  {`${l.durationSec}초 · 최대 ${usdText(l.estimateUsd)}`}
+                </option>
+              ))}
+            </select>
+          ) : (
+            `${job.durationSec}초`
+          )}
+          {waiting && !setLength.isPending && lengthText(job) && (
+            <p className="muted small" data-testid="video-card-asked">
+              {lengthText(job)}
+            </p>
+          )}
+        </dd>
         <dt>해상도</dt>
         <dd data-testid="video-card-resolution">{job.resolution}</dd>
         <dt>화면비</dt>
@@ -159,7 +202,7 @@ export function VideoCard({ jobId }: { jobId: string }) {
         <dd>{audioText(job.audio)}</dd>
         <dt>{job.costUsd === null ? "예상 최대 비용" : "비용"}</dt>
         <dd data-testid="video-card-cost">
-          {job.costUsd === null ? `최대 ${usdText(job.estimateUsd)}` : usdText(job.costUsd)}
+          {job.costUsd === null ? `최대 ${usdText(estimateUsd)}` : usdText(job.costUsd)}
         </dd>
       </dl>
       {waiting && (

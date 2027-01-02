@@ -154,6 +154,21 @@ export function planVideo(
   return boundOf(r, { durationSec, resolution, aspectRatio, firstFrame: !!ask.firstFrame });
 }
 
+/**
+ * The lengths a card offers (#772): every one the model lists, each with the bound this same card would have with it —
+ * none when there is nothing to choose, or too much (`VIDEO_LIMITS.maxLengths`).
+ */
+export function lengthsOf(
+  r: VideoRecord,
+  c: { resolution: string; aspectRatio: string | null; firstFrame?: boolean },
+): { durationSec: number; micros: number }[] {
+  const all = r.durations.flatMap((durationSec) => {
+    const p = boundOf(r, { ...c, durationSec });
+    return isPlanError(p) ? [] : [{ durationSec, micros: p.micros }];
+  });
+  return all.length < 2 || all.length > VIDEO_LIMITS.maxLengths ? [] : all;
+}
+
 /** The listed shape closest to the picture's (by ratio, either way round alike); the first of two equal ones. */
 function nearestRatio(ratios: readonly string[], p: { width: number; height: number }): string {
   const off = (x: string) => {

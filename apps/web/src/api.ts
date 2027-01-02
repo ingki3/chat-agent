@@ -984,6 +984,8 @@ export const videoJobs = {
         ...(j.firstFrameFileId ? { firstFrameFileId: j.firstFrameFileId } : {}),
       }),
     ),
+  setLength: async (id: string, version: number, durationSec: number) =>
+    read(VideoJob, await ask("POST", `/api/video-jobs/${enc(id)}/length`, { version, durationSec })),
   dismiss: async (id: string, version: number) =>
     read(VideoJob, await ask("POST", `/api/video-jobs/${enc(id)}/dismiss`, { version })),
 };

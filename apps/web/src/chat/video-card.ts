@@ -51,6 +51,15 @@ const usd = new Intl.NumberFormat("en-US", {
 /** "$0.4800" — always rounded up to the cent's hundredth shown (never less than what is held). */
 export const usdText = (n: number) => usd.format(Math.ceil(n * 10_000) / 10_000);
 
+/**
+ * Why the card's length is not the one asked for (#772) — as it was when the card was made: asked again, the model may
+ * make it by now. Null: it is the one asked for, or the owner chose it on the card.
+ */
+export const lengthText = (j: Pick<VideoJob, "askedSec" | "durationSec">): string | null =>
+  j.askedSec === null
+    ? null
+    : `${j.askedSec}초를 부탁했지만 카드를 만들 때 이 모델로 만들 수 없는 길이여서 ${j.durationSec}초로 맞췄어요.`;
+
 /** "켜짐" / "꺼짐" / "모델 기본값(확인 안 됨)". */
 export const audioText = (a: boolean | null) =>
   a === true ? "켜짐 (모델 기본값)" : a === false ? "꺼짐 (모델 기본값)" : "모델 기본값 (확인 안 됨)";

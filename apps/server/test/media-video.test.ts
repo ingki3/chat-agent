@@ -10,7 +10,8 @@ import {
   FILE_LIMITS,
   type MediaSettings,
   type Run,
-  type VideoJob,
+  VideoJob,
+  VideoJobRefusal,
 } from "@agentlee/shared";
 import { MEDIA_TOOLS, VIDEO_GENERATE_TOOL } from "@agentlee/mcp-tools/media";
 import { buildApp } from "../src/app.js";
@@ -36,6 +37,7 @@ import type { Upright } from "../src/media/upright.js";
 import { VideoError, VideoJobs } from "../src/media/video-jobs.js";
 import {
   isPlanError,
+  lengthsOf,
   planVideo,
   replanVideo,
   videoModelVerdict,
@@ -3778,6 +3780,28 @@ describe("video_generate from a picture (#238, the first frame)", () => {
     });
   });
 
+  it("#772: the length changed while an approval looks at the picture: refused, nothing sent; each length's bound counts the picture", async () => {
+    const t = await begin();
+    t.now.model = { ...PICTURED, pricing_skus: { duration_seconds: "0.125", cents_per_image_input: "12.5" } };
+    const up = await t.picture();
+    const id = await t.card(up);
+    // ($0.125 × seconds + $0.125 for the picture) × 1.2.
+    expect(t.job(id).lengths).toEqual([
+      { durationSec: 4, micros: 750_000 },
+      { durationSec: 6, micros: 1_050_000 },
+      { durationSec: 8, micros: 1_350_000 },
+    ]);
+    whileChecking(() => void t.video.setLength(id, t.f.users.owner.id, 0, 4));
+    const r = await t.say(id, up);
+    expect([r.statusCode, r.json()]).toMatchObject([
+      409,
+      { error: "video_job_changed", job: { status: "awaiting_approval", version: 1, durationSec: 4 } },
+    ]);
+    t.unsent();
+    expect((await t.say(id, up, 1)).json()).toMatchObject({ status: "pending", durationSec: 4 });
+    expect(t.server.posts().map((p) => p.body!.duration)).toEqual([4]);
+  });
+
   it("C4-5: the picture and the card are looked at once more at the approval: nothing is sent", async () => {
     const t = await begin();
     const up = await t.picture();
@@ -5048,5 +5072,424 @@ describe("a finished video is looked through before it is kept (#754)", () => {
     expect(t.usage().map((u) => u.s)).toEqual(["settled", "settled", "settled"]);
     expect(t.files()).toBe(0);
     expect(t.scratch()).toEqual([]);
+  });
+});
+
+describe("the length on the card (#772)", () => {
+  type T = Awaited<ReturnType<typeof start>>;
+  const view = async (t: T, id: string) =>
+    (await t.api(t.f.cookies.owner, "GET", `/api/video-jobs/${id}`)).json() as VideoJob;
+  const length = (t: T, id: string, version: number, durationSec: number, who = t.f.cookies.owner) =>
+    t.api(who, "POST", `/api/video-jobs/${id}/length`, { version, durationSec });
+  /** A server whose model (and what happens while its list is read) the test can change. */
+  const world = async (o: Omit<Parameters<typeof start>[0] & object, "server"> = {}) => {
+    const now = { model: VEO as Record<string, unknown>, during: () => {} };
+    const catalog = () => {
+      now.during();
+      return [now.model];
+    };
+    const t = await start({ ...o, server: fakeServer({ catalog }) });
+    return { ...t, now };
+  };
+  const flat = (perSec: string) => ({ ...VEO, pricing_skus: { duration_seconds: perSec } });
+
+  it("C1: asked for a length the model cannot make: the card and the tool's answer say both, until the owner chooses", async () => {
+    const t = await start();
+    const plain = (await t.card()).output.note;
+    for (const [asked, made] of [
+      [5, 6],
+      [60, 8],
+    ] as const) {
+      const c = await t.card({ prompt: "고래", durationSec: asked });
+      expect(c.output).toMatchObject({ durationSec: made });
+      expect(c.output.note).toContain(`cannot make ${asked} s in one video: the card says ${made} s`);
+      expect(await view(t, c.jobId)).toMatchObject({ durationSec: made, askedSec: asked });
+      expect((await length(t, c.jobId, 0, 4)).json()).toMatchObject({ durationSec: 4, askedSec: null });
+    }
+    // One it can make: nothing more is said.
+    const same = await t.card({ prompt: "고래", durationSec: 6 });
+    expect(same.output.note).toBe(plain);
+    expect(Object.keys(same.output)).not.toContain("askedSec");
+    expect(await view(t, same.jobId)).toMatchObject({ durationSec: 6, askedSec: null });
+  });
+
+  it("C2, C3: a length chosen: the card and its bound change, nothing is asked outside or reserved; approved, it is what goes", async () => {
+    const t = await start();
+    const { jobId } = await t.card({ prompt: "고래", durationSec: 5 });
+    expect(await view(t, jobId)).toMatchObject({
+      estimateUsd: 0.864,
+      lengths: [
+        { durationSec: 4, estimateUsd: 0.576 },
+        { durationSec: 6, estimateUsd: 0.864 },
+        { durationSec: 8, estimateUsd: 1.152 },
+      ],
+    });
+    const before = t.server.requests.length;
+    const r = await length(t, jobId, 0, 8);
+    expect([r.statusCode, r.headers["cache-control"]]).toEqual([200, "no-store"]);
+    expect(r.json()).toMatchObject({ durationSec: 8, estimateUsd: 1.152, version: 1 });
+    expect(t.server.requests).toHaveLength(before);
+    expect(t.usage()).toHaveLength(0);
+    // The card before it: neither approved nor changed.
+    for (const old of [await t.approve(jobId, 0), await length(t, jobId, 0, 4)])
+      expect([old.statusCode, old.json()]).toMatchObject([
+        409,
+        { error: "video_job_changed", job: { durationSec: 8, version: 1 } },
+      ]);
+    expect(t.server.posts()).toHaveLength(0);
+    expect((await t.approve(jobId, 1)).json()).toMatchObject({ status: "pending", lengths: [] });
+    expect(t.server.posts().map((p) => p.body!.duration)).toEqual([8]);
+    expect(t.usage().map((u) => u.e)).toEqual([VEO_8S_MICROS]);
+  });
+
+  it("C2: cheaper, with another default for sound: the length on the card keeps its amount — in the list, as its cost and reserved", async () => {
+    const t = await world();
+    const { jobId } = await t.card();
+    t.now.model = { ...flat("0.0625"), generate_audio: false };
+    expect((await t.approve(jobId, 0)).json()).toMatchObject({
+      error: "video_card_refreshed",
+      job: { audio: false, estimateUsd: 1.152, version: 1 },
+    });
+    expect(t.job(jobId)).toMatchObject({
+      estimateMicros: VEO_8S_MICROS,
+      lengths: [
+        { durationSec: 4, micros: 300_000 },
+        { durationSec: 6, micros: 450_000 },
+        { durationSec: 8, micros: VEO_8S_MICROS },
+      ],
+    });
+    // Away and back: still the same amount.
+    expect((await length(t, jobId, 1, 4)).json()).toMatchObject({ estimateUsd: 0.3 });
+    expect((await length(t, jobId, 2, 8)).json()).toMatchObject({ estimateUsd: 1.152 });
+    expect((await t.approve(jobId, 3)).json()).toMatchObject({ status: "pending" });
+    expect(t.usage().map((u) => u.e)).toEqual([VEO_8S_MICROS]);
+  });
+
+  it("C2: nothing to choose with one length or more than 60, or when only one has a bound", () => {
+    const of = (supported_durations: number[], more: Record<string, unknown> = {}) =>
+      lengthsOf(videoRecordOf({ data: [{ ...VEO, supported_durations, ...more }] }, "test/veo")!, {
+        resolution: "720p",
+        aspectRatio: "16:9",
+      });
+    const upTo = (n: number) => Array.from({ length: n }, (_, i) => i + 1);
+    expect(of([8])).toEqual([]);
+    expect(of(upTo(61))).toEqual([]);
+    expect(of(upTo(60)).map((l) => l.durationSec)).toEqual(upTo(60));
+    expect(of([8, 4])).toEqual([
+      { durationSec: 4, micros: 576_000 },
+      { durationSec: 8, micros: VEO_8S_MICROS },
+    ]);
+    expect(of([4, 8], { pricing_skus: { video_tokens: "0.1" } })).toEqual([]);
+  });
+
+  it("C4: an approval of a chosen length judges it again: dearer, changed meanwhile, over today's budget, gone", async () => {
+    const t = await world();
+    t.app.media!.settings.set(
+      videoOn({ perRunLimits: { ...DEFAULT_MEDIA_SETTINGS.perRunLimits, video: 9 }, dailyCostLimitUsd: 2 }),
+    );
+    const { jobId } = await t.card();
+    await length(t, jobId, 0, 4);
+    t.now.model = flat("0.1875");
+    expect((await t.approve(jobId, 1)).json()).toMatchObject({
+      error: "video_estimate_changed",
+      job: {
+        durationSec: 4,
+        estimateUsd: 0.9,
+        lengths: [{ estimateUsd: 0.9 }, { estimateUsd: 1.35 }, { estimateUsd: 1.8 }],
+        version: 2,
+      },
+    });
+    // Chosen while the approval reads the model.
+    t.now.during = () => {
+      t.now.during = () => {};
+      t.video.setLength(jobId, t.f.users.owner.id, 2, 8);
+    };
+    expect((await t.approve(jobId, 2)).json()).toMatchObject({
+      error: "video_job_changed",
+      job: { durationSec: 8, version: 3 },
+    });
+    // Dearer than what is left today: it can be chosen, not approved.
+    t.app.media!.settings.set(videoOn({ dailyCostLimitUsd: 1 }));
+    t.now.model = VEO;
+    const small = await t.card({ prompt: "고래", durationSec: 4 });
+    expect((await length(t, small.jobId, 0, 8)).statusCode).toBe(200);
+    expect((await t.approve(small.jobId, 1)).json()).toMatchObject({ error: "video_budget" });
+    t.now.model = { ...VEO, supported_durations: [4, 6] };
+    expect((await t.approve(small.jobId, 1)).json()).toMatchObject({
+      error: "video_job_expired",
+      job: { errorCode: "video_options_changed", lengths: [] },
+    });
+    expect(t.server.posts()).toHaveLength(0);
+    expect(t.usage()).toHaveLength(0);
+  });
+
+  it("C5: refused: someone else, a length not on the card, a card approved, closed or expired", async () => {
+    const clock = { t: Date.UTC(2026, 10, 26, 3, 0, 0) };
+    const t = await world({ clock });
+    const { jobId } = await t.card();
+    const before = t.job(jobId);
+    for (const who of [t.f.cookies.admin, t.f.cookies.stranger])
+      expect((await length(t, jobId, 0, 4, who)).statusCode).toBe(403);
+    expect(() => t.video.setLength(jobId, t.f.users.stranger.id, 0, 4)).toThrow("forbidden");
+    for (const to of [5, 0, 4.5]) expect((await length(t, jobId, 0, to)).statusCode).toBe(400);
+    expect(t.job(jobId)).toEqual(before);
+    await t.approve(jobId, 0);
+    const closed = (await t.card()).jobId;
+    t.video.dismiss(closed, t.f.users.owner.id, 0);
+    for (const [id, status] of [
+      [jobId, "pending"],
+      [closed, "dismissed"],
+    ] as const)
+      expect((await length(t, id, t.job(id).version, 4)).json()).toMatchObject({
+        error: "video_job_changed",
+        job: { status, durationSec: 8 },
+      });
+    const late = (await t.card()).jobId;
+    clock.t += 24 * 3600_000;
+    const other = (await t.card()).jobId;
+    t.app.media!.settings.set(videoOn({ videoDefaultSec: 4 }));
+    for (const [id, errorCode] of [
+      [late, "video_card_expired"],
+      [other, "video_settings_changed"],
+    ] as const) {
+      const r = await length(t, id, 0, 4);
+      expect([r.statusCode, r.json()]).toMatchObject([
+        409,
+        { error: "video_job_expired", job: { status: "expired", errorCode, durationSec: 8, lengths: [] } },
+      ]);
+    }
+  });
+
+  it("C5: what the card would newly store passes the check first: made, asked again, its length changed", async () => {
+    const t = await world();
+    const added: string[] = [];
+    const known = (v: unknown) => knownSecrets.add(added[added.push(`${v}`) - 1]!, { fresh: true });
+    t.app.media!.settings.set(videoOn({ dailyCostLimitUsd: 100 }));
+    t.now.model = flat("2.5");
+    try {
+      // Registered after the card was made: that length is not taken, the card and its version stay.
+      const first = (await t.card({ prompt: "고래", durationSec: 4 })).jobId;
+      const before = t.job(first);
+      known(before.lengths![1]!.micros);
+      const r = await length(t, first, 0, 6);
+      expect([r.statusCode, r.json()]).toMatchObject([
+        409,
+        { error: "video_length_blocked", job: { durationSec: 4, version: 0 } },
+      ]);
+      expect(t.job(first)).toEqual(before);
+      expect((await length(t, first, 0, 8)).json()).toMatchObject({ durationSec: 8, version: 1 });
+      // Before it is made: a card without a choice, approved as ever.
+      const second = (await t.card({ prompt: "고래", durationSec: 4 })).jobId;
+      expect(t.job(second)).toMatchObject({ durationSec: 4, lengths: [] });
+      expect((await t.approve(second, 0)).json()).toMatchObject({ status: "pending" });
+      // Asked again with new bounds.
+      t.now.model = flat("2.6");
+      const third = (await t.card({ prompt: "고래", durationSec: 4 })).jobId;
+      expect(t.job(third).lengths).toHaveLength(3);
+      t.now.model = flat("2.7");
+      known(lengthsOf(videoRecordOf({ data: [t.now.model] }, "test/veo")!, t.job(third))[2]!.micros);
+      expect((await t.approve(third, 0)).json()).toMatchObject({
+        error: "video_estimate_changed",
+        job: { lengths: [], version: 1 },
+      });
+      expect(t.job(third).lengths).toEqual([]);
+      // The length asked for: no card.
+      t.now.model = VEO;
+      const asked = 20_270_103;
+      const cards = () => t.db.$client.prepare("SELECT 1 FROM video_jobs").all().length;
+      const made = cards();
+      known(asked);
+      expect(
+        await t.app.media!.tools.run("video", await t.scopeOf(), { prompt: "고래", durationSec: asked }),
+      ).toMatchObject({ ok: false, code: "media_secret_blocked" });
+      expect(cards()).toBe(made);
+    } finally {
+      for (const v of added) knownSecrets.remove(v);
+    }
+  });
+
+  /** Registers made-up values while `run` goes, and takes them out again. */
+  const registering = async (run: (add: (v: unknown) => void) => Promise<void>) => {
+    const added: string[] = [];
+    try {
+      await run((v) => void knownSecrets.add(added[added.push(`${v}`) - 1]!, { fresh: true }));
+    } finally {
+      for (const v of added) knownSecrets.remove(v);
+    }
+  };
+  const bounds = (t: { now: { model: Record<string, unknown> } }) =>
+    lengthsOf(videoRecordOf({ data: [t.now.model] }, "test/veo")!, {
+      resolution: "720p",
+      aspectRatio: "16:9",
+    });
+
+  it("C5: the list is checked as it is stored: made and asked again without a choice, the card approved as ever", async () => {
+    const t = await world();
+    t.app.media!.settings.set(videoOn({ dailyCostLimitUsd: 100 }));
+    const part = () => JSON.stringify(bounds(t)).slice(20, 50);
+    await registering(async (known) => {
+      t.now.model = flat("2.5");
+      known(part());
+      const made = (await t.card({ prompt: "고래", durationSec: 4 })).jobId;
+      expect(t.job(made)).toMatchObject({ durationSec: 4, estimateMicros: 12_000_000, lengths: [] });
+      expect((await t.approve(made, 0)).json()).toMatchObject({ status: "pending" });
+      t.now.model = flat("2.6");
+      const again = (await t.card({ prompt: "고래", durationSec: 4 })).jobId;
+      expect(t.job(again).lengths).toEqual(bounds(t));
+      t.now.model = flat("2.7");
+      known(part());
+      expect((await t.approve(again, 0)).json()).toMatchObject({ error: "video_estimate_changed" });
+      expect(t.job(again)).toMatchObject({ estimateMicros: 12_960_000, lengths: [], version: 1 });
+      expect((await t.approve(again, 1)).json()).toMatchObject({ status: "pending" });
+    });
+    // A configured value, not registered.
+    t.now.model = VEO;
+    (t.video as unknown as { o: { secrets: Record<string, string> } }).o.secrets = {
+      SYNTHETIC: `${bounds(t)[1]!.micros}`,
+    };
+    expect(t.job((await t.card({ prompt: "고래", durationSec: 4 })).jobId).lengths).toEqual([]);
+  });
+
+  it("C3, C5: the amount is checked when it is newly stored: no card; an approval refused, the card and the budget as they were", async () => {
+    const t = await world();
+    t.app.media!.settings.set(
+      videoOn({ perRunLimits: { ...DEFAULT_MEDIA_SETTINGS.perRunLimits, video: 9 }, dailyCostLimitUsd: 100 }),
+    );
+    t.now.model = flat("2.5");
+    const refused = async (id: string) => {
+      const before = t.job(id);
+      const r = await t.approve(id, before.version);
+      expect([r.statusCode, r.json()]).toMatchObject([
+        409,
+        { error: "video_length_blocked", job: { status: "awaiting_approval", version: before.version } },
+      ]);
+      expect(t.job(id)).toEqual(before);
+      expect([t.usage(), t.server.posts()]).toEqual([[], []]);
+    };
+    await registering(async (known) => {
+      const chosen = (await t.card({ prompt: "고래", durationSec: 4 })).jobId;
+      const dearer = (await t.card({ prompt: "고래", durationSec: 4 })).jobId;
+      await length(t, chosen, 0, 6);
+      // To be reserved.
+      known(t.job(chosen).estimateMicros);
+      await refused(chosen);
+      // To be asked again with.
+      t.now.model = flat("2.6");
+      known(bounds(t)[0]!.micros);
+      await refused(dearer);
+      // A new card's own.
+      expect(
+        await t.app.media!.tools.run("video", await t.scopeOf(), { prompt: "고래", durationSec: 4 }),
+      ).toMatchObject({ ok: false, code: "media_secret_blocked" });
+      // Another length can still be chosen and approved.
+      t.now.model = flat("2.5");
+      expect((await length(t, chosen, 1, 8)).statusCode).toBe(200);
+      expect((await t.approve(chosen, 2)).json()).toMatchObject({ status: "pending", durationSec: 8 });
+      expect(t.usage().map((u) => u.e)).toEqual([24_000_000]);
+    });
+  });
+
+  it("C1, C2: whatever is registered later, a page can read the card: read, in a refusal, closed", async () => {
+    const t = await world();
+    t.now.model = flat("0.123456");
+    const asked = 20_270_103;
+    const card = async () => (await t.card({ prompt: "고래", durationSec: asked })).jobId;
+    /** The card as a page reads it, from each answer that holds it. */
+    const seen = async (id: string) => {
+      const refusal = await length(t, id, 7, 4);
+      expect(refusal.statusCode).toBe(409);
+      const answers = [
+        VideoJob.parse(await view(t, id)),
+        VideoJobRefusal.parse(refusal.json()).job!,
+        VideoJob.parse(
+          (await t.api(t.f.cookies.owner, "POST", `/api/video-jobs/${id}/dismiss`, { version: 0 })).json(),
+        ),
+        VideoJob.parse(await view(t, id)),
+      ];
+      expect(answers.map((a) => a.status)).toEqual([
+        "awaiting_approval",
+        "awaiting_approval",
+        "dismissed",
+        "dismissed",
+      ]);
+      expect(answers.slice(2).map((a) => a.lengths)).toEqual([[], []]);
+      return answers.map((a) => [a.askedSec, a.lengths.length]);
+    };
+    const ids = [await card(), await card(), await card()] as const;
+    const { askedSec, lengths } = await view(t, ids[0]);
+    expect([askedSec, lengths.length]).toEqual([asked, 3]);
+    await registering(async (known) => {
+      known(lengths[1]!.estimateUsd);
+      expect(await seen(ids[0])).toEqual([
+        [asked, 0],
+        [asked, 0],
+        [asked, 0],
+        [asked, 0],
+      ]);
+    });
+    await registering(async (known) => {
+      known(JSON.stringify(lengths).slice(20, 50));
+      expect((await seen(ids[1])).map(([, n]) => n)).toEqual([0, 0, 0, 0]);
+    });
+    await registering(async (known) => {
+      known(asked);
+      expect(await seen(ids[2])).toEqual([
+        [null, 3],
+        [null, 3],
+        [null, 0],
+        [null, 0],
+      ]);
+    });
+  });
+
+  it("C1: asked again when the model makes the length asked for by now: what was asked stays, the list has it", async () => {
+    const t = await world();
+    const { jobId } = await t.card({ prompt: "고래", durationSec: 10 });
+    t.now.model = { ...flat("0.2"), supported_durations: [4, 6, 8, 10] };
+    const { job } = (await t.approve(jobId, 0)).json() as { job: VideoJob };
+    expect(job).toMatchObject({ askedSec: 10, durationSec: 8, version: 1 });
+    expect(job.lengths.map((l) => l.durationSec)).toEqual([4, 6, 8, 10]);
+  });
+
+  it("C6: a card of before (no list) is read and approved as it was; asked again, it still has no choice", async () => {
+    const t = await world();
+    const old = async () => {
+      const { jobId } = await t.card();
+      t.db.$client.prepare("UPDATE video_jobs SET lengths = NULL, asked_sec = NULL WHERE id = ?").run(jobId);
+      return jobId;
+    };
+    for (const [model, error] of [
+      [undefined, undefined],
+      [flat("0.2"), "video_estimate_changed"],
+      [{ ...VEO, generate_audio: false }, "video_card_refreshed"],
+    ] as const) {
+      t.now.model = VEO;
+      const id = await old();
+      expect(await view(t, id)).toMatchObject({ durationSec: 8, askedSec: null, lengths: [] });
+      if (model) {
+        t.now.model = model;
+        expect((await t.approve(id, 0)).json()).toMatchObject({ error, job: { lengths: [], version: 1 } });
+        expect(t.job(id).lengths).toBeNull();
+      }
+      const { version } = t.job(id);
+      expect((await length(t, id, version, 4)).statusCode).toBe(400);
+      expect(t.job(id)).toMatchObject({ durationSec: 8, version });
+      expect((await t.approve(id, version)).json()).toMatchObject({ status: "pending", durationSec: 8 });
+      await t.drive(id);
+    }
+    expect(t.server.posts().map((p) => p.body!.duration)).toEqual([8, 8, 8]);
+  });
+
+  it("C6: a page of before reads a new card and a refusal with one; a new page reads a card of before", async () => {
+    const t = await start();
+    const { jobId } = await t.card({ prompt: "고래", durationSec: 5 });
+    const Before = VideoJob.omit({ askedSec: true, lengths: true });
+    const now = await view(t, jobId);
+    const { askedSec, lengths, ...before } = now;
+    expect([askedSec, lengths.length]).toEqual([5, 3]);
+    expect(Before.parse(now)).toEqual(before);
+    const refused = (await length(t, jobId, 3, 4)).json();
+    expect(VideoJobRefusal.extend({ job: Before.optional() }).parse(refused).job).toEqual(before);
+    expect(VideoJob.parse(before)).toEqual({ ...before, askedSec: null, lengths: [] });
   });
 });

@@ -1928,6 +1928,13 @@ export const videoJobs = sqliteTable(
     model: text("model").notNull(),
     prompt: text("prompt").notNull(),
     durationSec: integer("duration_sec").notNull(),
+    /** The length asked for, when the model cannot make it — until the owner chooses one on the card (#772). */
+    askedSec: integer("asked_sec"),
+    /**
+     * The lengths the owner may choose from, each with its bound; the one on the card has `estimate_micros` here too.
+     * `[]`: nothing to choose. Null: a card made before #772, which never gets a choice.
+     */
+    lengths: text("lengths", { mode: "json" }).$type<{ durationSec: number; micros: number }[]>(),
     resolution: text("resolution").notNull(),
     aspectRatio: text("aspect_ratio"),
     /** The model's `generate_audio` default when the card was made (null: not stated). */

@@ -13,7 +13,7 @@ import {
   VIDEO_ACTIVE,
   VIDEO_LIMITS,
   type MediaToolCode,
-  type VideoJob,
+  VideoJob,
   type VideoJobCode,
   type VideoJobStatus,
 } from "@agentlee/shared";
@@ -26,6 +26,7 @@ import { logEvent, type EventLogger } from "../logging.js";
 import type { PublishInput } from "../notifications/compose.js";
 import { carriesSecret, fileIsClean, longTextsCarrySecret } from "../secrets/egress.js";
 import { scrubKnown, scrubKnownDeep } from "../secrets/known.js";
+import { jsonHolds } from "../secrets/serialized.js";
 import { mediaRunKey, type UsageStore } from "../usage/store.js";
 import type { MediaBudget } from "./budget.js";
 import type { OpenRouterKeys } from "./keys.js";
@@ -60,7 +61,14 @@ import {
   type LoadedPicture,
 } from "./reference.js";
 import type { Upright } from "./upright.js";
-import { isPlanError, planVideo, replanVideo, videoRecordOf, type VideoRecord } from "./video-plan.js";
+import {
+  isPlanError,
+  lengthsOf,
+  planVideo,
+  replanVideo,
+  videoRecordOf,
+  type VideoRecord,
+} from "./video-plan.js";
 
 /**
  * `video_generate` and its jobs (#238 stage 3 — docs/decisions/media-generation.md §14, the user's 확정 사항 and the
@@ -107,6 +115,13 @@ export class VideoError extends Error {
     super(code);
   }
 }
+
+/** What the tool's answer adds when the model cannot make the length asked for (#772). */
+const otherLength = (asked: number, made: number) =>
+  ` This model cannot make ${asked} s in one video: the card says ${made} s. Tell the user so.` +
+  (asked < made
+    ? ` compose_video, where you have it, can cut the finished video to ${asked} s (trim); the cost stays that of ${made} s.`
+    : "");
 
 class ToolError extends Error {
   constructor(
@@ -328,10 +343,13 @@ export class VideoJobs {
     return this.o.db.select().from(videoJobs).where(eq(videoJobs.id, id)).get();
   }
 
-  /** The card as the API sends it (the stored video's name and size with it). */
+  /**
+   * The card as the API sends it (the stored video's name and size with it). What was asked for and the lengths to
+   * choose from (#772) are left out when they cannot go as they are: a page can read the card without them.
+   */
   view(row: VideoJobRow): VideoJob {
     const f = row.fileId ? this.o.files()?.get(row.fileId) : undefined;
-    return scrubKnownDeep(
+    const card = scrubKnownDeep<VideoJob>(
       {
         id: row.id,
         conversationId: row.conversationId,
@@ -340,6 +358,11 @@ export class VideoJobs {
         model: row.model,
         prompt: row.prompt,
         durationSec: row.durationSec,
+        askedSec: row.askedSec,
+        lengths: ((row.status === "awaiting_approval" && row.lengths) || []).map((l) => ({
+          durationSec: l.durationSec,
+          estimateUsd: l.micros / 1_000_000,
+        })),
         resolution: row.resolution,
         aspectRatio: row.aspectRatio,
         audio: row.audio ?? null,
@@ -359,6 +382,13 @@ export class VideoJobs {
       },
       { tail: false },
     );
+    const { askedSec, lengths } = VideoJob.shape;
+    const out = {
+      ...card,
+      askedSec: askedSec.catch(null).parse(card.askedSec),
+      lengths: lengths.catch([]).parse(card.lengths),
+    };
+    return jsonHolds(JSON.stringify(out)) ? { ...out, askedSec: null, lengths: [] } : out;
   }
 
   /** Called with the job's id after every change of it (the card's live progress). */
@@ -389,6 +419,27 @@ export class VideoJobs {
 
   private secret(texts: readonly string[]): boolean {
     return carriesSecret(texts, { config: Object.values(this.o.secrets ?? {}) });
+  }
+
+  /**
+   * The lengths a card offers, as they are stored (#772): the one on the card with the card's own bound (`now`), and
+   * none at all when they may not be stored — the card can still be approved as it is.
+   */
+  private lengths(
+    record: VideoRecord,
+    c: { resolution: string; aspectRatio: string | null; firstFrame: boolean },
+    now: { durationSec: number; micros: number },
+  ) {
+    const all = lengthsOf(record, c).map((l) => (l.durationSec === now.durationSec ? now : l));
+    return this.secretNumbers(...all.flatMap((l) => [l.durationSec, l.micros])) ||
+      jsonHolds(JSON.stringify(all))
+      ? []
+      : all;
+  }
+
+  /** Whether a length or an amount about to be stored may not be (#772). */
+  private secretNumbers(...numbers: number[]): boolean {
+    return this.secret(numbers.map(String));
   }
 
   private takeCall(runId: string, limit: number): boolean {
@@ -521,7 +572,10 @@ export class VideoJobs {
       nowKind.model !== model
     )
       throw new ToolError("media_changed");
-    if (this.secret(this.sent(model, input.prompt, plan))) throw new ToolError("media_secret_blocked");
+    const asked =
+      input.durationSec === undefined || input.durationSec === plan.durationSec ? null : input.durationSec;
+    if (this.secret(this.sent(model, input.prompt, plan)) || this.secretNumbers(asked ?? 0, plan.micros))
+      throw new ToolError("media_secret_blocked");
     if (!this.takeCall(scope.runId, settings.perRunLimits.video)) throw new ToolError("media_quota");
     if (!alive()) throw new ToolError("media_cancelled");
     const at = this.now();
@@ -537,6 +591,12 @@ export class VideoJobs {
         // Checked above; scrubbed like every stored user text (and again by the background rescrub).
         prompt: scrubKnown(input.prompt),
         durationSec: plan.durationSec,
+        askedSec: asked,
+        lengths: this.lengths(
+          record,
+          { ...plan, firstFrame: !!frame },
+          { durationSec: plan.durationSec, micros: plan.micros },
+        ),
         resolution: plan.resolution,
         aspectRatio: plan.aspectRatio,
         audio: plan.audio,
@@ -563,7 +623,7 @@ export class VideoJobs {
       audio: plan.audio,
       firstFrameFileId: frame ?? null,
       estimateUsd: plan.micros / 1_000_000,
-      note: "Not made yet: a confirmation card is shown under your reply, and the video is generated only after the user approves it there. Tell the user to check the card; never say the video was made.",
+      note: `Not made yet: a confirmation card is shown under your reply, and the video is generated only after the user approves it there. Tell the user to check the card; never say the video was made.${asked === null ? "" : otherLength(asked, plan.durationSec)}`,
     };
   }
 
@@ -736,6 +796,29 @@ export class VideoJobs {
   }
 
   /**
+   * Another of the card's lengths (#772), with the bound the card showed for it: one write, nothing asked outside or
+   * reserved — the approval judges both again. Refused: the card stays (or has expired).
+   */
+  setLength(id: string, userId: string, version: number, durationSec: number): VideoJobRow {
+    const row = this.owned(id, userId);
+    if (row.status !== "awaiting_approval" || row.version !== version)
+      throw new VideoError("video_job_changed", 409, row);
+    const stale = this.stale(row, this.now());
+    if (stale) throw new VideoError("video_job_expired", 409, this.expire(row, stale));
+    const to = row.lengths?.find((l) => l.durationSec === durationSec);
+    if (!to) throw new VideoError("invalid_request", 400);
+    if (this.secretNumbers(durationSec, to.micros)) throw new VideoError("video_length_blocked", 409, row);
+    const r = this.write(
+      id,
+      ["awaiting_approval"],
+      { durationSec, estimateMicros: to.micros, askedSec: null },
+      version,
+    );
+    if (!r) throw new VideoError("video_job_changed", 409, this.get(id));
+    return r;
+  }
+
+  /**
    * The owner's approval (see the comment at the top): everything checked, the bound reserved and the job submitted —
    * or nothing. `stillAllowed`: the request's session and the resource check again, inside the step that reserves.
    * Returns the job after the submit's answer (pending, or failed with why).
@@ -816,13 +899,27 @@ export class VideoJobs {
       if (checked.answer === "unchecked" || !this.stillUsable(who, frame, loaded.sha256))
         return end("video_frame_unavailable");
     }
+    // The amount stored next, on the card asked again or as its reservation (#772; no `await` from here to either).
+    const micros = Math.max(plan.micros, row.estimateMicros);
+    if (this.secretNumbers(micros)) throw new VideoError("video_length_blocked", 409, row);
     if (plan.micros > row.estimateMicros || plan.audio !== (row.audio ?? null)) {
       // Dearer now, or the model's default for sound changed (review r1): the card shows the new bound and sound
-      // (version + 1) and is approved again — nothing is sent.
+      // (version + 1) and is approved again — nothing is sent. Its lengths are those of now (#772); a card made
+      // without them (null) stays so.
       const r = this.write(
         id,
         ["awaiting_approval"],
-        { estimateMicros: Math.max(plan.micros, row.estimateMicros), audio: plan.audio },
+        {
+          estimateMicros: micros,
+          audio: plan.audio,
+          lengths:
+            row.lengths &&
+            this.lengths(
+              record!,
+              { ...row, firstFrame: frame !== null },
+              { durationSec: row.durationSec, micros },
+            ),
+        },
         version,
       );
       const code = plan.micros > row.estimateMicros ? "video_estimate_changed" : "video_card_refreshed";

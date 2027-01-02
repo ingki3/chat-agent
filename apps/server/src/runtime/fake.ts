@@ -107,7 +107,8 @@ import {
  *                     then `audio_transcribe` on the saved file (its fileId from the first call), and a short answer
  *   /image <prompt>   a real call of our `image_generate` (#238) with that prompt, and a short answer
  *   /speech <text>    a real call of our `speech_generate` (#238) with that text, and a short answer
- *   /video <prompt>   a real call of our `video_generate` (#238 stage 3) — its confirmation card — and a short answer
+ *   /video [<n>s] <prompt>   a real call of our `video_generate` (#238 stage 3), for n seconds when given — its
+ *                     confirmation card — and a short answer
  *   /compose <fileId> a real call of our `compose_video` (#238 stage 4): that image for 2 s with one subtitle, and a
  *                     short answer pointing at the card
  *   /file-<scenario>   real calls of our file tools on the conversation's first upload (`fake-files.ts`: page12,
@@ -800,11 +801,14 @@ export const defaultScript: FakeScript = (input, memory, lastChart) => {
       { call: "speech_generate", input: { text: speech[1]!.trim() } },
       { text: "음성을 만들었어요." },
     ];
-  const video = /^\/video\s+([\s\S]+)$/.exec(t);
+  const video = /^\/video\s+(?:(\d+)s\s+)?([\s\S]+)$/.exec(t);
   if (video)
     return [
       { text: "영상 확인 카드를 만들게요. " },
-      { call: "video_generate", input: { prompt: video[1]!.trim() } },
+      {
+        call: "video_generate",
+        input: { prompt: video[2]!.trim(), ...(video[1] ? { durationSec: Number(video[1]) } : {}) },
+      },
       { text: "카드에서 길이와 예상 비용을 확인하고 승인해 주세요." },
     ];
   const framed = /^\/video-frame\s+(\S+)\s+([\s\S]+)$/.exec(t);
