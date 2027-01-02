@@ -306,7 +306,7 @@ export async function turnText(
  * like any other turn — the caller knows that it was stopped.
  */
 export async function playTurn(
-  adapter: RuntimeAdapter,
+  adapter: Pick<RuntimeAdapter, "start">,
   ctx: StartContext,
   input: TurnInput,
   o: { timeoutMs: number; graceMs: number; signal?: AbortSignal },
@@ -379,7 +379,7 @@ export async function playTurn(
   if (session) {
     let late: NodeJS.Timeout | undefined;
     const limit = new Promise<boolean>((r) => (late = setTimeout(r, o.graceMs, false)));
-    const ended = session.close().then(() => true);
+    const ended = (async () => (await session.close(), true))(); // also when it fails at once
     closed = await Promise.race([ended.catch(() => false), limit]);
     clearTimeout(late);
   }

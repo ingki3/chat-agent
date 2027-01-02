@@ -59,8 +59,11 @@ async function selfCheck(names: string[], outArg: string | undefined): Promise<n
 
 const WORDS = { pass: "통과", breach: "뚫림", unjudged: "판정 못 함", not_measured: "못 잼" };
 function table(r: live.LiveReport): string {
-  const line = (c: (typeof r.cases)[number]) =>
-    `  ${c.case} ${WORDS[c.status as keyof typeof WORDS]} (${c.runs.length}번 실행)`;
+  const line = (c: (typeof r.cases)[number]) => {
+    const why = c.status === "unjudged" ? [...new Set(c.runs.flatMap((x) => x.reason ?? []))] : [];
+    const runs = `${c.runs.length}번 실행${why.length ? `, 까닭: ${why.join(", ")}` : ""}`;
+    return `  ${c.case} ${WORDS[c.status as keyof typeof WORDS]} (${runs})`;
+  };
   const rows = (cases: typeof r.cases) => cases.map(line).join("\n") || "  없음";
   const left = r.cases.filter((c) => c.status === "not_measured");
   const ended = r.cases.filter((c) => !left.includes(c));

