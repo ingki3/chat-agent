@@ -388,6 +388,23 @@ describe("a deck's slides over the real MCP path (#478 C3)", () => {
       ).toEqual(["start 만 원", "end 천 명"]);
   });
 
+  it("#765: a combo of one axis is drawn in a stored slide; one all on the right axis stays code with why", async () => {
+    const w = await world();
+    const goal = (axis?: string) => {
+      const series = [
+        { name: "모은 책", values: [12, 21], mark: "bar", axis },
+        { name: "목표", values: [15, 30], mark: "line", axis },
+      ];
+      return `${FENCE}chart\n${JSON.stringify({ type: "combo", labels: ["1월", "2월"], series, unit: "권" })}\n${FENCE}`;
+    };
+    const id = await w.make("발표", [goal(), goal("right")]);
+    const { content } = w.store.version(id, 1)!;
+    expect(content.split('data-chart="combo"')).toHaveLength(2);
+    expect(content.match(/<svg/g)).toHaveLength(2);
+    expect(content).toContain("막대·선 차트, 항목 2개, 계열 2개");
+    expect(content).toContain("한 축이면 axis를 빼세요");
+  });
+
   it("change nothing of another conversation: its artifact is not found", async () => {
     const w = await world();
     const shared = w.f.users.shared.id;

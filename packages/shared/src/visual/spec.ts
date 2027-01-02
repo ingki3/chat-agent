@@ -392,7 +392,7 @@ function jsonErrorLine(source: string, e: unknown): string {
   return "";
 }
 
-/** The shape rules zod's schema cannot say (R9): counts that must agree, signs, both marks and axes of a combo. */
+/** The shape rules zod's schema cannot say (R9): counts that must agree, signs, a combo's marks and axes. */
 /**
  * An axis whose values are too close together for a chart (#265 replan): their spread under 10⁻⁹ of their largest
  * absolute value (all-equal values are fine — a 0-based axis). `zero`: the axis takes 0 in (bars, areas).
@@ -491,9 +491,12 @@ function chartShape(c: InlineChart): string | null {
     const marks = new Set(c.series.map((s) => s.mark));
     if (marks.size < 2)
       return '콤보 차트에는 막대(mark: "bar") 계열과 선(mark: "line") 계열이 모두 있어야 해요';
-    const axes = new Set(c.series.map((s) => s.axis ?? "left"));
-    if (axes.size < 2)
-      return '콤보 차트는 왼쪽(axis: "left") 축과 오른쪽(axis: "right") 축을 모두 써야 해요 — 한 축이면 bar나 line을 쓰세요';
+    // One axis for all is the left one (#765): bars and a line of one unit on one scale.
+    const right = c.series.filter((s) => s.axis === "right").length;
+    if (right === c.series.length)
+      return '콤보 차트의 계열이 모두 오른쪽(axis: "right") 축이에요 — 한 축이면 axis를 빼세요';
+    if (!right && (c.unit2 || c.y2Label))
+      return 'unit2와 y2Label은 오른쪽(axis: "right") 축을 쓰는 계열이 있을 때만 쓸 수 있어요';
   }
   return null;
 }

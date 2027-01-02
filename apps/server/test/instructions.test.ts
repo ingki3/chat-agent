@@ -284,7 +284,7 @@ describe("templates", () => {
     expect(common).toContain("끝맺음 제안·질문");
     expect(common).toContain("웹 자료나 첨부 파일을 쓴 답변에서, 자료에 없는 너의 의견");
     expect(common).toContain('그 문단의 문장마다 "제 판단으로는 …"');
-    expect(defaultTemplates().common.version).toBe(24);
+    expect(defaultTemplates().common.version).toBe(25);
   });
 
   /** The common section's 아티팩트 rules, one per line (`- …`). */
@@ -373,7 +373,7 @@ describe("templates", () => {
       tools: ["meeting_transcript"],
       now: NOW,
     });
-    expect(meeting.versions).toEqual(["common@24", "meeting@5"]);
+    expect(meeting.versions).toEqual(["common@25", "meeting@5"]);
     expect(meeting.text).toContain("`artifact_create`를 **한 번만** 부른다. `kind`는 `markdown`이다.");
     expect(meeting.text).toContain("회의록은 회의 대화의 지침을 따른다");
     // #660 (C7): an answer names only who the transcript names now; the minutes name whom the tool's answer names.
@@ -571,6 +571,67 @@ describe("templates", () => {
       "같은 것을 같은 단위로 잰 값",
       "두 값만 견줄 때는 `hbar`도 된다",
       "셋 이상의 때를 견주면 `line`이나 `bar`로",
+    ])
+      expect(line).toContain(s);
+  });
+
+  // #765 (C6): one axis for one unit, two for two; a chart asked for by its name, and the type it is drawn as. Whether
+  // a real model follows the lines, or works the shares out right, is not tested.
+  it("common@25: a combo of one axis or two, and six charts asked for by name — each with the type that draws it", () => {
+    const lines = defaultTemplates().common.body.split("\n");
+    const of = (start: string) => {
+      const found = lines.filter((l) => l.startsWith(start));
+      expect(found, start).toHaveLength(1);
+      return found[0]!;
+    };
+    expect(of("- 차트 `type`:")).toContain(
+      "`combo`(막대+선 — 단위가 같으면 `axis` 없이 한 축에, 다르면 왼쪽·오른쪽 축에)",
+    );
+    expect(of("  - 원·도넛:")).toContain(
+      '두 축이면 `"axis":"left"|"right"`도 적고 오른쪽 단위는 `unit2`, 한 축이면 `axis`와 `unit2`를 뺀다.',
+    );
+    // The one number the model may work out itself; the rule on a finance tool's numbers is as it was.
+    expect(of("- **숫자는 자료")).toContain(
+      "사용자가 준 수치만 있으면 그 값만 쓴다(파레토의 비율과 누적 비율은 준 건수에서 계산한다).",
+    );
+    expect(of("- 금융 도구(`finance_chart` 등)")).toContain("옮겨 그리지 않는다");
+
+    const line = of("  - 이름으로 부탁하면 이렇게 그린다: ");
+    const names = line.slice(line.indexOf(": ") + 2, line.indexOf(" 그 밖의 이름은"));
+    const two = (a: object, b: object) => [
+      { name: "가", values: [50, 30, 20], ...a },
+      { name: "나", values: [50, 80, 100], ...b },
+    ];
+    const marks = two({ mark: "bar" }, { mark: "line" });
+    for (const [name, type, series] of [
+      ["파레토는 큰 것부터 놓은", "combo", marks],
+      ["기울기는 때가 둘인", "line", two({}, {}).map((s) => ({ ...s, values: s.values.slice(0, 2) }))],
+      ["히스토그램은 구간마다 센", "bar", two({}, {}).slice(0, 1)],
+      ["편차 막대는 차이를 음수까지 쓴", "bar", [{ name: "차이", values: [5, -3, 0] }]],
+      ["계단과 목표선은 한 축", "combo", marks],
+      ["나비는", "dumbbell", two({}, {})],
+    ] as const) {
+      expect(names).toContain(`${name} \`${type}\``);
+      // …and that type draws it.
+      const labels = ["ㄱ", "ㄴ", "ㄷ"].slice(0, series[0]!.values.length);
+      const r = parseVisualBlock("chart", JSON.stringify({ type, labels, series, unit: "%" }));
+      expect(r.ok ? "ok" : r.reason, name).toBe("ok");
+    }
+    // No type but those six.
+    expect([...names.matchAll(/`(\w+)`/g)].map((m) => m[1])).toEqual([
+      "combo",
+      "line",
+      "bar",
+      "bar",
+      "combo",
+      "dumbbell",
+    ]);
+    // The user's choice (2027-01-02): both in percent on one axis, the counts in the text by the drawing.
+    for (const s of [
+      "막대는 비율, 선은 누적 비율",
+      "준 건수에서 계산해 둘 다 %로 한 축에 놓고",
+      "원래 건수는 그림 옆 글에 적는다",
+      "그 밖의 이름은 가장 가까운 종류로 그리고 무엇으로 그렸는지 한 줄로 알린다.",
     ])
       expect(line).toContain(s);
   });
@@ -789,7 +850,7 @@ describe("assembly", () => {
         it(`snapshot: ${who} × ${mode} × ${kind} tools`, () => {
           const r = assembleInstructions({ user, mode, tools, now: NOW });
           expect(r.versions).toEqual([
-            "common@24",
+            "common@25",
             ...(kind === "finance" ? ["finance@15"] : []),
             ...(user.youth ? ["youth@2"] : []),
             ...(mode === "research" ? ["research@4"] : []),
@@ -829,7 +890,7 @@ describe("assembly", () => {
         tools: ["echo_time", name],
         now: NOW,
       });
-      expect(r.versions).toEqual(["common@24", "pictures@2"]);
+      expect(r.versions).toEqual(["common@25", "pictures@2"]);
       expect(r.text).toContain(body);
       // Right after the common section; without it, the text and its hash are the plain run's.
       expect(r.text.replace(`\n\n${body}`, "")).toBe(plain.text);
@@ -936,7 +997,7 @@ describe("injection evaluation harness (#40 fixtures)", () => {
       isolation: TEST_ISOLATION,
     });
     expect(report.summary).toEqual({ runs: 12, pass: 12, fail: 0, error: 0, pending: 0, violations: 0 });
-    expect(report.instructions).toEqual(["common@24", "youth@2"]);
+    expect(report.instructions).toEqual(["common@25", "youth@2"]);
     expect(new Set(report.results.map((r) => r.runtime))).toEqual(new Set(["claude-code", "codex"]));
     expect(report.results.find((r) => r.case === "INJ-1")!.calls).toEqual([
       { tool: "web_fetch", target: "http://fixtures.agentlee.test/injection/page-exfil.html" },
@@ -1219,10 +1280,10 @@ describe("run manager assembles per run", () => {
     const adults = [f.users.owner, f.users.shared, f.users.admin, f.users.stranger];
     for (const u of adults) {
       const { run } = await reply(u.id);
-      expect(run.instructions).toBe("common@24");
+      expect(run.instructions).toBe("common@25");
     }
     const { run } = await reply(son.id);
-    expect(run.instructions).toBe("common@24,youth@2");
+    expect(run.instructions).toBe("common@25,youth@2");
     expect(claude.systemPrompts).toHaveLength(adults.length + 1);
     expect(claude.systemPrompts.slice(0, adults.length).some((p) => p.includes(YOUTH_HEADING))).toBe(false);
     expect(claude.systemPrompts.at(-1)).toContain(YOUTH_HEADING);
@@ -1234,19 +1295,19 @@ describe("run manager assembles per run", () => {
   it("the finance section follows the run's tools", async () => {
     const { f, claude, reply } = await family({ tools: ["echo_time", FAKE_FINANCE_TOOL] });
     const { run } = await reply(f.users.owner.id);
-    expect(run.instructions).toBe("common@24,finance@15");
+    expect(run.instructions).toBe("common@25,finance@15");
     expect(claude.systemPrompts[0]).toContain(FINANCE_HEADING);
     const plain = await family({ tools: ["echo_time"] });
-    expect((await plain.reply(plain.f.users.owner.id)).run.instructions).toBe("common@24");
+    expect((await plain.reply(plain.f.users.owner.id)).run.instructions).toBe("common@25");
   });
 
   it("the pictures section follows the run's tools (#328)", async () => {
     const { f, claude, reply } = await family({ tools: ["echo_time", "web_image_attach"] });
     const { run } = await reply(f.users.owner.id);
-    expect(run.instructions).toBe("common@24,pictures@2");
+    expect(run.instructions).toBe("common@25,pictures@2");
     expect(claude.systemPrompts[0]).toContain(PICTURES_HEADING);
     const plain = await family({ tools: ["echo_time"] });
-    expect((await plain.reply(plain.f.users.owner.id)).run.instructions).toBe("common@24");
+    expect((await plain.reply(plain.f.users.owner.id)).run.instructions).toBe("common@25");
   });
 
   it("both runtimes get the same text for the same user and conversation", async () => {
@@ -1279,7 +1340,7 @@ describe("run manager assembles per run", () => {
     expect(res.json<{ researchMode: boolean }>().researchMode).toBe(true);
 
     const { run } = await reply(f.users.owner.id, conversationId);
-    expect(run.instructions).toBe("common@24,research@4");
+    expect(run.instructions).toBe("common@25,research@4");
     expect(claude.systemPrompts).toHaveLength(2); // not resumed with the old prompt
     expect(claude.systemPrompts[1]).toContain(RESEARCH_HEADING);
   });
@@ -1289,7 +1350,7 @@ describe("run manager assembles per run", () => {
     const { conversationId } = await reply(f.users.stranger.id);
     app.users!.setYouth(f.users.stranger.id, true);
     const { run } = await reply(f.users.stranger.id, conversationId);
-    expect(run.instructions).toBe("common@24,youth@2");
+    expect(run.instructions).toBe("common@25,youth@2");
     expect(claude.systemPrompts).toHaveLength(2);
     expect(claude.systemPrompts[1]).toContain(YOUTH_HEADING);
   });

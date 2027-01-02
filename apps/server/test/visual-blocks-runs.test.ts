@@ -48,6 +48,17 @@ const heatmap = {
   ],
   unit: "분",
 };
+/** Bars and a goal's line of one unit (#765). */
+const goal = {
+  type: "combo",
+  title: "모은 책과 목표",
+  labels: ["1월", "2월"],
+  series: [
+    { name: "모은 책", values: [12, 21], mark: "bar" },
+    { name: "목표", values: [15, 30], mark: "line" },
+  ],
+  unit: "권",
+};
 const dumbbell = {
   type: "dumbbell",
   title: "지난달과 이번 달",
@@ -228,6 +239,46 @@ describe("a visual block is text of the answer (#412 C3, C9)", () => {
           ).toEqual([y, ...second]);
       }
     }
+  });
+
+  it("#765: a combo of one axis in a live share, a fork, a Markdown artifact's original and its public link: one scale, its table and hover texts of one unit", async () => {
+    const w = await world();
+    const block = fence(goal);
+    expect(textOf(await w.ask(`/mdecho\n${block}`))).toBe(block);
+    // A share and a fork have the block as written.
+    const viewer = w.as(w.f.cookies.shared);
+    const share = await w.owner.post(`/api/conversations/${w.c.id}/shares`, {
+      target: { audience: "users", userIds: [w.f.users.shared.id] },
+      mode: "live",
+    });
+    const { id: shared } = share.json<{ id: string }>();
+    const view = SharedView.parse((await viewer.get(`/api/shares/${shared}/view`)).json());
+    expect(textOf(view.messages.at(-1)!.parts)).toBe(block);
+    const fork = await viewer.post(`/api/shares/${shared}/fork`);
+    const copy = fork.json<{ conversation: { id: string } }>().conversation.id;
+    const { items } = (await viewer.get(`/api/conversations/${copy}/messages`)).json<{ items: Message[] }>();
+    expect(textOf(items.filter((m) => m.role === "assistant").at(-1)!.parts)).toBe(block);
+    // The build before asks for both axes (its check, as it was): a tab of it still open shows the code and why.
+    const axes = (goal.series as { axis?: string }[]).map((s) => s.axis ?? "left");
+    expect(new Set(axes).size < 2).toBe(true);
+
+    const id = await w.artifact("책", `# 책\n\n${block}`);
+    const { status, body } = await w.link(id);
+    expect(status).toBe(201);
+    for (const r of [await w.owner.get(`/a/${id}/v/1/raw`), await w.as().get(`${body.path}/raw`)]) {
+      expect(r.statusCode).toBe(200);
+      const figure = /<figure class="vz vz-chart" data-kind="chart" data-chart="combo">.*?<\/figure>/s.exec(
+        r.body,
+      )![0];
+      expect(figure.match(/<svg/g)).toHaveLength(2);
+      expect(figure).not.toContain("쪽 축");
+      expect(figure).toContain("모은 책과 목표 — 막대·선 차트, 항목 2개, 계열 2개");
+      expect(figure).toContain("<title>2월\n모은 책: 21권\n목표: 30권</title>");
+      expect(figure).toContain('<tr><td>2월</td><td class="n">21</td><td class="n">30</td></tr>');
+      expect(figure).not.toMatch(/<script|<a |<img|src=|url\(/i);
+    }
+    const check = await w.owner.get(`/api/artifacts/${id}/public-links/check?version=1`);
+    expect(check.json<PublicLinkCheck>()).toMatchObject({ secret: false, externalHosts: [] });
   });
 
   it("a heatmap in a Markdown artifact's original and its public link: the cells without hover texts, their values in the table", async () => {
