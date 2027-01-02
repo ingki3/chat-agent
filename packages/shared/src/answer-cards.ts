@@ -291,6 +291,10 @@ const VIDEO_CARD: AnswerCard<"card.video"> = {
         "e2e/media-admin.spec.ts",
         "stage 3: a video from a picture — approved only with the picture on show, which fits a phone",
       ),
+      t(
+        "e2e/media-admin.spec.ts",
+        "stage 3: a video card's length is chosen on a phone — its bound with it, and the chosen one is made",
+      ),
     ],
     T2: [LATER_FAILURE],
     T3: [
@@ -330,6 +334,10 @@ const VIDEO_CARD: AnswerCard<"card.video"> = {
         "double approval: the second (same version) is refused, one POST only; dismiss needs the version too",
       ),
       t(`${SERVER}media-video.test.ts`, "the same approval twice at once: one request goes"),
+      t(
+        `${SERVER}media-video.test.ts`,
+        "C2, C3: a length chosen: the card and its bound change, nothing is asked outside or reserved; approved, it is what goes",
+      ),
       ANSWER_LOST,
     ],
     T8: [

@@ -32,6 +32,8 @@ export const VIDEO_LIMITS = {
   maxBytes: 1024 * 1024 * 1024,
   /** Jobs at once (approved, not ended): per user and in total (user decision 3). */
   slots: { total: 4, perUser: 2 },
+  /** A card offers its model's lengths to choose from when there are at most this many (#772). */
+  maxLengths: 60,
   /** The highest resolution asked for: `<n>p` with n at most this (no 2K/4K). */
   maxResolutionP: 1080,
   /** The resolution asked for when it is supported (else the lowest supported one). */
@@ -103,6 +105,10 @@ export const VIDEO_JOB_CODES = [
 export const VideoJobCode = z.enum(VIDEO_JOB_CODES);
 export type VideoJobCode = z.infer<typeof VideoJobCode>;
 
+/** A length the card's model makes, and the most it may cost (#772). */
+export const VideoLength = z.object({ durationSec: z.number().int().positive(), estimateUsd: z.number() });
+export type VideoLength = z.infer<typeof VideoLength>;
+
 /** `GET /api/video-jobs/:id` — the card. */
 export const VideoJob = z.object({
   id: z.string(),
@@ -112,6 +118,10 @@ export const VideoJob = z.object({
   model: z.string(),
   prompt: z.string(),
   durationSec: z.number().int(),
+  /** The length asked for, when the model cannot make it — null once the owner chose one. */
+  askedSec: z.number().int().nullable().default(null),
+  /** The lengths the owner may choose from while the card waits (none: nothing to choose). */
+  lengths: z.array(VideoLength).default([]),
   resolution: z.string(),
   /** Null: the model lists no aspect ratios — none is sent (its default). */
   aspectRatio: z.string().nullable(),
@@ -149,6 +159,11 @@ export type VideoJobActionRequest = z.infer<typeof VideoJobActionRequest>;
 /** An approval also names the first frame the card showed (none: a page or a card without one). */
 export const VideoJobApproveRequest = VideoJobActionRequest.extend({
   firstFrameFileId: z.string().min(1).max(64).optional(),
+}).strict();
+
+/** `POST /api/video-jobs/:id/length`: one of the card's `lengths`. */
+export const VideoJobLengthRequest = VideoJobActionRequest.extend({
+  durationSec: z.number().int().positive(),
 }).strict();
 
 /** A refused action that changed or re-read the card: the card as it is now. */
@@ -209,6 +224,7 @@ export function videoEndText(code: VideoJobCode, costUsd: number | null, picture
 /** The card's refused actions (`error` of a 4xx/5xx answer). */
 export const VIDEO_JOB_ERRORS: Record<string, string> = {
   video_job_changed: "그사이 카드가 바뀌었어요. 새 내용을 확인하고 다시 눌러 주세요.",
+  video_length_blocked: "이 길이는 지금 고를 수 없어요. 다른 길이를 골라 주세요.",
   video_estimate_changed:
     "그사이 모델 가격이 올라 예상 최대 비용을 새로 고쳤어요. 확인하고 다시 승인해 주세요(아직 보내지 않았어요).",
   video_card_refreshed:

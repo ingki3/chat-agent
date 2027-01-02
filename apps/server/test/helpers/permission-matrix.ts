@@ -510,7 +510,7 @@ export const APP_MATRIX: MatrixRow[] = [
   },
   // 영상 생성 (#238 stage 3): the card is the conversation owner's only (it names the prompt and the cost). The matrix
   // app runs no job engine: the owner's approve is refused past the resource check (video_engine_unavailable); the
-  // fixture card was dismissed, so the owner's dismiss is refused by its state.
+  // fixture card was dismissed, so the owner's dismiss and change of length are refused by its state.
   { route: "GET /api/video-jobs/:id", expect: OWNER_ONLY, fixture: videoJob },
   { route: "GET /api/video-jobs/:id/events", expect: OWNER_ONLY, fixture: videoJob },
   {
@@ -524,6 +524,13 @@ export const APP_MATRIX: MatrixRow[] = [
       admin: "forbidden",
       stranger: "forbidden",
     },
+  },
+  {
+    route: "POST /api/video-jobs/:id/length",
+    expect: { ...OWNER_ONLY, owner: 409 },
+    fixture: videoJob,
+    body: { version: 1, durationSec: 4 },
+    errors: { owner: "video_job_changed", shared: "forbidden", admin: "forbidden", stranger: "forbidden" },
   },
   {
     route: "POST /api/video-jobs/:id/dismiss",

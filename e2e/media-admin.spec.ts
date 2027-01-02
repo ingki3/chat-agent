@@ -471,7 +471,7 @@ test("stage 3: a video card is approved, follows its job and plays the video in 
   const card = reply.getByTestId("video-card");
   // The card: what would be made and the most it may cost — nothing made yet.
   await expect(card.getByTestId("video-card-status")).toHaveText("승인을 기다려요");
-  await expect(card.getByTestId("video-card-duration")).toHaveText("8초");
+  await expect(card.getByTestId("video-card-length")).toHaveValue("8");
   await expect(card.getByTestId("video-card-resolution")).toHaveText("720p");
   await expect(card.getByTestId("video-card-cost")).toHaveText("최대 $0.48");
   await expect(card).toContainText("승인한 뒤에는 취소할 수 없어요");
@@ -513,6 +513,73 @@ test("stage 3: a video card is approved, follows its job and plays the video in 
   await expect(second.getByTestId("video-card-status")).toHaveText("승인을 기다려요");
   await second.getByTestId("video-card-dismiss").click();
   await expect(second.getByTestId("video-card-status")).toHaveText("닫았어요");
+});
+
+/** 영상 카드에서 길이 고르기 (#772), on a phone: 5 s asked of a model that makes 4, 6, 8 or 12. */
+test("stage 3: a video card's length is chosen on a phone — its bound with it, and the chosen one is made", async ({
+  page,
+  browser,
+  baseURL,
+}, info) => {
+  test.skip(info.project.name !== "desktop", "server-wide settings: one project writes them");
+  const admin = await browser.newContext({ storageState: authFile(ADMIN), baseURL: baseURL! });
+  await mediaOn(admin, baseURL!, { video: { enabled: true, model: "fixture/video-one" } });
+  await signIn(page, baseURL!, await newMember(browser, baseURL!, "media-length"));
+  const conv = await newConversation(page.request, baseURL!, `길이 ${crypto.randomUUID().slice(0, 8)}`);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto(`/c/${conv.id}`);
+  await sendMessage(page, "/video 5s 등대로 다가오는 고래");
+  const card = page.getByTestId("assistant").last().getByTestId("video-card");
+  const length = card.getByLabel("영상 길이");
+  const cost = card.getByTestId("video-card-cost");
+  const approve = card.getByTestId("video-card-approve");
+  await expect(length).toHaveValue("6");
+  // (Amounts are shown rounded up.)
+  await expect(length.locator("option")).toHaveText([
+    "4초 · 최대 $0.24",
+    "6초 · 최대 $0.3601",
+    "8초 · 최대 $0.48",
+    "12초 · 최대 $0.7201",
+  ]);
+  await expect(card.getByTestId("video-card-asked")).toHaveText(
+    "5초를 부탁했지만 이 모델은 5초로 만들 수 없어 6초로 잡았어요.",
+  );
+  await expect(cost).toHaveText("최대 $0.3601");
+  expect(await card.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
+
+  // Until the server has it, nothing can be approved.
+  let go!: () => void;
+  const held = new Promise<void>((r) => (go = r));
+  await page.route("**/api/video-jobs/*/length", async (route) => {
+    await held;
+    await route.continue();
+  });
+  await length.selectOption("12");
+  await expect(cost).toHaveText("최대 $0.7201");
+  await expect(approve).toBeDisabled();
+  go();
+  await expect(approve).toBeEnabled();
+  await expect(length).toHaveValue("12");
+  await expect(card.getByTestId("video-card-asked")).toHaveCount(0);
+
+  // Its answer lost after the server took it: the card is read again and shows it, nothing of the connection.
+  await page.unroute("**/api/video-jobs/*/length");
+  await page.route("**/api/video-jobs/*/length", async (route) => {
+    await route.fetch();
+    await route.abort();
+  });
+  await length.selectOption("4");
+  await expect(approve).toBeEnabled();
+  await expect(length).toHaveValue("4");
+  await expect(cost).toHaveText("최대 $0.24");
+  await expect(card.getByTestId("video-card-error")).toHaveCount(0);
+
+  const sent = page.waitForRequest((r) => r.url().endsWith("/approve"));
+  await approve.click();
+  expect((await sent).postDataJSON()).toEqual({ version: 2 });
+  await expect(card.getByTestId("video-card-status")).toHaveText("완성됐어요", { timeout: 15_000 });
+  await expect(card.getByTestId("video-card-duration")).toHaveText("4초");
+  await expect(length).toHaveCount(0);
 });
 
 /**

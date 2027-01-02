@@ -60,13 +60,22 @@ async function show(view: ReactNode, qc = newCache()) {
       .map((x) => x.nodeValue ?? x.textContent)
       .join("");
   const text = () => words(mine.box as unknown as Node);
+  /** A button by its words, or a choice of the page's one list by its own. */
   const press = async (name: string) => {
-    const el = nodes().find((x) => x.nodeName === "BUTTON" && words(x) === name);
-    const k = el && Object.keys(el).find((x) => x.startsWith("__reactProps"));
-    if (!k) throw new Error(`no button: ${name}`);
-    const props = (el as unknown as Record<string, { onClick: () => void; disabled?: boolean }>)[k]!;
+    const choice = nodes().find((x) => x.nodeName === "OPTION" && words(x) === name);
+    const el = nodes().find(
+      (x) => x.nodeName === (choice ? "SELECT" : "BUTTON") && (choice || words(x) === name),
+    );
+    const propsOf = (n: Node | undefined) => {
+      const k = n && Object.keys(n).find((x) => x.startsWith("__reactProps"));
+      if (!k) throw new Error(`no button: ${name}`);
+      return (n as unknown as Record<string, Record<string, unknown>>)[k]!;
+    };
+    const props = propsOf(el);
     if (props.disabled) throw new Error(`locked: ${name}`);
-    props.onClick();
+    if (choice)
+      (props.onChange as (e: unknown) => void)({ target: { value: String(propsOf(choice).value) } });
+    else (props.onClick as () => void)();
     await tick();
   };
   /** The page's one picture: loaded, or not (`onLoad`, `onError`). */
@@ -135,6 +144,8 @@ const video = (over: Partial<VideoJob> = {}): VideoJob => ({
   model: "m",
   prompt: "영상 설명",
   durationSec: 5,
+  askedSec: null,
+  lengths: [],
   resolution: "720p",
   aspectRatio: null,
   audio: false,
@@ -207,6 +218,13 @@ const VIDEO = {
   }),
   noCard: new ApiError(503, "video_key_unavailable", { error: "video_key_unavailable" }),
 };
+/** A card with lengths to choose from (#772): 4 s were asked for. */
+const LENGTHS = {
+  askedSec: 4,
+  estimateUsd: 5,
+  lengths: [5, 8].map((n) => ({ durationSec: n, estimateUsd: n })),
+};
+const costs = (n: number) => `예상 최대 비용최대 $${n}.00`;
 const closedWith = (card: MemoryProposal) =>
   new ApiError(409, "proposal_closed", { error: "proposal_closed", proposal: card });
 const MADE = proposal({ status: "confirmed", scheduleId: "S" });
@@ -286,7 +304,18 @@ const PRESSES: Record<string, Press> = {
     after: video({ status: "dismissed", version: 2 }),
     now: "닫았어요",
   },
+  "영상 길이": {
+    ...VIDEO,
+    button: "8초 · 최대 $8.00",
+    before: video(LENGTHS),
+    was: costs(5),
+    act: () => vi.spyOn(videoJobs, "setLength"),
+    after: video({ ...LENGTHS, askedSec: null, durationSec: 8, estimateUsd: 8, version: 2 }),
+    now: costs(8),
+  },
 };
+// React DOM reads a <select>'s options; the fake page's have none.
+Object.assign(FakeElement.prototype, { options: [] });
 const LOST = "서버에 연결하지 못했어요.";
 const STALE = "part-read-failed";
 const DELETED = "지워져";
@@ -559,6 +588,37 @@ describe("…each card's own (#725)", () => {
     }
   });
 
+  it("영상: another length chosen — its bound shows at once, 승인 and 닫기 wait until it is saved; then the next version goes", async () => {
+    const p = PRESSES["영상 길이"]!;
+    const t = await opened(p);
+    const ASKED = "4초를 부탁했지만";
+    expect(t.text()).toContain(ASKED);
+    const answer = held<unknown>();
+    t.act.mockImplementationOnce(() => answer.promise);
+    await t.press(p.button);
+    expect([t.text().includes(p.now), t.text().includes(p.was)]).toEqual([true, false]);
+    for (const b of ["승인하고 만들기", "닫기"]) await expect(t.press(b)).rejects.toThrow("locked");
+    await t.press("5초 · 최대 $5.00");
+    expect(t.act.mock.calls).toEqual([["V", 1, 8]]);
+    answer.yes(p.after);
+    await t.tick();
+    expect([t.text().includes(p.now), t.text().includes(ASKED)]).toEqual([true, false]);
+    const approve = vi.spyOn(videoJobs, "approve").mockImplementation(() => new Promise(() => {}));
+    await t.press("승인하고 만들기");
+    expect(approve.mock.calls).toEqual([["V", p.after]]);
+    // (Nor can it be changed while an approval is under way.)
+    await expect(t.press(p.button)).rejects.toThrow("locked");
+  });
+
+  it("영상: no choice on a card without lengths or one that no longer waits; what was asked is said only while it waits", async () => {
+    for (const before of [video(), video({ ...LENGTHS, status: "expired" })]) {
+      const t = await opened({ ...PRESSES["영상 승인"]!, was: "길이5초해상도", before });
+      expect([t.has("video-card-length"), t.has("video-card-asked")]).toEqual([false, false]);
+      page!.unmount();
+      vi.restoreAllMocks();
+    }
+  });
+
   it("영상 with a picture: 승인 waits until the picture is on show, and says why; 닫기 does not wait", async () => {
     const before = video({ firstFrameFileId: "F" });
     const p = { ...PRESSES["영상 승인"]!, before };
@@ -618,10 +678,15 @@ describe("…each card's own (#725)", () => {
     try {
       await videoJobs.approve("V", video({ version: 3 }));
       await videoJobs.approve("V", video({ version: 4, firstFrameFileId: "F" }));
+      await videoJobs.setLength("V", 5, 8);
     } finally {
       vi.unstubAllGlobals();
     }
-    expect(sent).toEqual([{ version: 3 }, { version: 4, firstFrameFileId: "F" }]);
+    expect(sent).toEqual([
+      { version: 3 },
+      { version: 4, firstFrameFileId: "F" },
+      { version: 5, durationSec: 8 },
+    ]);
   });
 
   it("영상 with a picture: refused with the card in the answer — the reason is said, the card stays", async () => {
@@ -704,8 +769,6 @@ describe("…each card's own (#725)", () => {
 
   it("기억, in 설정's 기억 정리: its answer lost, the card there shows it done", async () => {
     const card = memory(["pending"], { conversationId: null, origin: "dreaming" });
-    // React DOM reads a <select>'s options; the fake page's have none.
-    Object.assign(FakeElement.prototype, { options: [] });
     vi.spyOn(dreaming, "mine").mockResolvedValue({
       settings: { enabled: false, time: "03:00", runtime: null, connectionId: null, model: null },
       prompt: { content: "", custom: false, defaultContent: "", fixedRules: "", updatedAt: null },

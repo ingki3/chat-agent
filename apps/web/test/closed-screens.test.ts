@@ -291,6 +291,8 @@ const video = {
   prompt: "영상 설명",
   model: "m",
   durationSec: 5,
+  askedSec: null,
+  lengths: [],
   resolution: "720p",
   aspectRatio: null,
   audio: false,
