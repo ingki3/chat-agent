@@ -249,6 +249,7 @@ export const ARTIFACT_CODES = set([
   "artifact_limit",
   "artifact_redacted",
   "artifact_style_unavailable",
+  "artifact_bad_motion",
 ]);
 
 /** Outcome codes of `doc_create` (#49, shared `DOC_CODES` plus `doc_ok`) and the formats it may be asked for. */
@@ -300,7 +301,7 @@ export const EXPORT_CODES = set([
   "export_limit",
   "export_failed",
 ]);
-export const EXPORT_FORMATS = set(["png", "pdf"]);
+export const EXPORT_FORMATS = set(["png", "pdf", "mp4"]);
 
 /** Upload outcomes (#22, files/routes.ts `FILE_CODES` — a test keeps the two equal). */
 export const FILE_CODES = set([

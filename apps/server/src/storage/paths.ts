@@ -63,6 +63,8 @@ export function storagePaths(dataDir: string) {
     videoScratch: path.join(root, "video-scratch"),
     /** `compose_video` jobs (#238 stage 4): `compose-scratch/<job id>/{in,work,out}`, removed when the job ends and at start. */
     composeScratch: path.join(root, "compose-scratch"),
+    /** The frames of a moving picture's MP4 (#758): `motion-scratch/<uuid>`, removed when it is made and at start. */
+    motionScratch: path.join(root, "motion-scratch"),
     /** `web_image_attach` decodes (#307): `web-image-scratch/<uuid>/{in,out}`, removed when the call ends and at start. */
     webImageScratch: path.join(root, "web-image-scratch"),
     /** Zips being unpacked (#372): `zip-scratch/<uuid>/{in,out}`, removed when the upload ends and at start. */

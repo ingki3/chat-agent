@@ -6,6 +6,7 @@ import {
   CodeLanguage,
   DeckStyle,
   DocumentRef,
+  MOTION_LIMITS,
   TableData,
   VISUAL_LIMITS,
 } from "@agentlee/shared";
@@ -60,7 +61,7 @@ const DECK_RULES = `Slides to page through on screen (발표 자료, HTML slides
 
 export const ARTIFACT_CREATE_TOOL: ServerToolInfo = {
   name: "artifact_create",
-  description: `Creates an artifact; the app then shows it on its artifact page /a/<id> (only the user can open it). kind: html | svg | markdown | code | chart | table | document; give exactly the matching field (content, chart, table or document; html: content or slides). For a written document (report, summary, notes, plan, guide), a format the user names comes first: use that format (markdown, HTML, …) even when the document needs a diagram. When no format is named, use html by default, but markdown for a document that needs a mermaid diagram or a chart, stats, steps, compare or timeline block or a callout — those are drawn only in answers, markdown artifacts and (all but mermaid) slides. Returns artifactId, version and url. ${DECK_RULES}`,
+  description: `Creates an artifact; the app then shows it on its artifact page /a/<id> (only the user can open it). kind: html | svg | markdown | code | chart | table | document; give exactly the matching field (content, chart, table or document; html: content or slides). For a written document (report, summary, notes, plan, guide), a format the user names comes first: use that format (markdown, HTML, …) even when the document needs a diagram. When no format is named, use html by default, but markdown for a document that needs a mermaid diagram or a chart, stats, steps, compare or timeline block or a callout — those are drawn only in answers, markdown artifacts and (all but mermaid) slides. A moving picture (움직이는 그림, 모션 그래픽, an animated explanation) is kind html with content: call motion_guide first and follow it. Returns artifactId, version and url. ${DECK_RULES}`,
   input: { kind: ArtifactKind, title, ...body },
 };
 
@@ -115,9 +116,69 @@ export const DECK_STYLE_TOOL: ServerToolInfo = {
   input: { style: DeckStyle },
 };
 
+/** How a moving picture is written (#758), for whoever is about to write one: too long for a description. */
+export const MOTION_GUIDE_TOOL: ServerToolInfo = {
+  name: "motion_guide",
+  description:
+    "Returns how a moving picture (움직이는 그림, motion graphic) is planned and written. Call it before making one with artifact_create or changing one with artifact_update, whenever the user asks for something animated to watch.",
+  input: {},
+};
+
+const { minSeconds, maxSeconds, width, height } = MOTION_LIMITS;
+export const MOTION_GUIDE = `A moving picture is one HTML page that draws the picture at any second t. The app adds the player and, when the user presses a button, makes an MP4 (${width}x${height}, silent).
+
+It suits numbers, an order, a relation: things that need exact words. For a scene like a photograph, or a story of people, a picture or video tool suits better.
+
+## Before you write
+- Do not ask first: making one is free. In your reply, say the scenes in two to four short lines (what appears, what changes, what stays at the end), then make it.
+- Use only the numbers, names and facts the user gave or a source you read says. Invent none; what is only an example is called an example on the picture.
+- Length: ${minSeconds} to ${maxSeconds} whole seconds, usually 6 to 15. One idea, two to four scenes.
+
+## The form (any other form is not saved)
+- First line exactly: <!doctype html><meta name="motion" content="SECONDS">. That mark nowhere else.
+- One <script>, last in the body, with exactly one line that starts window.motion = (t) => {
+- Everything on the picture follows from t (0 to SECONDS) alone. The user drags back and forth, and the MP4 asks for each frame by itself: no timers, requestAnimationFrame, CSS animation or transition, no random values, nothing kept from the frame before.
+- No sound, no libraries, no files or addresses from outside, no fonts but the system's.
+
+\`\`\`html
+<!doctype html><meta name="motion" content="6">
+<html lang="ko"><head><meta charset="utf-8"><title>예시</title><style>
+html,body{margin:0;height:100%;background:#f4f1ea}
+svg{display:block;width:100%;height:100%;font-family:system-ui,sans-serif}
+</style></head><body>
+<svg viewBox="0 0 ${width} ${height}" role="img" aria-label="예시 막대가 42까지 자라는 그림">
+<text id="title" x="110" y="150" font-size="56" font-weight="700" fill="#1f2a24">예시: 읽은 책</text>
+<rect id="bar" x="110" y="330" width="0" height="110" rx="8" fill="#2f7d4f"/>
+<text id="value" x="110" y="540" font-size="72" font-weight="700" fill="#2f7d4f">0권</text>
+</svg>
+<script>
+const $ = (id) => document.getElementById(id);
+const part = (t, from, to) => Math.max(0, Math.min(1, (t - from) / (to - from)));
+const ease = (x) => 1 - (1 - x) ** 3;
+window.motion = (t) => {
+  $("title").setAttribute("opacity", part(t, 0, 0.6));
+  const grown = ease(part(t, 1.2, 4));
+  $("bar").setAttribute("width", 900 * grown);
+  $("value").textContent = Math.round(42 * grown) + "권";
+};
+</script></body></html>
+\`\`\`
+
+## How it should look
+- Draw on viewBox 0 0 ${width} ${height}; keep 8% clear at every edge. Letters 32 or larger: it is watched on a phone too.
+- One thing to read at a time. Leave it still long enough to be read (a short line 1.5 seconds) before the next begins. What moves shows what the words say.
+- No text over other text or under a shape: give each its own place, and work out the widths (a Korean letter is about as wide as its size) and where the moving things pass.
+- The last picture stays still for more than 1 second and says the point by itself: the page rests on it.
+
+## After
+- You cannot see it. Say so, and ask the user to watch it and tell you what to change ("화면은 직접 보지 못했으니 한번 봐 주세요").
+- To change it, artifact_read it, then artifact_update with the whole page; change only what was asked.
+- To watch it outside the app, the user presses MP4 on its card, when it is there. You cannot make the MP4.`;
+
 export const ARTIFACT_TOOLS: readonly ServerToolInfo[] = [
   ARTIFACT_CREATE_TOOL,
   ARTIFACT_UPDATE_TOOL,
   ARTIFACT_READ_TOOL,
   DECK_STYLE_TOOL,
+  MOTION_GUIDE_TOOL,
 ];

@@ -18,7 +18,9 @@ import type { Config } from "../config.js";
 import { logEvent } from "../logging.js";
 import { isRedactedContent, scrubKnown } from "../secrets/known.js";
 import { ARTIFACT_KIND, RAW_HEADERS } from "../artifacts/routes.js";
-import { exportDocument, exportFormats, type Renderer } from "../artifacts/export.js";
+import { exportDocument, exportFormats, type ExportCode, type Renderer } from "../artifacts/export.js";
+import type { MotionVideos } from "../artifacts/motion-video.js";
+import { motionSeconds } from "../artifacts/motion.js";
 import { artifactCsp, attachment, downloadVersion, escapeHtml, serveVersion } from "../artifacts/serve.js";
 import type { ArtifactStore } from "../artifacts/store.js";
 import { meetingPrivate } from "../meetings/private.js";
@@ -68,7 +70,7 @@ export type PublicLinkLimits = {
   perLink: number;
   global: number;
   windowMs: number;
-  /** PNG/PDF renders (the isolated browser, #51): far fewer. */
+  /** PNG/PDF renders (the isolated browser, #51), and MP4s (#758): far fewer. */
   renderPerLink: number;
   renderGlobal: number;
   renderWindowMs: number;
@@ -153,16 +155,24 @@ const day = (ms: number) =>
   });
 
 /** The public page: title, downloads, the sandboxed original in a frame, the footer. No script. */
-function viewerHtml(token: string, kind: ArtifactKind, title: string, expiresAt: number): string {
+function viewerHtml(
+  token: string,
+  kind: ArtifactKind,
+  title: string,
+  expiresAt: number,
+  /** A moving picture (#758), and whether its MP4 can be made now. */
+  motion?: { mp4: boolean },
+): string {
   const base = publicLinkPath(token);
   const downloads = [
     kind === "document" ? undefined : [`${base}/download`, `${ORIGINAL_LABEL[kind]} 내려받기`],
     HTML_PAGE(kind) ? [`${base}/download?format=html`, "HTML 내려받기"] : undefined,
     ...exportFormats(kind).map((f) => [`${base}/download?format=${f}`, `${f.toUpperCase()} 내려받기`]),
+    motion?.mp4 ? [`${base}/download?format=mp4`, "MP4 내려받기(1분쯤 걸려요)"] : undefined,
   ].filter((x): x is [string, string] => !!x);
   return `<!doctype html><html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="robots" content="noindex,nofollow"><meta name="referrer" content="no-referrer"><title>${escapeHtml(title)}</title><style>${PAGE_STYLE}</style></head>
-<body><header><h1 data-testid="public-title">${escapeHtml(title)}</h1><span class="kind">${KIND_LABEL[kind]}</span>
+<body><header><h1 data-testid="public-title">${escapeHtml(title)}</h1><span class="kind">${motion ? "움직이는 그림" : KIND_LABEL[kind]}</span>
 <nav aria-label="내려받기">${downloads
     .map(
       ([href, label]) =>
@@ -184,6 +194,10 @@ const GONE_HTML = `<!doctype html><html lang="ko"><head><meta charset="utf-8"><m
 const HTML_PAGE = (kind: ArtifactKind) =>
   kind === "markdown" || kind === "code" || kind === "chart" || kind === "table";
 
+const DOWNLOADS = ["html", "png", "pdf", "mp4"] as const;
+const isDownload = (x: unknown): x is (typeof DOWNLOADS)[number] =>
+  (DOWNLOADS as readonly unknown[]).includes(x);
+
 /** Kinds a public link can show: everything with a served original (`document` has none yet, #49). */
 const LINKABLE = (kind: ArtifactKind) => kind !== "document";
 
@@ -192,6 +206,7 @@ export type PublicLinkRouteOptions = {
   store: PublicLinkStore;
   artifacts: ArtifactStore;
   renderer?: Pick<Renderer, "render"> | undefined;
+  videos?: MotionVideos | undefined;
   limits?: Partial<PublicLinkLimits>;
   now?: () => number;
 };
@@ -209,7 +224,7 @@ export type PublicLinkRouteOptions = {
  * Admin (FR-1.5 — no title, no content): `GET /api/admin/public-links`, `POST /api/admin/public-links/:id/disable`.
  *
  * Public (no Access, no login — `isPublicLinkRequest`): `GET /artifact/:token` (the page), `/raw` (the sandboxed
- * original, the same CSP as `/a/:id/v/:ver/raw`), `/download[?format=html|png|pdf]`. Any token that is malformed,
+ * original, the same CSP as `/a/:id/v/:ver/raw`), `/download[?format=html|png|pdf|mp4]`. Any token that is malformed,
  * unknown, expired, off, or whose artifact, conversation or owner is gone: the same 404.
  */
 export function registerPublicLinkRoutes(app: FastifyInstance, o: PublicLinkRouteOptions): void {
@@ -427,24 +442,26 @@ export function registerPublicLinkRoutes(app: FastifyInstance, o: PublicLinkRout
       .header("Content-Security-Policy", artifactCsp([]))
       .send({ error: "rate_limited" });
   };
+  /** What a live link gives: its (scrubbed) version, if it can be read. */
+  const given = (live: LiveLink) => {
+    const v = artifacts.version(live.artifact.id, live.link.version);
+    if (!v || isRedactedContent(v.content)) return undefined;
+    // A 깊이 조사 report is shown in its frame (#386) — its look only.
+    const report = artifacts.isReport(live.artifact.id, v.version);
+    const seconds = live.artifact.kind === "html" ? motionSeconds(v.content) : undefined;
+    return { live, title: v.title, content: v.content, language: v.language ?? null, report, seconds };
+  };
   /** The live link and its (scrubbed) version, or undefined → 404. Rate limits first. */
   const resolve = (
     req: FastifyRequest<{ Params: { token: string } }>,
     reply: FastifyReply,
-  ):
-    | { live: LiveLink; title: string; content: string; language: string | null; report: boolean }
-    | "limited"
-    | undefined => {
+  ): ReturnType<typeof given> | "limited" => {
     if (!config.publicLinks) return undefined;
     if (!limits.any()) return (limited(req, reply, 60), "limited");
     const live = store.live(req.params.token);
     if (!live || !LINKABLE(live.artifact.kind)) return undefined;
     if (!limits.perLink(live.link.id)) return (limited(req, reply, 60), "limited");
-    const v = artifacts.version(live.artifact.id, live.link.version);
-    if (!v || isRedactedContent(v.content)) return undefined;
-    // A 깊이 조사 report is shown in its frame (#386) — its look only.
-    const report = artifacts.isReport(live.artifact.id, v.version);
-    return { live, title: v.title, content: v.content, language: v.language ?? null, report };
+    return given(live);
   };
 
   app.get<{ Params: { token: string } }>("/artifact/:token", { config: publicRoute }, async (req, reply) => {
@@ -459,7 +476,15 @@ export function registerPublicLinkRoutes(app: FastifyInstance, o: PublicLinkRout
       .headers(PUBLIC_HEADERS)
       .header("Content-Security-Policy", VIEWER_CSP)
       .type("text/html; charset=utf-8")
-      .send(viewerHtml(req.params.token, r.live.artifact.kind, r.title, r.live.link.expiresAt));
+      .send(
+        viewerHtml(
+          req.params.token,
+          r.live.artifact.kind,
+          r.title,
+          r.live.link.expiresAt,
+          r.seconds ? { mp4: !!o.videos?.ready } : undefined,
+        ),
+      );
   });
 
   app.get<{ Params: { token: string } }>(
@@ -490,8 +515,7 @@ export function registerPublicLinkRoutes(app: FastifyInstance, o: PublicLinkRout
       if (r === "limited") return reply;
       if (!r) return gone(reply);
       const format = req.query.format;
-      if (format !== undefined && format !== "html" && format !== "png" && format !== "pdf")
-        return gone(reply);
+      if (format !== undefined && !isDownload(format)) return gone(reply);
       const kind = r.live.artifact.kind;
       const send = (type: string, body: string | Buffer, ext: string, cut?: boolean) =>
         reply
@@ -510,21 +534,31 @@ export function registerPublicLinkRoutes(app: FastifyInstance, o: PublicLinkRout
         const page = serveVersion(kind, r.title, r.content, { report: r.report, file: true });
         return page ? send(page.type, page.body, "html") : gone(reply);
       }
-      if (!ARTIFACT_EXPORTS[kind].includes(format)) return gone(reply);
+      if (format === "mp4" ? !r.seconds : !ARTIFACT_EXPORTS[kind].includes(format)) return gone(reply);
       if (!limits.render(r.live.link.id)) return limited(req, reply, 600);
       const doc = exportDocument(kind, r.title, r.content, r.report);
       if (!doc) return gone(reply);
-      const out = o.renderer
-        ? await o.renderer.render({ format, doc, scripts: kind === "html" })
-        : ({ ok: false, code: "export_unavailable" } as const);
-      if (!out.ok) {
-        if (out.code === "export_busy") reply.header("Retry-After", "5");
+      const failed = (error: Exclude<ExportCode, "export_ok">) => {
+        if (error === "export_busy") reply.header("Retry-After", "5");
         return reply
-          .code(out.code === "export_limit" ? 413 : out.code === "export_timeout" ? 504 : 503)
+          .code(error === "export_limit" ? 413 : error === "export_timeout" ? 504 : 503)
           .headers(PUBLIC_HEADERS)
           .header("Content-Security-Policy", artifactCsp([]))
-          .send({ error: out.code });
+          .send({ error });
+      };
+      const none = { ok: false, code: "export_unavailable" } as const;
+      if (format === "mp4") {
+        const made = (await o.videos?.make(doc, r.seconds!)) ?? none;
+        if (!made.ok) return failed(made.code);
+        // It may have taken a minute and a half: the link and its version are asked for again, right before it is sent.
+        const live = store.live(req.params.token);
+        const now = live && given(live);
+        const same = now && exportDocument(kind, now.title, now.content, now.report);
+        if (!same) return gone(reply);
+        return same.body === doc.body ? send("video/mp4", made.body, "mp4") : failed("export_failed");
       }
+      const out = o.renderer ? await o.renderer.render({ format, doc, scripts: kind === "html" }) : none;
+      if (!out.ok) return failed(out.code);
       // This page runs no script that could say that a picture is cut: its name does (#706).
       return send(out.type, out.body, format, out.cut);
     },

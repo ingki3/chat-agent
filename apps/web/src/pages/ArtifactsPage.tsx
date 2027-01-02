@@ -6,7 +6,7 @@ import { onceEach } from "../conversation-list.js";
 import { ItemList, MoreButton, useListView, type ListItem } from "../ItemList.js";
 import type { ListView } from "../list-view.js";
 import { TopBar } from "../Shell.js";
-import { KIND_ICON, kindLabel, MY_ARTIFACTS_KEY } from "../artifacts/viewer.js";
+import { kindIcon, kindLabel, MY_ARTIFACTS_KEY } from "../artifacts/viewer.js";
 
 const TABS = [
   ["mine", "내가 만든 것"],
@@ -17,7 +17,7 @@ type Tab = (typeof TABS)[number][0];
 const item = (a: MyArtifact): ListItem => ({
   id: a.id,
   to: artifactPath(a.id),
-  icon: KIND_ICON[a.kind],
+  icon: kindIcon(a.kind, a),
   title: a.title,
   updatedAt: a.updatedAt,
   meta: `${kindLabel(a.kind, a)} · v${a.latestVersion}`,

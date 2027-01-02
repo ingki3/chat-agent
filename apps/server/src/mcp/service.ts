@@ -44,11 +44,19 @@ import {
   ARTIFACT_TOOLS,
   ARTIFACT_UPDATE_TOOL,
   DECK_STYLE_TOOL,
+  MOTION_GUIDE,
+  MOTION_GUIDE_TOOL,
 } from "@agentlee/mcp-tools/artifacts";
 import { SCHEDULE_CREATE_TOOL } from "@agentlee/mcp-tools/schedules";
 import { MEMORY_LIST_TOOL, MEMORY_PROPOSE_TOOL, MEMORY_TOOLS } from "@agentlee/mcp-tools/memory";
 import { MEETING_NAMES_TOOL, MEETING_TOOLS, MEETING_TRANSCRIPT_TOOL } from "@agentlee/mcp-tools/meeting";
-import { MEDIA_TOOL_HINTS, MemoryProposeInput, placeAsOf, SKILL_REDACTED } from "@agentlee/shared";
+import {
+  MEDIA_TOOL_HINTS,
+  MemoryProposeInput,
+  MOTION_LIMITS,
+  placeAsOf,
+  SKILL_REDACTED,
+} from "@agentlee/shared";
 import { PlaceLists } from "../places/lists.js";
 import type { MemoryProposals } from "../memory/proposals.js";
 import type { ScheduleProposalStore } from "../schedules/proposals.js";
@@ -1604,6 +1612,7 @@ export class McpService {
           ok: true,
           output: scrubKnownDeep({ style: data.style!, rules: deckStyle(data.style!).rules }),
         };
+      if (tool.name === MOTION_GUIDE_TOOL.name) return { ok: true, output: { guide: MOTION_GUIDE } };
       if (store.callShowsKnown(scope, scrubKnownDeep(data)))
         return { ok: false, code: "artifact_redacted", hint: ARTIFACT_SECRET_HINT };
       const { artifact, version, style } =
@@ -1623,13 +1632,16 @@ export class McpService {
           version: version.version,
           url: artifactPath(artifact.id),
           ...(style ? { style } : {}),
+          ...store.motionOf(artifact.id, version.version),
         },
       };
     } catch (e) {
       if (e instanceof ArtifactError)
         return e.code === "artifact_too_large"
           ? { ok: false, code: e.code, hint: ARTIFACT_TOO_LARGE_HINT }
-          : { ok: false, code: e.code };
+          : e.code === "artifact_bad_motion"
+            ? { ok: false, code: e.code, hint: ARTIFACT_MOTION_HINT }
+            : { ok: false, code: e.code };
       if (e instanceof StyleError)
         return { ok: false, code: "artifact_style_unavailable", hint: styleHint(e.message) };
       throw e;
@@ -2296,6 +2308,9 @@ export class McpService {
 /** What the model is told of content over what one version may hold, measured as it is stored (#569). */
 const ARTIFACT_TOO_LARGE_HINT =
   "Nothing was saved (an artifact being changed stays as it was): as stored, the content is over 512 KB (about 170,000 Korean characters). Do not send it again as it is: make it smaller (shorter text, fewer rows, fewer or shorter slides), or tell the user it is too long.";
+
+/** What the model is told of a page marked as a moving picture that is not made as one (#758). */
+const ARTIFACT_MOTION_HINT = `Nothing was saved (an artifact being changed stays as it was): a page that has <meta name="motion"> is a moving picture, and this one could not be played. Call motion_guide and send the page again with: its first line exactly <!doctype html><meta name="motion" content="SECONDS"> (a whole number, ${MOTION_LIMITS.minSeconds} to ${MOTION_LIMITS.maxSeconds}) and that mark nowhere else; exactly one line that starts window.motion = (t) => {; all script in one <script> element, every element and comment closed. A page that is no moving picture leaves the mark out.`;
 
 /** What the model is told of a deck style whose file is wrong (#591), and what is wrong with it. */
 const styleHint = (why: string) =>

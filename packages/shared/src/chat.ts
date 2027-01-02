@@ -48,6 +48,11 @@ export const ArtifactRefPart = z.object({
    * the first card on: the screen shows it in the answer and never leaves the chat for it by itself.
    */
   finance: z.literal(true).optional(),
+  /**
+   * A moving picture (#758), marked by the server: the chat is never left for it by itself, and an answer's last one is
+   * the one that may play by itself. Whether it can be played, and how long it is, its version says.
+   */
+  motion: z.literal(true).optional(),
 });
 export const FileRefPart = z.object({
   type: z.literal("file_ref"),

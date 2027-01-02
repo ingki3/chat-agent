@@ -5,6 +5,7 @@ import path from "node:path";
 import {
   ARTIFACT_EXPORT_FORMATS,
   ARTIFACT_EXPORTS,
+  MOTION_LIMITS,
   type ArtifactExportFormat,
   type ArtifactKind,
 } from "@agentlee/shared";
@@ -134,10 +135,25 @@ export const RENDER_LIMITS = {
   maxDrawnChars: 4_000_000,
 };
 
-export type RenderJob = { format: ExportFormat; doc: Served; scripts: boolean };
+/** Frames of a moving picture (#758): `motion(n / fps)` asked for each of `from`…`to`, in order, and photographed. */
+export type FramesJob = {
+  from: number;
+  to: number;
+  /** After this long the render stops and gives its slot back; the answer's `next` says where. */
+  budgetMs: number;
+  onFrame: (n: number, png: Buffer) => void;
+};
+export type RenderJob = {
+  format: ExportFormat;
+  doc: Served;
+  scripts: boolean;
+  frames?: FramesJob;
+  /** Ends the wait for a slot, or the render (`export_failed`); its own clean-up is over when `render` answers. */
+  signal?: AbortSignal;
+};
 export type RenderResult =
   /** `cut`: a picture that ends at `maxHeight`, with more of the document below it (#706). */
-  | { ok: true; body: Buffer; type: string; cut?: boolean }
+  | { ok: true; body: Buffer; type: string; cut?: boolean; next?: number | undefined }
   | { ok: false; code: Exclude<ExportCode, "export_ok"> };
 
 /** Tests only: switch one network layer off to check the others alone, and look inside after the load. */
@@ -225,6 +241,18 @@ const Fitted = z.object({
   result: z.object({ value: z.enum(["ok", "tall"]) }),
   exceptionDetails: z.undefined().optional(),
 });
+/** One frame drawn; an error in the page (or no `motion`) says so beside it. */
+const Drawn = z.object({
+  result: z.object({ value: z.literal(1) }),
+  exceptionDetails: z.undefined().optional(),
+});
+/** Before a moving picture's own scripts: none of its clocks runs, so a frame is what `motion(t)` made it. */
+const FREEZE = `(() => {
+  const no = () => 0;
+  window.requestAnimationFrame = no; window.setTimeout = no; window.setInterval = no;
+  performance.now = no; Date.now = no;
+  let s = 1; Math.random = () => (s = (s * 16807) % 2147483647) / 2147483647;
+})()`;
 const RequestPaused = z.object({
   requestId: z.string().min(1).max(200),
   request: z.object({ url: z.string().max(1_000_000) }),
@@ -315,7 +343,7 @@ export class Renderer {
     if (this.active >= this.limits.concurrent) {
       // A few wait for a free slot (each render is short); beyond that the caller is told to come back.
       if (this.queue.length >= this.limits.queue) return { ok: false, code: "export_busy" };
-      await new Promise<void>((resolve) => this.queue.push(resolve));
+      if (!(await this.slot(job.signal))) return { ok: false, code: "export_failed" };
     } else this.active++;
     try {
       if (this.closed) return { ok: false, code: "export_unavailable" };
@@ -331,6 +359,25 @@ export class Renderer {
       if (next) next();
       else this.active--;
     }
+  }
+
+  /** Waits for a slot: false when `signal` ended the wait first (then none was taken). */
+  private slot(signal?: AbortSignal): Promise<boolean> {
+    return new Promise((resolve) => {
+      const give = () => {
+        signal?.removeEventListener("abort", leave);
+        resolve(true);
+      };
+      const leave = () => {
+        const i = this.queue.indexOf(give);
+        if (i === -1) return;
+        this.queue.splice(i, 1);
+        resolve(false);
+      };
+      this.queue.push(give);
+      if (signal?.aborted) leave();
+      else signal?.addEventListener("abort", leave, { once: true });
+    });
   }
 
   /** The browser through the worker launcher: its stdin/stdout are the debugging pipe (the launcher relays). */
@@ -493,8 +540,10 @@ export class Renderer {
         kill("protocol");
         cdp.close(new CdpError("closed"));
       };
-      if (via?.signal?.aborted) onAbort();
-      else via?.signal?.addEventListener("abort", onAbort, { once: true });
+      const signals = [via?.signal, job.signal];
+      for (const x of signals)
+        if (x?.aborted) onAbort();
+        else x?.addEventListener("abort", onAbort, { once: true });
       // Shut down between the spawn and here (`closeRenderers` found nothing of this render to kill yet): kill it now.
       if (this.closed) onAbort();
       // Memory of the render's group (the one browser process plus its watchdog, #170); not measurable while it runs →
@@ -527,11 +576,11 @@ export class Renderer {
             ...job,
             doc: await drawDiagrams(cdp, job.doc, { ...drawing, ...L, now: t.now, blocked: t.blocked }),
           };
-        const { body, cut } = await this.drive(cdp, job);
+        const { body, cut, next } = await this.drive(cdp, job);
         result =
           body.length > L.maxFileBytes
             ? { ok: false, code: "export_limit" }
-            : { ok: true, body, type: job.format === "png" ? "image/png" : "application/pdf", cut };
+            : { ok: true, body, type: job.format === "png" ? "image/png" : "application/pdf", cut, next };
       } catch (e) {
         result = {
           ok: false,
@@ -551,7 +600,7 @@ export class Renderer {
         result = { ok: false, code: cdp.error?.code === "too_large" ? "export_limit" : "export_failed" };
       else if (killed) result = { ok: false, code: "export_limit" };
       clearTimeout(timer);
-      via?.signal?.removeEventListener("abort", onAbort);
+      for (const x of signals) x?.removeEventListener("abort", onAbort);
       clearInterval(monitor);
       // A failed render (bad reply, protocol error, limit) is killed outright; a good one is closed politely, then
       // made sure of: the whole process group goes either way.
@@ -571,8 +620,24 @@ export class Renderer {
     }
   }
 
+  /** Draws and photographs frames until `to` or the budget; where it stopped. */
+  private async shoot(s: Session, f: FramesJob): Promise<number> {
+    const t0 = performance.now();
+    let n = f.from;
+    for (; n < f.to && (n === f.from || performance.now() - t0 < f.budgetMs); n++) {
+      const drawn = await s.send("Runtime.evaluate", {
+        expression: `Promise.resolve(window.motion(${n / MOTION_LIMITS.fps})).then(() => 1)`,
+        awaitPromise: true,
+      });
+      reply(Drawn, drawn);
+      const { data } = reply(Data, await s.send("Page.captureScreenshot", { format: "png" }));
+      f.onFrame(n, Buffer.from(data, "base64"));
+    }
+    return n;
+  }
+
   /** Opens the document in a new page and captures it. */
-  private async drive(cdp: CdpPipe, job: RenderJob): Promise<{ body: Buffer; cut: boolean }> {
+  private async drive(cdp: CdpPipe, job: RenderJob): Promise<{ body: Buffer; cut: boolean; next?: number }> {
     const t = this.o.test ?? {};
     const L = this.limits;
     const { targetId } = reply(TargetCreated, await cdp.send("Target.createTarget", { url: "about:blank" }));
@@ -634,6 +699,12 @@ export class Renderer {
         mobile: false,
       });
       if (!job.scripts) await s.send("Emulation.setScriptExecutionDisabled", { value: true });
+      if (job.frames) {
+        const { width, height } = MOTION_LIMITS;
+        const size = { width, height, deviceScaleFactor: 1, mobile: false };
+        await s.send("Emulation.setDeviceMetricsOverride", size);
+        await s.send("Page.addScriptToEvaluateOnNewDocument", { source: FREEZE });
+      }
       // Both at once: if the browser goes away during the navigation, both reject and both are handled here.
       // The reply is checked as it comes: a bad one fails the render without waiting for a load that may never be.
       const [, { loaderId }] = await Promise.all([
@@ -651,6 +722,10 @@ export class Renderer {
         expression: "document.fonts.ready.then(() => 1)",
         awaitPromise: true,
       });
+      if (job.frames) {
+        const next = await this.shoot(s, job.frames);
+        return { body: await captured(""), cut: false, next };
+      }
       if (job.scripts) await new Promise((r) => setTimeout(r, L.settleMs));
       // A cell that would be cut, or a slide the tables pushed out of the picture: no file, never one that lacks it silently.
       if (job.scripts && maybeDeck(job.doc.body)) {

@@ -446,6 +446,7 @@ export const NOT_COMPONENTS: Readonly<Record<string, string>> = {
   artifact_ref: "아티팩트를 여는 카드",
   "artifact_ref.version": "아티팩트의 버전",
   "artifact_ref.finance": "금융 차트와 짝인 아티팩트라는 표시",
+  "artifact_ref.motion": "움직이는 그림인 아티팩트라는 표시",
   file_ref: "파일을 내려받는 공통 표시(그림 미리보기, 소리 재생 포함)",
   "file_ref.name": "파일 이름",
   "file_ref.figure.width": "답변 그림의 크기",

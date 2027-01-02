@@ -1,10 +1,12 @@
-import { useEffect, useRef } from "react";
+import { useContext, useEffect, useRef } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Link, useLocation, useNavigate } from "react-router";
 import { artifactPath, type PublicPart } from "@agentlee/shared";
 import { artifacts } from "../api.js";
-import { KIND_ICON, kindLabel, ownName, artifactErrorText, artifactKey } from "./viewer.js";
+import { kindIcon, kindLabel, ownName, artifactErrorText, artifactKey } from "./viewer.js";
 import { autoShowRef } from "../chat/finance-chart.js";
+import { MotionPlay } from "../chat/motion-play.js";
+import { MotionCard } from "./MotionCard.js";
 
 /**
  * Artifacts from the chat (#28, #172): a card in the reply opens the artifact on its own page (`/a/:id`, the
@@ -97,7 +99,8 @@ export const markReplyStartedHere = (assistantMessageId: string) => void replies
  * PRD FR-6.1 "바로 보인다" (#172): while a run started here streams in the open conversation, the first artifact
  * it names (made, or a new version) is shown on its page — the chat is left for the artifact page, which leads
  * back. Pushed onto the history: "back" returns to the conversation. Not a finance table or chart (#306): those are
- * shown in the answer itself, so the chat stays and their cards open them on request (`autoShowRef`).
+ * shown in the answer itself, so the chat stays and their cards open them on request (`autoShowRef`); nor a moving
+ * picture (#758), which plays there.
  */
 export function useAutoShow(
   live: { runId: string; messageId?: string; parts: readonly PublicPart[] } | null | undefined,
@@ -126,7 +129,8 @@ const plainClick = (e: React.MouseEvent) =>
  * what our tools stored for that run). A plain link to the artifact page (review #175 5·6차): its href carries the
  * card's own version as an intent (`?cv=`), which the page resolves — older than the newest: that version; the
  * newest: following the newest. Every way of opening it (click, Enter, new tab, middle click, a copied address)
- * goes to the same place, and nothing is intercepted or deferred.
+ * goes to the same place, and nothing is intercepted or deferred. In one's own conversation a moving picture's newest
+ * version is played above it (#758, `MotionCard`).
  */
 export function ArtifactCard({ id, version }: { id: string; version: number | undefined }) {
   const { data, error, isFetching, refetch } = useQuery({
@@ -146,6 +150,18 @@ export function ArtifactCard({ id, version }: { id: string; version: number | un
     asked.current = version;
     void refetch({ cancelRefetch: false });
   }, [missing, version, refetch]);
+  const motion = useContext(MotionPlay);
+  // Its frame is up no more: a newer version came, or this one cannot be seen.
+  const up = motion?.playing?.artifactId === id && !motion.playing.over ? motion.playing : undefined;
+  const upInfo = data?.versions.find((x) => x.version === up?.version);
+  const over =
+    !!up &&
+    !!data &&
+    up.version <= data.latestVersion &&
+    !(up.version === data.latestVersion && upInfo?.motion);
+  useEffect(() => {
+    if (over) motion!.play({ ...up!, over: true });
+  }, [over, up, motion]);
   const link = useRef<HTMLAnchorElement>(null);
   // Back from the artifact page this card opened: the focus is where the user left it.
   useEffect(() => {
@@ -160,7 +176,7 @@ export function ArtifactCard({ id, version }: { id: string; version: number | un
       </div>
     );
   const state = { from: pathname } satisfies ArtifactFrom;
-  return (
+  const card = (
     <Link
       ref={link}
       className="art-card"
@@ -173,16 +189,23 @@ export function ArtifactCard({ id, version }: { id: string; version: number | un
       }}
     >
       <span className="art-icon" aria-hidden>
-        {data ? KIND_ICON[data.kind] : "🧩"}
+        {data ? kindIcon(data.kind, info) : "🧩"}
       </span>
       <span className="grow">
         <b>{info?.title ?? data?.title ?? "아티팩트"}</b>
         <span className="small muted">
           {data ? `${kindLabel(data.kind, info)}${ownName(info) ? "" : " 아티팩트"} · ` : ""}
+          {info?.motion ? `${info.motion}초 · ` : ""}
           {shown ? `v${shown} ${shown === 1 ? "만듦" : info?.revertedFrom ? "복원" : "새 버전"}` : ""}
         </span>
       </span>
       <span className="chip">열기</span>
     </Link>
+  );
+  if (!motion || !info?.motion || info.version !== data!.latestVersion) return card;
+  return (
+    <MotionCard id={id} info={info} mp4={!!data!.mp4}>
+      {card}
+    </MotionCard>
   );
 }

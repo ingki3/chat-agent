@@ -16,15 +16,16 @@ import {
  */
 
 /**
- * The artifact a run started here opens by itself (#172): the first card of the answer that is not a finance one —
- * a finance table and chart (`finance`, marked by the server from their first card on, whatever tool ends first) are
+ * The artifact a run started here opens by itself (#172): the first card of the answer that is no finance one and
+ * no moving picture (#758, played in the answer) — a finance table and chart (`finance`, marked by the server from their first card on, whatever tool ends first) are
  * shown in the answer itself (#306), so the chat stays.
  */
 export function autoShowRef(
   parts: readonly PublicPart[],
 ): Extract<PublicPart, { type: "artifact_ref" }> | undefined {
   return parts.find(
-    (p): p is Extract<PublicPart, { type: "artifact_ref" }> => p.type === "artifact_ref" && !p.finance,
+    (p): p is Extract<PublicPart, { type: "artifact_ref" }> =>
+      p.type === "artifact_ref" && !p.finance && !p.motion,
   );
 }
 

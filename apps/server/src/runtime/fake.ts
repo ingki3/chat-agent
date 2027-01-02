@@ -56,6 +56,7 @@ import {
  *   /long <n>         n words, slowly (to try the stop button)
  *   /artifact <kind> <title>          (next lines: the content; JSON for chart, table, document)
  *   /artifact-slow <kind> <title>     the same, then 4 s more of reply after the artifact is stored
+ *                     (a moving picture, #758, reads its guide first, and waits as long after it)
  *   /artifact-twice <kind> <title>    (next lines: v1, a line "===", v2) creates v1, 2.5 s later stores v2 of it,
  *                     then 1.5 s more of reply (#172 review: the artifact page follows a run that goes on);
  *                     `/artifact-twice-slow`: v2 after 14 s (a page whose stream gave up meanwhile recovers)
@@ -235,8 +236,11 @@ function artifactSteps(t: string): FakeStep[] | undefined {
     const language = created[3];
     const title = created[4]!;
     const field = ["chart", "table", "document"].includes(kind) ? kind : "content";
+    // A moving picture (#758): its guide first.
+    const guide = body.includes('<meta name="motion"');
     return [
       { text: "아티팩트를 만들게요. " },
+      ...(guide ? [{ call: "motion_guide", input: {} }, { delayMs: slow ? 4000 : 0 }] : []),
       {
         call: "artifact_create",
         input: {

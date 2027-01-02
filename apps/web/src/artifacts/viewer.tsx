@@ -18,6 +18,7 @@ import {
 import { ApiError, artifacts, errorText, files, ResponseReadError, servedName } from "../api.js";
 import { ShareButton } from "../shares/ShareDialog.js";
 import { ConvertMenu, convertAsks } from "./ConvertMenu.js";
+import { Mp4Button } from "./Mp4Button.js";
 import { PublicLinkButton } from "../public-links/PublicLinkDialog.js";
 import { RichText } from "../chat/RichText.js";
 import { onStreamOpen } from "../build-version.js";
@@ -45,15 +46,15 @@ export const KIND_LABEL: Record<ArtifactDetail["kind"], string> = {
   document: "문서",
 };
 
-type Named = Pick<ArtifactVersionInfo, "report" | "deck">;
-/** A version with a name of its own: a 깊이 조사 report (#386), a deck (#738). */
+type Named = Pick<ArtifactVersionInfo, "report" | "deck" | "motion">;
+/** A version with a name of its own: a 깊이 조사 report (#386), a deck (#738), a moving picture (#758). */
 export const ownName = (v: Named | undefined) =>
-  v?.report ? "깊이 조사 보고서" : v?.deck ? "발표 자료" : undefined;
+  v?.report ? "깊이 조사 보고서" : v?.deck ? "발표 자료" : v?.motion ? "움직이는 그림" : undefined;
 /** What a version is called: its own name, or its kind's. */
 export const kindLabel = (kind: ArtifactDetail["kind"], v: Named | undefined) =>
   ownName(v) ?? KIND_LABEL[kind];
 
-export const KIND_ICON: Record<ArtifactDetail["kind"], string> = {
+const KIND_ICON: Record<ArtifactDetail["kind"], string> = {
   html: "🌐",
   svg: "🖼",
   markdown: "📝",
@@ -62,6 +63,8 @@ export const KIND_ICON: Record<ArtifactDetail["kind"], string> = {
   table: "📋",
   document: "📄",
 };
+export const kindIcon = (kind: ArtifactDetail["kind"], v: Named | undefined) =>
+  v?.motion ? "🎬" : KIND_ICON[kind];
 
 export const artifactKey = (id: string) => ["artifact", id] as const;
 /** "내가 만든 것" (#28). */
@@ -400,6 +403,7 @@ export function ArtifactToolbar({ v, framed }: { v: ArtifactViewer; framed: bool
   if (v.revoked || !data || version === undefined) return null;
   // A redacted version (#53 review) has nothing to download, export or restore.
   const redacted = isRedactedVersion(v);
+  const motion = !redacted && !!versionOnScreen(v)?.motion;
   // The menu keeps its place while the detail is read again (#563): gone, it took the press that brought the focus back
   // from the frame with it, or moved the buttons beside it from under one. What is in it waits for that read (`ready`).
   const asks = redacted ? [] : convertAsks(data, v.owner);
@@ -439,6 +443,7 @@ export function ArtifactToolbar({ v, framed }: { v: ArtifactViewer; framed: bool
             >
               {data.kind === "html" ? "HTML 내려받기" : "원본 내려받기"}
             </a>
+            {motion && <span className="small muted">앱 밖에서는 MP4로 보세요</span>}
             {ARTIFACT_HTML_DOWNLOAD.has(data.kind) && (
               <a
                 href={artifactDownloadPath(data.id, version, "html")}
@@ -461,6 +466,7 @@ export function ArtifactToolbar({ v, framed }: { v: ArtifactViewer; framed: bool
             {v.exporting === format ? "만드는 중…" : format.toUpperCase()}
           </button>
         ))}
+        {data.mp4 && motion && <Mp4Button key={`${data.id}:${version}`} id={data.id} version={version} />}
         {asks.length > 0 && <ConvertMenu data={data} version={version} asks={asks} ready={v.confirmed} />}
         {v.owner && (
           // The title as confirmed again (a fixed one until then, #306 review).
@@ -662,7 +668,7 @@ export function ArtifactBody({ v, generation }: { v: ArtifactViewer; generation:
         report={isReportVersion(v)}
       />
     );
-  return (
+  const frame = (
     <OriginalFrame
       id={data.id}
       version={version}
@@ -671,6 +677,7 @@ export function ArtifactBody({ v, generation }: { v: ArtifactViewer; generation:
       confirmed={v.confirmed}
     />
   );
+  return versionOnScreen(v)?.motion ? <div className="motion-stage">{frame}</div> : frame;
 }
 
 /**

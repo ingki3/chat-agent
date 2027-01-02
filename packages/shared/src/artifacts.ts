@@ -292,6 +292,8 @@ export const ArtifactVersionInfo = z.object({
   report: z.literal(true).optional(),
   /** A deck as the server lays one out (#738): its name only. Read from its text, never stored. */
   deck: z.literal(true).optional(),
+  /** A moving picture (#758): its length in seconds. Read from its text, never stored. */
+  motion: z.number().int().positive().optional(),
 });
 /** What the viewer shows in place of a redacted version (#53 review). */
 export const ARTIFACT_REDACTED_NOTICE = "이 버전은 알려진 비밀이 들어 있어 가렸어요. 내용을 볼 수 없어요.";
@@ -306,6 +308,8 @@ export const ArtifactDetail = Artifact.extend({
   speech: z.literal(true).optional(),
   /** The owner's own detail, a revert's answer too (#591 ②): the page offers "발표 자료" only then. */
   mine: z.literal(true).optional(),
+  /** A moving picture's MP4 (#758) can be made on this server now: its button is offered only then. */
+  mp4: z.literal(true).optional(),
 });
 export type ArtifactDetail = z.infer<typeof ArtifactDetail>;
 
@@ -322,6 +326,8 @@ export const MyArtifact = Artifact.extend({
   report: z.literal(true).optional(),
   /** Its newest version is a deck (#738, as `ArtifactVersionInfo.deck`). */
   deck: z.literal(true).optional(),
+  /** Its newest version is a moving picture (#758, as `ArtifactVersionInfo.motion`). */
+  motion: z.number().int().positive().optional(),
 });
 export type MyArtifact = z.infer<typeof MyArtifact>;
 export const MY_ARTIFACTS_PAGE = 50;
@@ -396,3 +402,6 @@ export const ARTIFACT_CUT_HEADER = "X-Artifact-Cut";
 /** Server-rendered export of one version (the owner, and a person it is shared with who may see that version). */
 export const artifactExportPath = (id: string, version: number, format: ArtifactExportFormat) =>
   `/a/${encodeURIComponent(id)}/v/${version}/${format}`;
+
+/** A moving picture (#758): its length, its frames a second, its size. */
+export const MOTION_LIMITS = { minSeconds: 3, maxSeconds: 30, fps: 30, width: 1280, height: 720 } as const;

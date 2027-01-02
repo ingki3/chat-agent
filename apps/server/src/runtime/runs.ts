@@ -1430,8 +1430,12 @@ export class RunManager {
     // The finance table and chart a `finance_chart` call stored (#306, financials bars too): marked from their first
     // card on, whatever tool ends first, so a run started here never leaves the chat for them.
     let finance = new Set<string>();
+    // A moving picture (#758): the same.
+    const motion = new Set<string>();
     try {
       finance = new Set(this.artifacts.financePairs(row.id).flatMap((p) => [p.tableId, p.chartId]));
+      for (const r of refs)
+        if (this.artifacts.motionOf(r.artifactId, r.version).motion) motion.add(r.artifactId);
     } catch {
       // unmarked cards rather than no cards
     }
@@ -1441,6 +1445,7 @@ export class RunManager {
         artifactId: ref.artifactId,
         version: ref.version,
         ...(finance.has(ref.artifactId) ? { finance: true as const } : {}),
+        ...(motion.has(ref.artifactId) ? { motion: true as const } : {}),
       };
       const at = parts.findIndex((p) => p.type === "artifact_ref" && p.artifactId === ref.artifactId);
       if (at === -1) {

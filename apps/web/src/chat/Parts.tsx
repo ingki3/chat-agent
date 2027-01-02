@@ -32,6 +32,8 @@ import { sourceNoteOf, type SourceNoteParts } from "../citations/source-note.js"
 import { markerNumbers } from "../citations/markdown.js";
 import { citationNoteOf, citationView } from "../citations/segments.js";
 import { ArtifactCard } from "../artifacts/ArtifactCard.js";
+import { MotionMaking } from "../artifacts/MotionCard.js";
+import { makesMotion } from "./motion-play.js";
 import { FinanceTable } from "./FinanceChart.js";
 import { DiscussionCard } from "./DiscussionCard.js";
 import { ResearchCard } from "./ResearchCard.js";
@@ -524,6 +526,7 @@ export function Parts({
             />
           ),
         )}
+        {streaming && makesMotion(parts) && <MotionMaking />}
       </div>
     </AnswerFigures.Provider>
   );

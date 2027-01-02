@@ -3,7 +3,13 @@ import fs from "node:fs";
 import path from "node:path";
 import { setImmediate as yieldNow } from "node:timers/promises";
 import { z } from "zod";
-import { COMPOSE_LIMITS, type ComposeJobCode, type ComposeTimeline, type FileKind } from "@agentlee/shared";
+import {
+  COMPOSE_LIMITS,
+  MOTION_LIMITS,
+  type ComposeJobCode,
+  type ComposeTimeline,
+  type FileKind,
+} from "@agentlee/shared";
 import { runIsolated, type RunIsolatedOptions, type RunResult } from "../isolation/sandbox.js";
 import { removeTree } from "../python/service.js";
 import { storagePaths } from "../storage/paths.js";
@@ -12,7 +18,9 @@ import {
   clipArgs,
   concatList,
   cueText,
+  FF_COMMON,
   FPS,
+  H264,
   ingestArgs,
   inputKindOf,
   muxArgs,
@@ -81,6 +89,13 @@ export type Composer = {
     deadlineAt: number;
     onProgress: (fraction: number) => void;
   }): Promise<ComposeOutcome>;
+  /** PNG frames `f-00000.png`… in `dir` as one silent H.264 MP4, checked (#758): its file, or why there is none. */
+  frames(job: {
+    dir: string;
+    count: number;
+    signal: AbortSignal;
+    deadlineAt: number;
+  }): Promise<string | undefined>;
   /** Whether a tiny composition works here, in the same sandbox, checked like a real one. */
   ready(signal?: AbortSignal): Promise<boolean>;
 };
@@ -934,10 +949,38 @@ export function sandboxedComposer(o: {
     return { ok: true, file: result, bytes, plan };
   };
 
+  const frames: Composer["frames"] = async ({ dir, count, signal, deadlineAt }) => {
+    const { fps, width, height } = MOTION_LIMITS;
+    const file = path.join(dir, "motion.mp4");
+    const box = { cwd: dir, read: [dir], signal };
+    const left = () => deadlineAt - Date.now();
+    const made = await exec(
+      tools.ffmpeg.exe,
+      [
+        ...[...FF_COMMON, "-framerate", String(fps), "-f", "image2", "-i", path.join(dir, "f-%05d.png")],
+        ...["-vf", "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p", ...H264],
+        ...["-movflags", "+faststart", file],
+      ],
+      { ...box, write: [dir], timeoutMs: left() },
+    );
+    if (decodeVerdict(made) !== "ok" || left() <= 0) return undefined;
+    const seen = await exec(tools.ffprobe, verifyArgs(file), { ...box, write: [], timeoutMs: left() });
+    if (decodeVerdict(seen) !== "ok") return undefined;
+    const v = Verify.safeParse(JSON.parse(seen!.stdout)).data?.streams;
+    const good =
+      v?.length === 1 &&
+      v[0]!.codec_name === "h264" &&
+      v[0]!.width === width &&
+      v[0]!.height === height &&
+      v[0]!.nb_read_packets === count;
+    return good ? file : undefined;
+  };
+
   const composer: Composer = {
     workdir: () => makeComposeWorkdir(o.dataDir),
     probe,
     compose,
+    frames,
     ready: (signal) => readyOf(composer, signal),
   };
   return composer;
@@ -1018,6 +1061,11 @@ export function fixtureComposer(
       const file = path.join(job.dir, "out", "result.mp4");
       fs.writeFileSync(file, KNOWN_GOOD_MP4, { flag: "wx", mode: 0o600 });
       return { ok: true, file, bytes: KNOWN_GOOD_MP4.length, plan };
+    },
+    async frames({ dir, signal }) {
+      const file = path.join(dir, "motion.mp4");
+      fs.writeFileSync(file, KNOWN_GOOD_MP4, { flag: "wx", mode: 0o600 });
+      return signal.aborted ? undefined : file;
     },
     ready: async () => true,
   };

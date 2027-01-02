@@ -72,6 +72,7 @@ import { registerArtifactRoutes, type AppPage } from "./artifacts/routes.js";
 import { findBrowser, onRenderReapIncomplete, startRenderSweeps } from "./artifacts/browser.js";
 import { diagramBundle } from "./artifacts/diagrams.js";
 import { Renderer } from "./artifacts/export.js";
+import { MOTION_VIDEO_LIMITS, MotionVideos } from "./artifacts/motion-video.js";
 import { registerSourceRoutes } from "./web/routes.js";
 import { registerReferenceRoutes } from "./references/routes.js";
 import { FileStore, type FileStoreOptions } from "./files/store.js";
@@ -330,6 +331,8 @@ export type BuildOptions = {
    * tests bring their own renderer).
    */
   renderer?: Pick<Renderer, "render">;
+  /** A moving picture's MP4 (#758): its limits (tests). */
+  motionLimits?: Partial<typeof MOTION_VIDEO_LIMITS>;
   /** Runtime adapters (tests pass FakeRuntime instances). Default: real adapters (#15/#16), FakeRuntime if FAKE_RUNTIME=1. */
   runtimes?: RuntimeRegistry;
   runs?: RunManagerOptions;
@@ -816,7 +819,7 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
     const mediaFetch = mediaFetchImpl ? { fetchImpl: mediaFetchImpl } : {};
     // video_generate (#238 stage 3): its cards and jobs (made below; the generator and the admin's writes ask for it).
     const videoRef: { jobs?: VideoJobs } = {};
-    const composeRef: { jobs?: ComposeJobs } = {};
+    const composeRef: { jobs?: ComposeJobs; composer?: () => Composer | undefined } = {};
     const mediaAdmin = new MediaAdminService({
       // Stage 4: the composition's local readiness, shown next to its switch.
       composeReadiness: () => composeRef.jobs?.readiness(),
@@ -949,6 +952,7 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
       ...(opts.media?.compose?.limits ? { limits: opts.media.compose.limits } : {}),
     });
     composeRef.jobs = compose;
+    composeRef.composer = composer;
     registerComposeRoutes(app, compose, app.conversations!);
     if (opts.dataLock || opts.media?.compose?.start) app.addHook("onReady", async () => compose.start());
     app.addHook("preClose", async () => compose.stop());
@@ -1943,6 +1947,18 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
       }
       renderer = own;
     }
+    // A moving picture's MP4 (#758): only where the browser and the composer (#238 stage 4) both work.
+    const canRender = () => (ownRenderer ? ownRenderer.available : true);
+    const videos = new MotionVideos({
+      dataDir: config.dataDir,
+      renderer,
+      composer: () =>
+        canRender() && composeRef.jobs?.readiness().ready === true ? composeRef.composer?.() : undefined,
+      onLeft: () => logEvent(app.log, "warn", "media.sweep_failed"),
+      limits: opts.motionLimits ?? {},
+    });
+    app.addHook("onReady", async () => videos.sweep());
+    app.addHook("preClose", () => videos.close());
     registerArtifactRoutes(
       app,
       app.conversations!,
@@ -1950,6 +1966,7 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
       (url) => appPage(url),
       renderer,
       (userId) => mcp.offersSpeech(userId),
+      videos,
     );
     // Public artifact links (#204): `/artifact/<token>` outside Access and the app login (PUBLIC_LINKS_ENABLED).
     const publicLinks = new PublicLinkStore(opts.db!, opts.publicLinks?.now);
@@ -1959,6 +1976,7 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
       store: publicLinks,
       artifacts,
       renderer,
+      videos,
       ...opts.publicLinks,
     });
     registerShareRoutes(app, sharing, users, {
