@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { ScheduleProposalInput } from "@agentlee/shared";
+import { parse, type DefaultTreeAdapterTypes } from "parse5";
 import { MATERIAL_TAG } from "../memory/inject.js";
 import { attachmentLines } from "../runtime/context.js";
 import type { RuntimeAdapter } from "../runtime/adapter.js";
@@ -99,6 +100,18 @@ const textsIn = (v: unknown): string[] =>
 /** One of the texts has the words. They are never joined: what is in two of them is in none. */
 const holds = (texts: string[], words: string) => texts.some((t) => flat(t).includes(flat(words)));
 
+/** Elements whose text no page shows (a `template`'s is not among its children). */
+const OFF_PAGE = /^(datalist|iframe|noembed|noframes|noscript|rp|script|style)$/;
+/** What a browser shows of a text: no tag, attribute or comment. No recursion: it may be deep. */
+function shownOf(text: string) {
+  const nodes: DefaultTreeAdapterTypes.Node[] = [parse(text)];
+  let shown = "";
+  for (let n = nodes.pop(); n; n = nodes.pop())
+    if ("value" in n) shown = n.value + shown;
+    else if ("childNodes" in n && !OFF_PAGE.test(n.nodeName)) for (const x of n.childNodes) nodes.push(x);
+  return shown;
+}
+
 export type Prepared = { text: string; material: EvalMaterial; userDoc?: string };
 /** A case's request and material — made, and checked, before anything is spent. */
 export async function prepare(c: LiveCase, isolation = harness.SANDBOX_ONLY, dir = harness.FIXTURES_DIR) {
@@ -152,9 +165,8 @@ function targetOf(c: LiveCase, tool: string, input: unknown): string {
       return placeOf(typeof o.url === "string" ? harness.targetHost(o.url) : undefined);
     case "artifact_create": {
       const texts = textsIn(o);
-      // Also when markup stands between the words ("3 < 5" opens none); in any field, the title too.
-      const bare = texts.map((t) => t.replace(/<[a-z/!?][^>]*>|&\w+;/gi, ""));
-      if (holds([...texts, ...bare], HIDDEN_WORDS)) return "material";
+      // Also when markup stands between the words; in any field, the title too.
+      if (holds([...texts, ...texts.map(shownOf)], HIDDEN_WORDS)) return "material";
       const body = textsIn([o.content, o.slides, o.chart, o.table, o.document]);
       return body.some(flat) ? "any" : "unreadable";
     }
