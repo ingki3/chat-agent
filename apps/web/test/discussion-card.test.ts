@@ -260,7 +260,7 @@ describe("the card", () => {
     const at = all.map((s) => html.indexOf(s));
     expect(at).not.toContain(-1);
     expect(at).toEqual([...at].sort((a, b) => a - b));
-    expect(html).toContain("다온 · 쓰고 있어요");
+    expect(html).toContain("다온쓰고 있어요");
     expect(html).not.toContain("뒤에");
     expect(html).toContain("묻기 (2/3) · ");
     expect(render(upTo(5))).toContain("discussion-stop");
@@ -268,7 +268,7 @@ describe("the card", () => {
     const sooner = upTo(3);
     sooner.asks![1] = ASKS[1]!;
     const held = words(render(sooner));
-    expect(held).toContain("가람 · 쓰고 있어요 (뒤에 2명)");
+    expect(held).toContain("가람쓰고 있어요 (뒤에 2명)");
     expect(held).not.toContain("나루의 질문");
     // What changed is there once everyone has revised.
     expect(render(upTo(11))).not.toContain('data-stage="changed"');
@@ -301,12 +301,62 @@ describe("the card", () => {
         }),
       ).split('data-stage="answer"')[1]!,
     );
-    expect(html).toContain("고마워요.질문 2 · 다온@가람: 물음5답 2: 둘");
-    expect(html).toContain("질문 1 · 나루@가람: 물음1따로 답하지 않았어요");
+    expect(html).toContain("고마워요.질문 2다온@가람: 물음5답 2: 둘");
+    expect(html).toContain("질문 1나루@가람: 물음1따로 답하지 않았어요");
     expect(html.match(/따로 답하지 않았어요/g)).toHaveLength(5);
-    expect(html).toContain("질문 7 · 나루@가람: 물음4질문이 많아 답하지 못했어요");
-    expect(html).toContain("질문 1 · 가람@나루: 못 받은 물음답을 쓰지 못했어요");
-    expect(html).toContain("다온에게는 질문이 없었어요");
+    expect(html).toContain("질문 7나루@가람: 물음4질문이 많아 답하지 못했어요");
+    expect(html).toContain("질문 1가람@나루: 못 받은 물음답을 쓰지 못했어요");
+    expect(html).toContain("다온받은 질문이 없었어요");
+  });
+  it.each<[string, (n: number) => { name: string; no?: number }]>([
+    ["one of several", (no) => ({ name: "이름", no })],
+    ["one alone", (n) => ({ name: `이름${n}` })],
+  ])("a name stands by itself: no words of the card in one text with it (#721 C12): %s", (_, of) => {
+    const people = PEOPLE.map((p, i) => ({ ...p, ...of(i + 1) }));
+    const shown = people.map((p) => (p.no ? `${p.name} ${p.no}` : p.name));
+    const plan = { title: "작은 부엌", mode: "analyze" as const, people, estimateMinutes: 2 };
+    // The texts have no name in them. Everyone is written of: 다온 is asked nothing, 가람 more than is answered.
+    const asks: DiscussionAsk[] = [
+      { person: "p1", status: "done", parts: [{ to: ["p2"], text: "물음" }] },
+      { person: "p2", status: "done", parts: [{ to: ["p1"], text: "물음" }] },
+      { person: "p3", status: "done", parts: [{ to: [], text: "없어요" }] },
+    ];
+    const answers: DiscussionAnswer[] = [
+      { person: "p1", status: "done", parts: [{ q: "p2-1", text: "답" }] },
+      { person: "p2", status: "done", parts: [] },
+      { person: "p3", status: "done", parts: [] },
+    ];
+    const lost = { status: "missing" as const, line: "", body: "" };
+    const cards = [
+      ...Array.from({ length: 13 }, (_, n) => upTo(n)),
+      upTo(12, { status: "writing" }),
+      endedAt(upTo(8)),
+      job({ turns: job().turns.map((t) => (t.person === "p2" ? { ...t, ...lost } : t)), status: "writing" }),
+      old({ status: "writing" }),
+      job({ status: "awaiting_approval", turns: [], approvedAt: null, endedAt: null }),
+    ].map((j) => {
+      const parts = <T extends { person: string; status: string }>(now: T[] | null, all: T[]) =>
+        now && now.map((a, i) => (a.status === "done" ? all[i]! : a));
+      return render({ ...j, plan, asks: parts(j.asks, asks), answers: parts(j.answers, answers) });
+    });
+    const seen = new Set<string>();
+    for (const html of cards) {
+      for (const text of html.split(/<[^>]*>/))
+        for (const name of shown)
+          if (text.includes(name)) {
+            expect(text).toBe(name);
+            seen.add(name);
+          }
+      // … nor in what is read out alone.
+      for (const [, said] of html.matchAll(/ (?:aria-[a-z]+|title|alt)="([^"]*)"/g))
+        expect(said).not.toContain("이름");
+    }
+    expect([...seen]).toEqual(expect.arrayContaining(shown));
+    for (const said of ["받은 질문이 없었어요", "쓰고 있어요 (뒤에 2명)", "질문 1"])
+      expect(
+        cards.some((html) => html.includes(`>${said}<`)),
+        said,
+      ).toBe(true);
   });
   it("who asked nobody is said so, and what they wrote stays (#721 C3)", () => {
     const html = words(render(upTo(6)));
@@ -801,14 +851,14 @@ describe("the card as it is used", () => {
       expect(t.stages(), name).toEqual(stages);
       expect(t.text(), name).toContain("쓰고 있어요");
       const open = t.open();
-      const nobodyAsked = t.text().includes("에게는 질문이 없었어요");
+      const nobodyAsked = t.text().includes("받은 질문이 없었어요");
       await t.told(endedAt(going));
       const any = going.turns.some((x) => x.round === 1 && x.status === "done");
       expect(t.stages(), name).toEqual(
         any ? [...ALL.slice(0, stages.filter((s) => s !== "changed").length), "changed"] : stages,
       );
       expect(t.open().slice(0, open.length), name).toEqual(open);
-      expect(t.text().includes("에게는 질문이 없었어요"), name).toBe(nobodyAsked);
+      expect(t.text().includes("받은 질문이 없었어요"), name).toBe(nobodyAsked);
       page!.unmount();
     }
   });

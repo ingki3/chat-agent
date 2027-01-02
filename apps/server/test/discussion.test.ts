@@ -1965,6 +1965,111 @@ describe("토론: one person as several, ten in all (#721 C11–C13)", () => {
     for (const n of names) expect(docText(t2, c)).toContain(`### \`${n}\``);
   });
 
+  /** People whose first name can change: one or several of it, two of another, and 반대. */
+  const CLASH = "참여자 1";
+  async function clash(script: FakeScript, o: { db?: Db; count?: number; also?: string } = {}) {
+    const v = nameValue();
+    const t = await start({ script, ...(o.db ? { db: o.db } : {}) });
+    const { id } = await begin(t);
+    await statusIs(t.app, id, "awaiting_approval");
+    const [cost, time, , against] = DISCUSSION_FIXTURE.people;
+    const people = [
+      { ...cost!, name: v, count: o.count ?? 2 },
+      { ...time!, name: CLASH, count: 2 },
+      { ...against!, count: 1 },
+      ...(o.also ? [{ ...time!, name: o.also, count: 1 }] : []),
+    ];
+    expect((await t.act(id, "approve", { mode: "analyze", people })).statusCode).toBe(200);
+    return { t, id, v };
+  }
+  /** … as a name of both. */
+  const TOLD = new RegExp(`묻는 이름:\\n(@.+: \\n)*@${CLASH}: `);
+  const WRITTEN = `한마디 먼저.\n@${CLASH}: 물음\n이어서`;
+  /** 반대 asks the two by their one name, once the gate is open; one of them asks 반대 before that. */
+  const asking = (gate: string) =>
+    talk((who, n) =>
+      n !== "ask"
+        ? undefined
+        : who === AGAINST
+          ? [{ gate }, { text: WRITTEN }]
+          : [{ text: who === `${CLASH} 2` ? `@${AGAINST}: 먼저 물음` : "물을 것이 없어요." }],
+    );
+
+  it.each<[string, number, ((v: string) => string) | undefined, boolean]>([
+    ["one of several", 2, (v) => v, false],
+    ["one alone", 1, (v) => v, false],
+    ["by its number alone", 2, (v) => `${v} 2`, false],
+    ["nobody's: another value", 2, () => nameValue(), true],
+    ["nobody's", 2, undefined, true],
+  ])(
+    "a name that changes while a question is written: sent to nobody, a word of the writer's own: %s",
+    async (what, count, valueOf, sent) => {
+      const gate = `d-clash-${what.replace(/\W/g, "")}`;
+      const { t, id, v } = await clash(asking(gate), { count });
+      const last = count + 2;
+      await until(
+        () => t.sent("ask").length === last + 1 && statuses(stored(t, id), "ask")[last - 1] === "done",
+        "asking",
+      );
+      // The two are told of by this name.
+      expect(t.sent("ask").find((x) => whose(x) === AGAINST)).toMatch(TOLD);
+      if (valueOf) register(valueOf(v));
+      releaseGate(gate);
+      await statusIs(t.app, id, "done");
+      const { asks, answers } = await t.view(id);
+      const two = [`p${count + 1}`, `p${count + 2}`];
+      expect(asks![last]).toEqual({
+        person: `p${last + 1}`,
+        status: "done",
+        parts: sent
+          ? [
+              { to: [], text: "한마디 먼저." },
+              { to: two, text: `@${CLASH}: 물음\n이어서` },
+            ]
+          : [{ to: [], text: WRITTEN }],
+      });
+      // What was asked before it stays, and who is asked nothing writes nothing.
+      expect(asks![last - 1]!.parts.map((p) => p.to)).toEqual([[`p${last + 1}`]]);
+      expect(answers!.filter((a) => a.parts.length).map((a) => a.person)).toEqual([
+        ...(sent ? two : []),
+        `p${last + 1}`,
+      ]);
+    },
+  );
+
+  it("… and written again after a restart: by the names as they are given then; an answer goes by its number, whatever the names", async () => {
+    const db = createTestDb();
+    const also = nameValue();
+    const { t, id, v } = await clash(asking("d-clash-never"), { db, also });
+    await until(() => t.sent("ask").length === 6, "asking");
+    register(v);
+    await t.app.close();
+    const gate = "d-clash-answer";
+    const t2 = await start({
+      db,
+      family: t.f,
+      script: talk((who, n) =>
+        n === "ask" && who === AGAINST
+          ? [{ text: WRITTEN }]
+          : n === "answer" && who === CLASH
+            ? [{ gate }, { text: "답 1: 그 답" }]
+            : undefined,
+      ),
+    });
+    await until(() => t2.sent("answer").some((x) => whose(x) === CLASH), "answering");
+    // Given as the name of the first alone, it is the first who is asked.
+    const turn = t2.sent("ask").find((x) => whose(x) === AGAINST)!;
+    expect(turn).toContain(`\n@${CLASH}: \n@참여자 2: \n`);
+    expect(turn).not.toMatch(TOLD);
+    register(also);
+    releaseGate(gate);
+    await statusIs(t2.app, id, "done");
+    const { asks, answers, plan } = await t2.view(id);
+    expect(asks![4]!.parts.map((p) => p.to)).toEqual([[], ["p1"]]);
+    expect(plan!.people[5]!.name).toBe(KNOWN_PLACEHOLDER);
+    expect(answers![0]!.parts).toEqual([{ q: "p5-2", text: "답 1: 그 답" }]);
+  });
+
   it("looked at as they will be: refused with nothing changed; without a count each is one, as ever", async () => {
     const t = await start({ script: talk(() => [{ gate: "d-count" }]) });
     const { id } = await begin(t);

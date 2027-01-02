@@ -953,6 +953,73 @@ describe("one person as several (#721 C11–C13)", () => {
     expect([3, 4, 5, 6, 7, 9, 10].map(estimateMinutes)).toEqual([2, 2, 2, 2, 3, 3, 4]));
 });
 
+describe("names that had changed before it is asked: each name given is of who gets it (#721 C12, C13)", () => {
+  const [v, w] = ["zq5-k3v-k3v", "zq6-k3v-k3v"];
+  const P3 = (...over: { name: string; count?: number }[]) =>
+    over.map((p, i) => ({ care: "x", against: i === 0, ...p }));
+  it.each<[string, { name: string; count?: number }[], string[]]>([
+    [
+      "one of several, beside two",
+      [{ name: v, count: 2 }, { name: "참여자 1", count: 2 }, { name: "가" }],
+      [v],
+    ],
+    [
+      "… numbered by hand",
+      [{ name: v, count: 2 }, { name: "참여자 1 1" }, { name: "참여자 1 2" }, { name: "가" }],
+      [v],
+    ],
+    [
+      "… one of them alone",
+      [{ name: v, count: 2 }, { name: "참여자 1", count: 2 }, { name: "가" }],
+      [`${v} 1`],
+    ],
+    [
+      "… the second of them",
+      [{ name: v, count: 2 }, { name: "참여자 2", count: 2 }, { name: "가" }],
+      [`${v} 2`],
+    ],
+    ["all of them by the place", [{ name: v, count: 2 }, { name: w, count: 2 }, { name: "참여자" }], [v, w]],
+    [
+      "several beside two by hand",
+      [{ name: "참여자", count: 3 }, { name: v, count: 2 }, { name: "가" }],
+      [v],
+    ],
+    ["one alone, masked", [{ name: v }, { name: w }, { name: `${KNOWN_PLACEHOLDER} 1`, count: 2 }], [v, w]],
+  ])("%s", (_, written, values) => {
+    const plan = planWith("t", "create", P3(...written))!;
+    values.forEach(register);
+    const now = maskedPeople(plan.people);
+    const turns = now.map((p) => turn(p.id, 1));
+    const input = {
+      question: "q",
+      clarify: null,
+      plan: { ...plan, people: now },
+      turns,
+      asks: [],
+      answers: [],
+    };
+    for (const me of now) {
+      const told = personTurn(input, me.id, "ask");
+      const block = (head: string) =>
+        [...(told.split("\n\n").find((x) => x.startsWith(head)) ?? "").matchAll(/^@(.+): $/gm)].map(
+          (m) => m[1]!,
+        );
+      const to = (name: string) => readAsk(`@${name}: 물음`, me.id, now, new Set())!.flatMap((p) => p.to);
+      const others = now.filter((p) => p.id !== me.id);
+      const ones = block("물을 수 있는 사람");
+      expect(ones).toEqual(others.map(personName));
+      // Theirs alone; of two who are masked alike, nobody's.
+      for (const [i, name] of ones.entries())
+        expect(to(name), name).toEqual(
+          now.filter((p) => personName(p) === name).length > 1 ? [] : [others[i]!.id],
+        );
+      const groups = groupsOf(now).map((g) => ({ name: g.name, of: g.of.filter((p) => p.id !== me.id) }));
+      for (const name of block("모두에게 한 번에"))
+        expect(to(name), name).toEqual(groups.find((g) => g.name === name)!.of.map((p) => p.id));
+    }
+  });
+});
+
 describe("an answer stands with the question it names (#721 C4)", () => {
   const split = (text: string, k: number) => {
     const parts = splitAnswer(

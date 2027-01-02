@@ -219,8 +219,8 @@ test("read again once over: what changed alone; the rest opened stage by stage, 
 
   await card.getByTestId("discussion-all").click();
   await expect(textsOf(card)).toHaveCount(20);
-  await expect(textsOf(card, "answer").first()).toContainText(`질문 2 · ${NAMES[3]!}`);
-  await expect(textsOf(card, "answer").last()).toHaveText(`${NAMES[3]!}에게는 질문이 없었어요`);
+  await expect(textsOf(card, "answer").first()).toContainText(`질문 2${NAMES[3]!}`);
+  await expect(textsOf(card, "answer").last()).toHaveText(`${NAMES[3]!}받은 질문이 없었어요`);
   const steps = card.getByRole("navigation", { name: "차례로 건너뛰기" });
   await steps.getByRole("button", { name: "답하기" }).click();
   const answers = card.getByRole("heading", { name: "답하기" });
@@ -254,7 +254,12 @@ test("still going: whoever ends first, each text comes under the ones there, and
   // The second and the third are over before the first: none of theirs yet.
   told(going(101, (k) => firsts(k) || k === "ask-p2" || k === "ask-p3"));
   await page.reload();
-  await expect(writing).toHaveText(`${NAMES[0]!} · 쓰고 있어요 (뒤에 3명)`);
+  await expect(writing).toHaveText(`${NAMES[0]!}쓰고 있어요 (뒤에 3명)`);
+  // The name by itself: what is said of it is no part of the same line of text.
+  expect(await writing.evaluate((e) => (e as HTMLElement).innerText.split("\n").filter(Boolean))).toEqual([
+    NAMES[0]!,
+    "쓰고 있어요 (뒤에 3명)",
+  ]);
   expect(await shown()).toEqual(all("first"));
   await expect(card.getByTestId("discussion-stage")).toContainText("묻기 (0/4)");
   await readUp(page, 300);
@@ -263,7 +268,7 @@ test("still going: whoever ends first, each text comes under the ones there, and
 
   // The first ends: three at once.
   told(going(102, (k) => firsts(k) || /^ask-p[123]/.test(k)));
-  await expect(writing).toHaveText(`${NAMES[3]!} · 쓰고 있어요`, { timeout: 10_000 });
+  await expect(writing).toHaveText(`${NAMES[3]!}쓰고 있어요`, { timeout: 10_000 });
   expect(await shown()).toEqual([...all("first"), ...all("ask", 3)]);
   expect(await topOf(reading)).toBe(before);
 

@@ -218,6 +218,12 @@
   padding-left: 8px;
   color: var(--muted);
 }
+/* A name and what is said beside it: each by itself, never one sentence. */
+.discussion-beside {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 10px;
+}
 /* What changed: of each person the first line and the one now, side by side. */
 .discussion-changes li {
   position: relative;

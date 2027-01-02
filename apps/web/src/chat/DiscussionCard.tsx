@@ -553,7 +553,10 @@ function Talk({ job, whole }: { job: DiscussionJob; whole: boolean }) {
                     data-status={t.status}
                   >
                     {alone ? (
-                      <Muted>{nameOf(t.person)}에게는 질문이 없었어요</Muted>
+                      <>
+                        <strong className="small">{nameOf(t.person)}</strong>
+                        <Muted>받은 질문이 없었어요</Muted>
+                      </>
                     ) : (
                       <>
                         <span className="discussion-face" data-c={i % 10} aria-hidden>
@@ -583,10 +586,11 @@ function Talk({ job, whole }: { job: DiscussionJob; whole: boolean }) {
         );
       })}
       {(left.length > 0 || now === "close") && (
-        <p className="muted small" data-testid="discussion-writing">
-          {left.length
-            ? `${nameOf(left[0]!.person)} · 쓰고 있어요${left.length > 1 ? ` (뒤에 ${left.length - 1}명)` : ""}`
-            : "정리를 쓰고 있어요"}
+        <p className="discussion-beside muted small" data-testid="discussion-writing">
+          {left[0] && <strong>{nameOf(left[0].person)}</strong>}
+          <span>
+            {left[0] ? "" : "정리를 "}쓰고 있어요{left.length > 1 && ` (뒤에 ${left.length - 1}명)`}
+          </span>
         </p>
       )}
       {done && !job.document && (
@@ -661,8 +665,9 @@ function Answers({
     return (
       i >= 0 && (
         <div className="discussion-quote small">
-          <strong>
-            질문 {i + 1} · {nameOf(all[i]!.from)}
+          <strong className="discussion-beside">
+            <span>질문 {i + 1}</span>
+            <span>{nameOf(all[i]!.from)}</span>
           </strong>
           {says(all[i]!.text)}
         </div>
