@@ -366,12 +366,14 @@ function cartesian(spec: BarLikeChart | ComboChart, width: number): ChartLayout 
   }));
   const labels = spec.labels;
   const n = labels.length;
+  // A combo of one axis (#765) has the left one alone.
+  const second = combo && series.some((s) => s.axis === "right");
   const unitOf = (s: Cat) => (s.axis === "right" && combo ? (spec as ComboChart).unit2 : spec.unit);
 
   const legend: LegendItem[] =
     series.length > 1
       ? series.map((s) => ({
-          name: combo ? `${s.name} · ${s.axis === "right" ? "오른쪽" : "왼쪽"} 축` : s.name,
+          name: second ? `${s.name} · ${s.axis === "right" ? "오른쪽" : "왼쪽"} 축` : s.name,
           paint: `s${s.i}`,
           mark: s.mark === "line" ? "line" : "bar",
         }))
@@ -411,7 +413,7 @@ function cartesian(spec: BarLikeChart | ComboChart, width: number): ChartLayout 
     };
   };
   const dl = domain("left");
-  const dr = combo ? domain("right") : null;
+  const dr = second ? domain("right") : null;
   const plotH = clamp(Math.round(width * 0.42), 170, 300);
   // Value labels on bar caps (one bar series, ≤ 12 bars): a negative bar's label goes under its end — the axis reaches
   // a little lower so it never sits on the category labels (#265 review).
@@ -1615,7 +1617,8 @@ function chartLabel(spec: InlineChart, what: string): string {
   const name = single(spec);
   const title = spec.title?.trim();
   const called = title && name && name !== title ? `${title}, ${name}` : (title ?? name);
-  return `${called ? `${called} — ` : ""}${CHART_TYPE_NAME[spec.type]} 차트, ${what}`;
+  const one = spec.type === "combo" && !spec.series.some((s) => s.axis === "right");
+  return `${called ? `${called} — ` : ""}${one ? "막대·선" : CHART_TYPE_NAME[spec.type]} 차트, ${what}`;
 }
 
 /** Narrowest and widest drawings. */

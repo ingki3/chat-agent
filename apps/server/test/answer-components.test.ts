@@ -347,7 +347,7 @@ function lineStarting(t: string, start: string): string {
 }
 
 describe("the earlier components' instructions are unchanged (#367 C8, #362 C17)", () => {
-  it("common.md: '다이어그램' and '시각 요소' (mermaid, visual blocks) — the section as at common@21, but for the lines of common@22 to common@24", () => {
+  it("common.md: '다이어그램' and '시각 요소' (mermaid, visual blocks) — the section as at common@21, but for the lines of common@22 to common@25", () => {
     const t = read("apps/server/instructions/common.md");
     // common@14 (#383) and common@15 (#386) changed the '출처' and '아티팩트' sections only; common@16 (#391, on dev)
     // added one line to '시각 요소' (a report's notes in a `[!NOTE]` box) — dev's, not this PR's: pinned as dev has it.
@@ -359,7 +359,10 @@ describe("the earlier components' instructions are unchanged (#367 C8, #362 C17)
     // them the section is common@21's, so its pin stays. The lines themselves are checked in instructions.test.ts.
     // common@23 (#657) adds two lines to '다이어그램' (a diagram not asked for) in the same way.
     // common@24 (#663) adds one line to those of common@22 (number cards not asked for) and names the cards in the first.
-    expect(versionOf(t)).toBe("24");
+    // common@25 (#765) adds one line (charts asked for by name) and changes a few words of three (a combo of one axis, the
+    // shares of a Pareto chart): without the line and with those words as they were, the section is common@24's. In all,
+    // at most 350 characters more.
+    expect(versionOf(t)).toBe("25");
     const lines = section(t, "## 다이어그램", "## 출처").split("\n");
     const added = lines.findIndex((l) => l.startsWith("- **일반 답변에 말하지 않아도"));
     expect(added).toBeGreaterThan(-1);
@@ -367,7 +370,27 @@ describe("the earlier components' instructions are unchanged (#367 C8, #362 C17)
     const diagram = lines.findIndex((l) => l.startsWith("- **일반 답변에 다이어그램을 넣는 때.**"));
     expect(diagram).toBeGreaterThan(-1);
     lines.splice(diagram, 2);
-    expect(sha(lines.join("\n"))).toBe("6976a2fd7b7af1017e9fe038da81b949b15a0c678a65af7fb84ff78d8d35f42f");
+    const now = lines.join("\n");
+    const named = lines.findIndex((l) => l.startsWith("  - 이름으로 부탁하면 이렇게 그린다: "));
+    expect(named).toBeGreaterThan(-1);
+    lines.splice(named, 1);
+    let before = lines.join("\n");
+    for (const [is, was] of [
+      ["그 값만 쓴다(파레토의 비율과 누적 비율은 준 건수에서 계산한다).", "그 값만 쓴다."],
+      [
+        "`combo`(막대+선 — 단위가 같으면 `axis` 없이 한 축에, 다르면 왼쪽·오른쪽 축에)",
+        "`combo`(막대+선, 단위가 다른 두 값 — 왼쪽·오른쪽 축을 모두 쓴다)",
+      ],
+      [
+        '`"mark":"bar"|"line"`. 두 축이면 `"axis":"left"|"right"`도 적고 오른쪽 단위는 `unit2`, 한 축이면 `axis`와 `unit2`를 뺀다.',
+        '`"mark":"bar"|"line"`, `"axis":"left"|"right"`, 오른쪽 단위는 `unit2`.',
+      ],
+    ] as const) {
+      expect(before.split(is), is).toHaveLength(2);
+      before = before.replace(is, was);
+    }
+    expect(now.length - before.length).toBeLessThanOrEqual(350);
+    expect(sha(before)).toBe("6976a2fd7b7af1017e9fe038da81b949b15a0c678a65af7fb84ff78d8d35f42f");
   });
 
   it("finance.md: the chart lines (the finance chart; #402 added its indicators, adding to the last chart, and what cannot be drawn yet) — as at finance@15", () => {

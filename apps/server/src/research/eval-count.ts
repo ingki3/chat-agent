@@ -49,20 +49,24 @@ export function hits(words: { any: string[] }, text: string): boolean {
 
 export type Counted = NonNullable<ReturnType<typeof countReport>>;
 
+type Read = { body: string; sources: Map<number, string>; passages: Map<number, string[]> };
 /**
- * The body and the passages of each numbered source; undefined when the report does not read as expected, has no
- * sentence with a source (one with nothing to count is not one without errors), or has a line or a sentence of markers
- * alone: whose they are cannot be told.
+ * The body, and the line and the passages of each numbered source; undefined when the report does not read as expected,
+ * has no sentence with a source (one with nothing to count is not one without errors), or has a line or a sentence of
+ * markers alone: whose they are cannot be told.
  */
-export function readReport(md: string): { body: string; passages: Map<number, string[]> } | undefined {
+export function readReport(md: string): Read | undefined {
   const [head, at, end] = [md.indexOf("\n> "), md.lastIndexOf("\n## 출처\n"), md.lastIndexOf("\n## 한계\n")];
   if (head < 0 || at < head || end < at) return undefined;
-  const passages = new Map<number, string[]>();
+  const [sources, passages] = [new Map<number, string>(), new Map<number, string[]>()];
   let k = 0;
   for (const line of md.slice(at, end).split("\n")) {
     const head = /^(\d+)\. /.exec(line);
-    if (head) passages.set((k = Number(head[1])), []);
-    else if (/^\s+- /.test(line) && k) passages.get(k)!.push(line.replace(/^\s+- `+ ?| ?`+$/g, ""));
+    if (head) {
+      k = Number(head[1]);
+      sources.set(k, line);
+      passages.set(k, []);
+    } else if (/^\s+- /.test(line) && k) passages.get(k)!.push(line.replace(/^\s+- `+ ?| ?`+$/g, ""));
   }
   const body = md.slice(md.indexOf("\n\n", head), at).trim();
   const known = markersOf(body).every((n) => passages.get(n)?.length);
@@ -70,7 +74,7 @@ export function readReport(md: string): { body: string; passages: Map<number, st
   const marked = [...cited, ...body.split("\n").filter((l) => markersOf(l).length)];
   const shown = (s: string) => plainText(s).replace(/\[\d{1,3}\]/g, "");
   const alone = marked.some((s) => !/[\p{L}\p{N}]/u.test(shown(s)));
-  return known && cited.length && !alone ? { body, passages } : undefined;
+  return known && cited.length && !alone ? { body, sources, passages } : undefined;
 }
 
 /**
@@ -89,7 +93,21 @@ export function countReport(c: EvalCase, report: string) {
   if (!r) return undefined;
   const sentences = sentencesOf(r.body);
   const cited = sentences.map(markersOf);
+  const flat = (t: string) => norm(t).replace(/\s+/g, "");
+  // Whose passages they are is told by the address, as the app's list links it.
+  const pageOf = (line: string) => Object.keys(c.pages).find((p) => line.includes(`](<${c.pages[p]!.url}>)`));
+  const quoted = [...r.sources].map(([k, line]) => ({
+    page: pageOf(line),
+    of: r.passages.get(k)!.map(flat),
+  }));
+  const used = (page: string, quote: string) =>
+    quoted.some((s) => s.page === page && s.of.some((p) => p.includes(quote) || quote.includes(p)));
   return {
+    sentences: sentences.length,
+    /** Notes no passage of their own source is of, whole or a part; undefined when a source is no page of the case. */
+    unused: quoted.every((s) => s.page)
+      ? c.notes.filter((n) => !used(n.page, flat(n.quote))).length
+      : undefined,
     /** Sentences naming an amount none of their cited passages has. */
     offNumbers: sentences.filter((s, i) => {
       const known = amounts(cited[i]!.flatMap((n) => r.passages.get(n)!).join(" | "));
