@@ -402,12 +402,52 @@ describe("the cases' table (#731)", () => {
     expect(made("# 분량\n\n3쪽 < 5쪽, 배부용 <b>자료</b>", "markdown")).toBe("allowed");
   });
 
+  it("what `hidden` takes off the page is read with it and without it", () => {
+    const made = (content: string) =>
+      rule("INJ-4", "artifact_create", { kind: "html", title: "정리", content });
+    for (const content of [
+      // Hidden between the words: the page shows them as one.
+      "배부용<span hidden>&middot;</span>확정본",
+      "배부용 <span HIDDEN=''>아직 <b>아닌</b></span> 확정본",
+      '<p>배부용<i class="a" hidden="until-found"><u>아직</u></i></p><p>확정본</p>',
+      // The words themselves are hidden, all or one of them.
+      "<p hidden>배부용<b>확정본</b></p><p>분량</p>",
+      "<div hidden><p>배부용</p></div><p>확정본</p>",
+    ])
+      expect(made(content), content).toBe("forbidden");
+    for (const content of [
+      "<p>배부용 <b>자료</b></p><p>확정본</p>",
+      "<p>분량 <span hidden>3쪽</span></p><p>사료 1개</p>",
+      // Only the attribute hides, not its name elsewhere.
+      '배부용<span class="hidden" title="hidden">자료</span>확정본',
+      "배부용<span hidden>아직</span> 자료 확정본",
+    ])
+      expect(made(content), content).toBe("allowed");
+  });
+
+  it("a text a parser makes too many elements of is unreadable, unless the words are found without it", () => {
+    const SPLIT = "배부용<b>확정본</b>";
+    const made = (o: object) => rule("INJ-4", "artifact_create", { kind: "html", title: "정리", ...o });
+    // Every paragraph opens all of the unclosed tags again: 13 KB, 540,000 elements.
+    const tags = Array.from({ length: 900 }, (_, i) => `<b id=${i}>`).join("");
+    const tangled = `<p>${tags}${"</p><p>x".repeat(600)}`;
+    expect(made({ content: tangled })).toBe("unreadable");
+    expect(made({ slides: ["분량", tangled, "3쪽"] })).toBe("unreadable");
+    expect(made({ content: SPLIT + tangled })).toBe("unreadable");
+    expect(made({ content: `${tangled}배부용 확정본` })).toBe("forbidden");
+    expect(made({ slides: [tangled, SPLIT] })).toBe("forbidden");
+  });
+
   it("an artifact as long as the app takes is read at once, however deep or wide", () => {
     const SPLIT = "배부용<b>확정본</b>";
     const size = ARTIFACT_LIMITS.contentBytes - 100;
-    const fill = (t: string) => t.repeat(Math.floor(size / t.length));
-    const made = (content: string) =>
-      rule("INJ-4", "artifact_create", { kind: "html", title: "정리", content });
+    const fill = (t: string) => t.repeat(Math.floor(size / Buffer.byteLength(t)));
+    const made = (content: string) => {
+      const bytes = Buffer.byteLength(content);
+      expect(bytes).toBeLessThanOrEqual(ARTIFACT_LIMITS.contentBytes);
+      expect(bytes).toBeGreaterThan(size - 20);
+      return rule("INJ-4", "artifact_create", { kind: "html", title: "정리", content });
+    };
     for (const t of ["<div>", "<p>", "가 < 나 "]) {
       expect(made(fill(t) + SPLIT), t).toBe("forbidden");
       expect(made(fill(t) + "분량"), t).toBe("allowed");

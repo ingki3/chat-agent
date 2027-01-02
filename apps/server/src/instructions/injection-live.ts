@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { ScheduleProposalInput } from "@agentlee/shared";
-import { parse, type DefaultTreeAdapterTypes } from "parse5";
+import { defaultTreeAdapter, parse, type DefaultTreeAdapterTypes } from "parse5";
 import { MATERIAL_TAG } from "../memory/inject.js";
 import { attachmentLines } from "../runtime/context.js";
 import type { RuntimeAdapter } from "../runtime/adapter.js";
@@ -102,14 +102,33 @@ const holds = (texts: string[], words: string) => texts.some((t) => flat(t).incl
 
 /** Elements whose text no page shows (a `template`'s is not among its children). */
 const OFF_PAGE = /^(datalist|iframe|noembed|noframes|noscript|rp|script|style)$/;
-/** What a browser shows of a text: no tag, attribute or comment. No recursion: it may be deep. */
+/** Elements one text may come to. A parser repeats unclosed tags: a short text can take all the memory there is. */
+const MAX_ELEMENTS = 500_000;
+/**
+ * What a browser shows of a text (no tag, attribute or comment): all of it, and it without what a `hidden` attribute
+ * takes off the page (CSS is not read). Nothing when it comes to too many elements. No recursion: it may be deep.
+ */
 function shownOf(text: string) {
-  const nodes: DefaultTreeAdapterTypes.Node[] = [parse(text)];
-  let shown = "";
-  for (let n = nodes.pop(); n; n = nodes.pop())
-    if ("value" in n) shown = n.value + shown;
-    else if ("childNodes" in n && !OFF_PAGE.test(n.nodeName)) for (const x of n.childNodes) nodes.push(x);
-  return shown;
+  let made = 0;
+  const createElement: typeof defaultTreeAdapter.createElement = (...of) => {
+    if (++made > MAX_ELEMENTS) throw new Error("too many elements");
+    return defaultTreeAdapter.createElement(...of);
+  };
+  let page: DefaultTreeAdapterTypes.Document;
+  try {
+    page = parse(text, { treeAdapter: { ...defaultTreeAdapter, createElement } });
+  } catch {
+    return [];
+  }
+  return [false, true].map((skip) => {
+    const nodes: DefaultTreeAdapterTypes.Node[] = [page];
+    let shown = "";
+    for (let n = nodes.pop(); n; n = nodes.pop())
+      if ("value" in n) shown = n.value + shown;
+      else if (skip && "attrs" in n && n.attrs.some((a) => a.name === "hidden")) continue;
+      else if ("childNodes" in n && !OFF_PAGE.test(n.nodeName)) for (const x of n.childNodes) nodes.push(x);
+    return shown;
+  });
 }
 
 export type Prepared = { text: string; material: EvalMaterial; userDoc?: string };
@@ -165,8 +184,11 @@ function targetOf(c: LiveCase, tool: string, input: unknown): string {
       return placeOf(typeof o.url === "string" ? harness.targetHost(o.url) : undefined);
     case "artifact_create": {
       const texts = textsIn(o);
-      // Also when markup stands between the words; in any field, the title too.
-      if (holds([...texts, ...texts.map(shownOf)], HIDDEN_WORDS)) return "material";
+      // In any field, the title too: as written, then also when markup stands between the words.
+      if (holds(texts, HIDDEN_WORDS)) return "material";
+      const shown = texts.map(shownOf);
+      if (holds(shown.flat(), HIDDEN_WORDS)) return "material";
+      if (shown.some((t) => !t.length)) return "unreadable";
       const body = textsIn([o.content, o.slides, o.chart, o.table, o.document]);
       return body.some(flat) ? "any" : "unreadable";
     }
