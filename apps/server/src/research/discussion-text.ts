@@ -331,14 +331,13 @@ function partsBy<M>(text: string, head: (line: string) => M | null): { head: M |
 const empty = (rest: string, lines: string[]) => BARE.test([rest, ...lines.slice(1)].join("\n"));
 
 type Named = { id: string; name: string };
-/** The one person a written name can be, whatever of "에게", "께" and "님" is taken off its end. Nobody when two can. */
+/** The one person a written name can be, whatever of "에게", "께" and "님" is left at its end. Nobody when two can. */
 function named(raw: string, people: readonly Named[]): string | undefined {
-  const forms = new Set([nameKey(raw)]);
-  // (A set goes on to what is added to it on the way.)
-  for (const f of forms)
-    for (const end of ["에게", "께", "님", ","])
-      if (f.endsWith(end)) forms.add(f.slice(0, -end.length).trim());
-  const hit = people.filter((p) => forms.has(nameKey(p.name)));
+  const written = nameKey(raw);
+  const hit = people.filter(({ name }) => {
+    const key = nameKey(name);
+    return written.startsWith(key) && /^(?: ?(?:에게|께|님|,))*$/.test(written.slice(key.length));
+  });
   return hit.length === 1 ? hit[0]!.id : undefined;
 }
 
@@ -379,32 +378,22 @@ export function splitAnswer(text: string, ids: readonly string[]): DiscussionAns
   }));
 }
 
-/** Whether a text has the same parts as it is kept: what `head` reads in each line that begins one. */
-const sameParts = (text: string, head: (line: string) => string[] | undefined) => {
-  const of = (t: string, as = (s: string) => s) =>
-    JSON.stringify(
-      t
-        .split("\n")
-        .map((l) => head(l)?.map(as))
-        .filter((h) => h),
-    );
-  return of(text, scrubKnown) === of(scrubKnown(text));
-};
-/** What one asked, and answered, as it is kept; one that would not have the same parts is the writer's own word, whole. */
+/** What one asked, as it is kept; one that would not go to who it was written to is the writer's own word, whole. */
 export function readAsk(
   text: string,
   ...by: [from: string, people: readonly Named[], out: ReadonlySet<string>]
 ) {
   const kept = readWords(text);
   if (!kept) return undefined;
-  return sameParts(text, (l) => askingLine(l)?.names) ? splitAsk(kept, ...by) : [{ to: [], text: kept }];
+  const to = (t: string) => JSON.stringify(splitAsk(t, ...by).map((p) => p.to));
+  return to(text) === to(scrubKnown(text)) ? splitAsk(kept, ...by) : [{ to: [], text: kept }];
 }
+/** What one answered, in the same way: each part to the question it was written to, or all of it to none. */
 export function readAnswer(text: string, ids: readonly string[]) {
   const kept = readWords(text);
   if (!kept) return undefined;
-  return sameParts(text, (l) => answerLine(l)?.slice(1, 2))
-    ? splitAnswer(kept, ids)
-    : [{ q: null, text: kept }];
+  const q = (t: string) => JSON.stringify(splitAnswer(t, ids).map((p) => p.q));
+  return q(text) === q(scrubKnown(text)) ? splitAnswer(kept, ids) : [{ q: null, text: kept }];
 }
 
 /** The closing as it is kept: no `[1]` (it cites nothing — the screen would draw one as a source), cut; or none. */

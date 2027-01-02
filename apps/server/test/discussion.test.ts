@@ -1428,12 +1428,50 @@ describe("토론: asking and answering (#721)", () => {
     await statusIs(t.app, d.id, "done");
     expect((await t.view(d.id)).asks!.slice(2, 4).map((a) => a.parts)).toEqual([
       [{ to: [], text: `@가${KNOWN_PLACEHOLDER}: 첫 물음` }],
-      [{ to: ["p5"], text: `@${KNOWN_PLACEHOLDER}: 두 번째 물음` }],
+      [{ to: [], text: `@${KNOWN_PLACEHOLDER}: 두 번째 물음` }],
+    ]);
+    expect(t.sent("answer")).toHaveLength(0);
+  });
+
+  it("who is given a question, and which one an answer is to, is as it was written, or nobody and none (C3, C4, C10)", async () => {
+    const [one, other] = ["가나다라마바사", "아자차카타파하"];
+    const t = await start({
+      script: talk((who, n) =>
+        n === "ask"
+          ? [
+              {
+                text:
+                  { [SPACE]: `@${one}님: 첫 물음`, [AGAINST]: `@${other}님: 두 번째 물음` }[who] ??
+                  "물을 것이 없어요.",
+              },
+            ]
+          : n === "answer"
+            ? [{ text: "답 1: 첫 답\n답 12345678: 남는 말" }]
+            : undefined,
+      ),
+    });
+    for (const v of [`${one}님`, `${other}님 뒤의 글자`, "1234567890123"]) register(v);
+    const d = await begin(t);
+    await statusIs(t.app, d.id, "awaiting_approval");
+    const people = [one, KNOWN_PLACEHOLDER, other, AGAINST, SPACE];
+    const body = {
+      mode: "analyze",
+      people: people.map((n, i) => ({ name: n, care: `값 ${i}`, against: n === AGAINST })),
+    };
+    expect((await t.act(d.id, "approve", body)).statusCode).toBe(200);
+    await statusIs(t.app, d.id, "done");
+    const job = await t.view(d.id);
+    expect(job.asks!.slice(3).map((a) => a.parts)).toEqual([
+      [{ to: ["p3"], text: `@${other}님: 두 번째 물음` }],
+      [{ to: [], text: `@${KNOWN_PLACEHOLDER}: 첫 물음` }],
     ]);
     expect(t.sent("answer")).toHaveLength(1);
-    expect(t.sent("answer")[0]).toContain("네가 중요하게 보는 것: 값 4\n");
-    expect(t.sent("answer")[0]).toContain("두 번째 물음");
+    expect(answering(t.sent("answer"), other)).toContain("두 번째 물음");
     expect(t.sent("answer")[0]).not.toContain("첫 물음");
+    expect(job.answers![2]!.parts).toEqual([
+      { q: "p4-1", text: "답 1: 첫 답" },
+      { q: null, text: "답 12345678: 남는 말" },
+    ]);
   });
 
   it.each(["going on", "started again"])(

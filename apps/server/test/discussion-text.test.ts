@@ -541,11 +541,14 @@ describe("a question goes to who it names, or to nobody (#721 C2, C3)", () => {
         "\u2028",
         "답 ",
         "답 1",
+        "님",
+        "님 ",
       ])
         for (const end of ["", " 글", "@", "@쉼을 보는 사람: 왜요?"]) {
           const line = c.repeat(n / c.length) + end;
           const from = performance.now();
           readAsk(`@쉼을 보는 사람: 하나\n${line}`, "p1", FIVE, new Set());
+          readAsk(`@${line}`, "p1", FIVE, new Set());
           readAnswer(`답 1: 하나\n${line}`, ["q1"]);
           expect(performance.now() - from, JSON.stringify([n, c, end])).toBeLessThan(2_000);
         }
@@ -677,10 +680,34 @@ describe("what is asked and answered is masked as a first opinion is (#721 C10)"
       expect(readAsk(text, "p1", people, new Set()), text).toEqual([
         { to: [], text: text.replace(value, "[숨김]") },
       ]);
-    // One that is such a value itself is still asked.
+    // One that has become such a value since is asked by the name it has now.
     const now = P("묻는 사람", "[숨김]", "나");
-    expect(to(`@${name}: 하나\n@나: 둘`, now)).toEqual([["p2"], ["p3"]]);
-    expect(to(`@나 @${name}에게: 하나`, now)).toEqual([["p3", "p2"]]);
+    expect(to(`@${name}: 하나\n@나: 둘`, now)).toEqual([[]]);
+    expect(to("@[숨김]: 하나\n@나: 둘", now)).toEqual([["p2"], ["p3"]]);
+  });
+  it("who is asked, and what is answered, is the same as it was written, or nobody and nothing", () => {
+    const people = P("묻는 사람", "가나다라마바사", "[숨김]");
+    const of = (text: string) => readAsk(text, "p1", people, new Set());
+    const all = "@가나다라마바사님: 하나\n@[숨김]: 둘";
+    const asIs = [
+      { to: ["p2"], text: "@가나다라마바사님: 하나" },
+      { to: ["p3"], text: "@[숨김]: 둘" },
+    ];
+    const numbers = "답 1: 가\n답 12345678: 나\n답 2: 다";
+    const answers = [
+      { q: "q1", text: "답 1: 가" },
+      { q: null, text: "답 12345678: 나" },
+      { q: "q2", text: "답 2: 다" },
+    ];
+    expect([of(all), answer(numbers)]).toEqual([asIs, answers]);
+    // Longer ones that are not in it change nothing.
+    for (const v of ["가나다라마바사님 뒤의 글자", "1234567890123"]) register(v);
+    expect([of(all), answer(numbers)]).toEqual([asIs, answers]);
+    for (const v of ["가나다라마바사님", "12345678"]) register(v);
+    expect([of(all), answer(numbers)]).toEqual([
+      [{ to: [], text: "@[숨김]: 하나\n@[숨김]: 둘" }],
+      [{ q: null, text: "답 1: 가\n답 [숨김]: 나\n답 2: 다" }],
+    ]);
   });
 });
 
