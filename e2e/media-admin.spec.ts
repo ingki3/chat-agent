@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { expect, test } from "@playwright/test";
+import { type BrowserContext, expect, test } from "@playwright/test";
 import {
   ADMIN,
   MOM,
@@ -25,6 +25,53 @@ test.afterEach(async () => {
   await closeOther?.();
   closeOther = undefined;
 });
+
+type MediaStatus = {
+  key: { generation: string };
+  settingsRevision: string;
+  settings: Record<string, unknown> & { kinds: Record<string, unknown> };
+};
+const mediaStatus = async (admin: BrowserContext) =>
+  (await (await admin.request.get("/api/admin/media")).json()) as MediaStatus;
+const saveKinds = async (
+  admin: BrowserContext,
+  baseURL: string,
+  s: MediaStatus,
+  kinds: Record<string, unknown>,
+) => {
+  const saved = await admin.request.put("/api/admin/media/settings", {
+    headers: csrf(baseURL),
+    data: {
+      settings: { ...s.settings, kinds: { ...s.settings.kinds, ...kinds } },
+      expectedRevision: s.settingsRevision,
+    },
+  });
+  expect(saved.status(), await saved.text()).toBe(200);
+};
+/** A key of its own and these kinds on, by the admin's own requests. */
+async function mediaOn(admin: BrowserContext, baseURL: string, kinds: Record<string, unknown>) {
+  const put = await admin.request.put("/api/admin/media/key", {
+    headers: csrf(baseURL),
+    data: {
+      key: "sk-or-v1-e2e-synthetic-video-00000000000000video",
+      expectedGeneration: (await mediaStatus(admin)).key.generation,
+    },
+  });
+  expect(put.status()).toBe(200);
+  await saveKinds(admin, baseURL, (await put.json()) as MediaStatus, kinds);
+}
+/** Back off for the other specs: image and video off, the key removed. */
+async function mediaOff(admin: BrowserContext, baseURL: string) {
+  await saveKinds(admin, baseURL, await mediaStatus(admin), {
+    image: { enabled: false, model: "fixture/image-one" },
+    video: { enabled: false, model: "fixture/video-one" },
+  });
+  const gone = await admin.request.delete("/api/admin/media/key", {
+    headers: csrf(baseURL),
+    data: { expectedGeneration: (await mediaStatus(admin)).key.generation },
+  });
+  expect(gone.status()).toBe(200);
+}
 
 test("the admin registers an OpenRouter key, picks a model per kind and sets the limits", async ({
   page,
@@ -407,30 +454,7 @@ test("stage 3: a video card is approved, follows its job and plays the video in 
   test.skip(info.project.name !== "desktop", "server-wide settings: one project writes them");
   const admin = await browser.newContext({ storageState: authFile(ADMIN), baseURL: baseURL! });
   closeOther = () => admin.close();
-  const status = (await (await admin.request.get("/api/admin/media")).json()) as {
-    key: { generation: string };
-    settings: Record<string, unknown> & { kinds: Record<string, unknown> };
-  };
-  const put = await admin.request.put("/api/admin/media/key", {
-    headers: csrf(baseURL!),
-    data: {
-      key: "sk-or-v1-e2e-synthetic-video-00000000000000video",
-      expectedGeneration: status.key.generation,
-    },
-  });
-  expect(put.status()).toBe(200);
-  const now = (await put.json()) as { settingsRevision: string; settings: typeof status.settings };
-  const saved = await admin.request.put("/api/admin/media/settings", {
-    headers: csrf(baseURL!),
-    data: {
-      settings: {
-        ...now.settings,
-        kinds: { ...now.settings.kinds, video: { enabled: true, model: "fixture/video-one" } },
-      },
-      expectedRevision: now.settingsRevision,
-    },
-  });
-  expect(saved.status(), await saved.text()).toBe(200);
+  await mediaOn(admin, baseURL!, { video: { enabled: true, model: "fixture/video-one" } });
 
   await signIn(page, baseURL!, await newMember(browser, baseURL!, "media-video"));
   const conv = await newConversation(page.request, baseURL!, `영상 ${crypto.randomUUID().slice(0, 8)}`);
@@ -484,34 +508,70 @@ test("stage 3: a video card is approved, follows its job and plays the video in 
   await second.getByTestId("video-card-dismiss").click();
   await expect(second.getByTestId("video-card-status")).toHaveText("닫았어요");
 
-  // Back off for the other specs: video off, key removed.
-  const after = (await (await admin.request.get("/api/admin/media")).json()) as {
-    key: { generation: string };
-    settingsRevision: string;
-    settings: typeof status.settings;
-  };
-  expect(
-    (
-      await admin.request.put("/api/admin/media/settings", {
-        headers: csrf(baseURL!),
-        data: {
-          settings: {
-            ...after.settings,
-            kinds: { ...after.settings.kinds, video: { enabled: false, model: "fixture/video-one" } },
-          },
-          expectedRevision: after.settingsRevision,
-        },
-      })
-    ).status(),
-  ).toBe(200);
-  expect(
-    (
-      await admin.request.delete("/api/admin/media/key", {
-        headers: csrf(baseURL!),
-        data: { expectedGeneration: after.key.generation },
-      })
-    ).status(),
-  ).toBe(200);
+  await mediaOff(admin, baseURL!);
+});
+
+/**
+ * 고른 그림에서 시작하는 영상 (#238): a picture made in the conversation, small beside the card's prompt. 승인 waits until
+ * it is on show (its request blocked first), then sends the picture's id with the card's version.
+ */
+test("stage 3: a video from a picture — approved only with the picture on show, which fits a phone", async ({
+  page,
+  browser,
+  baseURL,
+}, info) => {
+  test.skip(info.project.name !== "desktop", "server-wide settings: one project writes them");
+  const admin = await browser.newContext({ storageState: authFile(ADMIN), baseURL: baseURL! });
+  closeOther = () => admin.close();
+  await mediaOn(admin, baseURL!, {
+    image: { enabled: true, model: "fixture/image-one" },
+    video: { enabled: true, model: "fixture/video-one" },
+  });
+  await signIn(page, baseURL!, await newMember(browser, baseURL!, "media-frame"));
+  const conv = await newConversation(page.request, baseURL!, `첫 장면 ${crypto.randomUUID().slice(0, 8)}`);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto(`/c/${conv.id}`);
+  await sendMessage(page, "/image 잔잔한 바다");
+  const made = page.getByTestId("assistant").last();
+  await expect(made).toHaveAttribute("data-status", "complete");
+  const src = await made.locator('img[src*="/api/files/"]').first().getAttribute("src");
+  const fileId = /\/api\/files\/([^/]+)\//.exec(src!)![1]!;
+  await sendMessage(page, `/video-frame ${fileId} 배가 천천히 다가온다`);
+  await expect(page.getByTestId("assistant").last()).toHaveAttribute("data-status", "complete");
+
+  // The picture cannot be read: why, and no approval — 닫기 stays.
+  const picture = `**/api/files/${fileId}/content?inline=1`;
+  await page.route(picture, (route) => route.abort());
+  await page.reload();
+  const card = page.getByTestId("assistant").last().getByTestId("video-card");
+  const frame = card.getByTestId("video-card-frame");
+  await expect(frame).toHaveAttribute("data-state", "failed");
+  await expect(frame).toContainText("그림을 불러오지 못했어요. 그림이 보여야 승인할 수 있어요.");
+  await expect(card.getByTestId("video-card-approve")).toBeDisabled();
+  await expect(card.getByTestId("video-card-dismiss")).toBeEnabled();
+  await page.unroute(picture);
+  await frame.getByRole("button", { name: "다시 불러오기" }).click();
+  await expect(frame).toHaveAttribute("data-state", "shown");
+  await expect(frame).toContainText("이 그림에서 시작해요. 승인하면 그림도 영상 모델에 보내요.");
+
+  // Small, beside the prompt, nothing wider than the phone.
+  const img = (await frame.getByRole("img", { name: "첫 장면 그림" }).boundingBox())!;
+  const text = (await frame.getByText("배가 천천히 다가온다").boundingBox())!;
+  expect(img.width).toBeLessThanOrEqual(112);
+  expect(img.height).toBeLessThanOrEqual(112);
+  expect(text.x).toBeGreaterThanOrEqual(img.x + img.width);
+  expect(text.y).toBeLessThan(img.y + img.height);
+  expect(await card.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+
+  const approved = page.waitForRequest((r) => r.url().endsWith("/approve"));
+  await card.getByTestId("video-card-approve").click();
+  expect((await approved).postDataJSON()).toEqual({ version: 0, firstFrameFileId: fileId });
+  await expect(card.getByTestId("video-card-status")).toHaveText("완성됐어요", { timeout: 15_000 });
+  await expect(frame).toHaveAttribute("data-state", "shown");
+  await expect(frame).not.toContainText("승인하면");
+
+  await mediaOff(admin, baseURL!);
 });
 
 test("stage 3: the admin cannot choose a video model priced in tokens (no bound from a length)", async ({

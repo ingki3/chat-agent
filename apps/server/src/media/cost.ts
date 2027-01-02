@@ -205,11 +205,12 @@ export function speechPricing(
 // ---------------------------------------------------------------- video (#238 stage 3)
 
 /**
- * SKUs of `/videos/models`' `pricing_skus` that bill inputs this server never sends (reference or first-frame images,
- * a video input, a continuation of an earlier job): left out of a bound.
+ * SKUs of `/videos/models`' `pricing_skus` that bill inputs this server never sends (a video input, a continuation of
+ * an earlier job): left out of a bound.
  */
-const VIDEO_UNSENT =
-  /^(cents_per_image_input|reference_images|reference_input_images)$|_with_video_input|video_continuation/;
+const VIDEO_UNSENT = /_with_video_input|video_continuation/;
+/** SKUs that bill a picture sent along, per picture: counted once when the job has a first frame, else left out. */
+const VIDEO_PER_IMAGE = /^(cents_per_image_input|reference_images|reference_input_images)$/;
 /** A per-second SKU (USD per second; the `cents_*` ones in cents) and what follows its name. */
 const VIDEO_PER_SECOND = [
   { re: /^(?:long_)?(?:reference_)?duration_seconds(.*)$/, cents: false },
@@ -233,9 +234,10 @@ export type VideoPricing =
 function videoSku(
   key: string,
   value: unknown,
-): { usdPerSec: number; tier: string | null } | "ignored" | "unknown" | "min" {
+): { usdPerSec: number; tier: string | null } | "ignored" | "unknown" | "min" | "image" {
   const k = key.toLowerCase();
   if (VIDEO_UNSENT.test(k)) return "ignored";
+  if (VIDEO_PER_IMAGE.test(k)) return "image";
   if (k === "minimum_cents_per_generation") return "min";
   for (const { re, cents } of VIDEO_PER_SECOND) {
     const m = re.exec(k);
@@ -274,14 +276,25 @@ export function videoRates(skus: unknown): { usdPerSec: number; tier: string | n
  * this server cannot read (`video_tokens*`, per megapixel, a price that is not a number or negative) means no bound
  * (null): the model is refused when chosen and before any request.
  */
-export function videoCostBound(skus: unknown, o: { resolution: string; durationSec: number }): number | null {
+export function videoCostBound(
+  skus: unknown,
+  o: { resolution: string; durationSec: number; firstFrame?: boolean },
+): number | null {
   if (!isObj(skus)) return null;
   const want = o.resolution.toLowerCase();
   let perSec: number | undefined;
   let min = 0;
+  let images = 0;
   for (const [key, value] of Object.entries(skus)) {
     const s = videoSku(key, value);
     if (s === "ignored") continue;
+    if (s === "image") {
+      if (!o.firstFrame) continue;
+      const v = price(value);
+      if (v === undefined || v < 0) return null;
+      images += key.toLowerCase().startsWith("cents_") ? v / 100 : v;
+      continue;
+    }
     if (s === "unknown") return null;
     if (s === "min") {
       const v = price(value);
@@ -293,7 +306,7 @@ export function videoCostBound(skus: unknown, o: { resolution: string; durationS
     perSec = Math.max(perSec ?? 0, s.usdPerSec);
   }
   if (perSec === undefined || !Number.isFinite(o.durationSec) || o.durationSec <= 0) return null;
-  return Math.max(perSec * o.durationSec, min) * COST_MARGIN;
+  return Math.max(perSec * o.durationSec + images, min) * COST_MARGIN;
 }
 
 /**

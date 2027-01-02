@@ -84,7 +84,7 @@ export const SPEECH_GENERATE_TOOL: MediaToolInfo = {
 export const VIDEO_GENERATE_TOOL: MediaToolInfo = {
   name: "video_generate",
   kind: "video",
-  description: `Proposes one short video made with the video model the admin chose. It is NOT made yet: the user sees a confirmation card (model, length, resolution, aspect ratio, sound, the most it may cost) under your reply, and the video is generated only after they approve it there (it takes minutes; it then plays in that card). After calling, tell the user to check the card and approve it — never say the video was made. ${RULES} Leave durationSec, resolution and aspectRatio out unless the user asked for them (default: about 8 seconds, 720p). Returns jobId, model, durationSec, resolution, aspectRatio, audio (the model's default for sound: true, false or null) and estimateUsd (the most it may cost).`,
+  description: `Proposes one short video made with the video model the admin chose. It is NOT made yet: the user sees a confirmation card (model, length, resolution, aspect ratio, sound, the most it may cost) under your reply, and the video is generated only after they approve it there (it takes minutes; it then plays in that card). After calling, tell the user to check the card and approve it — never say the video was made. ${RULES} Leave durationSec, resolution and aspectRatio out unless the user asked for them (default: about 8 seconds, 720p; with a first frame, the shape closest to the picture). firstFrameFileId: only a picture the user gave or made here (never one added from the web), never one showing a real, identifiable person; the prompt then says what moves and how. Returns jobId, model, durationSec, resolution, aspectRatio, audio (the model's default for sound: true, false or null) and estimateUsd (the most it may cost).`,
   input: {
     prompt: z
       .string()
@@ -111,6 +111,14 @@ export const VIDEO_GENERATE_TOOL: MediaToolInfo = {
       .regex(/^\d{1,2}:\d{1,2}$/)
       .optional()
       .describe('Width:height such as "16:9" or "9:16" — only when the user asked for a shape.'),
+    firstFrameFileId: z
+      .string()
+      .min(1)
+      .max(64)
+      .optional()
+      .describe(
+        "A png, jpg or webp picture of this conversation (fileId from file_list, or of an image_generate result) the video starts from — only when the user wants this picture to move or start the video. The picture is sent to the video model.",
+      ),
   },
 };
 

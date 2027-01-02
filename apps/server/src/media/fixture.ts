@@ -158,6 +158,7 @@ const CATALOGS: Record<string, unknown> = {
         supported_durations: [4, 6, 8, 12],
         supported_resolutions: ["720p", "1080p"],
         supported_aspect_ratios: ["16:9", "9:16"],
+        supported_frame_images: ["first_frame"],
         generate_audio: true,
         // Per second, by tier (the documented shape, `duration_seconds[_<tier>]`): 8 s at 720p ≤ $0.40 × 1.2.
         pricing_skus: { duration_seconds: "0.05", duration_seconds_1080p: "0.08" },

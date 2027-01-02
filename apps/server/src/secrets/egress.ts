@@ -1,4 +1,4 @@
-import { KnownSecrets, knownSecrets, scrubKnown } from "./known.js";
+import { KnownSecrets, knownSecrets, MAX_KNOWN_LENGTH, scrubKnown } from "./known.js";
 
 /**
  * The one egress predicate (review #111, #113): whether an outbound request — every text of it the server puts on
@@ -61,6 +61,77 @@ export function carriesSecret(texts: readonly string[], o: EgressCheck = {}): bo
   const hit = (view: string) => reg.matches(view) || extra.matches(view);
   if (reg.empty && extra.empty) return false;
   return parts.some((t) => decodedViews(t).some(hit));
+}
+
+/** Characters asked about at once below: well under what the decoders take in one call, about 0.1 s of work. */
+const PIECE = 128 * 1024;
+
+/**
+ * `carriesSecret` for texts too long to ask about at once (a picture, a request body with one): the same predicate on
+ * pieces that cut no form of any value, other work let in between. "unchecked": such pieces cannot be made — the
+ * caller refuses. `grew()`: whether the answer is out of date (asked in the step that acts on it).
+ */
+export async function longTextsCarrySecret(
+  texts: readonly string[],
+  o: EgressCheck & { piece?: number } = {},
+): Promise<{ answer: "clean" | "found" | "unchecked"; grew: () => boolean }> {
+  const live = o.registry ?? knownSecrets;
+  const registry = live.copy();
+  const known = new Set(registry.wholes());
+  const plain = new Set(registry.windowSources());
+  const grew = () =>
+    live.wholes().some((v) => !known.has(v)) || live.windowSources().some((v) => !plain.has(v));
+  // A configured value that is registered too is asked about once (the same answer, half the time).
+  const config = (o.config ?? []).filter((v) => v.length > 0 && (v.length < EGRESS_WINDOW || !plain.has(v)));
+  const values = [...known, ...config];
+  if (!values.length) return { answer: "clean", grew };
+  const inForms = new Uint8Array(0x10000);
+  const allow = (s: string) => {
+    for (let i = 0; i < s.length; i++) inForms[s.charCodeAt(i)] = 1;
+    for (const b of Buffer.from(s, "utf8")) inForms[b] = 1; // as Latin-1 text
+  };
+  allow("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=_-%\\{}");
+  for (let c = 0; c < 0x10000; c++) if (/\s/.test(String.fromCharCode(c))) allow(String.fromCharCode(c));
+  let shortest = EGRESS_WINDOW;
+  let longest = 0;
+  for (const v of values) {
+    allow(v);
+    if (v.includes("\uFFFD")) inForms.fill(1); // what any broken sequence is read as
+    shortest = Math.min(shortest, windowed(v).length);
+    longest = Math.max(longest, 2 * Buffer.byteLength(v.slice(0, MAX_KNOWN_LENGTH), "utf8"));
+  }
+  const overlap = longest + 64; // and the alignments of a run
+  const piece = o.piece ?? PIECE;
+  let batch: string[] = [];
+  let size = 0;
+  const found = async () => {
+    const hit = batch.length > 0 && carriesSecret(batch, { registry, config });
+    batch = [];
+    size = 0;
+    await new Promise((r) => setImmediate(r));
+    return hit;
+  };
+  for (const t of texts)
+    for (let i = 0; i < t.length; i++) {
+      if (!inForms[t.charCodeAt(i)]) continue;
+      let from = i;
+      while (i < t.length && inForms[t.charCodeAt(i)]) i++;
+      if (i - from < shortest) continue;
+      for (;;) {
+        const end = Math.min(i, from + piece);
+        if (size + end - from > piece && (await found())) return { answer: "found", grew };
+        batch.push(t.slice(from, end));
+        size += end - from;
+        if (end === i) break;
+        from = end;
+        for (let n = 0; n < overlap;) {
+          if (end - from >= piece / 2) return { answer: "unchecked", grew };
+          if (t[--from] !== "+") n++;
+        }
+        if (/[\s\\%]/.test(t.slice(from, end))) return { answer: "unchecked", grew };
+      }
+    }
+  return { answer: (await found()) ? "found" : "clean", grew };
 }
 
 /**

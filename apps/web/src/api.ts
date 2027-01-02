@@ -973,8 +973,15 @@ export const discussion = {
 export const videoJobs = {
   get: async (id: string) => read(VideoJob, await ask("GET", `/api/video-jobs/${enc(id)}`)),
   eventsUrl: (id: string) => `/api/video-jobs/${enc(id)}/events`,
-  approve: async (id: string, version: number) =>
-    read(VideoJob, await ask("POST", `/api/video-jobs/${enc(id)}/approve`, { version })),
+  /** Names what the card showed: its version and, when it starts from one, its picture. */
+  approve: async (id: string, j: Pick<VideoJob, "version" | "firstFrameFileId">) =>
+    read(
+      VideoJob,
+      await ask("POST", `/api/video-jobs/${enc(id)}/approve`, {
+        version: j.version,
+        ...(j.firstFrameFileId ? { firstFrameFileId: j.firstFrameFileId } : {}),
+      }),
+    ),
   dismiss: async (id: string, version: number) =>
     read(VideoJob, await ask("POST", `/api/video-jobs/${enc(id)}/dismiss`, { version })),
 };

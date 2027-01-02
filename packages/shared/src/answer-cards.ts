@@ -263,14 +263,27 @@ const VIDEO_CARD: AnswerCard<"card.video"> = {
         "e2e/media-admin.spec.ts",
         "stage 3: a video card is approved, follows its job and plays the video in place; offline it waits",
       ),
+      t(
+        "e2e/media-admin.spec.ts",
+        "stage 3: a video from a picture — approved only with the picture on show, which fits a phone",
+      ),
     ],
     T2: [LATER_FAILURE],
-    T3: NOT_WRITTEN,
+    T3: [
+      t(
+        `${SERVER}media-video.test.ts`,
+        "an approval that does not name the picture, or names another, is refused: the card stays and can be approved",
+      ),
+    ],
     T4: NOT_WRITTEN,
     T5: [
       t(
         `${SERVER}media-video.test.ts`,
         "a prompt carrying a known secret makes no card; one registered after the card ends it unsent",
+      ),
+      t(
+        `${SERVER}media-video.test.ts`,
+        "a picture that may not go makes no card; one that may not go any more ends its card, whatever else changed",
       ),
     ],
     T6: [
@@ -282,12 +295,17 @@ const VIDEO_CARD: AnswerCard<"card.video"> = {
         `${SERVER}media-video.test.ts`,
         "the tool makes a card only — no reservation, no POST; the defaults and the bound are on it",
       ),
+      t(
+        `${WEB}card-answers.test.ts`,
+        "영상 with a picture: 승인 waits until the picture is on show, and says why; 닫기 does not wait",
+      ),
     ],
     T7: [
       t(
         `${SERVER}media-video.test.ts`,
         "double approval: the second (same version) is refused, one POST only; dismiss needs the version too",
       ),
+      t(`${SERVER}media-video.test.ts`, "the same approval twice at once: one request goes"),
       ANSWER_LOST,
     ],
     T8: [

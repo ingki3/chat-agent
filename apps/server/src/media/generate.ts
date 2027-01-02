@@ -15,14 +15,14 @@ import {
 import type { UserStore } from "../auth/users.js";
 import type { Db } from "../db/client.js";
 import { conversations, messages, runs } from "../db/schema.js";
-import { FileAddCancelledError, FileLimitError, type FileRow, type FileStore } from "../files/store.js";
+import { FileAddCancelledError, FileLimitError, type FileStore } from "../files/store.js";
 import { logEvent, type EventLogger } from "../logging.js";
 import type { ErrorLog } from "../observability/errors.js";
 import { carriesSecret } from "../secrets/egress.js";
-import { MIN_KNOWN_LENGTH, scrubKnown, scrubKnownDeep } from "../secrets/known.js";
+import { scrubKnown, scrubKnownDeep } from "../secrets/known.js";
 import type { UsageStore } from "../usage/store.js";
 import type { MediaBudget } from "./budget.js";
-import { boundMicros, imageCostBound, MAX_IMAGE_PIXELS, speechCostBound, speechPricing } from "./cost.js";
+import { boundMicros, imageCostBound, speechCostBound, speechPricing } from "./cost.js";
 import type { OpenRouterKeys } from "./keys.js";
 import {
   GENERATION_ID,
@@ -44,7 +44,7 @@ import { mediaRunKey } from "../usage/store.js";
 import type { MediaSettingsStore } from "./settings.js";
 import type { VideoJobs } from "./video-jobs.js";
 import type { ComposeJobs } from "./compose-jobs.js";
-import { imageSize, stripImage, textRuns } from "./strip.js";
+import { imageKindOf, readReferences, PictureError, type ReferencePicture } from "./reference.js";
 import { removeSpeechWorkdir, type Measured, type SpeechAudio } from "./speech-audio.js";
 import {
   looksCut,
@@ -196,23 +196,13 @@ type Descriptor = { type?: unknown; values?: unknown };
 type Params = Map<string, Set<string> | null>;
 
 const SAFE_ID = /^[A-Za-z0-9_-]{1,128}$/;
-const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-const JPG = Buffer.from([0xff, 0xd8, 0xff]);
-const REFERENCE_KINDS: ReadonlySet<string> = new Set(["png", "jpg", "webp"]);
 const B64 = /^[A-Za-z0-9+/\r\n]*={0,2}\s*$/;
 /** The largest image answer read: a 50MB file as base64, plus the JSON around it. */
 const IMAGE_ANSWER_MAX = Math.ceil((FILE_LIMITS.bytes * 4) / 3) + 256 * 1024;
 /** Option values that may go back to the model in a hint: plain identifiers only (never free text). */
 const HINT_VALUE = /^[A-Za-z0-9 _.:()+-]{1,64}$/;
 
-/** The raster image kind of these bytes (by content, never by what the answer claims). */
-export function imageKindOf(b: Buffer): "png" | "jpg" | "webp" | undefined {
-  if (b.length >= 8 && b.subarray(0, 8).equals(PNG)) return "png";
-  if (b.length >= 3 && b.subarray(0, 3).equals(JPG)) return "jpg";
-  if (b.length >= 12 && b.toString("latin1", 0, 4) === "RIFF" && b.toString("latin1", 8, 12) === "WEBP")
-    return "webp";
-  return undefined;
-}
+export { imageKindOf };
 
 /** Whether these bytes are MP3 (an ID3 tag, or an MPEG audio frame header). */
 export function isMp3(b: Buffer): boolean {
@@ -656,60 +646,13 @@ export class MediaGenerator {
     };
   }
 
-  /**
-   * The reference images: this user's and conversation's sent png·jpg·webp files, read and hash-checked, their
-   * metadata stripped (`strip.ts`) and what is left checked for known secrets.
-   */
-  private references(
-    ctx: CallCtx,
-    ids: readonly string[],
-  ): { mediaType: string; data: Buffer; megapixels: number }[] {
-    const bad = () => new MediaToolError("media_reference_invalid");
-    const files = [...new Set(ids)].map((id) => ctx.store.get(id));
-    // The whole request's processing is bounded before any file is read.
-    if (files.reduce((a, f) => a + (f?.bytes ?? 0), 0) > MEDIA_TOOL_LIMITS.referenceTotalBytes) throw bad();
-    // The shortest secret the egress check knows (a configured `.env` value may be shorter than the registry's).
-    const minRun = Math.max(
-      4,
-      Math.min(
-        MIN_KNOWN_LENGTH,
-        ...Object.values(this.o.secrets ?? {})
-          .filter(Boolean)
-          // UTF-16 units, as the registry measures (MIN_KNOWN_LENGTH) and as `textRuns` counts.
-          .map((v) => v.length),
-      ),
-    );
-    return files.map((f) => {
-      if (
-        !f ||
-        f.userId !== ctx.scope.userId ||
-        f.conversationId !== ctx.scope.conversationId ||
-        !f.messageId
-      )
-        throw bad();
-      const m = this.o.db
-        .select({ active: messages.active })
-        .from(messages)
-        .where(and(eq(messages.id, f.messageId), eq(messages.conversationId, ctx.scope.conversationId)))
-        .get();
-      if (!m?.active || !REFERENCE_KINDS.has(f.kind) || f.bytes > MEDIA_TOOL_LIMITS.referenceBytes)
-        throw bad();
-      // A web picture's copy (#307 확정 4, `web_images`): never sent on to an outside generation model — in a fork
-      // too (the copy keeps the mark).
-      if (this.o.db.$client.prepare("SELECT 1 FROM web_images WHERE file_id = ?").get(f.id)) throw bad();
-      const data = readStored(ctx.store, f);
-      const kind = data ? imageKindOf(data) : undefined;
-      if (!data || kind !== f.kind) throw bad();
-      const clean = stripImage(data, kind);
-      if (!clean || imageKindOf(clean) !== kind) throw bad();
-      // Its real area (what an input priced per megapixel is reserved for), capped like an output.
-      const size = imageSize(clean, kind);
-      if (!size || size.width * size.height > MAX_IMAGE_PIXELS) throw bad();
-      const runs = textRuns(clean, minRun);
-      if (!runs) throw bad();
-      if (this.secret(runs)) throw new MediaToolError("media_secret_blocked");
-      return { mediaType: f.mediaType, data: clean, megapixels: (size.width * size.height) / 1_000_000 };
-    });
+  /** The reference pictures (`reference.ts`), a refusal as this tool's. */
+  private references(ctx: CallCtx, ids: readonly string[]): ReferencePicture[] {
+    try {
+      return readReferences({ db: this.o.db, store: ctx.store, secrets: this.o.secrets }, ctx.scope, ids);
+    } catch (e) {
+      throw e instanceof PictureError ? new MediaToolError(e.code) : e;
+    }
   }
 
   private async planSpeech(ctx: CallCtx, input: SpeechInput): Promise<Plan> {
@@ -1287,26 +1230,6 @@ const ABNORMAL_LENGTH =
 
 /** `20261124-153012` (UTC) for a file name. */
 const stamp = (t: number) => new Date(t).toISOString().replace(/[-:]/g, "").replace("T", "-").slice(0, 15);
-
-/** A stored file's bytes through the store's checked open, matching its size and hash; undefined otherwise. */
-function readStored(store: FileStore, f: FileRow): Buffer | undefined {
-  const fd = store.open(f);
-  if (fd === undefined) return undefined;
-  try {
-    const buf = Buffer.alloc(f.bytes);
-    let at = 0;
-    while (at < buf.length) {
-      const n = fs.readSync(fd, buf, at, buf.length - at, at);
-      if (n <= 0) break;
-      at += n;
-    }
-    if (at !== f.bytes || crypto.createHash("sha256").update(buf).digest("hex") !== f.sha256)
-      return undefined;
-    return buf;
-  } finally {
-    fs.closeSync(fd);
-  }
-}
 
 /** A generation's cost (`GET /generation?id=` → `data.total_cost`) once; null when not (yet) there. */
 export async function generationCost(

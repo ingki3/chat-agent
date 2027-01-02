@@ -24,7 +24,7 @@ import type { ConversationStore } from "../conversations/store.js";
 import { FileAddCancelledError, FileLimitError, StoreLinkError, type FileStore } from "../files/store.js";
 import { logEvent, type EventLogger } from "../logging.js";
 import type { PublishInput } from "../notifications/compose.js";
-import { carriesSecret } from "../secrets/egress.js";
+import { carriesSecret, longTextsCarrySecret } from "../secrets/egress.js";
 import { scrubKnown, scrubKnownDeep } from "../secrets/known.js";
 import { mediaRunKey, type UsageStore } from "../usage/store.js";
 import type { MediaBudget } from "./budget.js";
@@ -50,6 +50,7 @@ import {
   sweepVideoScratch,
   type VideoProbe,
 } from "./video-probe.js";
+import { loadPicture, PictureError, usablePicture } from "./reference.js";
 import { isPlanError, planVideo, replanVideo, videoRecordOf, type VideoRecord } from "./video-plan.js";
 
 /**
@@ -60,8 +61,9 @@ import { isPlanError, planVideo, replanVideo, videoRecordOf, type VideoRecord } 
  * 1. the card is still what was approved (version), not expired (24 h), made under the same settings revision, model
  *    and key mark (else it expires — `video_settings_changed`); the media recovery is done; ffprobe is here;
  * 2. the model's record is read again (async, before anything is written): the card's exact length, resolution and
- *    aspect ratio are still offered (else it expires — `video_options_changed`) and the bound now is not above the
- *    card's (else the card is re-priced, version + 1, and nothing is sent: `video_estimate_changed`);
+ *    aspect ratio (and a first frame) are still offered (else it expires — `video_options_changed`), its picture is
+ *    read and checked again (else it ends, `video_frame_unavailable` — never sent without it) and the bound now is not
+ *    above the card's (else the card is re-priced, version + 1, and nothing is sent: `video_estimate_changed`);
  * 3. what would be sent passes the egress check (registered and configured secrets: model, prompt, options, URL);
  * 4. **one synchronous step, one write transaction** (review item 2): the row and every check above again, the slots
  *    (2 per user, 4 in all — DB-counted), a file place (the conversation's files and the places held by other approved
@@ -117,12 +119,21 @@ export type VideoNotify = {
   wants?(userId: string, kind: "video_done" | "video_failed"): boolean;
 };
 
+/** A first frame that cannot be used: the same words whatever the reason (never whether someone's file is there). */
+const FRAME_HINT =
+  "첫 장면은 이 대화의 png·jpg·webp 그림(4MB 이하) 하나만 쓸 수 있어요. 웹에서 가져온 그림은 쓸 수 없어요. file_list의 fileId를 쓰세요.";
+
+const FRAME_UNCHECKED =
+  "이 그림은 보내도 되는지 끝까지 확인하지 못해 쓸 수 없어요. 더 작게 줄이거나 다시 저장해 올려 주세요.";
+
 type Limits = {
   cardTtlMs: number;
   deadlineMs: number;
   pollMs: number;
   maxBackoffMs: number;
   requestTimeoutMs: number;
+  /** The submit that carries a first frame. */
+  frameSubmitTimeoutMs: number;
   downloadTimeoutMs: number;
   maxBytes: number;
   slots: { total: number; perUser: number };
@@ -165,6 +176,7 @@ const DEFAULTS: Limits = {
   pollMs: VIDEO_LIMITS.pollMs,
   maxBackoffMs: VIDEO_LIMITS.maxBackoffMs,
   requestTimeoutMs: VIDEO_LIMITS.requestTimeoutMs,
+  frameSubmitTimeoutMs: VIDEO_LIMITS.frameSubmitTimeoutMs,
   downloadTimeoutMs: VIDEO_LIMITS.downloadTimeoutMs,
   maxBytes: VIDEO_LIMITS.maxBytes,
   slots: VIDEO_LIMITS.slots,
@@ -318,6 +330,7 @@ export class VideoJobs {
         resolution: row.resolution,
         aspectRatio: row.aspectRatio,
         audio: row.audio ?? null,
+        firstFrameFileId: row.firstFrameFileId,
         estimateUsd: row.estimateMicros / 1_000_000,
         costUsd: row.costMicros === null ? null : row.costMicros / 1_000_000,
         version: row.version,
@@ -426,6 +439,7 @@ export class VideoJobs {
       durationSec?: number;
       resolution?: string;
       aspectRatio?: string;
+      firstFrameFileId?: string;
     };
     const revision = this.o.settings.revision();
     const settings = this.o.settings.get();
@@ -460,8 +474,28 @@ export class VideoJobs {
       throw new ToolError("media_lookup_failed");
     }
     if (!record) throw new ToolError("media_video_unsupported");
-    const plan = planVideo(record, input, settings.videoDefaultSec);
+    const frame = input.firstFrameFileId;
+    if (frame && !record.firstFrame)
+      throw new ToolError(
+        "media_bad_option",
+        "이 영상 모델은 첫 장면 그림을 받지 않아요. firstFrameFileId를 빼거나, 관리자에게 첫 장면을 받는 모델을 부탁하세요.",
+      );
+    if (frame && !this.o.files()) throw new ToolError("media_lookup_failed");
+    const picture = frame ? this.picture(scope, frame) : undefined;
+    if (frame && !picture) throw new ToolError("media_reference_invalid", FRAME_HINT);
+    const plan = planVideo(record, { ...input, firstFrame: picture }, settings.videoDefaultSec);
     if (isPlanError(plan)) throw new ToolError(plan.code, "hint" in plan ? plan.hint : undefined);
+    const checked =
+      picture &&
+      (await this.checkPicture(
+        picture.original,
+        this.bodyOf({ model, prompt: input.prompt, ...plan }, picture),
+      ));
+    if (checked?.grew()) throw new ToolError("media_changed");
+    if (checked?.answer === "found") throw new ToolError("media_secret_blocked");
+    if (checked?.answer === "unchecked") throw new ToolError("media_reference_invalid", FRAME_UNCHECKED);
+    if (frame && picture && !this.stillUsable(scope, frame, picture.sha256))
+      throw new ToolError("media_reference_invalid", FRAME_HINT);
     // The admin may have changed something meanwhile.
     const nowKind = this.o.settings.get().kinds.video;
     if (
@@ -490,6 +524,7 @@ export class VideoJobs {
         resolution: plan.resolution,
         aspectRatio: plan.aspectRatio,
         audio: plan.audio,
+        firstFrameFileId: frame ?? null,
         estimateMicros: plan.micros,
         settingsRevision: revision,
         keyMark: mark,
@@ -510,6 +545,7 @@ export class VideoJobs {
       resolution: plan.resolution,
       aspectRatio: plan.aspectRatio,
       audio: plan.audio,
+      firstFrameFileId: frame ?? null,
       estimateUsd: plan.micros / 1_000_000,
       note: "Not made yet: a confirmation card is shown under your reply, and the video is generated only after the user approves it there. Tell the user to check the card; never say the video was made.",
     };
@@ -540,6 +576,50 @@ export class VideoJobs {
       })
       .run();
     return id;
+  }
+
+  /** The first frame read now, its metadata taken off; undefined: not a usable picture of this conversation. */
+  private picture(who: { userId: string; conversationId: string }, fileId: string) {
+    const store = this.o.files();
+    if (!store) throw new VideoError("video_engine_unavailable", 503);
+    try {
+      return loadPicture({ db: this.o.db, store }, who, fileId, VIDEO_LIMITS.frameBytes);
+    } catch (e) {
+      if (e instanceof PictureError) return undefined;
+      throw e;
+    }
+  }
+
+  /** Whether the picture read before is still a usable one of this conversation, the same bytes. */
+  private stillUsable(who: { userId: string; conversationId: string }, fileId: string, sha256: string) {
+    const store = this.o.files();
+    if (!store) throw new VideoError("video_engine_unavailable", 503);
+    return usablePicture({ db: this.o.db, store }, who, fileId, VIDEO_LIMITS.frameBytes)?.sha256 === sha256;
+  }
+
+  /** The submit's body: exactly what is checked and sent. */
+  private bodyOf(
+    c: { model: string; prompt: string; durationSec: number; resolution: string; aspectRatio: string | null },
+    picture?: { mediaType: string; data: Buffer },
+  ) {
+    const url = picture && `data:${picture.mediaType};base64,${picture.data.toString("base64")}`;
+    return withMediaPolicy({
+      model: c.model,
+      prompt: c.prompt,
+      duration: c.durationSec,
+      resolution: c.resolution,
+      ...(c.aspectRatio ? { aspect_ratio: c.aspectRatio } : {}),
+      ...(url
+        ? { frame_images: [{ type: "image_url", image_url: { url }, frame_type: "first_frame" }] }
+        : {}),
+    });
+  }
+
+  /** The stored picture and the whole body with it, by the one egress predicate (seconds for a large one). */
+  private checkPicture(original: Buffer, body: Record<string, unknown>) {
+    return longTextsCarrySecret([original.toString("latin1"), JSON.stringify(body)], {
+      config: Object.values(this.o.secrets ?? {}),
+    });
   }
 
   /** Every text of the submit that leaves this server (the egress check). */
@@ -642,9 +722,10 @@ export class VideoJobs {
   async approve(
     id: string,
     userId: string,
-    version: number,
+    seen: { version: number; firstFrameFileId?: string | undefined },
     stillAllowed: () => boolean,
   ): Promise<VideoJobRow | undefined> {
+    const { version } = seen;
     if (!this.started) throw new VideoError("video_engine_unavailable", 503);
     if (!this.recovered) throw new VideoError("video_recovering", 503);
     let row = this.owned(id, userId);
@@ -655,6 +736,9 @@ export class VideoJobs {
     if (row.status === "expired") throw new VideoError("video_job_expired", 409, row);
     if (row.status !== "awaiting_approval" || row.version !== version)
       throw new VideoError("video_job_changed", 409, row);
+    // The picture goes along: only the one the card showed — a page that does not know of it names none.
+    if ((seen.firstFrameFileId ?? null) !== row.firstFrameFileId)
+      throw new VideoError("video_frame_unseen", 409, row);
     if (this.o.recovering?.()) throw new VideoError("video_recovering", 503);
     // Review item 8 and r1 (P1): ffprobe must really work here — a known-good MP4 checked in the same sandbox —
     // before anything is paid (else a paid video could never be checked).
@@ -675,9 +759,38 @@ export class VideoJobs {
     row = this.owned(id, userId);
     if (row.status !== "awaiting_approval" || row.version !== version)
       throw new VideoError(row.status === "expired" ? "video_job_expired" : "video_job_changed", 409, row);
-    const plan = record ? replanVideo(record, row) : null;
+    const plan = record ? replanVideo(record, { ...row, firstFrame: row.firstFrameFileId !== null }) : null;
     if (!plan || isPlanError(plan))
       throw new VideoError("video_job_expired", 409, this.expire(row, "video_options_changed"));
+    const end = (errorCode: "video_blocked" | "video_frame_unavailable") => {
+      const r = this.write(
+        id,
+        ["awaiting_approval"],
+        { status: "failed", errorCode, endedAt: this.now() },
+        version,
+      );
+      if (!r) throw new VideoError("video_job_changed", 409, this.get(id));
+      return r;
+    };
+    // The first frame, read and checked again now and sent as read here — before the card may be shown anew below: a
+    // picture that cannot go ends it, unpaid.
+    const frame = row.firstFrameFileId;
+    const who = { userId, conversationId: row.conversationId };
+    const picture = frame ? this.picture(who, frame) : undefined;
+    if (frame && !picture) return end("video_frame_unavailable");
+    const body = this.bodyOf(row, picture);
+    if (picture && frame) {
+      const checked = await this.checkPicture(picture.original, body);
+      // Everything again: no `await` from here to the reservation.
+      if (!allowed()) throw new VideoError("forbidden", 403);
+      row = this.owned(id, userId);
+      if (row.status !== "awaiting_approval" || row.version !== version)
+        throw new VideoError(row.status === "expired" ? "video_job_expired" : "video_job_changed", 409, row);
+      if (checked.grew()) throw new VideoError("video_frame_recheck", 409, row);
+      if (checked.answer === "found") return end("video_blocked");
+      if (checked.answer === "unchecked" || !this.stillUsable(who, frame, picture.sha256))
+        return end("video_frame_unavailable");
+    }
     if (plan.micros > row.estimateMicros || plan.audio !== (row.audio ?? null)) {
       // Dearer now, or the model's default for sound changed (review r1): the card shows the new bound and sound
       // (version + 1) and is approved again — nothing is sent.
@@ -690,24 +803,8 @@ export class VideoJobs {
       const code = plan.micros > row.estimateMicros ? "video_estimate_changed" : "video_card_refreshed";
       throw new VideoError(r ? code : "video_job_changed", 409, r ?? this.get(id));
     }
-    const body = withMediaPolicy({
-      model: row.model,
-      prompt: row.prompt,
-      duration: row.durationSec,
-      resolution: row.resolution,
-      ...(row.aspectRatio ? { aspect_ratio: row.aspectRatio } : {}),
-    });
     // A secret registered since the card was made: nothing is sent, the card ends (nothing was paid).
-    if (this.secret(this.sent(row.model, row.prompt, row))) {
-      const r = this.write(
-        id,
-        ["awaiting_approval"],
-        { status: "failed", errorCode: "video_blocked", endedAt: this.now() },
-        version,
-      );
-      if (!r) throw new VideoError("video_job_changed", 409, this.get(id));
-      return r;
-    }
+    if (this.secret(this.sent(row.model, row.prompt, row))) return end("video_blocked");
     // ---- one synchronous step (review item 2): from here to the transaction's end nothing else runs here.
     // The engine may have stopped while the model was looked up (review r7): nothing is reserved or sent then.
     if (!this.started) throw new VideoError("video_engine_unavailable", 503);
@@ -725,6 +822,7 @@ export class VideoJobs {
     const usage = this.o.usage;
     const files = this.o.files();
     if (!usage || !files) throw new VideoError("video_engine_unavailable", 503);
+    const submitMs = picture ? this.limits.frameSubmitTimeoutMs : this.limits.requestTimeoutMs;
     const callId = crypto.randomUUID();
     const usageKey = mediaRunKey(fresh.runId, callId);
     const outcome = this.o.db.$client
@@ -769,7 +867,7 @@ export class VideoJobs {
             // Leased by this process while its submit runs: a pass that finds it leased here with no work under way
             // (or a lease run out) ends it `video_unconfirmed` — never sent again.
             leaseBoot: this.boot,
-            leaseUntil: at + this.limits.requestTimeoutMs + 60_000,
+            leaseUntil: at + submitMs + 60_000,
             failures: 0,
             version: sql`${videoJobs.version} + 1`,
             updatedAt: at,
@@ -790,7 +888,7 @@ export class VideoJobs {
     this.changed(id);
     // ---- the paid request.
     const stop = new AbortController();
-    const work = this.submit(id, usageKey, sendKey, body, stop.signal).catch((e: unknown) => {
+    const work = this.submit(id, usageKey, sendKey, body, submitMs, stop.signal).catch((e: unknown) => {
       // What follows the paid request never strands the approval as a 500: the row says where it stands (a
       // `submitting` row not under way here ends `video_unconfirmed` on the next pass — never sent again).
       logEvent(this.o.log, "warn", "error", { videoJobId: id, err: e });
@@ -865,6 +963,7 @@ export class VideoJobs {
     usageKey: string,
     apiKey: string,
     body: Record<string, unknown>,
+    timeoutMs: number,
     signal: AbortSignal,
   ): Promise<VideoJobRow | undefined> {
     const refusalOf = (status: number): Held | undefined =>
@@ -880,7 +979,7 @@ export class VideoJobs {
       res = await openRouterPost(OPENROUTER_VIDEOS_URL, body, {
         apiKey,
         fetchImpl: this.o.fetchImpl,
-        timeoutMs: this.limits.requestTimeoutMs,
+        timeoutMs,
         signal,
         // Review r9: a refusal is this work's held outcome the moment its headers came — before its body is let go —
         // so a conversation delete meanwhile releases its bound.

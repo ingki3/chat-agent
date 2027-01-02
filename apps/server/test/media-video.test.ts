@@ -2,6 +2,7 @@ import type { EventEmitter } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import zlib from "node:zlib";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   CSRF_HEADER,
@@ -20,6 +21,7 @@ import { videoCostBound, videoPricing } from "../src/media/cost.js";
 import { FIXTURE_OPENROUTER_KEY_PREFIX, fixtureMp4, fixtureOpenRouterFetch } from "../src/media/fixture.js";
 import {
   MEDIA_CATALOG_URLS,
+  OPENROUTER_IMAGES_URL,
   OPENROUTER_VIDEOS_URL,
   videoPriceText,
   VIDEO_JOB_ID,
@@ -27,7 +29,8 @@ import {
   videoGet,
   videoStatusUrl,
 } from "../src/media/openrouter.js";
-import { VideoJobs } from "../src/media/video-jobs.js";
+import { stripImage } from "../src/media/strip.js";
+import { VideoError, VideoJobs } from "../src/media/video-jobs.js";
 import {
   isPlanError,
   planVideo,
@@ -43,6 +46,7 @@ import {
   videoProbeOptions,
   type VideoProbe,
 } from "../src/media/video-probe.js";
+import { knownSecrets } from "../src/secrets/known.js";
 import { RuntimeRegistry } from "../src/runtime/adapter.js";
 import { FakeRuntime } from "../src/runtime/fake.js";
 import { createFamily } from "./helpers/permission-matrix.js";
@@ -104,6 +108,8 @@ function fakeServer(
     submit?: (body: Record<string, unknown>, n: number) => Response | Promise<Response>;
     poll?: (id: string, n: number) => Response | Promise<Response>;
     content?: (id: string) => Response | Promise<Response>;
+    /** The picture the image model answers with (default: the fixture's 64×64 PNG). */
+    image?: () => Buffer | undefined;
   } = {},
 ) {
   const requests: Req[] = [];
@@ -118,6 +124,9 @@ function fakeServer(
     if (new Headers(init?.headers).get("authorization") !== `Bearer ${KEY}`)
       return Response.json({ error: { code: 401 } }, { status: 401 });
     if (url === MEDIA_CATALOG_URLS.video) return Response.json({ data: (o.catalog ?? (() => [VEO]))() });
+    const image = init?.method === "POST" && url === OPENROUTER_IMAGES_URL ? o.image?.() : undefined;
+    if (image)
+      return Response.json({ data: [{ b64_json: image.toString("base64") }], usage: { cost: 0.04 } });
     if (init?.method === "POST" && url === OPENROUTER_VIDEOS_URL) {
       submits += 1;
       return o.submit
@@ -237,8 +246,11 @@ async function start(
     const jobId = (r as { output: { jobId: string } }).output.jobId;
     return { scope, jobId, output: (r as { output: Record<string, unknown> }).output };
   };
-  const approve = (id: string, version: number, cookie = f.cookies.owner) =>
-    api(cookie, "POST", `/api/video-jobs/${id}/approve`, { version });
+  const approve = (id: string, version: number, cookie = f.cookies.owner, firstFrameFileId?: string) =>
+    api(cookie, "POST", `/api/video-jobs/${id}/approve`, {
+      version,
+      ...(firstFrameFileId === undefined ? {} : { firstFrameFileId }),
+    });
   const job = (id: string) => video.get(id)!;
   const usage = () =>
     db.$client
@@ -3065,4 +3077,691 @@ describe("video jobs — review r13 regressions (a hand-over wakes the stop's fl
     expect(t.usage()).toHaveLength(0);
     expect(server.posts()).toHaveLength(1);
   }, 25_000);
+});
+
+// ---------------------------------------------------------------- from a picture (#238, the first frame)
+
+/** VEO, taking a first frame. */
+const PICTURED = { ...VEO, supported_frame_images: ["first_frame", "last_frame"] };
+
+describe("video cost and shape with a first frame (#238)", () => {
+  const at = { resolution: "720p", durationSec: 4 };
+
+  it("a per-picture price counts once per name, only with a first frame, before the minimum and the margin", () => {
+    const perSec = { cents_per_video_output_second_720p: "3" };
+    const bound = (more: Record<string, unknown>, firstFrame = true) =>
+      videoCostBound({ ...perSec, ...more }, { ...at, firstFrame });
+    expect(bound({ cents_per_image_input: "1" }, false)).toBeCloseTo(0.12 * 1.2);
+    expect(videoCostBound({ ...perSec, cents_per_image_input: "1" }, at)).toBeCloseTo(0.12 * 1.2);
+    expect(bound({})).toBeCloseTo(0.12 * 1.2);
+    expect(bound({ cents_per_image_input: "1" })).toBeCloseTo(0.13 * 1.2);
+    expect(bound({ reference_images: "0.02" })).toBeCloseTo(0.14 * 1.2);
+    expect(bound({ reference_input_images: "0.04" })).toBeCloseTo(0.16 * 1.2);
+    expect(
+      bound({ cents_per_image_input: "1", reference_images: "0.02", reference_input_images: "0.04" }),
+    ).toBeCloseTo(0.19 * 1.2);
+    // The minimum is compared with the sum.
+    const min = { cents_per_image_input: "1", minimum_cents_per_generation: "12.5" };
+    expect(bound(min)).toBeCloseTo(0.13 * 1.2);
+    expect(bound({ ...min, minimum_cents_per_generation: "56" })).toBeCloseTo(0.56 * 1.2);
+  });
+
+  it("a per-picture price that cannot be read: no bound with a first frame, the same as before without one", () => {
+    for (const bad of ["?", "-1", null]) {
+      const skus = { duration_seconds: "0.1", cents_per_image_input: bad };
+      expect(videoCostBound(skus, { ...at, firstFrame: true })).toBeNull();
+      expect(videoCostBound(skus, at)).toBeCloseTo(0.4 * 1.2);
+    }
+  });
+
+  it("no shape asked: the listed one closest to the picture, the first of two equally close; an asked one stands", () => {
+    const shape = (ratios: string[] | null, width: number, height: number, aspectRatio?: string) =>
+      planVideo(
+        videoRecordOf({ data: [{ ...PICTURED, supported_aspect_ratios: ratios }] }, "test/veo")!,
+        { firstFrame: { width, height }, aspectRatio },
+        8,
+      );
+    const all = ["16:9", "9:16", "1:1", "4:3", "21:9"];
+    expect(shape(all, 900, 1600)).toMatchObject({ aspectRatio: "9:16" });
+    expect(shape(all, 1000, 980)).toMatchObject({ aspectRatio: "1:1" });
+    expect(shape(all, 1200, 900)).toMatchObject({ aspectRatio: "4:3" });
+    expect(shape(["16:9", "9:16"], 1024, 1024)).toMatchObject({ aspectRatio: "16:9" });
+    expect(shape(["9:16", "16:9"], 1024, 1024)).toMatchObject({ aspectRatio: "9:16" });
+    expect(shape(["16:9", "9:16"], 900, 1600, "16:9")).toMatchObject({ aspectRatio: "16:9" });
+    expect(shape(null, 900, 1600)).toMatchObject({ aspectRatio: null });
+  });
+
+  it("at approval the model must still take a first frame — asked only for a card with a picture", () => {
+    const c = { durationSec: 8, resolution: "720p", aspectRatio: "16:9" };
+    const rec = (m: Record<string, unknown>) => videoRecordOf({ data: [m] }, "test/veo")!;
+    expect(replanVideo(rec(PICTURED), { ...c, firstFrame: true })).toMatchObject({ micros: VEO_8S_MICROS });
+    expect(replanVideo(rec(VEO), { ...c, firstFrame: true })).toBeNull();
+    expect(
+      replanVideo(rec({ ...VEO, supported_frame_images: ["last_frame"] }), { ...c, firstFrame: true }),
+    ).toBeNull();
+    expect(replanVideo(rec(VEO), c)).toMatchObject({ micros: VEO_8S_MICROS });
+  });
+});
+
+describe("video_generate from a picture (#238, the first frame)", () => {
+  afterEach(() => void vi.restoreAllMocks());
+
+  const chunk = (type: string, data: Buffer) => {
+    const td = Buffer.concat([Buffer.from(type, "latin1"), data]);
+    const n = (v: number) => {
+      const b = Buffer.alloc(4);
+      b.writeUInt32BE(v >>> 0);
+      return b;
+    };
+    return Buffer.concat([n(data.length), td, n(zlib.crc32(td))]);
+  };
+  /** A small PNG with these chunks after its header. */
+  const png = (...chunks: Buffer[]) =>
+    Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      chunk("IHDR", Buffer.from([0, 0, 0, 4, 0, 0, 0, 4, 8, 2, 0, 0, 0])),
+      ...chunks,
+      chunk("IDAT", zlib.deflateSync(Buffer.alloc(4 * 13))),
+      chunk("IEND", Buffer.alloc(0)),
+    ]);
+  const noise = (bytes: number) => chunk("IDAT", crypto.randomBytes(bytes));
+
+  /** A server of its own with a model that takes a first frame, its catalog and its next picture replaceable. */
+  const begin = async (
+    o: Parameters<typeof fakeServer>[0] & Pick<Parameters<typeof start>[0] & object, "limits" | "clock"> = {},
+  ) => {
+    const now = { model: PICTURED as Record<string, unknown>, image: undefined as Buffer | undefined };
+    const server = fakeServer({ catalog: () => [now.model], image: () => now.image, ...o });
+    const t = await start({ ...o, server });
+    t.app.media!.settings.set(
+      videoOn({
+        kinds: { ...videoOn().kinds, image: { enabled: true, model: "fixture/image-one" } },
+        perRunLimits: { ...DEFAULT_MEDIA_SETTINGS.perRunLimits, video: 20 },
+      }),
+    );
+    const conv = t.app.conversations!.create(t.f.users.owner.id).id;
+    /** A picture made in a conversation by the image tool; its file id. */
+    const picture = async (data?: Buffer, conversationId = conv) => {
+      now.image = data;
+      const r = await t.app.media!.tools.run("image", await t.scopeOf(conversationId), { prompt: "첫 그림" });
+      expect(r.ok, JSON.stringify(r)).toBe(true);
+      return String((r as { output: { fileId: string } }).output.fileId);
+    };
+    const card = async (fileId: string) =>
+      (await t.card({ prompt: "천천히 다가간다", firstFrameFileId: fileId }, conv)).jobId;
+    /** A card without a picture. */
+    const card0 = () => t.card({ prompt: "노을 진 바다" }, conv);
+    const propose = async (firstFrameFileId: string, conversationId = conv) =>
+      t.app.media!.tools.run("video", await t.scopeOf(conversationId), { prompt: "x", firstFrameFileId });
+    const say = (id: string, fileId: string, version = 0) => t.approve(id, version, undefined, fileId);
+    const hide = (fileId: string) =>
+      t.db.$client
+        .prepare("UPDATE messages SET active = 0 WHERE id = (SELECT message_id FROM files WHERE id = ?)")
+        .run(fileId);
+    /** Nothing went out and nothing was reserved (the image calls' own records aside). */
+    const unsent = () => {
+      expect(server.posts()).toHaveLength(0);
+      expect(t.usage().filter((u) => u.s !== "settled")).toEqual([]);
+      expect(t.db.$client.prepare("SELECT 1 FROM video_jobs WHERE usage_key IS NOT NULL").all()).toEqual([]);
+    };
+    const cards = () => t.db.$client.prepare("SELECT 1 FROM video_jobs").all().length;
+    const sentPicture = (n = 0) => {
+      const frames = server.posts()[n]!.body!.frame_images as { image_url: { url: string } }[];
+      return Buffer.from(frames[0]!.image_url.url.split(",")[1]!, "base64");
+    };
+    return { ...t, server, now, conv, picture, card, card0, propose, say, hide, unsent, cards, sentPicture };
+  };
+  /** Runs `act` during the next check of a picture. */
+  const whileChecking = (act: () => void) => {
+    const proto = VideoJobs.prototype as unknown as { checkPicture: (...a: unknown[]) => Promise<unknown> };
+    const real = proto.checkPicture;
+    const spy = vi.spyOn(proto, "checkPicture").mockImplementationOnce(function (this: unknown, ...a) {
+      const checking = real.apply(this, a);
+      act();
+      return checking;
+    });
+    return spy;
+  };
+  const synthetic = () => `skSYNTHETIC${crypto.randomBytes(18).toString("hex")}0`; // 48 characters
+  const FRAME_GONE = { status: "failed", errorCode: "video_frame_unavailable" };
+  const BLOCKED = { status: "failed", errorCode: "video_blocked" };
+  const FORBIDDEN = [403, { error: "forbidden" }];
+
+  it("the card names its picture and sends nothing; approved, the picture goes as the first frame, as a data URL", async () => {
+    const t = await begin();
+    const up = await t.picture();
+    const made = (await t.propose(up)) as { output: { jobId: string } };
+    const { jobId } = made.output;
+    expect(made.output).toMatchObject({ firstFrameFileId: up, status: "awaiting_approval" });
+    t.unsent();
+    const shown = (await t.api(t.f.cookies.owner, "GET", `/api/video-jobs/${jobId}`)).json();
+    expect(shown).toMatchObject({ status: "awaiting_approval", firstFrameFileId: up });
+    expect((await t.say(jobId, up)).json()).toMatchObject({ status: "pending", firstFrameFileId: up });
+    expect(t.server.posts()).toHaveLength(1);
+    const body = t.server.posts()[0]!.body!;
+    expect(body.frame_images).toEqual([
+      {
+        type: "image_url",
+        image_url: { url: expect.stringMatching(/^data:image\/png;base64,/) },
+        frame_type: "first_frame",
+      },
+    ]);
+    expect(body).not.toHaveProperty("input_references");
+    expect(await t.drive(jobId)).toMatchObject({ status: "done" });
+  });
+
+  it("what goes is the picture the page gets, only its added information (a place) taken off", async () => {
+    const seg = (m: number, data: Buffer) =>
+      Buffer.concat([Buffer.from([0xff, m, (data.length + 2) >> 8, (data.length + 2) & 255]), data]);
+    const jpg = Buffer.concat([
+      Buffer.from([0xff, 0xd8]),
+      seg(0xe1, Buffer.from("Exif\0\0GPSLatitude 1.2345", "latin1")),
+      seg(0xdb, Buffer.alloc(65)),
+      seg(0xc0, Buffer.from([8, 0, 4, 0, 4, 1, 1, 0x11, 0])),
+      seg(0xda, Buffer.alloc(8)),
+      Buffer.from([0x12, 0x34, 0xff, 0x00, 0x56, 0xff, 0xd9]),
+    ]);
+    const t = await begin();
+    const up = await t.picture(jpg);
+    const id = await t.card(up);
+    await t.say(id, up);
+    const seen = (await t.api(t.f.cookies.owner, "GET", `/api/files/${up}/content?inline=1`)).rawPayload;
+    expect(seen.equals(jpg)).toBe(true);
+    expect(t.sentPicture().equals(stripImage(seen, "jpg")!)).toBe(true);
+    expect(t.sentPicture().includes("GPSLatitude")).toBe(false);
+  });
+
+  it("an approval that does not name the picture, or names another, is refused: the card stays and can be approved", async () => {
+    const t = await begin();
+    const up = await t.picture();
+    const other = await t.picture();
+    const id = await t.card(up);
+    for (const seen of [undefined, other]) {
+      const r = await t.approve(id, 0, undefined, seen);
+      expect([r.statusCode, r.json()]).toMatchObject([
+        409,
+        {
+          error: "video_frame_unseen",
+          job: { status: "awaiting_approval", version: 0, firstFrameFileId: up },
+        },
+      ]);
+    }
+    t.unsent();
+    expect((await t.say(id, up)).json()).toMatchObject({ status: "pending" });
+    // A card without a picture: its version alone, as before — never with a picture it does not have.
+    const plainId = (await t.card0()).jobId;
+    expect(t.job(plainId).firstFrameFileId).toBeNull();
+    expect((await t.say(plainId, up)).json()).toMatchObject({ error: "video_frame_unseen" });
+    expect((await t.approve(plainId, 0)).json()).toMatchObject({ status: "pending", firstFrameFileId: null });
+    expect(t.server.posts().at(-1)!.body).not.toHaveProperty("frame_images");
+  });
+
+  it("no card: another conversation's, another person's, a hidden or a web picture — told like one that is not there", async () => {
+    const t = await begin();
+    const missing = await t.propose(crypto.randomUUID());
+    expect(missing).toMatchObject({ ok: false, code: "media_reference_invalid" });
+    expect((missing as { hint: string }).hint).toContain("첫 장면은 이 대화의");
+    const elsewhere = await t.picture(undefined, t.app.conversations!.create(t.f.users.owner.id).id);
+    expect(await t.propose(elsewhere), "the same person's other conversation").toEqual(missing);
+    const theirs = t.app.conversations!.create(t.f.users.stranger.id).id;
+    const sent = await t.api(t.f.cookies.stranger, "POST", `/api/conversations/${theirs}/messages`, {
+      text: "안녕",
+    });
+    const runId = (sent.json() as { run: Run }).run.id;
+    await vi.waitFor(() => expect(t.app.runs!.get(runId)!.endedAt).not.toBeNull());
+    t.db.$client.prepare("UPDATE runs SET ended_at = NULL WHERE id = ?").run(runId);
+    const scope = { userId: t.f.users.stranger.id, conversationId: theirs, runId };
+    const made = await t.app.media!.tools.run("image", scope, { prompt: "남의 그림" });
+    expect(
+      await t.propose((made as { output: { fileId: string } }).output.fileId),
+      "another person's",
+    ).toEqual(missing);
+    const hidden = await t.picture();
+    t.hide(hidden);
+    expect(await t.propose(hidden), "a hidden message's").toEqual(missing);
+    const web = await t.picture();
+    t.db.$client
+      .prepare(
+        "INSERT INTO web_images (file_id, figure, caption, site, page_url, width, height, created_at) VALUES (?, 1, 'c', 'example.org', 'https://example.org/', 8, 8, 0)",
+      )
+      .run(web);
+    expect(await t.propose(web), "a web picture").toEqual(missing);
+    expect(t.cards()).toBe(0);
+    t.unsent();
+  });
+
+  it("no card: a picture over 4 MB, a file that is not what its kind says, a model that takes no first frame", async () => {
+    const t = await begin();
+    const invalid = { ok: false, code: "media_reference_invalid" };
+    const big = await t.picture(png(noise(4 * 1024 * 1024)));
+    expect(await t.propose(big)).toMatchObject(invalid);
+    const up = await t.picture();
+    t.db.$client.prepare("UPDATE files SET kind = 'jpg', media_type = 'image/jpeg' WHERE id = ?").run(up);
+    expect(await t.propose(up)).toMatchObject(invalid);
+    t.now.model = VEO;
+    const none = await t.propose(await t.picture());
+    expect(none).toMatchObject({ ok: false, code: "media_bad_option" });
+    expect((none as { hint: string }).hint).toContain("첫 장면 그림을 받지 않아요");
+    expect(t.cards()).toBe(0);
+    t.unsent();
+  });
+
+  it("the picture gone or hidden before the approval: the card ends unpaid, never a video without it", async () => {
+    const t = await begin();
+    for (const lose of [
+      (id: string) => void t.db.$client.prepare("DELETE FROM files WHERE id = ?").run(id),
+      (id: string) => void t.hide(id),
+    ]) {
+      const up = await t.picture();
+      const id = await t.card(up);
+      lose(up);
+      const r = await t.say(id, up);
+      expect([r.statusCode, r.json()]).toMatchObject([
+        200,
+        { ...FRAME_GONE, firstFrameFileId: up, version: 1 },
+      ]);
+    }
+    t.unsent();
+  });
+
+  it("dearer, or another default for sound, and the picture gone: the card ends — it is not shown anew", async () => {
+    const t = await begin();
+    for (const change of [{ pricing_skus: { duration_seconds: "0.9" } }, { generate_audio: false }]) {
+      t.now.model = PICTURED;
+      const up = await t.picture();
+      const id = await t.card(up);
+      const { estimateMicros, audio } = t.job(id);
+      t.now.model = { ...PICTURED, ...change };
+      t.hide(up);
+      expect((await t.say(id, up)).json()).toMatchObject({ ...FRAME_GONE, version: 1 });
+      expect(t.job(id)).toMatchObject({ estimateMicros, audio });
+    }
+    t.unsent();
+  });
+
+  it("the model takes no first frame any more: the card expires — also when the picture is gone too", async () => {
+    const t = await begin();
+    for (const gone of [false, true]) {
+      t.now.model = PICTURED;
+      const up = await t.picture();
+      const id = await t.card(up);
+      t.now.model = VEO;
+      if (gone) t.hide(up);
+      expect((await t.say(id, up)).json()).toMatchObject({
+        error: "video_job_expired",
+        job: { status: "expired", errorCode: "video_options_changed" },
+      });
+    }
+    t.unsent();
+  });
+
+  it("dearer by its picture's price: the card shows the new bound with the same picture and is approved again", async () => {
+    const t = await begin();
+    t.now.model = { ...PICTURED, pricing_skus: { duration_seconds: "0.1", reference_images: "0.01" } };
+    const up = await t.picture();
+    const id = await t.card(up);
+    expect(t.job(id).estimateMicros).toBe(972_000); // (8 × 0.1 + 0.01) × 1.2
+    t.now.model = { ...PICTURED, pricing_skus: { duration_seconds: "0.1", reference_images: "0.05" } };
+    expect((await t.say(id, up)).json()).toMatchObject({
+      error: "video_estimate_changed",
+      job: { status: "awaiting_approval", version: 1, estimateUsd: 1.02, firstFrameFileId: up },
+    });
+    t.unsent();
+    expect((await t.say(id, up, 1)).json()).toMatchObject({ status: "pending" });
+    expect(
+      t
+        .usage()
+        .filter((u) => u.s === "video_job")
+        .map((u) => u.e),
+    ).toEqual([1_020_000]);
+  });
+
+  it("what is left today covers the video but not its picture: no card", async () => {
+    const t = await begin();
+    t.now.model = { ...PICTURED, pricing_skus: { duration_seconds: "0.1", reference_images: "0.2" } };
+    const up = await t.picture(); // $0.04 of today
+    t.app.media!.settings.set({ ...t.app.media!.settings.get(), dailyCostLimitUsd: 1.1 });
+    expect(await t.propose(up)).toMatchObject({ ok: false, code: "media_budget" });
+    expect((await t.app.media!.tools.run("video", await t.scopeOf(t.conv), { prompt: "x" })).ok).toBe(true);
+    t.unsent();
+  });
+
+  it("a picture that may not go makes no card; one that may not go any more ends its card, whatever else changed", async () => {
+    const pictures: ((v: string) => Buffer)[] = [
+      (v) => png(chunk("tEXt", Buffer.from(`Comment\0${v}`))),
+      (v) => png(noise(300_000), chunk("IDAT", Buffer.from(`\0${v}\0`))),
+      // 41 bytes stand before the data of the first chunk after the header: one more makes whole groups of three.
+      (v) => png(chunk("IDAT", Buffer.concat([Buffer.alloc(1), Buffer.from(v, "base64")]))),
+    ];
+    for (const [n, make] of pictures.entries())
+      for (const dearer of [false, true]) {
+        const t = await begin();
+        const value = synthetic();
+        const up = await t.picture(make(value));
+        const id = await t.card(up);
+        knownSecrets.add(value, { fresh: true });
+        if (dearer) t.now.model = { ...PICTURED, pricing_skus: { duration_seconds: "0.9" } };
+        const label = `${n} ${dearer}`;
+        const r = await t.say(id, up);
+        expect(r.json(), label).toMatchObject({ ...BLOCKED, version: 1 });
+        const refused = await t.propose(up);
+        expect(refused, label).toMatchObject({ ok: false, code: "media_secret_blocked" });
+        expect(JSON.stringify(refused) + r.body).not.toContain(value);
+        expect(t.cards()).toBe(1);
+        t.unsent();
+        // The image tool judges a reference as it did.
+        const edit = await t.app.media!.tools.run("image", await t.scopeOf(t.conv), {
+          prompt: "밝게",
+          referenceFileIds: [up],
+        });
+        if (n === 0) expect(edit.ok, label).toBe(true);
+      }
+    // A configured value, too short for the registry.
+    const t = await begin();
+    const up = await t.picture(png(chunk("tEXt", Buffer.from("Comment\0 q7#Zk "))));
+    const id = await t.card(up);
+    (t.video as unknown as { o: { secrets: Record<string, string> } }).o.secrets = { SYNTHETIC: "q7#Zk" };
+    expect((await t.say(id, up)).json()).toMatchObject(BLOCKED);
+    expect(await t.propose(up)).toMatchObject({ ok: false, code: "media_secret_blocked" });
+    t.unsent();
+  });
+
+  it("a picture that cannot be checked to the end: no card, and a card made before ends unpaid", async () => {
+    const t = await begin();
+    const up = await t.picture(png(noise(300_000)));
+    const id = await t.card(up);
+    const long = "가".repeat(16_384);
+    knownSecrets.add(long, { fresh: true });
+    try {
+      expect((await t.say(id, up)).json()).toMatchObject(FRAME_GONE);
+      const r = await t.propose(up);
+      expect(r).toMatchObject({ ok: false, code: "media_reference_invalid" });
+      expect((r as { hint: string }).hint).toContain("끝까지 확인하지 못해");
+    } finally {
+      knownSecrets.remove(long);
+    }
+    t.unsent();
+  });
+
+  it("C4-5: asked to approve once more: the card stays, nothing goes, the next approval is checked anew", async () => {
+    const wholeGroup = (v: string) =>
+      chunk("IDAT", Buffer.concat([Buffer.alloc(1), Buffer.from(v, "base64")]));
+    const tail = (v: string) => {
+      // Near the end of a large picture: 41 bytes, this chunk's 12 and its data stand before.
+      const fill = 300_001;
+      return png(noise(fill - ((41 + 12 + fill) % 3)), chunk("IDAT", Buffer.from(v, "base64")));
+    };
+    for (const [make, end] of [
+      [(v: string) => png(wholeGroup(v)), BLOCKED],
+      [tail, BLOCKED],
+      [() => png(noise(300_000)), { status: "pending" }],
+    ] as const) {
+      const t = await begin();
+      const value = synthetic();
+      const up = await t.picture(make(value));
+      const id = await t.card(up);
+      whileChecking(() => knownSecrets.add(value, { fresh: true }));
+      const r = await t.say(id, up);
+      expect([r.statusCode, r.json()]).toMatchObject([
+        409,
+        { error: "video_frame_recheck", job: { status: "awaiting_approval", version: 0 } },
+      ]);
+      t.unsent();
+      expect((await t.say(id, up)).json()).toMatchObject(end);
+    }
+    const t = await begin();
+    const value = synthetic();
+    const up = await t.picture(png(wholeGroup(value)));
+    const id = await t.card(up);
+    knownSecrets.add(value, { fresh: true });
+    whileChecking(() => knownSecrets.add(synthetic(), { fresh: true }));
+    expect((await t.say(id, up)).json()).toMatchObject({ error: "video_frame_recheck", job: { version: 0 } });
+    expect((await t.say(id, up)).json()).toMatchObject(BLOCKED);
+    t.unsent();
+  });
+
+  it("C4-5: no second approval is asked for without need", async () => {
+    const t = await begin();
+    const value = synthetic();
+    knownSecrets.add(value, { fresh: true });
+    const up = await t.picture();
+    const id = await t.card(up);
+    whileChecking(() => knownSecrets.remove(value));
+    expect((await t.say(id, up)).json()).toMatchObject({ status: "pending" });
+  });
+
+  it("C3, C4-5: what changes while a card is being made: no card", async () => {
+    const t = await begin();
+    const up = await t.picture();
+    whileChecking(() => knownSecrets.add(synthetic(), { fresh: true }));
+    expect(await t.propose(up)).toMatchObject({ ok: false, code: "media_changed" });
+    whileChecking(() => void t.hide(up));
+    expect(await t.propose(up)).toMatchObject({ ok: false, code: "media_reference_invalid" });
+    expect(t.cards()).toBe(0);
+  });
+
+  it("C4-5: the picture and the card are looked at once more at the approval: nothing is sent", async () => {
+    const t = await begin();
+    const up = await t.picture();
+    const closed = await t.card(up);
+    whileChecking(() => {
+      t.video.dismiss(closed, t.f.users.owner.id, 0);
+      knownSecrets.add(synthetic(), { fresh: true });
+    });
+    const r = await t.say(closed, up);
+    expect([r.statusCode, r.json()]).toMatchObject([
+      409,
+      { error: "video_job_changed", job: { status: "dismissed", version: 1 } },
+    ]);
+    const hidden = await t.card(up);
+    whileChecking(() => void t.hide(up));
+    expect((await t.say(hidden, up)).json()).toMatchObject(FRAME_GONE);
+    t.unsent();
+  });
+
+  it("a 1.5 MB picture (too long to ask about at once) gets through the card and the approval; others are answered meanwhile", async () => {
+    const t = await begin();
+    const up = await t.picture(
+      png(noise(1.5 * 1024 * 1024), chunk("tEXt", Buffer.from(`Comment\0${"A".repeat(300_000)}`))),
+    );
+    const id = await t.card(up);
+    let answered = 0;
+    let on = true;
+    const others = (async () => {
+      while (on) {
+        expect((await t.api(t.f.cookies.owner, "GET", `/api/video-jobs/${id}`)).statusCode).toBe(200);
+        answered++;
+        await new Promise((r) => setTimeout(r, 20));
+      }
+    })();
+    const r = await t.say(id, up).finally(() => (on = false));
+    await others;
+    expect(r.json()).toMatchObject({ status: "pending" });
+    expect(answered).toBeGreaterThan(5);
+    expect(t.sentPicture().length).toBeGreaterThan(1.5 * 1024 * 1024);
+    expect(t.sentPicture().includes("tEXt")).toBe(false);
+  });
+
+  it("C7-3a: access over during an approval: 403 without the card, the card as it was", async () => {
+    for (const end of ["the account turned off", "the session ended"]) {
+      let onLookup = () => {};
+      const t = await begin({
+        catalog: () => {
+          onLookup();
+          return [PICTURED];
+        },
+      });
+      const up = await t.picture();
+      const id = await t.card(up);
+      const before = t.job(id);
+      const owner = t.f.users.owner.id;
+      onLookup = () =>
+        end === "the session ended"
+          ? void t.db.$client.prepare("DELETE FROM sessions WHERE user_id = ?").run(owner)
+          : void t.app.users!.deactivate(owner);
+      const r = await t.say(id, up);
+      expect([r.statusCode, r.json()], end).toEqual(FORBIDDEN);
+      expect(t.job(id), end).toEqual(before);
+      t.unsent();
+    }
+  });
+
+  it("C7-3b: access is looked at again before the approval ends: 403 without the card, the card as it was", async () => {
+    for (const how of ["dearer", "gone", "blocked", "added"]) {
+      const t = await begin();
+      const value = synthetic();
+      const up = await t.picture(png(chunk("tEXt", Buffer.from(`Comment\0${value}`))));
+      const id = await t.card(up);
+      const before = t.job(id);
+      if (how === "dearer") t.now.model = { ...PICTURED, pricing_skus: { duration_seconds: "0.9" } };
+      if (how === "blocked") knownSecrets.add(value, { fresh: true });
+      let ahead = 0;
+      Object.assign(t.app.users!, { now: () => Date.now() + ahead });
+      whileChecking(() => {
+        if (how === "gone") t.hide(up);
+        if (how === "added") knownSecrets.add(value, { fresh: true });
+        ahead = 31 * 24 * 3600_000;
+      });
+      const r = await t.say(id, up);
+      expect([r.statusCode, r.json()], how).toEqual(FORBIDDEN);
+      expect(t.job(id), how).toEqual(before);
+      t.unsent();
+    }
+  });
+
+  it("C7-3c: a refusal with the card in it goes only to who may see it, a card without a picture too", async () => {
+    const t = await begin();
+    const up = await t.picture();
+    const cards = [
+      [await t.card(up), up],
+      [(await t.card0()).jobId, undefined],
+    ] as const;
+    vi.spyOn(t.video, "approve").mockImplementation(async (id) => {
+      ahead = 31 * 24 * 3600_000;
+      throw new VideoError("video_estimate_changed", 409, t.job(id));
+    });
+    let ahead = 0;
+    Object.assign(t.app.users!, { now: () => Date.now() + ahead });
+    for (const [id, seen] of cards) {
+      ahead = 0;
+      const r = await t.approve(id, 0, undefined, seen);
+      expect([r.statusCode, r.json()], String(seen)).toEqual(FORBIDDEN);
+    }
+  });
+
+  it("only its owner approves or reads a card with a picture", async () => {
+    const t = await begin();
+    const up = await t.picture();
+    const id = await t.card(up);
+    for (const who of ["shared", "admin", "stranger"] as const) {
+      expect((await t.approve(id, 0, t.f.cookies[who], up)).statusCode, who).toBe(403);
+      expect((await t.api(t.f.cookies[who], "GET", `/api/video-jobs/${id}`)).statusCode, who).toBe(403);
+    }
+    t.unsent();
+  });
+
+  it("the same approval twice at once: one request goes", async () => {
+    const t = await begin();
+    const up = await t.picture();
+    const id = await t.card(up);
+    const both = await Promise.all([t.say(id, up), t.say(id, up)]);
+    expect(both.map((r) => r.statusCode).sort()).toEqual([200, 409]);
+    expect(t.server.posts()).toHaveLength(1);
+    expect(t.usage().filter((u) => u.s === "video_job")).toHaveLength(1);
+  });
+
+  it("the submit with a picture: a 4xx releases the bound; a 5xx or no answer keeps it — never sent again", async () => {
+    let status = 400;
+    const t = await begin({ submit: () => Response.json({ error: { code: status } }, { status }) });
+    const up = await t.picture();
+    const refused = await t.card(up);
+    expect((await t.say(refused, up)).json()).toMatchObject({
+      status: "failed",
+      errorCode: "video_rejected",
+    });
+    expect(t.usage().filter((u) => u.s !== "settled")).toEqual([]);
+    status = 503;
+    const lost = await t.card(up);
+    expect((await t.say(lost, up)).json()).toMatchObject({
+      status: "failed",
+      errorCode: "video_unconfirmed",
+    });
+    await t.drive(lost);
+    expect(
+      t
+        .usage()
+        .filter((u) => u.s === "unconfirmed")
+        .map((u) => u.e),
+    ).toEqual([VEO_8S_MICROS]);
+    expect(t.server.posts()).toHaveLength(2);
+  });
+
+  it("restart while a picture is being sent: never sent again, the bound kept", async () => {
+    const t = await begin();
+    const up = await t.picture();
+    const id = await t.card(up);
+    await t.say(id, up);
+    t.db.$client
+      .prepare("UPDATE video_jobs SET status = 'submitting', remote_id = NULL WHERE id = ?")
+      .run(id);
+    await t.video.stop();
+    const next = new VideoJobs({
+      db: t.db,
+      files: () => t.app.files,
+      conversations: t.app.conversations!,
+      keys: t.app.media!.keys,
+      settings: t.app.media!.settings,
+      budget: t.app.media!.budget,
+      usage: t.app.usageStore,
+      users: t.app.users!,
+      notifications: () => t.app.notifications,
+      probe: () => fixtureVideoProbe(),
+      dataDir: t.dataDir,
+      fetchImpl: t.server.fetchImpl,
+      limits: { tickMs: 3_600_000 },
+    });
+    next.start();
+    closers.push(() => next.stop());
+    await next.idle();
+    expect(next.get(id)).toMatchObject({
+      status: "failed",
+      errorCode: "video_unconfirmed",
+      firstFrameFileId: up,
+    });
+    expect(t.usage().filter((u) => u.s === "unconfirmed")).toHaveLength(1);
+    expect(t.server.posts()).toHaveLength(1);
+  });
+
+  it("time limits: the longer one for a submit with a picture only — not without one, not for a status poll", async () => {
+    const asked: number[] = [];
+    const real = AbortSignal.timeout.bind(AbortSignal);
+    vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) => (asked.push(ms), real(ms)));
+    const submits: { limit: number; lease: number }[] = [];
+    const polls: number[] = [];
+    const t = await begin({
+      submit: (_body, n) => {
+        const row = t.db.$client
+          .prepare("SELECT lease_until - approved_at AS lease FROM video_jobs WHERE status = 'submitting'")
+          .get() as { lease: number };
+        submits.push({ limit: asked.at(-1)!, lease: row.lease });
+        return Response.json({ id: rid(n), status: "pending" }, { status: 202 });
+      },
+      poll: (id) => {
+        polls.push(asked.at(-1)!);
+        return Response.json({ id, status: "in_progress", progress: 40 });
+      },
+    });
+    const up = await t.picture();
+    const pictured = await t.card(up);
+    await t.say(pictured, up);
+    await t.approve((await t.card0()).jobId, 0);
+    expect(submits).toEqual([
+      { limit: 120_000, lease: 180_000 },
+      { limit: 30_000, lease: 90_000 },
+    ]);
+    t.dueNow();
+    await t.drive(pictured, 1);
+    expect(polls.length).toBeGreaterThan(0);
+    expect(polls.every((ms) => ms <= 30_000)).toBe(true);
+  });
 });
