@@ -42,6 +42,29 @@
 .discussion-people .discussion-care {
   flex: 1 1 100%;
 }
+/* How many one is, and 빼기: on one line, whatever is beside them. */
+.discussion-many,
+.discussion-count {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+}
+.discussion-count {
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--panel);
+  overflow: hidden;
+}
+.discussion-count button {
+  border: 0;
+  border-radius: 0;
+  background: none;
+  padding: 4px 12px;
+}
+.discussion-count strong {
+  min-width: 32px;
+  text-align: center;
+}
 .discussion-against {
   background: var(--warn-weak);
   color: var(--warn);
@@ -157,6 +180,12 @@
 }
 .discussion-face[data-c="7"] {
   --h: 80;
+}
+.discussion-face[data-c="8"] {
+  --h: 235;
+}
+.discussion-face[data-c="9"] {
+  --h: 15;
 }
 .discussion-said {
   flex: 1;

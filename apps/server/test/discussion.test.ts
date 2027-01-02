@@ -1731,6 +1731,137 @@ describe("토론: asking and answering (#721)", () => {
   });
 });
 
+describe("토론: one person as several, ten in all (#721 C11–C13)", () => {
+  /** The fixture's people, this many of each. */
+  const many = (...counts: number[]) =>
+    DISCUSSION_FIXTURE.people.map((p, i) => ({ ...p, count: counts[i] ?? 1 }));
+  const TEN = [
+    ...[1, 2, 3, 4].map((n) => `${COST} ${n}`),
+    ...[1, 2, 3].map((n) => `${TIME} ${n}`),
+    SPACE,
+    ...[1, 2].map((n) => `${AGAINST} ${n}`),
+  ];
+  /** Everyone asks 자리 alone; the first 비용, every 시간 by their one name too. */
+  const asks = (who: string) =>
+    who === SPACE
+      ? "물을 것이 없어요."
+      : `@${SPACE}: ${who}의 물음${who === TEN[0] ? `\n@${TIME}: 모두에게 묻는 말` : ""}`;
+  const whose = (x: string) => /^너의 이름: (.+)$/m.exec(x)![1]!;
+  async function ten(t: T) {
+    const d = await begin(t);
+    await statusIs(t.app, d.id, "awaiting_approval");
+    const r = await t.act(d.id, "approve", { mode: "analyze", people: many(4, 3, 1, 2) });
+    expect(r.statusCode, r.body).toBe(200);
+    return d;
+  }
+
+  it("from the approval to the record: who is who, who is asked, and no more than 41 calls", async () => {
+    let now = 0;
+    let most = 0;
+    const t = await start({
+      script: talk((who, n) => (n === "ask" ? [{ text: asks(who) }] : undefined)),
+    });
+    const step = t.counting.start.bind(t.counting);
+    vi.spyOn(t.counting, "start").mockImplementation(async (ctx) => {
+      most = Math.max(most, ++now);
+      const s = await step(ctx);
+      return { ...s, close: async () => (now--, s.close()) };
+    });
+    const { c, id } = await ten(t);
+    await statusIs(t.app, id, "done");
+    const job = await t.view(id);
+    expect(saidAll(job)).toBe(true);
+    expect(job.plan!.people.map((p) => [p.id, p.name, p.against])).toEqual(
+      TEN.map((name, i) => [`p${i + 1}`, name, name.startsWith(AGAINST)]),
+    );
+    // Stored as any plan is: a person each, and nothing of how many they were written as.
+    expect(JSON.parse(t.app.research!.get(id)!.plan!).people[0]).toEqual({
+      id: "p1",
+      name: TEN[0],
+      care: DISCUSSION_FIXTURE.people[0].care,
+      against: false,
+    });
+    for (const n of ["first", "ask", "revise"] as const)
+      expect(t.sent(n).map(whose).sort()).toEqual([...TEN].sort());
+    // On their own: nobody else's words, nor name; told that there are more who care about the same.
+    for (const x of t.sent("first")) {
+      expect(TEN.filter((name) => x.includes(`${name}\n`))).toEqual([whose(x)]);
+      for (const name of TEN) expect(x).not.toContain(fixtureText(name, "first"));
+      expect(x.includes("같은 것을 중요하게 보는 사람: ")).toBe(whose(x) !== SPACE);
+      expect(x.includes("반대를 맡았다")).toBe(whose(x).startsWith(AGAINST));
+    }
+    // Asked by the one name, each of them answers, and that alone; 자리 is given the first question of all nine.
+    expect(job.asks![0]!.parts.map((p) => p.to)).toEqual([["p8"], ["p5", "p6", "p7"]]);
+    const given = new Map(t.sent("answer").map((x) => [whose(x), x]));
+    expect([...given.keys()].sort()).toEqual([...TEN.slice(4, 7), SPACE].sort());
+    for (const name of TEN.slice(4, 7)) {
+      expect(given.get(name)).toContain(`질문 1 (${TEN[0]}): @${TIME}: 모두에게 묻는 말`);
+      expect(given.get(name)).not.toMatch(/^질문 2 /m);
+    }
+    expect([...given.get(SPACE)!.matchAll(/^질문 \d+ \((.+)\): .*의 물음$/gm)].map((m) => m[1])).toEqual(
+      TEN.filter((name) => name !== SPACE),
+    );
+    expect(job.answers![7]!.parts.map((p) => p.q)).toEqual(
+      job.asks!.filter((a) => a.person !== "p8").map((a) => `${a.person}-1`),
+    );
+    expect(t.counting.turns.length - 1).toBe(10 + 10 + 4 + 10 + 1);
+    expect(most).toBe(3);
+    const md = docText(t, c);
+    expect(md).toContain(" · 10명");
+    for (const name of TEN) expect(md).toContain(fixtureText(name, "revise"));
+    expect(md).not.toContain("질문이 많아 답하지 못했어요");
+  });
+
+  it("a restart while it is answered: what each was asked stays, and only what was not written is written", async () => {
+    const db = createTestDb();
+    const t1 = await start({
+      db,
+      script: talk((who, n) =>
+        n === "ask"
+          ? [{ text: asks(who) }]
+          : n === "answer" && who !== TEN[4]
+            ? [{ text: "쓰던 글" }, { gate: "d-ten" }]
+            : undefined,
+      ),
+    });
+    const { id } = await ten(t1);
+    await until(() => t1.sent("answer").length === 4, "answering");
+    await until(() => statuses(stored(t1, id), "answer")[4] === "done", "one saved");
+    await t1.app.close();
+    const before = stored(t1, id);
+    const t2 = await start({ db, family: t1.f });
+    await statusIs(t2.app, id, "done");
+    const after = stored(t2, id);
+    expect([after.asks, after.answers![4]]).toEqual([before.asks, before.answers![4]]);
+    expect(STAGES.map((n) => t2.sent(n).length)).toEqual([0, 0, 3, 10]);
+    expect(t2.sent("answer").map(whose).sort()).toEqual([TEN[5], TEN[6], SPACE].sort());
+    expect(saidAll(after)).toBe(true);
+    expect(JSON.stringify(after)).not.toContain("쓰던 글");
+  });
+
+  it("looked at as they will be: refused with nothing changed; without a count each is one, as ever", async () => {
+    const t = await start({ script: talk(() => [{ gate: "d-count" }]) });
+    const { id } = await begin(t);
+    await statusIs(t.app, id, "awaiting_approval");
+    const before = await t.view(id);
+    const named = (i: number, over: object) => many(2).map((p, k) => (k === i ? { ...p, ...over } : p));
+    for (const people of [
+      many(4, 3, 2, 2),
+      many(0),
+      named(0, { count: "2" }),
+      named(1, { name: `${COST} 2` }),
+      named(1, { name: COST }),
+      named(0, { name: "가".repeat(19) }),
+      named(1, { against: true }),
+    ])
+      expect((await t.act(id, "approve", { mode: "analyze", people })).statusCode).toBe(400);
+    expect(await t.view(id)).toEqual(before);
+    const people = DISCUSSION_FIXTURE.people.map((p, i) => (i ? p : { ...p, name: "가".repeat(20) }));
+    expect((await t.act(id, "approve", { mode: "analyze", people })).statusCode).toBe(200);
+    expect((await t.view(id)).plan!.people).toEqual(people.map((p, i) => ({ id: `p${i + 1}`, ...p })));
+  });
+});
+
 describe("토론: one from before people asked each other (#721 C10)", () => {
   /** As it was stored then: three rounds of texts, and no word of asking. */
   const before = (db: Db, id: string, over: { status?: string; rounds?: number } = {}) => {

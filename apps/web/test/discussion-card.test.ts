@@ -415,6 +415,39 @@ describe("the card", () => {
     );
     expect(html).toContain("discussion-approve");
   });
+  it("ten talk as fewer do: how many, each told apart, a question of several one (#721 C11, C13)", () => {
+    const people = [
+      ...[1, 2, 3, 4, 5, 6, 7].map((n) => ({ id: `p${n}`, name: `값 ${n}`, care: "값", against: false })),
+      ...["나루", "다온"].map((name, i) => ({ id: `p${i + 8}`, name, care: name, against: false })),
+      { id: "p10", name: "라온", care: "자리", against: true },
+    ];
+    const ten = job({
+      plan: { title: "작은 부엌", mode: "analyze", people, estimateMinutes: 4 },
+      turns: ([1, 3] as const).flatMap((r) => people.map((p) => turn(p.id, r, { changed: "옮겼다" }))),
+      asks: people.map(({ id }) => ({
+        person: id,
+        status: "done",
+        parts: [
+          id === "p8"
+            ? { to: people.slice(0, 7).map((p) => p.id), text: "@값: 모두에게" }
+            : { to: [], text: "없어요" },
+        ],
+      })),
+      answers: people.map(({ id }, i) => ({
+        person: id,
+        status: "done",
+        parts: i < 7 ? [{ q: "p8-1", text: "답" }] : [],
+      })),
+    });
+    expect(words(render(ten))).toContain("열 사람 · 질문 1개 · 답 7개");
+    expect(words(render(ten))).toContain("달라진 점 · 열 모두 달라졌어요");
+    const open = render({ ...ten, status: "writing" });
+    expect(open).toContain('<span class="discussion-at">@값</span>: 모두에게');
+    // One letter for several: the number with it.
+    const faces = [...open.matchAll(/class="discussion-face" data-c="(\d+)"[^>]*>(.+?)</g)].slice(0, 10);
+    expect(faces.map((m) => m[2])).toEqual([...[1, 2, 3, 4, 5, 6, 7].map((n) => `값${n}`), "나", "다", "라"]);
+    expect(new Set(faces.map((m) => m[1])).size).toBe(10);
+  });
   const asking: Partial<DiscussionJob> = {
     ...waiting,
     status: "clarifying",
@@ -569,6 +602,7 @@ describe("the card as it is used", () => {
         .join("");
     type Props = {
       value: string;
+      disabled?: boolean;
       onChange: (e: object) => void;
       onClick: () => void;
       onSubmit: (e: object) => void;
@@ -581,6 +615,11 @@ describe("the card as it is used", () => {
       text,
       tick,
       buttons: () => buttons().map((b) => b.attrs.get("aria-label") ?? text(b)),
+      /** … the ones that cannot be pressed. */
+      disabled: () =>
+        buttons()
+          .filter((b) => props(b).disabled)
+          .map((b) => b.attrs.get("aria-label") ?? text(b)),
       inputs: () =>
         nodes()
           .filter((n) => n.nodeName === "INPUT")
@@ -732,6 +771,51 @@ describe("the card as it is used", () => {
     plan: null,
     clarify: { question: "몇 명?", answer: null },
   } as const;
+  it("how many each is: as many as ten in all, and what it will take said at once (#721 C11, C12)", async () => {
+    vi.spyOn(discussion, "get").mockResolvedValue(job(waiting));
+    const approve = vi.spyOn(discussion, "approve").mockReturnValue(new Promise(() => {}));
+    const t = await show();
+    expect(t.text()).toContain("함께 이야기할 사람 · 3명 (10명까지)");
+    await t.press("고치기");
+    // Three are the fewest there may be.
+    expect(t.disabled()).toEqual(expect.arrayContaining(["1번째 사람 줄이기", "1번째 사람 빼기"]));
+    for (let i = 0; i < 6; i++) await t.press("1번째 사람 늘리기");
+    await t.press("3번째 사람 늘리기");
+    for (const s of ["함께 이야기할 사람 · 10명 (10명까지)", "열 사람이", "많아야 41번", "예상 4분"])
+      expect(t.text()).toContain(s);
+    expect(t.disabled()).toEqual([
+      "1번째 사람 늘리기",
+      "2번째 사람 줄이기",
+      "2번째 사람 늘리기",
+      "3번째 사람 늘리기",
+      "3번째 사람 빼기",
+    ]);
+    expect(t.buttons()).not.toContain("+ 사람 추가");
+    await t.press("1번째 사람 줄이기");
+    expect(t.text()).toContain("많아야 37번");
+    expect(t.buttons()).toContain("+ 사람 추가");
+
+    // A name that cannot be, with its number: why, and it is not approved.
+    for (const [i, name, why] of [
+      [2, "가람 3", '이름이 겹쳐요: "가람 3". 한쪽을 다른 이름으로 적어 주세요.'],
+      [2, "가람", '이름이 겹쳐요: "가람", "가람 1". 한쪽을 다른 이름으로 적어 주세요.'],
+      [0, "", "1번째 사람: 이름은 20자까지 한 줄로 적어 주세요. @와 콜론(:)은 쓸 수 없어요."],
+      [5, " ", "3번째 사람: 중요하게 보는 것은 200자까지 한 줄로 적어 주세요."],
+      [0, "가".repeat(19), "뒤에 번호가 붙으니 이름을 18자까지로 줄여 주세요."],
+    ] as const) {
+      const was = t.inputs()[i]!;
+      await t.type(i, name);
+      expect(t.text()).toContain(why);
+      expect(t.disabled()).toContain("고친 계획으로 승인");
+      await t.type(i, was);
+      expect(t.disabled()).not.toContain("고친 계획으로 승인");
+    }
+    await t.press("고친 계획으로 승인");
+    expect(approve).toHaveBeenCalledWith("j1", {
+      mode: "analyze",
+      people: PEOPLE.map(({ name, care, against }, i) => ({ name, care, against, count: [6, 1, 2][i] })),
+    });
+  });
   it("known to be off: the plan being edited is shown, 취소 alone; known to be on again, edited on from there (C21)", async () => {
     const get = vi.spyOn(discussion, "get").mockResolvedValue(job(waiting));
     const t = await show();

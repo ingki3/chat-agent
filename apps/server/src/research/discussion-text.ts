@@ -1,10 +1,13 @@
 import fs from "node:fs";
 import path from "node:path";
 import {
+  cast,
   DISCUSSION_LIMITS,
   DiscussionMode,
   DiscussionPeople,
+  estimateMinutes,
   frameExternal,
+  groupsOf,
   movedText,
   nameKey,
   received,
@@ -128,13 +131,22 @@ export function personTurn(input: Topic & Said, person: string, stage: keyof typ
     input,
     firsts.filter((t) => t.person === person),
   );
+  /** Who can be asked by one name together: where there are two or more of them. */
+  const may = firsts.filter((t) => t.person !== person).map((t) => t.person);
+  const together = groupsOf(input.plan.people).filter(
+    (g) => g.of.filter((p) => may.includes(p.id)).length > 1,
+  );
+  const alike = input.plan.people.filter((p) => p.care === me.care).length;
   const given = {
-    first: () => [],
+    first: () => (alike > 1 ? [`같은 것을 중요하게 보는 사람: 너까지 ${alike}명`] : []),
     ask: () => [
       [
         "물을 수 있는 사람(이 꼴 그대로 줄을 시작한다):",
-        ...firsts.filter((t) => t.person !== person).map((t) => `@${nameIn(input.plan)(t.person)}: `),
+        ...may.map((id) => `@${nameIn(input.plan)(id)}: `),
       ].join("\n"),
+      ...(together.length
+        ? [["모두에게 한 번에 묻는 이름:", ...together.map((g) => `@${g.name}: `)].join("\n")]
+        : []),
       ...opinions(input, firsts),
     ],
     answer: () => [
@@ -209,24 +221,28 @@ export function parseDiscussionPlan(
     return { kind: "clarify", question: clip(scrubKnown(v.clarify), RESEARCH_LIMITS.clarifyChars) };
   const mode = DiscussionMode.safeParse(v.mode);
   if (!mode.success) return undefined;
+  // How many one is, is the user's to say (#721 C11).
+  if (Array.isArray(v.people) && v.people.some((p) => p && typeof p === "object" && "count" in p))
+    return undefined;
   const title = typeof v.title === "string" ? clip(firstLine(scrubKnown(v.title)), 120) : "";
   const plan = planWith(title || "토론", mode.data, v.people);
   return plan && { kind: "plan", plan };
 }
 
 /**
- * A plan of these people, the model's and the approved one alike: their ids and the estimate are the server's. None when
- * they break the rule (`DiscussionPeople`), or when a name, or what someone cares about, would not be stored as it was
- * written — the people that were checked are the ones kept (C3).
+ * A plan of these people, the model's and the approved one alike, each who is several as that many (`cast`): their ids
+ * and the estimate are the server's. None when they break the rule (`DiscussionPeople`), or when a name, or what someone
+ * cares about, would not be stored as it was written — the people that were checked are the ones kept (C3).
  */
 export function planWith(title: string, mode: DiscussionMode, written: unknown): DiscussionPlan | undefined {
   const people = DiscussionPeople.safeParse(written);
   if (!people.success) return undefined;
+  const all = cast(people.data);
   const plan: DiscussionPlan = {
     title,
     mode,
-    people: people.data.map((p, i) => ({ id: `p${i + 1}`, name: p.name, care: p.care, against: p.against })),
-    estimateMinutes: DISCUSSION_LIMITS.estimateMinutes,
+    people: all.map((p, i) => ({ id: `p${i + 1}`, ...p })),
+    estimateMinutes: estimateMinutes(all.length),
   };
   const kept = storedJson(plan, { column: "research_jobs.plan" });
   return kept.ok && JSON.stringify(kept.value.people) === JSON.stringify(plan.people) ? plan : undefined;
@@ -344,7 +360,8 @@ function named(raw: string, people: readonly Named[]): string | undefined {
 /**
  * Who each part of what one wrote is asked of (#721 C2, C3): a line that asks begins a question, which goes on to the
  * next such line. All of its names must each be one person's, or it is sent to nobody; nor is it to oneself, to who has
- * no first opinion (`out`), or once three are. A line with two names is two questions. Done once, as it is saved.
+ * no first opinion (`out`), or once three are. A line with two names is two questions; the one name of several people
+ * (`groupsOf`) is one, sent to each of them (C13). Done once, as it is saved.
  */
 export function splitAsk(
   text: string,
@@ -353,14 +370,21 @@ export function splitAsk(
   out: ReadonlySet<string>,
 ): DiscussionAsk["parts"] {
   let left: number = DISCUSSION_LIMITS.asks;
+  const groups = groupsOf(people).map((g) => ({ id: `@${g.name}`, name: g.name, of: g.of.map((p) => p.id) }));
+  const names = [...people, ...groups];
+  const whose = (id: string) =>
+    (groups.find((g) => g.id === id)?.of ?? [id]).filter((p) => p !== from && !out.has(p));
   return partsBy(text, askingLine).map(({ head, lines }) => {
-    const ids = head?.names.map((n) => named(n, people)) ?? [];
-    const to =
+    const ids = head?.names.map((n) => named(n, names)) ?? [];
+    const asked =
       head && !empty(head.rest, lines) && ids.every((id) => id !== undefined)
-        ? [...new Set(ids)].filter((id) => id !== from && !out.has(id)).slice(0, left)
+        ? [...new Set(ids)]
+            .map(whose)
+            .filter((to) => to.length)
+            .slice(0, left)
         : [];
-    left -= to.length;
-    return { to, text: lines.join("\n") };
+    left -= asked.length;
+    return { to: [...new Set(asked.flat())], text: lines.join("\n") };
   });
 }
 
