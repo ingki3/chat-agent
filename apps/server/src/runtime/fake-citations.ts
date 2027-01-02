@@ -117,6 +117,23 @@ export const MANY_PAGES: readonly FixturePage[] = Array.from({ length: 30 }, (_,
     text: `통계청은 지표 ${k}번이 지난달보다 ${k}% 늘었다고 밝혔다.\n전문가들은 증가세가 이어질 것으로 본다.`,
   };
 });
+/** What a 토론 gathers (#721). */
+export const KITCHEN_PAGES: readonly FixturePage[] = [
+  {
+    url: u("/kitchen/shelf.html"),
+    title: "작은 부엌 수납 실태 조사",
+    site: "살림 연구소",
+    publishedAt: "2026-10-02T09:00:00+09:00",
+    text: "조사한 집의 조리대 가운데 절반은 물건으로 덮여 있었다.\n벽 선반을 단 집은 조리대가 평균 한 뼘 넓어졌다.",
+  },
+  {
+    // A long address without a place to break it at, as one with a search in it is.
+    url: u(`/kitchen/cost.html?q=${"%EB%B6%80%EC%97%8C".repeat(8)}`),
+    title: "부엌 선반 값 비교",
+    site: "가나다 신문",
+    text: "벽 선반은 재료와 길이에 따라 값이 세 배까지 차이 난다.",
+  },
+];
 /** The one citation of `many` that does not verify. */
 export const MANY_BAD = 7;
 
@@ -522,7 +539,9 @@ export function resolveRefs(input: unknown, outputs: (id: string) => unknown): u
  * fails as unreachable). Only for the FakeRuntime mode and tests.
  */
 export function fixtureWebWorker(fallback?: WebWorker): WebWorker {
-  const pages = new Map([...FIXTURE_PAGES, ...MANY_PAGES, IMAGE_PAGE, ...SHAPE_PAGES].map((p) => [p.url, p]));
+  const pages = new Map(
+    [...FIXTURE_PAGES, ...MANY_PAGES, ...KITCHEN_PAGES, IMAGE_PAGE, ...SHAPE_PAGES].map((p) => [p.url, p]),
+  );
   return async (job, proxy) => {
     if (job.op === "fetch") {
       const p = pages.get(job.url);
@@ -532,7 +551,7 @@ export function fixtureWebWorker(fallback?: WebWorker): WebWorker {
           finalUrl: p.url,
           title: p.title,
           site: p.site,
-          ...(p.publishedAt ? { publishedAt: p.publishedAt } : {}),
+          ...(p.publishedAt ? { publishedAt: p.publishedAt, writtenDay: p.publishedAt.slice(0, 10) } : {}),
           contentType: "text/html",
           text: p.text,
           truncated: false,

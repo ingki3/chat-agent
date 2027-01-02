@@ -59,7 +59,8 @@ export function registerResearchRoutes(
 
   const view = (req: FastifyRequest, row: ResearchJobRow) => {
     const owned = row.ownerId === req.ctx.user!.id;
-    if (row.kind === "discussion") return toDiscussionJob(row, { owned, open: engine.discussionOpen });
+    if (row.kind === "discussion")
+      return toDiscussionJob(row, { owned, open: engine.discussionOpen, live: engine.progressOf(row.id) });
     return toResearchJob(row, {
       owned,
       now: now(),
@@ -159,7 +160,8 @@ export function registerResearchRoutes(
     return action((r) => engine.clarify(r.params.id, r.ctx.user!.id, body.answer))(req, reply);
   });
   app.post<{ Params: IdParams }>("/api/research/:id/approve", write, async (req, reply) => {
-    // Each kind of job has its own request (#665): a 토론's is the kind and the people, or nothing.
+    // Each kind of job has its own request (#665): a 토론's is the kind and the people, or neither; and what is
+    // looked for first, when it is to be gathered (#721 C14).
     if (engine.get(req.params.id)?.kind === "discussion") {
       const edits = parse(ApproveDiscussionRequest, req.body, reply);
       if (!edits) return reply;

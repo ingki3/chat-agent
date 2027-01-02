@@ -665,6 +665,7 @@ export class WebService {
       title: shownTitle,
       site,
       publishedAt: isoOf(s(r.publishedAt)),
+      writtenDay: /^\d{4}-\d{2}-\d{2}$/.exec(s(r.writtenDay) ?? "")?.[0],
       contentType: s(r.contentType) ?? "text/plain",
       body: text,
       truncated,

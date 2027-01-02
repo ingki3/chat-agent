@@ -394,6 +394,16 @@ function isoDate(s) {
   return y >= 1990 && y <= 2100 ? new Date(t).toISOString() : undefined;
 }
 
+/** The calendar day a date (one `isoDate` takes) is written with, in its own zone: 08:00+09:00 on the 11th is the 11th. */
+function writtenDay(s) {
+  const iso = /^\s*(\d{4}-\d{2}-\d{2})(?!\d)/.exec(s)?.[1];
+  if (iso) return iso;
+  // In words: read without what follows its time (the zone) — never further from the time it is than a zone can be.
+  const at = Date.parse(s.trim());
+  const bare = Date.parse(`${s.trim().replace(/(\d:\d{2}(?::\d{2})?(?:\s*[AP]M)?).*$/is, "$1")} UTC`);
+  return new Date(Math.abs(bare - at) <= 14 * 3_600_000 ? bare : at).toISOString().slice(0, 10);
+}
+
 const DROP = [
   "script",
   "style",
@@ -860,15 +870,16 @@ export function extractHtml(html, url, xhtml = false) {
   const site = metaContent(html, "property", "og:site_name") ?? url.hostname.replace(/^www\./, "");
   const ld = /"datePublished"\s*:\s*"([^"]{6,40})"/.exec(html)?.[1];
   const time = /<time\b[^>]*\bdatetime\s*=\s*["']([^"']{6,40})["']/i.exec(html)?.[1];
-  const publishedAt =
-    isoDate(metaContent(html, "property", "article:published_time")) ??
-    isoDate(metaContent(html, "name", "article:published_time")) ??
-    isoDate(metaContent(html, "property", "og:published_time")) ??
-    isoDate(metaContent(html, "name", "pubdate")) ??
-    isoDate(metaContent(html, "name", "date")) ??
-    isoDate(metaContent(html, "itemprop", "datePublished")) ??
-    isoDate(ld) ??
-    isoDate(time);
+  const published = [
+    metaContent(html, "property", "article:published_time"),
+    metaContent(html, "name", "article:published_time"),
+    metaContent(html, "property", "og:published_time"),
+    metaContent(html, "name", "pubdate"),
+    metaContent(html, "name", "date"),
+    metaContent(html, "itemprop", "datePublished"),
+    ld,
+    time,
+  ].find(isoDate);
   let body = html.replace(/<!--[\s\S]*?-->/g, " ");
   body = dropBlocks(body, ["head", ...DROP]);
   const main = longest(body, "article") ?? longest(body, "main");
@@ -882,7 +893,8 @@ export function extractHtml(html, url, xhtml = false) {
   return {
     title: title || undefined,
     site,
-    publishedAt,
+    publishedAt: isoDate(published),
+    ...(published ? { writtenDay: writtenDay(published) } : {}),
     text,
     ...(images.length ? { images } : {}),
     ...(namedImages.length ? { namedImages } : {}),
