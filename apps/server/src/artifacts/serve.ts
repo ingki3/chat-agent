@@ -20,7 +20,8 @@ import {
 import { scrubKnown } from "../secrets/known.js";
 import { MARKDOWN_STYLE, markdownHtml, REPORT_STYLE } from "./markdown.js";
 import { hasDiagram } from "./diagrams.js";
-import { MOTION_DRAW, motionPlayer, motionSeconds, motionStill } from "./motion.js";
+import { readHtml, type HtmlSink } from "../public-links/html-links.js";
+import { MOTION_DRAW, MOTION_WITHIN, motionPlayer, motionSeconds, motionStill } from "./motion.js";
 import { STAT_ROWS_STYLE, VISUAL_STYLE } from "./visual.js";
 
 /**
@@ -948,19 +949,31 @@ const CHART_READY_SCRIPT = `if(window.parent!==window)window.parent.postMessage(
 export const CHART_READY_BRIDGE = `<script>${CHART_READY_SCRIPT}</script>`;
 export const CHART_READY_HASH = hashOf(CHART_READY_SCRIPT);
 
+/** In these an element is in no page, or not seen. */
+const UNSEEN = /\/(template|canvas|video|audio|select|datalist|meter|progress|details|dialog|title|rp)\//;
+
 /**
- * Whether an HTML page written now may be stored (#758): any page with no mark of a moving picture in its first 1,000
- * characters; one with it, when that is the only one, as its first line, one line starts the drawing, and the app's own
- * scripts (its bar, the Escape bridge) can run in it.
+ * Whether an HTML page written now may be stored (#758): any page with no mark of a moving picture where one begins; one
+ * with it, when that is the only one, as its first line, one line starts the drawing, and the app's own scripts (its bar,
+ * the Escape bridge) can run in it, its bar standing there whole. Nothing of it is run.
  */
 export function motionOk(content: string): boolean {
-  const marks = motionMarks(content, 1000);
+  const marks = motionMarks(content, MOTION_WITHIN);
   if (!marks) return true;
   const seconds = motionSeconds(content);
   if (marks > 1 || seconds === undefined || content.match(MOTION_DRAW)?.length !== 1) return false;
   const own = motionPlayer(seconds) + HTML_ESCAPE_BRIDGE;
   const allowed = prepareHtml(content + own).csp[0]!;
-  return findScripts(own).every((s) => allowed.includes(hashOf(s.text!)));
+  if (!findScripts(own).every((s) => allowed.includes(hashOf(s.text!)))) return false;
+  // The bar and what follows it, as a browser's parser makes them of the whole page.
+  const made: string[] = [];
+  const element: HtmlSink["element"] = (name, attrs, up) => {
+    if (made.length || attrs.some((a) => a.name === "id" && a.value === "motion-bar"))
+      made.push(`${up}/${name}`);
+  };
+  readHtml(content + own, { attribute: () => {}, text: () => {}, element });
+  const parts = ["", "/button", "/input", "/output"];
+  return !!made.length && !UNSEEN.test(made[0]!) && parts.every((p, i) => made[i] === made[0] + p);
 }
 
 const PRE_STYLE =

@@ -30,6 +30,7 @@ import { FILE_SCENARIOS, type FileScenarioName } from "./fake-files.js";
 import { guideCommand } from "./fake-guides.js";
 import { readReferences, switchSteps, type ReadReferences } from "./fake-switch.js";
 import { memorySteps } from "./fake-memory.js";
+import { motionSeconds } from "../artifacts/motion.js";
 import { dreamingSteps } from "./fake-dreaming.js";
 import { discussionSteps } from "./fake-discussion.js";
 import { researchSteps } from "./fake-research.js";
@@ -237,7 +238,7 @@ function artifactSteps(t: string): FakeStep[] | undefined {
     const title = created[4]!;
     const field = ["chart", "table", "document"].includes(kind) ? kind : "content";
     // A moving picture (#758): its guide first.
-    const guide = body.includes('<meta name="motion"');
+    const guide = kind === "html" && motionSeconds(body) !== undefined;
     return [
       { text: "아티팩트를 만들게요. " },
       ...(guide ? [{ call: "motion_guide", input: {} }, { delayMs: slow ? 4000 : 0 }] : []),

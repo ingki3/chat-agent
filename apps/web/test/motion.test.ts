@@ -104,7 +104,7 @@ describe("its card", () => {
     ({ version, title: "책 읽기", contentHash: `h${version}`, ...(motion ? { motion } : {}) }) as never;
   const card = (
     playing: Playing | null | undefined,
-    version: number,
+    version: number | (number | undefined)[],
     versions = [info(1, 10), info(2, 10)],
   ) => {
     const qc = new QueryClient();
@@ -118,7 +118,11 @@ describe("its card", () => {
         createElement(
           MemoryRouter,
           null,
-          createElement(MotionPlay.Provider, { value }, createElement(ArtifactCard, { id: "a", version })),
+          createElement(
+            MotionPlay.Provider,
+            { value },
+            [version].flat().map((v, key) => createElement(ArtifactCard, { key, id: "a", version: v })),
+          ),
         ),
       ),
     );
@@ -144,6 +148,13 @@ describe("its card", () => {
       { artifactId: "a", version: 1, over: true as const },
     ])
       expect(card(other, 2)).toMatchObject({ rests: true, frame: false });
+  });
+
+  it("one beside a card that names no version: only the one of the newest plays", () => {
+    const { html } = card({ artifactId: "a", version: 2 }, [undefined, 1, 2]);
+    expect(html.match(/<iframe/g)).toHaveLength(1);
+    expect(html.match(/data-testid="artifact-card"/g)).toHaveLength(3);
+    expect(card(null, [undefined, 2]).html.match(/누르면 재생돼요/g)).toHaveLength(1);
   });
 
   it("an older version, another page and a shared conversation: the card as it was", () => {

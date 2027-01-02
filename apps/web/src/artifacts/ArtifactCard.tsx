@@ -202,7 +202,8 @@ export function ArtifactCard({ id, version }: { id: string; version: number | un
       <span className="chip">열기</span>
     </Link>
   );
-  if (!motion || !info?.motion || info.version !== data!.latestVersion) return card;
+  // (A card that names no version would stand for the same one as a newer answer's.)
+  if (!motion || !info?.motion || version !== data!.latestVersion) return card;
   return (
     <MotionCard id={id} info={info} mp4={!!data!.mp4}>
       {card}

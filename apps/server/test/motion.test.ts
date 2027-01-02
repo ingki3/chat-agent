@@ -73,6 +73,15 @@ describe("the mark", () => {
     for (const n of [3, 30]) expect(motionSeconds(at(String(n)))).toBe(n);
     for (const n of ["2", "31", "3.5"]) expect(motionSeconds(at(n))).toBeUndefined();
   });
+
+  it("the space before it may be long: it begins in the first 1,000 characters, or is only text", () => {
+    const at = (begins: number) =>
+      page().replace(MARK, " ".repeat(begins - "<!doctype html>".length - 2) + "\r\n" + MARK);
+    expect(at(999).indexOf("<meta")).toBe(999);
+    for (const begins of [180, 999])
+      expect([begins, motionSeconds(at(begins)), refused(at(begins))]).toEqual([begins, 10, false]);
+    expect([motionSeconds(at(1000)), refused(at(1000).replace(DRAW, ""))]).toEqual([undefined, false]);
+  });
 });
 
 describe("the guide", () => {
@@ -84,7 +93,10 @@ describe("the guide", () => {
   it.each([
     ["the scenes first", "say the scenes in two to four short lines"],
     ["no question", "Do not ask first"],
-    ["the numbers", "Use only the numbers, names and facts the user gave"],
+    [
+      "the numbers",
+      "- Use only the numbers the user gave, in words or in a file they attached: none from a page you read, none of your own. Invent no names or facts; what is only an example is called an example on the picture.\n",
+    ],
     ["one thing at a time", "One thing to read at a time"],
     ["the end", "The last picture stays still for more than 1 second"],
     [
@@ -125,6 +137,30 @@ describe("its bar", () => {
     expect(motionOk(`<!doctype html>${scripts(400)}`)).toBe(true);
   });
 
+  it("a page that would take the bar in is refused; markup left open that leaves it whole is not", () => {
+    const end = (more: string) => motionOk(page("", DRAW + more));
+    for (const open of [
+      "<textarea>",
+      "<title>",
+      "<noscript>",
+      "<iframe>",
+      "<template>",
+      "<template><div>",
+      '<canvas id="c">',
+      "<video>",
+      "<select>",
+      "<details>",
+      "<meter>",
+      "<div><button>",
+      "<p><b>글</p>",
+      '<div id="motion-bar"></div>',
+      "<script>a = '<!--<script>';</script>",
+    ])
+      expect([open, end(open)]).toEqual([open, false]);
+    for (const open of ["<div>", "<p>글", "<b>글", "<table><tr><td>", "<svg><g>", "<canvas></canvas>"])
+      expect([open, end(open)]).toEqual([open, true]);
+  });
+
   it("the store: refused on making and on changing, with nothing stored; any other page as it was", () => {
     const db = createTestDb();
     const userId = crypto.randomUUID();
@@ -152,7 +188,11 @@ describe("its bar", () => {
     const make = (content: string) => () => store.create(scope, { kind: "html", title: "t", content });
     const { artifact } = make(page())();
     const count = () => db.$client.prepare("SELECT count(*) n FROM artifact_versions").get();
-    for (const html of [page(MARK), page("", DRAW + scripts(MAX_SCRIPT_HASHES))]) {
+    for (const html of [
+      page(MARK),
+      page("", DRAW + scripts(MAX_SCRIPT_HASHES)),
+      page("", DRAW + "<textarea>"),
+    ]) {
       expect(code(make(html))).toBe("artifact_bad_motion");
       expect(code(() => store.update(scope, artifact.id, { content: html }))).toBe("artifact_bad_motion");
     }
@@ -173,5 +213,7 @@ describe("its bar", () => {
     store.revert(artifact.id, 1);
     expect(store.versionInfos(artifact.id).map((v) => v.motion)).toEqual([10, undefined, 10]);
     expect(store.motionOf(artifact.id, 3)).toEqual({ motion: 10 });
+    const spaced = make(page().replace(MARK, " ".repeat(900) + MARK))().artifact;
+    expect(store.motionOf(spaced.id, 1)).toEqual({ motion: 10 });
   });
 });

@@ -309,6 +309,9 @@ export class ForkService {
           // An artifact share has no messages: one note says what was copied and shows the card.
           if (share.itemKind === "artifact") {
             const a = [...ids.artifact.values()][0];
+            // A moving picture's card (#758) names its version: only the newest one's plays, once the copy is changed.
+            const named = a &&
+              artifacts.motionOf(a.id, a.versions.size).motion && { version: a.versions.size };
             const name = b.artifacts[0]?.title ?? "";
             last = conversations.append(c.id, {
               role: "assistant",
@@ -317,7 +320,7 @@ export class ForkService {
                   type: "text",
                   text: `공유받은 「${name}」을(를) 내 대화로 복사했어요. 고칠 내용을 말해 주세요.`,
                 },
-                ...(a ? [{ type: "artifact_ref" as const, artifactId: a.id }] : []),
+                ...(a ? [{ type: "artifact_ref" as const, artifactId: a.id, ...named }] : []),
               ],
             }).id;
             for (const copy of ids.artifact.values()) artifacts.linkMessage(copy.id, last);

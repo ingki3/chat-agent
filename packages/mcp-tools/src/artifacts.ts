@@ -131,7 +131,7 @@ It suits numbers, an order, a relation: things that need exact words. For a scen
 
 ## Before you write
 - Do not ask first: making one is free. In your reply, say the scenes in two to four short lines (what appears, what changes, what stays at the end), then make it.
-- Use only the numbers, names and facts the user gave or a source you read says. Invent none; what is only an example is called an example on the picture.
+- Use only the numbers the user gave, in words or in a file they attached: none from a page you read, none of your own. Invent no names or facts; what is only an example is called an example on the picture.
 - Length: ${minSeconds} to ${maxSeconds} whole seconds, usually 6 to 15. One idea, two to four scenes.
 
 ## The form (any other form is not saved)

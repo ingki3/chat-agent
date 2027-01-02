@@ -124,6 +124,15 @@ describe.skipIf(!BROWSER)("frames (real headless shell)", { timeout: 90_000 }, (
     expect(await png(picture('b.setAttribute("width", 300 * t)'))).toEqual(await png(plain));
   });
 
+  it("an error in the last moment alone, which is in no frame: a failure", async () => {
+    const { r, left } = make();
+    const html = picture(BAR + " if (t === 3) throw new Error('x');");
+    expect((await shoot(r, { from: 88, to: 90 }, html)).res).toEqual({ ok: false, code: "export_failed" });
+    const fine = await shoot(r, { from: 88, to: 90 });
+    expect([fine.res, [...fine.got.keys()]]).toMatchObject([{ ok: true, next: 90 }, [88, 89]]);
+    expect(left()).toEqual(NOTHING);
+  });
+
   it("no function there, or one that throws: a failure at once", async () => {
     const { r, left } = make();
     for (const html of [

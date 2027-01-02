@@ -141,7 +141,7 @@ const PAGE_STYLE =
   "font:15px/1.5 system-ui,-apple-system,'Apple SD Gothic Neo',sans-serif}" +
   "header{display:flex;flex-wrap:wrap;gap:8px 16px;align-items:center;padding:12px 16px;border-bottom:1px solid var(--line)}" +
   "h1{margin:0;font-size:17px;flex:1 1 240px;min-width:0;overflow-wrap:anywhere}.kind{font-size:12px;border:1px solid var(--line);border-radius:999px;padding:1px 8px;color:var(--muted)}" +
-  "nav{display:flex;flex-wrap:wrap;gap:8px}nav a{font-size:13px;color:var(--accent);text-decoration:none;border:1px solid var(--line);border-radius:8px;padding:4px 10px;background:var(--card)}" +
+  "nav{display:flex;flex-wrap:wrap;align-items:center;gap:8px;font-size:13px}nav a{color:var(--accent);text-decoration:none;border:1px solid var(--line);border-radius:8px;padding:4px 10px;background:var(--card)}" +
   "main{flex:1;display:flex;min-height:60vh}iframe{flex:1;width:100%;border:0;background:#fff}" +
   "footer{padding:10px 16px;border-top:1px solid var(--line);font-size:12px;color:var(--muted)}" +
   ".gone{margin:auto;padding:32px 16px;text-align:center;max-width:420px}";
@@ -178,7 +178,7 @@ function viewerHtml(
       ([href, label]) =>
         `<a href="${escapeHtml(href)}" download rel="nofollow noreferrer">${escapeHtml(label)}</a>`,
     )
-    .join("")}</nav></header>
+    .join("")}${motion?.mp4 ? "<span>앱 밖에서는 MP4로 보세요</span>" : ""}</nav></header>
 <main><iframe src="${escapeHtml(base)}/raw" sandbox="allow-scripts" referrerpolicy="no-referrer" title="${escapeHtml(title)}" data-testid="public-frame"></iframe></main>
 <footer>Agent Lee에서 공유됨 · ${escapeHtml(day(expiresAt))}까지 열려 있어요</footer></body></html>`;
 }

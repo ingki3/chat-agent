@@ -238,7 +238,7 @@ const read = <T>(schema: { parse: (v: unknown) => T }, a: Answer, key?: string):
   readWith(a, (body) => schema.parse(key === undefined ? body : field(body, key)));
 
 /** The `error` code of a refusal's body: a string in an object body, else none (the status code decides). */
-const errorField = (body: unknown): string | undefined => {
+export const errorField = (body: unknown): string | undefined => {
   const e = typeof body === "object" && body !== null ? (body as { error?: unknown }).error : undefined;
   return typeof e === "string" && e ? e : undefined;
 };
@@ -296,7 +296,7 @@ async function checkOuterRedirect(since: number, signal?: AbortSignal) {
  * now: the screens are covered until who it is has been read again — they stay after a failed read (#499), so the
  * answer alone does not take them away. One rule for every request that reads its answer's code.
  */
-function sessionRefused(status: number, error: string | undefined, url: string, account?: string) {
+export function sessionRefused(status: number, error: string | undefined, url: string, account?: string) {
   if (
     error !== "account_mismatch" &&
     ((status !== 401 && error !== "access_email_mismatch") || url.startsWith("/api/auth/"))

@@ -1178,7 +1178,7 @@ export class RunManager {
         const stored = all[k]!.data;
         if (stored.type === "tool_start") names.set(stored.callId, stored.name);
         if (e.data.type === "tool_start")
-          return { ...e, data: { ...e.data, input: callShown(e.data.name, e.data.input, kindOf) } };
+          return { ...e, data: { ...e.data, input: callShown(e.data.name, e.data.input, kindOf, true) } };
         // An answer to a call that read a document goes without its text (#545), one whose call is not here too.
         if (e.data.type === "tool_end" && stored.type === "tool_end")
           return {

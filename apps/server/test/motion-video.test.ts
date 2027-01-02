@@ -213,7 +213,8 @@ describe("a render through the worker account (the launcher and its browser are 
     expect(all.order).toEqual(["run", "gone", "clean"]);
     await all.renderer.close();
 
-    const some = rendererOf(2);
+    // (The last moment, which is in no frame, and two of them.)
+    const some = rendererOf(3);
     const stop = new AbortController();
     const r = some.renderer.render(some.job(stop.signal));
     await vi.waitFor(() => expect(some.held).toHaveBeenCalled(), { timeout: 5000 });

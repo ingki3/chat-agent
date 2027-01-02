@@ -8,6 +8,8 @@ import {
   CSRF_HEADER,
   type ArtifactDetail,
   type CreatePublicLinkResponse,
+  type ForkResponse,
+  type Message,
   type MessagePart,
   type MyArtifactsResponse,
   type Run,
@@ -21,7 +23,7 @@ import { loadConfig } from "../src/config.js";
 import { createTestDb } from "../src/db/client.js";
 import { fixtureComposer } from "../src/media/compose-run.js";
 import { RuntimeRegistry } from "../src/runtime/adapter.js";
-import { FakeRuntime, type FakeStep } from "../src/runtime/fake.js";
+import { defaultScript, FakeRuntime, type FakeStep } from "../src/runtime/fake.js";
 import { knownSecrets } from "../src/secrets/known.js";
 import { createFamily } from "./helpers/permission-matrix.js";
 import { syntheticSecret } from "./helpers/stored-name.js";
@@ -117,6 +119,19 @@ describe("made by the tools (C1 C2)", () => {
     expect(w.store.list(w.c.id)).toHaveLength(1);
   });
 
+  it("the scripted runtime of the tests reads the guide for a picture only, not for what tells of one", () => {
+    const calls = (text: string) =>
+      (defaultScript({ text } as Parameters<typeof defaultScript>[0], []) as FakeStep[]).flatMap((x) =>
+        "call" in x ? [x.call] : [],
+      );
+    expect(calls(`/artifact html 책\n${picture()}`)).toEqual(["motion_guide", "artifact_create"]);
+    for (const other of [
+      `/artifact code:html 책\n${picture()}`,
+      `/artifact html 책\n<!doctype html><p title='<meta name="motion" content="3">'>글</p>`,
+    ])
+      expect(calls(other)).toEqual(["artifact_create"]);
+  });
+
   it("any other page's card has no mark", async () => {
     const w = await world();
     const made = await w.turn({
@@ -185,6 +200,54 @@ it("its length in the detail and the list; a restored version and a fork's copy 
   const fork = await viewer.post(`/api/shares/${s.json<{ id: string }>().id}/fork`);
   expect(fork.statusCode, fork.body).toBe(201);
   expect(await listed(viewer)).toEqual([10]);
+  // Its card names the version copied (#774): once it is changed, the card of the answer that did is the one to play.
+  const copied = async (r: typeof fork) => {
+    const c = r.json<ForkResponse>().conversation.id;
+    const { items } = (await viewer.get(`/api/conversations/${c}/messages`)).json<{ items: Message[] }>();
+    return cards(items.at(-1)!.parts as MessagePart[]);
+  };
+  expect(await copied(fork)).toMatchObject([{ version: 3 }]);
+  // Any other document's card goes on naming none.
+  const page = w.make("<p>글</p>");
+  const other = await w.owner.post(`/api/artifacts/${page}/shares`, {
+    target: { audience: "users", userIds: [w.f.users.shared.id] },
+    mode: "live",
+  });
+  const plain = await copied(await viewer.post(`/api/shares/${other.json<{ id: string }>().id}/fork`));
+  expect(plain).toHaveLength(1);
+  expect(plain[0]).not.toHaveProperty("version");
+});
+
+it("the conversation read again has no page of a picture in it, other documents' as before (C6)", async () => {
+  const w = await world();
+  const create = (kind: string, content: string) => ({
+    call: "artifact_create",
+    input: { kind, title: "책", content },
+  });
+  const made = await w.turn(
+    create("html", picture("지어낸 글 하나")),
+    { call: "artifact_update", input: { artifactId: "$0.artifactId", content: picture("지어낸 글 둘") } },
+    create("html", "<p>다른 글</p>"),
+    create("code", picture("코드의 글")),
+    { call: "artifact_update", input: { artifactId: "$3.artifactId", content: picture("코드의 글") } },
+  );
+  const inputs = (parts: readonly { type: string }[]) =>
+    parts.flatMap((p) =>
+      p.type === "tool_call" ? [(p as unknown as { input: { content: string } }).input.content] : [],
+    );
+  const code = picture("코드의 글");
+  const others = ["<p>다른 글</p>", code, code];
+  // As it is stored, nothing is left out.
+  expect(inputs(made)).toEqual([picture("지어낸 글 하나"), picture("지어낸 글 둘"), ...others]);
+  const again = await w.owner.get(`/api/conversations/${w.c.id}/messages`);
+  expect(again.body).not.toContain("지어낸 글");
+  const answer = again.json<{ items: Message[] }>().items.at(-1)!;
+  expect(inputs(answer.parts)).toEqual(["[숨김]", "[숨김]", ...others]);
+  // Nor has an answer under way, as a screen that comes back to it reads it.
+  const run = w.db.$client.prepare("select id from runs").get() as { id: string };
+  const replay = w.app.runs!.eventsAfter(run.id, 0);
+  expect(JSON.stringify(replay)).not.toContain("지어낸 글");
+  expect(JSON.stringify(replay)).toContain("다른 글");
 });
 
 describe("its MP4", () => {
@@ -349,6 +412,7 @@ describe("its MP4", () => {
     expect(page).toContain('<span class="kind">움직이는 그림</span>');
     expect(page).toContain(`<a href="${at}/download?format=mp4" download`);
     expect(page).toContain("MP4 내려받기(1분쯤 걸려요)");
+    expect(page).toContain("앱 밖에서는 MP4로 보세요");
     expect(page).not.toContain("<script");
     const ask = () => w.as().get(`${at}/download?format=mp4`);
     const r = await ask();

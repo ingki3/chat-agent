@@ -1068,7 +1068,7 @@ export function ChatPage() {
         {/* The conversation's own re-read (every 60 s and on focus): its finance charts and tables are checked again
             with it (#306 replan RX1 — the same update contract as the answer's other parts). */}
         <RecheckTick.Provider value={recheckTick}>
-          <MotionPlay.Provider value={owner === false ? null : pictures}>
+          <MotionPlay.Provider value={owner ? pictures : null}>
             <div className="chat-main">{chat}</div>
           </MotionPlay.Provider>
         </RecheckTick.Provider>

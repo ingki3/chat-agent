@@ -4,13 +4,16 @@ import { MOTION_LIMITS } from "@agentlee/shared";
  * A moving picture (#758): an HTML version whose first line is the mark below — the one place its length is written.
  * Its page gives `window.motion = (t) => {…}`, which draws the picture at second `t`. Nothing of it is run to tell.
  */
-const HEAD = /^\s*<!doctype html>\s*<meta name="motion" content="([1-9][0-9]?)">/i;
+const HEAD = /^(\s*<!doctype html>\s*)<meta name="motion" content="([1-9][0-9]?)">/i;
+/** A mark begins in a page's first characters, this many; past them it is only text. */
+export const MOTION_WITHIN = 1000;
 /** As much of a page as says whether it is one (lists read no more of it). */
-export const MOTION_HEAD = 200;
+export const MOTION_HEAD = MOTION_WITHIN + 40;
 
 /** Its length in whole seconds, or undefined: any other HTML. By its text, so a restored or copied one is one too. */
 export function motionSeconds(content: string): number | undefined {
-  const n = Number(HEAD.exec(content.slice(0, MOTION_HEAD))?.[1]);
+  const [, before = "", seconds] = HEAD.exec(content.slice(0, MOTION_HEAD)) ?? [];
+  const n = before.length < MOTION_WITHIN ? Number(seconds) : 0;
   return n >= MOTION_LIMITS.minSeconds && n <= MOTION_LIMITS.maxSeconds ? n : undefined;
 }
 

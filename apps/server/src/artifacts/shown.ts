@@ -14,6 +14,7 @@ import { readMarkdown } from "../public-links/markdown-links.js";
 import { readSvg } from "../public-links/svg-links.js";
 import { OUR_TOOL_PREFIX } from "../runtime/lockdown.js";
 import { KNOWN_PLACEHOLDER, knownSecrets } from "../secrets/known.js";
+import { motionSeconds } from "./motion.js";
 
 /**
  * Whether a document would show a registered value (#423, #602): the text its own kind's page shows is read. `content`
@@ -124,19 +125,26 @@ export const kindIn =
  * registered; a stored row stays. Its text is judged, however long it is, by the kind a new document's call gives, or
  * by the changed document's own (`kindOf`). Where that kind takes no text or is not known, by every kind that is read:
  * such a call was refused, or is a copied conversation's, whose calls name the original's artifacts. `input`: what the
- * scrub left.
+ * scrub left. `again`: it is read from what is stored, not recorded — then a moving picture's page is left out of it, too
+ * (#758): a conversation opened again asks for that page only when its card is pressed.
  */
 export function callShown(
   name: string,
   input: unknown,
   kindOf: (artifactId: string) => ArtifactKind | undefined,
+  again = false,
 ): unknown {
   const tool = bare(name);
   if (tool === MEETING_NAMES_TOOL.name) return namesCall(input);
   const makes = tool === ARTIFACT_CREATE_TOOL.name;
   if (!makes && tool !== ARTIFACT_UPDATE_TOOL.name) return input; // these two names, no other tool's
-  if (!input || typeof input !== "object" || !knownSecrets.size()) return input;
+  if (!input || typeof input !== "object") return input;
   const call = input as { kind?: unknown; artifactId?: unknown; content?: unknown; slides?: unknown };
+  if (again && typeof call.content === "string" && motionSeconds(call.content)) {
+    const of = makes ? call.kind : kindOf(String(call.artifactId));
+    if (of === "html" || of === undefined) return withoutDocument(input);
+  }
+  if (!knownSecrets.size()) return input;
   const texts = textsOf(call.content);
   // A change that gives a kind was refused: its artifact is not asked for.
   const asks = !makes && texts.length > 0 && !("kind" in call) && typeof call.artifactId === "string";

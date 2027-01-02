@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { ACCOUNT_HEADER } from "@agentlee/shared";
-import { ApiError, servedName } from "../api.js";
+import { ApiError, errorField, servedName, sessionRefused } from "../api.js";
 import { useOutbox, type Outbox } from "../chat/outbox.js";
 import { saveBlob } from "../chat/visual/save.js";
 
@@ -16,8 +16,9 @@ export async function saveMp4(
   const headers: Record<string, string> = who.account ? { [ACCOUNT_HEADER]: who.account } : {};
   const res = await fetch(url, { credentials: "same-origin", redirect: "manual", headers });
   if (res.status !== 200 || res.headers.get("content-type") !== "video/mp4") {
-    const code = ((await res.json().catch(() => null)) as { error?: unknown } | null)?.error;
-    throw new ApiError(res.status, typeof code === "string" ? code : "unknown");
+    const code = errorField(await res.json().catch(() => null));
+    sessionRefused(res.status, code, url, who.account ?? undefined);
+    throw new ApiError(res.status, code ?? "unknown");
   }
   const file = await res.blob();
   if (!who.sure) throw new ApiError(0, "account_unsure");

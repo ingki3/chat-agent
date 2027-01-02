@@ -3,13 +3,17 @@ import { QueryClient } from "@tanstack/react-query";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, expect, it, vi } from "vitest";
 import { ACCOUNT_HEADER } from "@agentlee/shared";
-import { ApiError } from "../src/api.js";
+import { ApiError, setAccountMismatchHandler, setUnauthenticatedHandler } from "../src/api.js";
 import { AUTH_KEY, signedInAs } from "../src/App.js";
 import { Mp4Button, mp4ErrorText, saveMp4 } from "../src/artifacts/Mp4Button.js";
 import { Outbox } from "../src/chat/outbox.js";
 
 /** #758: when the MP4 of a moving picture is saved, and what is said when it is not. */
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.unstubAllGlobals();
+  setAccountMismatchHandler(() => {});
+  setUnauthenticatedHandler(() => {});
+});
 
 /** Account A's real outbox and sign-in; the file's answer held back. */
 async function pressed() {
@@ -65,6 +69,29 @@ it("confirmed again before the file comes: saved; a refusal says the server's co
   b.give(Response.json({ error: "export_busy" }, { status: 503 }));
   expect(await b.done).toBe("export_busy");
   expect(b.save).not.toHaveBeenCalled();
+});
+
+it("a refusal that names the sign-in has it read again, as any request's does; another does not", async () => {
+  const [lock, login] = [vi.fn(), vi.fn()];
+  setAccountMismatchHandler(lock);
+  setUnauthenticatedHandler(login);
+  const refused = async (status: number, error: string) => {
+    const t = await pressed();
+    lock.mockClear();
+    login.mockClear();
+    t.give(Response.json({ error }, { status }));
+    expect(await t.done).toBe(error);
+    expect(t.save).not.toHaveBeenCalled();
+    return [lock.mock.calls, login.mock.calls.length];
+  };
+  expect(await refused(409, "account_mismatch")).toEqual([[["A"]], 1]);
+  expect(await refused(401, "unauthenticated")).toEqual([[[undefined]], 1]);
+  for (const [status, error] of [
+    [403, "forbidden"],
+    [404, "not_found"],
+    [503, "export_busy"],
+  ] as const)
+    expect(await refused(status, error)).toEqual([[], 0]);
 });
 
 it("why there is none, by the code or by the status alone", () => {

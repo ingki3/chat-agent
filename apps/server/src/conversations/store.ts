@@ -248,7 +248,7 @@ export class ConversationStore {
     const shown = served.map((p, k) => {
       const as = stored[k]!;
       if (as.type === "tool_call") names.set(as.id, as.name);
-      if (p.type === "tool_call") return { ...p, input: callShown(p.name, p.input, kindOf) };
+      if (p.type === "tool_call") return { ...p, input: callShown(p.name, p.input, kindOf, true) };
       if (p.type === "tool_result" && as.type === "tool_result")
         return { ...p, output: readRecorded(takeCall(names, as.callId), p.output) };
       return p;

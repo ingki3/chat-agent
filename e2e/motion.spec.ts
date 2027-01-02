@@ -169,8 +169,14 @@ test("떠난 동안 끝난 답, 다른 탭이 부탁한 답, 새로 고침: 누�
   // This tab stays here and sends nothing.
   await c.say(made("다른 탭"));
   await c.over();
+  // Opened again: the answers it is read with have nothing of the pages drawn in them either (what was asked for has).
+  const read: Promise<{ items: { role: string }[] }>[] = [];
+  page.on("response", (r) => void (r.url().includes(`/${c.id}/messages`) && read.push(r.json())));
   await page.reload();
   await done(page, 3);
+  const answers = (await Promise.all(read)).flatMap((r) => r.items.filter((m) => m.role === "assistant"));
+  expect(JSON.stringify(answers).match(/"name":"[^"]*artifact_create"/g)?.length).toBeGreaterThanOrEqual(3);
+  for (const drawn of ["t.toFixed(1)", "for (;;)"]) expect(JSON.stringify(answers)).not.toContain(drawn);
   await expect(rests(page)).toHaveCount(3);
   await send(page, "그대로 쓸 수 있나요");
   await done(page, 4);
@@ -292,6 +298,54 @@ test("공유받은 대화에서는 링크 카드이고, 아티팩트 화면에�
   await expect(theirs.getByTestId("motion-card")).toHaveCount(0);
   await card.click();
   await expect(bar(theirs, "artifact-frame").says).toHaveText("3 / 3초", { timeout: 10_000 });
+  // The conversation's own address, its card there before whose it is: no more than a link then too.
+  let go = () => {};
+  const whose = new Promise<void>((r) => (go = r));
+  await theirs.route(`**/api/conversations/${c.id}`, async (route) => {
+    await whose;
+    await route.continue().catch(() => {});
+  });
+  await theirs.goto(`/c/${c.id}`);
+  await expect(card).toContainText("움직이는 그림 · 3초");
+  await expect(theirs.getByTestId("motion-card")).toHaveCount(0);
+  const told = theirs.waitForResponse(`**/api/conversations/${c.id}`);
+  go();
+  await told;
+  await theirs.waitForTimeout(300);
+  await expect(theirs.getByTestId("motion-card")).toHaveCount(0);
+  await ctx.close();
+});
+
+test("내 대화로 복사한 그림을 고치면 하나만 재생한다", async ({ page, baseURL, browser }) => {
+  const c = await open(page, baseURL!, made("복사할 그림"));
+  const ids = async (at: Page, conversation: string) =>
+    (
+      (await (await at.request.get(`/api/conversations/${conversation}/artifacts`)).json()) as {
+        items: { id: string }[];
+      }
+    ).items.map((a) => a.id);
+  const who = await newMember(browser, baseURL!, "motion-copy");
+  const shared = await page.request.post(`/api/artifacts/${(await ids(page, c.id))[0]!}/shares`, {
+    data: { target: { audience: "users", userIds: [who.id] }, mode: "live" },
+    headers: csrf(baseURL!),
+  });
+  expect(shared.ok(), await shared.text()).toBe(true);
+  const ctx = await browser.newContext({ baseURL: baseURL! });
+  const theirs = await ctx.newPage();
+  await signIn(theirs, baseURL!, who);
+  const fork = await theirs.request.post(`/api/shares/${((await shared.json()) as { id: string }).id}/fork`, {
+    headers: csrf(baseURL!),
+  });
+  const copy = ((await fork.json()) as { conversation: { id: string } }).conversation.id;
+  await theirs.goto(`/c/${copy}`);
+  await rests(theirs).click();
+  await expect(frames(theirs)).toHaveCount(1);
+  await theirs.getByRole("button", { name: "닫기" }).click();
+  await send(theirs, `/artifact-update ${(await ids(theirs, copy))[0]!} content\n${picture("고친 사본")}`);
+  await expect(frames(theirs)).toHaveAttribute("src", /\/v\/2\/raw$/, { timeout: 20_000 });
+  await expect(frames(theirs)).toHaveCount(1);
+  await expect(theirs.getByTestId("artifact-card")).toHaveCount(2);
+  await expect(theirs.getByTestId("motion-card")).toHaveCount(1);
   await ctx.close();
 });
 

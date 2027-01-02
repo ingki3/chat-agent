@@ -31,8 +31,8 @@ export type HtmlSink = {
    * node goes on past `t` on the page — an address reaching its end is not known to end there.
    */
   text: (t: string, link: string | undefined, cut?: boolean) => void;
-  /** An HTML element's name and attributes, in the tree's order (#591). */
-  element?: (name: string, attrs: readonly Attr[]) => void;
+  /** An HTML element's name and attributes, in the tree's order (#591), and the names it is in (`/html/body`). */
+  element?: (name: string, attrs: readonly Attr[], up: string) => void;
 };
 
 /** How a page was read: whether the meter stopped it, the work counted, and its `a` elements made and reached. */
@@ -438,8 +438,8 @@ function judge(attrs: Attr[]) {
 function walk(root: Doc, sink: HtmlSink): number {
   let reached = 0;
   const seen = new Set<Attr[]>();
-  const pending: { node: Item | null; link: { href: string | undefined } | undefined }[] = [
-    { node: root.first, link: undefined },
+  const pending: { node: Item | null; link: { href: string | undefined } | undefined; up: string }[] = [
+    { node: root.first, link: undefined, up: "" },
   ];
   while (pending.length) {
     const top = pending.at(-1)!;
@@ -452,7 +452,7 @@ function walk(root: Doc, sink: HtmlSink): number {
     if (node.kind === "text") sink.text(node.value, top.link?.href);
     else if (node.kind === "comment") sink.text(node.data, undefined);
     else if (node.kind === "element") {
-      if (node.namespaceURI === NS.HTML) sink.element?.(node.tagName, node.attrs);
+      if (node.namespaceURI === NS.HTML) sink.element?.(node.tagName, node.attrs, top.up);
       const j = judge(node.attrs);
       for (const v of j.urls) sink.attribute(v);
       if (sink.value && !seen.has(node.attrs)) {
@@ -461,8 +461,9 @@ function walk(root: Doc, sink: HtmlSink): number {
       }
       const isA = node.tagName === "a";
       if (isA) reached++;
-      if (node.content) pending.push({ node: node.content.first, link: undefined });
-      pending.push({ node: node.first, link: isA ? { href: j.href } : top.link });
+      const up = `${top.up}/${node.tagName}`;
+      if (node.content) pending.push({ node: node.content.first, link: undefined, up });
+      pending.push({ node: node.first, link: isA ? { href: j.href } : top.link, up });
     }
   }
   return reached;

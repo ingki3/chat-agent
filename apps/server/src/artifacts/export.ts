@@ -622,14 +622,16 @@ export class Renderer {
 
   /** Draws and photographs frames until `to` or the budget; where it stopped. */
   private async shoot(s: Session, f: FramesJob): Promise<number> {
+    const draw = async (n: number) => {
+      const expression = `Promise.resolve(window.motion(${n / MOTION_LIMITS.fps})).then(() => 1)`;
+      reply(Drawn, await s.send("Runtime.evaluate", { expression, awaitPromise: true }));
+    };
+    // The last moment is in no frame, and is where the page rests: an error there is a failure too.
+    await draw(f.to);
     const t0 = performance.now();
     let n = f.from;
     for (; n < f.to && (n === f.from || performance.now() - t0 < f.budgetMs); n++) {
-      const drawn = await s.send("Runtime.evaluate", {
-        expression: `Promise.resolve(window.motion(${n / MOTION_LIMITS.fps})).then(() => 1)`,
-        awaitPromise: true,
-      });
-      reply(Drawn, drawn);
+      await draw(n);
       const { data } = reply(Data, await s.send("Page.captureScreenshot", { format: "png" }));
       f.onFrame(n, Buffer.from(data, "base64"));
     }
