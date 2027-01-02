@@ -144,7 +144,7 @@ export function registerConversationRoutes(
   app.get<{ Params: IdParams }>("/api/conversations/:id", { config: conv("read") }, async (req, reply) => {
     const p = view(req);
     if (p === null) return deny(reply, 403, "forbidden");
-    const c = toConversation(store.get(req.params.id)!, !p);
+    const c = p ? toConversation(store.get(req.params.id)!, false) : store.own(req.params.id);
     // A shared viewer reads it, never the owner's chip or notices (#29).
     // Nor the schedule result marker (#56): it is the owner's, and may point past a snapshot's boundary.
     const out = p
@@ -166,7 +166,7 @@ export function registerConversationRoutes(
     if (body.title !== undefined) store.rename(req.params.id, body.title);
     if (body.pinned !== undefined) store.setPinned(req.params.id, body.pinned);
     if (body.researchMode !== undefined) store.setResearchMode(req.params.id, body.researchMode);
-    return reply.send(toConversation(store.get(req.params.id)!));
+    return reply.send(store.own(req.params.id));
   });
 
   // The fallback notice (#19, FR-12.6), taken atomically: only the caller that gets it shows it.
@@ -189,7 +189,7 @@ export function registerConversationRoutes(
       if (body.messageId !== undefined && typeof body.messageId !== "string")
         return reply.code(400).header("Cache-Control", "no-store").send({ error: "invalid_request" });
       store.clearNewResult(req.params.id, body.messageId);
-      return reply.header("Cache-Control", "no-store").send(toConversation(store.get(req.params.id)!));
+      return reply.header("Cache-Control", "no-store").send(store.own(req.params.id));
     },
   );
 
@@ -213,7 +213,7 @@ export function registerConversationRoutes(
       }
       // Nothing changes: not a change of the chip — its one-time fallback notice stays (#480).
       if (!isDeepStrictEqual(next, settingsOf(c))) store.setSettings(c.id, next);
-      return reply.header("Cache-Control", "no-store").send(toConversation(store.get(c.id)!));
+      return reply.header("Cache-Control", "no-store").send(store.own(c.id));
     },
   );
 

@@ -18,6 +18,7 @@ import {
   SetMeetingAdminRequest,
   SetMeetingNameRequest,
   SetMeetingTranslationRequest,
+  StartMeetingHereRequest,
   MeetingTranslationAccessQuery,
   StopMeetingRequest,
   type CreateMeetingResponse,
@@ -30,7 +31,7 @@ import { requestStillAllowed, watchAccess } from "../authz/resources.js";
 import { MEETING_STREAM_NUMBERS } from "../secrets/serialized.js";
 import { openSse } from "../sse.js";
 import { RunAccessDenied } from "../connections/access.js";
-import { toConversation } from "../conversations/store.js";
+import { settingsOf } from "../conversations/store.js";
 import { receive } from "../files/routes.js";
 import type { DefaultsService } from "../users/defaults.js";
 import { MeetingRefusal, type MeetingService } from "./service.js";
@@ -113,6 +114,7 @@ export function readCapped(
  * 회의록 모드 (#273 stage ②):
  * - `GET /api/meetings` — may the caller start one now, the recorder's settings, their recording if any
  * - `POST /api/meetings` — a meeting conversation and its recording (the tab gets its session token)
+ * - `POST /api/conversations/:id/meeting` — #724: the same in a conversation the caller has (it becomes the meeting's)
  * - `GET /api/meetings/:id` — its state; `GET /api/meetings/:id/transcript?since=` — the transcribed pieces
  * - `GET /api/meetings/:id/events` — the state and the whole transcript, live (stage ③)
  * - `PUT /api/meetings/:id/pieces/:seq` — one piece (the recording tab's session only)
@@ -203,8 +205,30 @@ export function registerMeetingRoutes(
           place: body.data.place,
         });
         return send(reply, 201, {
-          conversation: toConversation(made.conversation),
+          conversation: app.conversations!.own(made.conversation.id),
           meeting: meetings.view(made.conversation.id)!,
+          recorderSession: made.token,
+        } satisfies CreateMeetingResponse);
+      } catch (e) {
+        return refuse(reply, e);
+      }
+    },
+  );
+
+  app.post<{ Params: { id: string } }>(
+    "/api/conversations/:id/meeting",
+    { config: { resource: { kind: "conversation", action: "write" } } },
+    async (req, reply) => {
+      if (writable(reply)) return reply;
+      const body = StartMeetingHereRequest.safeParse(req.body ?? {});
+      if (!body.success) return send(reply, 400, { error: "invalid_request" });
+      const id = req.params.id;
+      try {
+        const start = { settings: settingsOf(app.conversations!.get(id)!), fallback: false };
+        const made = meetings.create(req.ctx.user!.id, start, body.data, id);
+        return send(reply, 201, {
+          conversation: app.conversations!.own(id),
+          meeting: meetings.view(id)!,
           recorderSession: made.token,
         } satisfies CreateMeetingResponse);
       } catch (e) {

@@ -314,6 +314,11 @@ const meeting = (f: Family) => {
   f.app.meetings!.setEnabled(true);
   return f.app.meetings!.recordStopped(f.users.owner.id);
 };
+/** #724: `owner`'s conversation shared with `shared` — a meeting may be started in it by `owner` alone, once unshared. */
+const meetingHere = (f: Family) => {
+  f.app.meetings!.setEnabled(true);
+  return conversation(f);
+};
 const meetingPiece = (f: Family) => ({ id: meeting(f), params: { seq: "1" } });
 /** Stage ④: a meeting of `owner` whose minutes failed (회의록 다시 만들기 starts another attempt). */
 const failedMeeting = (f: Family) => {
@@ -329,6 +334,19 @@ export const APP_MATRIX: MatrixRow[] = [
   // Stage ③'s live stream: the fixture's recording is over, so the owner's stream ends at once (its state, `end`).
   { route: "GET /api/meetings/:id/events", expect: OWNER_ONLY, fixture: meeting },
   { route: "POST /api/meetings/:id/stop", expect: OWNER_ONLY, fixture: meeting },
+  // #724: a meeting started in a conversation — its owner only; the fixture's is shared, so the owner is refused by that
+  // (where the tests have no transcription, by its absence).
+  {
+    route: "POST /api/conversations/:id/meeting",
+    expect: { ...OWNER_ONLY, owner: 503 },
+    fixture: meetingHere,
+    errors: {
+      owner: "meeting_unavailable",
+      shared: "forbidden",
+      admin: "forbidden",
+      stranger: "forbidden",
+    },
+  },
   // Stage ④: 회의록 다시 만들기 — the owner only (the failed attempt the page saw: 0).
   {
     route: "POST /api/meetings/:id/minutes",

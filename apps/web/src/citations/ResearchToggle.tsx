@@ -1,6 +1,7 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import type { Conversation } from "@agentlee/shared";
 import { conversations, errorText } from "../api.js";
+import { conversationChanged } from "../chat/reread.js";
 import "./citations.css";
 
 /**
@@ -12,7 +13,7 @@ export function ResearchToggle({ c }: { c: Conversation }) {
   const qc = useQueryClient();
   const toggle = useMutation({
     mutationFn: () => conversations.research(c.id, !c.researchMode),
-    onSuccess: (next) => qc.setQueryData(["conversation", c.id], next),
+    onSuccess: (next) => conversationChanged(qc, next, ["researchMode"]),
     onError: (e) => alert(errorText(e)),
   });
   const on = c.researchMode;

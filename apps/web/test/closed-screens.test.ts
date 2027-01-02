@@ -40,6 +40,12 @@ vi.mock("../src/Shell.js", () => ({ TopBar: () => null }));
 vi.mock("../src/Sidebar.js", () => ({ CONVERSATIONS_KEY: ["convs"], ConvMenu: () => null }));
 vi.mock("../src/chat/RuntimeChip.js", () => ({ RuntimeChip: () => null }));
 vi.mock("../src/meeting/Meeting.js", () => ({ MeetingStart: () => null, MeetingPanel: () => null }));
+vi.mock("../src/meeting/MeetingCard.js", () => ({
+  MeetingMenuItem: () => null,
+  MeetingOpen: () => null,
+  useNoMeeting: () => null,
+  useStartHere: () => false,
+}));
 vi.mock("../src/chat/stream.js", async (orig) => ({
   ...(await orig<object>()),
   useRunStream: () => ({ live: null, reconnect: () => {} }),

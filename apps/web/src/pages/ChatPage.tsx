@@ -65,7 +65,7 @@ import {
 import { CopyButton } from "../chat/CopyButton.js";
 import { handoverOf, SPEECH_NOTE, type Handover, type HandoverState } from "../chat/handover.js";
 import { useDropTarget } from "../chat/FileDrop.js";
-import { rereadQuery } from "../chat/reread.js";
+import { conversationChanged, rereadQuery } from "../chat/reread.js";
 import { listBusy, olderStep, type OlderAsk } from "../chat/older-pages.js";
 import {
   forgetReadsAfterEnd,
@@ -114,6 +114,14 @@ import { readOpen, retryUnlessClosed, useClosed } from "../closed.js";
 import { FileViewContext } from "../files/context.js";
 import { DiagramFixContext, type DiagramFix } from "../chat/diagram-fix.js";
 import { MeetingPanel, MeetingStart } from "../meeting/Meeting.js";
+import {
+  meetingCard,
+  MeetingMenuItem,
+  MeetingOpen,
+  StartHere,
+  useNoMeeting,
+  useStartHere,
+} from "../meeting/MeetingCard.js";
 import { holdReload, useHoldReload } from "../outer-login.js";
 import { recorder } from "../meeting/recorder.js";
 
@@ -658,7 +666,7 @@ export function ChatPage() {
   // A notification's link to the result message (`#m-<id>`, FR-8.4): older pages are loaded until it is there (a
   // result followed by many turns), then it is scrolled to — once per link. The search stops at a failed page (500,
   // 403 after a revoked share…) or after SEARCH_PAGES pages, and offers "다시 시도" (review #116).
-  const { hash } = useLocation();
+  const { hash, key: pressed } = useLocation();
   const target = hash.startsWith("#m-") ? hash.slice(3) : null;
   const found = !!target && !!list?.some((m) => m.id === target);
   const { hasNextPage, isFetching, isFetchNextPageError, fetchNextPage } = messages;
@@ -678,11 +686,12 @@ export function ChatPage() {
   // The link whose message was found once (review #116) — kept apart from whether it is in the list now (a regenerate,
   // an edit or later pages may take it out): a found link never searches again nor holds back later results.
   const [foundLink, setFoundLink] = useState<string | null>(null);
-  // Every link transition — another hash, the hash removed, the same hash again later — is a new link: its found,
-  // scrolled and stopped states start over (they are all keyed on this). Within one stay of a hash they persist
-  // across list refreshes (review #116).
-  const [linkGen, setLinkGen] = useState({ id, hash, n: 0 });
-  if (linkGen.id !== id || linkGen.hash !== hash) setLinkGen({ id, hash, n: linkGen.n + 1 });
+  // Every link transition — another hash, the hash removed, the same hash again (later, or pressed again: #724's
+  // 회의로 가기) — is a new link: its found, scrolled and stopped states start over (they are all keyed on this). Within
+  // one stay of a hash they persist across list refreshes (review #116).
+  const [linkGen, setLinkGen] = useState({ id, hash, pressed, n: 0 });
+  if (linkGen.id !== id || linkGen.hash !== hash || (hash && linkGen.pressed !== pressed))
+    setLinkGen({ id, hash, pressed, n: linkGen.n + 1 });
   const linkKey = `${linkKeyOf(id, hash)}@${linkGen.n}`;
   if (found && foundLink !== linkKey) setFoundLink(linkKey);
   const foundOnce = foundLink === linkKey;
@@ -800,9 +809,14 @@ export function ChatPage() {
       })
       .catch(() => {});
   }, [newResult, resultShown, linkOk, resultId, id, qc]);
+  /** #724: the panel that starts a meeting here, in the composer's place. */
+  const [startsMeeting, setStartsMeeting] = useState(false);
+  /** …why it cannot be opened now, as the composer says (`useNoMeeting`): for the menu. */
+  const [noMeeting, setNoMeeting] = useState<string | null>(null);
   const changeSettings = async (change: ChangeSettingsRequest) => {
-    const c = await conversations.changeSettings(id, change, outbox.account);
-    qc.setQueryData(["conversation", id], c);
+    await conversationChanged(qc, await conversations.changeSettings(id, change, outbox.account), [
+      "settings",
+    ]);
     setNotice(null);
   };
 
@@ -812,6 +826,11 @@ export function ChatPage() {
   // 회의록 모드 (#273 stage ③): the owner's meeting conversation has the meeting beside it (its bar, level and live
   // transcript) — questions are asked in the composer while it records.
   const meeting = conv.data?.kind === "meeting" && conv.data.owned === true;
+  // #724: its card among the messages, in its message's place; one without a card keeps its panel beside.
+  const cardId = meeting ? conv.data?.meetingCardId : undefined;
+  // (Its place is the conversation's word, not looked for in the list: that may be late, or not reach back to it.)
+  // Not known yet, or not read at all: nothing is offered to be changed. Once known, it stays so while read again.
+  const cardSeq = conv.data ? (conv.data.meetingCardSeq ?? 0) : Infinity;
   const chat = (
     <>
       <div className="thread" data-testid="thread" ref={scroller}>
@@ -845,8 +864,17 @@ export function ChatPage() {
                   </div>
                 )}
                 {shown?.map((m) =>
-                  m.role === "user" ? (
-                    <UserMessage key={m.id} m={m} canEdit={!busy} onEdit={edit} lastSeq={lastSeq} />
+                  m.id === cardId ? (
+                    meetingCard(m.id, id)
+                  ) : m.role === "user" ? (
+                    <UserMessage
+                      key={m.id}
+                      m={m}
+                      // What stands before the meeting's card is not changed: the card would go with it.
+                      canEdit={!busy && m.seq > cardSeq}
+                      onEdit={edit}
+                      lastSeq={lastSeq}
+                    />
                   ) : m.role === "system" ? (
                     <SystemMessage key={m.id} m={m} />
                   ) : m.role === "assistant" ? (
@@ -961,6 +989,17 @@ export function ChatPage() {
         conversation={conversationId}
         existingFiles={fileList.data}
         bigConversation={id}
+        meeting={
+          conv.data?.owned === true
+            ? {
+                c: conv.data,
+                opened: startsMeeting,
+                open: setStartsMeeting,
+                no: setNoMeeting,
+                selection: chatSettings,
+              }
+            : undefined
+        }
         research={
           conv.data?.owned === true
             ? {
@@ -982,7 +1021,19 @@ export function ChatPage() {
         {conv.data?.owned === true && <ResearchToggle c={conv.data} />}
         {conv.data && <ReferencesButton conversationId={conv.data.id} />}
         {/* Only the server-confirmed owner manages it (#52): a shared reader gets no menu, no share dialog. */}
-        {conv.data?.owned === true && <ConvMenu c={conv.data} onShare={openShare} />}
+        {conv.data?.owned === true && (
+          <ConvMenu c={conv.data} onShare={openShare}>
+            {(close) => (
+              <MeetingMenuItem
+                no={noMeeting}
+                onOpen={() => {
+                  close();
+                  setStartsMeeting(true);
+                }}
+              />
+            )}
+          </ConvMenu>
+        )}
         {shareWindow}
       </TopBar>
       {/* The conversation column keeps its place in every conversation (review r1 P2): a meeting found out once the
@@ -994,7 +1045,7 @@ export function ChatPage() {
         <RecheckTick.Provider value={recheckTick}>
           <div className="chat-main">{chat}</div>
         </RecheckTick.Provider>
-        {meeting && (
+        {meeting && !cardId && (
           <aside className="meeting-side" aria-label="회의" data-testid="meeting-side">
             <MeetingPanel conversationId={id} />
           </aside>
@@ -1310,8 +1361,9 @@ export function NewChatPage() {
     const chip = asRequest(sent.chip);
     await stillHere(sent);
     if (!mine) {
-      made = await (chip ? conversations.changeSettings(id, chip, outbox.account) : conversations.get(id));
-      qc.setQueryData(["conversation", id], made);
+      const c = await (chip ? conversations.changeSettings(id, chip, outbox.account) : conversations.get(id));
+      await conversationChanged(qc, c, ["settings"]);
+      made = c;
       await stillHere(sent);
     }
     const said = chip ?? asRequest(chipNow.current.byDefault);
@@ -1963,6 +2015,17 @@ function Composer(props: {
         noDiscussion: string | null;
       }
     | undefined;
+  /** #724: 🎙️ 회의 in the conversation `c`, its owner's. Absent: no button. */
+  meeting?:
+    | {
+        c: Conversation;
+        opened: boolean;
+        open: (on: boolean) => void;
+        /** Told why it cannot be opened now, or null. */
+        no: (why: string | null) => void;
+        selection: ChatSettings | null | undefined;
+      }
+    | undefined;
   /**
    * The new chat's target while it may go on with a conversation (#376 reviews 3 and 4, `NewChatTarget`): nothing is
    * sent while it is `reading` (or its chips are not in yet); the first send — or 🔬 question — waits for `check` right
@@ -2572,6 +2635,13 @@ function Composer(props: {
     return () => document.removeEventListener("visibilitychange", away);
   }, [talk, voice]);
   const canTalk = useDictationAccess();
+  const startsMeeting = useStartHere(props.meeting?.c.id, !!props.meeting?.opened);
+  const noMeeting = useNoMeeting({
+    spoken: talking || panel.open,
+    sending: sending || holding || checking,
+  });
+  const tellNoMeeting = props.meeting?.no;
+  useLayoutEffect(() => tellNoMeeting?.(noMeeting), [tellNoMeeting, noMeeting]);
   /** A start to listen is taken (`hears`): as drawn — 말하기 and 눌러서 말하기 are pressed only then — and at this moment. */
   const hearing = hears({ sending: sending || holding, checking, puttingBack, locked: outbox.locked });
   const hearsNow = () =>
@@ -2692,6 +2762,19 @@ function Composer(props: {
     title: props.blocked ?? (attach.uploading ? "파일을 다 올린 뒤에 보낼 수 있어요" : undefined),
     children: "보내기",
   };
+  // #724: in the composer's place, as the talking panel — what is written and attached stays here.
+  if (props.meeting && startsMeeting)
+    return (
+      <div className="composer">
+        <div key="box" className="box" role="group" aria-label="회의 시작" tabIndex={-1}>
+          <StartHere
+            c={props.meeting.c}
+            selection={props.meeting.selection}
+            onClose={() => props.meeting?.open(false)}
+          />
+        </div>
+      </div>
+    );
   if (panel.open) {
     const close = () => {
       voice.cancel();
@@ -2897,6 +2980,7 @@ function Composer(props: {
                 onClick={() => void startResearch("discussion")}
               />
             ))}
+          {props.meeting && <MeetingOpen onOpen={() => props.meeting?.open(true)} no={noMeeting} />}
           {stop ? (
             <GoingButton key="stop" onClick={stop}>
               ■ 중지

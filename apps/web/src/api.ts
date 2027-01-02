@@ -1401,6 +1401,12 @@ export const meetingsApi = {
         accountHeader(account),
       ),
     ),
+  /** #724: the same in a conversation this account has, on that conversation's own settings. */
+  startHere: async (id: string, langs: object, account?: string) =>
+    read(
+      CreateMeetingResponse,
+      await ask("POST", `/api/conversations/${enc(id)}/meeting`, langs, accountHeader(account)),
+    ),
   /** `signal`: the live panel's look after its stream failed gives up at its deadline or when the page goes. */
   view: async (id: string, signal?: AbortSignal) =>
     read(MeetingView, await ask("GET", `/api/meetings/${enc(id)}`, undefined, {}, signal)),
