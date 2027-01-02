@@ -10,7 +10,6 @@ import {
   FILE_LIMITS,
   type MediaSettings,
   type Run,
-  VIDEO_JOB_CODE_TEXT,
   type VideoJob,
 } from "@agentlee/shared";
 import { MEDIA_TOOLS, VIDEO_GENERATE_TOOL } from "@agentlee/mcp-tools/media";
@@ -3409,7 +3408,6 @@ describe("video_generate from a picture (#238, the first frame)", () => {
         job: { status: "expired", errorCode: "video_options_changed" },
       });
     }
-    expect(VIDEO_JOB_CODE_TEXT.video_options_changed).toContain("첫 장면");
     t.unsent();
   });
 

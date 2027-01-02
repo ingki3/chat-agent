@@ -96,7 +96,7 @@ export async function longTextsCarrySecret(
   let longest = 0;
   for (const v of values) {
     allow(v);
-    if (v.includes("\uFFFD")) inForms.fill(1); // what any broken sequence is read as
+    if (/[\uD800-\uDFFF\uFFFD]/.test(v)) inForms.fill(1); // in overlapping pieces, or unchecked
     shortest = Math.min(shortest, windowed(v).length);
   }
   const held = registry.copy(); // every value as it is matched: a long one in pieces

@@ -211,7 +211,7 @@ export function VideoCard({ jobId }: { jobId: string }) {
           className={job.status === "failed" ? "error small" : "muted small"}
           data-testid="video-card-reason"
         >
-          {videoEndText(job.errorCode, job.costUsd)}
+          {videoEndText(job.errorCode, job.costUsd, job.firstFrameFileId !== null)}
         </p>
       )}
       {notice?.kind === "changed" && (

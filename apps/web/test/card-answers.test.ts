@@ -595,6 +595,20 @@ describe("…each card's own (#725)", () => {
     expect(t.text()).not.toContain("승인할 수 있어요");
   });
 
+  it("영상: its model's choices changed — only a card with a picture speaks of the picture", async () => {
+    const ended = { status: "expired", errorCode: "video_options_changed" } as const;
+    for (const [firstFrameFileId, words] of [
+      [null, "모델이 이 길이·해상도·화면비를 더 지원하지 않거나"],
+      ["F", "모델이 이 길이·해상도·화면비나 첫 장면 그림을 더 지원하지 않거나"],
+    ] as const) {
+      const before = video({ ...ended, firstFrameFileId });
+      const t = await opened({ ...PRESSES["영상 승인"]!, was: "비용은 나가지 않았어요.", before });
+      expect(t.text()).toContain(`${words} 비용 상한을 정할 수 없게 돼 카드가 만료됐어요.`);
+      page!.unmount();
+      vi.restoreAllMocks();
+    }
+  });
+
   it("영상: what an approval sends — the version, and the picture of a card that has one", async () => {
     const sent: unknown[] = [];
     vi.stubGlobal("fetch", async (_url: string, init: RequestInit) => {

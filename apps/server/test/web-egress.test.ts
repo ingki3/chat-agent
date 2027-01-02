@@ -1166,6 +1166,41 @@ describe("a text too long to ask about at once (#238): answered as the one predi
     }
   });
 
+  it("values of any characters, whole and in part: found, or unchecked — never clean", async () => {
+    const part = TOKEN.slice(0, EGRESS_WINDOW - 1);
+    const [one, sameStart, sameEnd] = [0x1f600, 0x1f67f, 0x1fa00].map((c) => String.fromCodePoint(c)) as [
+      string,
+      string,
+      string,
+    ];
+    const bytes = (text: string) => Buffer.from(text).toString("latin1");
+    const answers = new Set<string>();
+    for (const [name, value, form] of [
+      ["end", `${part}${one}${HEXKEY}`, bytes(part + sameStart)],
+      ["start", `${HEXKEY}${one}${part}`, bytes(sameEnd + part)],
+      ["whole", `${part}${one}`, bytes(part + one)],
+      ["end, half", `${part}${one[0]}`, bytes(part + sameStart)],
+      ["start, half", `${one[1]}${part}`, bytes(sameEnd + part)],
+      ["broken", `${part}\uFFFD${HEXKEY}`, `${part}\xff`],
+    ] as const) {
+      const registry = new KnownSecrets();
+      registry.add(value, { fresh: true });
+      for (const o of [{ registry }, { registry: new KnownSecrets(), config: [value] }]) {
+        for (const [place, at] of Object.entries(PLACES))
+          for (const filler of [base64, FILL.bytes!]) {
+            const [before, after] = at(form);
+            const r = await judge(filler(before) + form + filler(after), o);
+            expect([r.whole, r.answer !== "clean"], `${name} / ${place}`).toEqual([true, true]);
+            answers.add(r.answer);
+          }
+        // What fits in one piece is answered, not refused.
+        expect((await judge(FILL.bytes!(piece), o)).answer, name).toBe("clean");
+        expect((await judge(base64(300) + form + base64(300), o)).answer, name).toBe("found");
+      }
+    }
+    expect([...answers].sort()).toEqual(["found", "unchecked"]);
+  });
+
   it("an ordinary picture's text is checked to the end at the real size; what cannot be is unchecked", async () => {
     const registry = new KnownSecrets();
     for (const v of SECRETS) registry.add(v, { fresh: true });
