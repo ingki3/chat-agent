@@ -1520,7 +1520,7 @@ export class McpService {
           });
           // The guard's refusal is told to the model as an ordinary failure; the log and the error list keep why.
           const shown: SkillResult =
-            !r.ok && r.code === "media_secret_blocked" ? { ok: false, code: "media_failed" } : r;
+            !r.ok && r.code === "media_secret_blocked" ? { ...r, code: "media_failed" } : r;
           // A fixed code only: never the prompt, the text, the voice or the file.
           record(r, "media.finished", { mediaCode: r.ok ? "media_ok" : r.code }, { listed: true });
           return speech && !shown.ok ? speechFailure(shown) : shown;

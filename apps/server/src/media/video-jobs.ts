@@ -24,7 +24,7 @@ import type { ConversationStore } from "../conversations/store.js";
 import { FileAddCancelledError, FileLimitError, StoreLinkError, type FileStore } from "../files/store.js";
 import { logEvent, type EventLogger } from "../logging.js";
 import type { PublishInput } from "../notifications/compose.js";
-import { carriesSecret, longTextsCarrySecret } from "../secrets/egress.js";
+import { carriesSecret, fileIsClean, longTextsCarrySecret } from "../secrets/egress.js";
 import { scrubKnown, scrubKnownDeep } from "../secrets/known.js";
 import { mediaRunKey, type UsageStore } from "../usage/store.js";
 import type { MediaBudget } from "./budget.js";
@@ -1641,6 +1641,12 @@ export class VideoJobs {
       if (signal.aborted || !this.get(row.id) || this.pastDeadline(row.id)) return;
       if (verdict !== "ok") {
         this.finish(row.id, verdict === "not_mp4" ? "video_not_mp4" : "video_store_failed");
+        return;
+      }
+      const clean = await fileIsClean(file, Object.values(this.o.secrets ?? {}), signal);
+      if (signal.aborted || !this.get(row.id) || this.pastDeadline(row.id)) return;
+      if (!clean) {
+        this.finish(row.id, "video_store_failed");
         return;
       }
       await this.store(settled, file, got);

@@ -18,7 +18,7 @@ import { conversations, messages, runs } from "../db/schema.js";
 import { FileAddCancelledError, FileLimitError, type FileStore } from "../files/store.js";
 import { logEvent, type EventLogger } from "../logging.js";
 import type { ErrorLog } from "../observability/errors.js";
-import { carriesSecret, longTextsCarrySecret } from "../secrets/egress.js";
+import { carriesSecret, fileIsClean, longTextsCarrySecret } from "../secrets/egress.js";
 import { scrubKnown, scrubKnownDeep } from "../secrets/known.js";
 import type { UsageStore } from "../usage/store.js";
 import type { MediaBudget } from "./budget.js";
@@ -659,17 +659,24 @@ export class MediaGenerator {
   }
 
   /**
-   * The whole body as it goes, by the one egress predicate (#743: with a picture turned upright; seconds for a large
-   * one). What is asked, with `again`, in the step that reserves (throws).
+   * The whole body of a request with a picture as it goes, by the one egress predicate (seconds for a large one). A
+   * refusal ends the call here, whatever changed meanwhile; what passed is looked at once more when the list of values
+   * grew during the look. Returned: what is asked, with `again`, in the step that reserves (throws).
    */
   private async checkBody(body: Record<string, unknown>, again: () => void): Promise<() => void> {
-    const checked = await longTextsCarrySecret([JSON.stringify(body)], {
-      config: Object.values(this.o.secrets ?? {}),
-    });
+    const text = JSON.stringify(body);
+    const look = async () => {
+      const { answer, grew } = await longTextsCarrySecret([text], {
+        config: Object.values(this.o.secrets ?? {}),
+      });
+      if (answer === "found") throw new MediaToolError("media_secret_blocked");
+      if (answer === "unchecked") throw new MediaToolError("media_reference_invalid", UNCHECKED);
+      return grew;
+    };
+    let grew = await look();
+    if (grew()) grew = await look();
     return () => {
-      if (checked.grew()) throw new MediaToolError("media_changed");
-      if (checked.answer === "found") throw new MediaToolError("media_secret_blocked");
-      if (checked.answer === "unchecked") throw new MediaToolError("media_reference_invalid", UNCHECKED);
+      if (grew()) throw new MediaToolError("media_changed");
       again();
     };
   }
@@ -814,7 +821,7 @@ export class MediaGenerator {
    */
   private headersCame(ctx: CallCtx, callId: string, res: Response): string | null {
     const raw = res.headers.get("x-generation-id");
-    const id = raw && GENERATION_ID.test(raw) ? raw : null;
+    const id = raw && GENERATION_ID.test(raw) && !this.secret([raw]) ? raw : null;
     if (id)
       this.write(ctx, "settle", () =>
         this.o.usage?.generationMedia(mediaRunKey(ctx.scope.runId, callId), id),
@@ -870,7 +877,7 @@ export class MediaGenerator {
     if (!bytes.length || bytes.length > FILE_LIMITS.bytes) throw new MediaToolError("media_failed");
     const kind = imageKindOf(bytes);
     if (!kind) throw new MediaToolError("media_unsupported_model");
-    const file = await this.store(ctx, bytes, kind, `image-${stamp(this.now())}.${kind}`);
+    const file = await this.store(ctx, bytes, kind, `image-${stamp(this.now())}.${kind}`, true);
     return {
       status: "ok",
       fileId: file.fileId,
@@ -1118,11 +1125,23 @@ export class MediaGenerator {
   }
 
   /** The bytes as a file of the conversation, linked to the run's reply (inside the store's write lock: `alive`). */
-  private async store(ctx: CallCtx, bytes: Buffer, kind: FileKind, name: string): Promise<MediaFileOut> {
+  private async store(
+    ctx: CallCtx,
+    bytes: Buffer,
+    kind: FileKind,
+    name: string,
+    /** Kept as it came from the provider: looked through for known secrets first. */
+    received = false,
+  ): Promise<MediaFileOut> {
     if (!ctx.alive()) throw new MediaToolError("media_cancelled");
     const tmp = ctx.store.tempFile();
     try {
       fs.writeFileSync(tmp, bytes, { flag: "wx", mode: 0o600 });
+      if (received) {
+        const clean = await fileIsClean(tmp, Object.values(this.o.secrets ?? {})).catch(() => undefined);
+        if (!clean)
+          throw new MediaToolError(clean === undefined ? "media_failed" : "media_secret_blocked", NOT_KEPT);
+      }
       const row = await ctx.store.addGenerated({
         userId: ctx.scope.userId,
         conversationId: ctx.scope.conversationId,
@@ -1156,6 +1175,10 @@ export class MediaGenerator {
   }
 }
 
+/** A picture made (and paid for) that was not stored. */
+const NOT_KEPT =
+  "그림을 만들었지만 저장하지 못했어요. 만든 비용은 나갔어요. 다시 만들지 말고 사용자에게 먼저 알리세요.";
+
 type ImageInput = { prompt: string; aspectRatio?: string; referenceFileIds?: string[] };
 type SpeechInput = { text: string; voice?: string; instructions?: string };
 type CallCtx = {
@@ -1184,7 +1207,7 @@ type Plan = {
   body: Record<string, unknown>;
   /** Every text of the request that leaves this server (the egress check). */
   texts: string[];
-  /** With a picture turned upright: whether what was checked still holds (throws), asked before the reservation. */
+  /** With a reference picture: whether what was checked still holds (throws), asked before the reservation. */
   again?: (() => void) | undefined;
   /** The call's cost upper bound (USD); null = none can be given (the call is refused). */
   bound: number | null;

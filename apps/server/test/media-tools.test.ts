@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -1153,8 +1154,7 @@ describe("media tools: review round 1 regressions (#246)", () => {
   });
 
   it("P2: references are sent without their metadata; a secret left in the pixels' bytes blocks the call", async () => {
-    const secret = "sk-SYNTHETIC0000refs0000secret246";
-    knownSecrets.add(secret, { fresh: true });
+    const secret = `refs${crypto.randomBytes(16).toString("hex")}`;
     let answer = pngWith([["tEXt", Buffer.from(`Comment\0${secret}`, "latin1")]]);
     const t = await start({
       fetchImpl: overriding({
@@ -1180,10 +1180,12 @@ describe("media tools: review round 1 regressions (#246)", () => {
     ]);
     const made2 = await t.send(conv.id, "/image 둘째 그림");
     const inPixels = String(outputOf(made2).fileId);
+    knownSecrets.add(secret, { fresh: true }); // known only after both were made
+    answer = solidPng(4, 4, [0, 0, 0]);
     const scope = await t.scopeOf(conv.id);
     expect(
-      (await t.app.media!.tools.run("image", scope, { prompt: "밝게", referenceFileIds: [withText] })).ok,
-    ).toBe(true);
+      await t.app.media!.tools.run("image", scope, { prompt: "밝게", referenceFileIds: [withText] }),
+    ).toMatchObject({ ok: true });
     const sent = t.posts().at(-1)!.body!.input_references as { image_url: { url: string } }[];
     const bytes = Buffer.from(sent[0]!.image_url.url.split(",")[1]!, "base64");
     expect(imageKindOf(bytes)).toBe("png");
@@ -2573,5 +2575,160 @@ describe("media tools: review round 6 — background recovery never blocks, only
     held = true;
     expect(recovery.retryNow()).toBe(true);
     expect(spy).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("what a provider sends back is looked through before it is kept (#754)", () => {
+  const value = () => `skSYNTHETIC${crypto.randomBytes(18).toString("hex")}0`;
+  const utf16 = (v: string) => Buffer.from(v, "utf16le");
+  const begin = async () => {
+    const now = {
+      answer: solidPng(4, 4, [0, 0, 0]) as Buffer,
+      usage: { cost: 0.04 } as { cost?: number },
+      id: undefined as string | undefined,
+    };
+    const t = await start({
+      fetchImpl: overriding({
+        [OPENROUTER_IMAGES_URL]: () =>
+          Response.json(
+            { data: [{ b64_json: now.answer.toString("base64") }], usage: now.usage },
+            { headers: now.id ? { "x-generation-id": now.id } : {} },
+          ),
+      }),
+    });
+    t.enable(
+      settingsWith(
+        { image: "fixture/image-one", speech: "fixture/voice-one" },
+        { perRunLimits: { image: 20, speech: 3, music: 1, video: 1, compose: 1 } },
+      ),
+    );
+    const scope = await t.scopeOf(t.app.conversations!.create(t.f.users.owner.id).id);
+    const make = () => t.app.media!.tools.run("image", scope, { prompt: "배" });
+    /** Stored files, and the temporary ones left. */
+    const files = () => [
+      (t.db.$client.prepare("SELECT count(*) n FROM files").get() as { n: number }).n,
+      fs.readdirSync(path.dirname(t.app.files!.tempFile())).length,
+    ];
+    const costs = () =>
+      t.db.$client
+        .prepare(
+          "SELECT media_settlement s, media_generation_id g FROM usage_records WHERE purpose = 'media' ORDER BY rowid",
+        )
+        .all();
+    return { ...t, now, scope, make, files, costs };
+  };
+  const NOT_KEPT = { ok: false, hint: expect.stringContaining("만든 비용은 나갔어요. 다시 만들지 말고") };
+  const BLOCKED = { ...NOT_KEPT, code: "media_secret_blocked" };
+
+  it("C4, C7: a picture is kept byte for byte, or not at all; the cost is recorded; why is told to the admin only", async () => {
+    const t = await begin();
+    t.now.answer = pngWith([
+      ["tEXt", Buffer.from("Software\0some maker", "latin1")],
+      ["caBX", crypto.randomBytes(40_000)],
+      ["eXIf", utf16("made by a machine")],
+    ]);
+    const ok = (await t.make()) as { ok: true; output: { fileId: string } };
+    expect(ok.ok).toBe(true);
+    const stored = fs.readFileSync(t.app.files!.pathOf(t.app.files!.get(ok.output.fileId)!));
+    expect(stored.equals(t.now.answer)).toBe(true);
+    const v = value();
+    knownSecrets.add(v, { fresh: true });
+    for (const [n, data] of [
+      Buffer.from(`Comment\0${v}`),
+      utf16(v),
+      utf16(v).swap16(),
+      Buffer.from(Buffer.from(v).toString("base64")),
+      Buffer.from(Buffer.from(v).toString("hex")),
+      Buffer.from(`x${v.slice(12, 28)}x`),
+    ].entries()) {
+      t.now.answer = pngWith([["tEXt", data]]);
+      const r = await t.make();
+      expect(r, String(n)).toMatchObject(BLOCKED);
+      expect(JSON.stringify(r)).not.toContain(v);
+    }
+    // As the agent calls it: an ordinary failure and what to do next.
+    const warned = vi.spyOn(t.app.log, "warn");
+    const { url } = await t.app.mcp!.endpoint();
+    const res = await fetch(url, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+        authorization: `Bearer ${t.app.runs!.mcpTokens.issue(t.scope)}`,
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "image_generate", arguments: { prompt: "배" } },
+      }),
+    });
+    const j = (await res.json()) as { result: { content: { text: string }[] } };
+    expect(JSON.parse(j.result.content[0]!.text)).toEqual({ error: "media_failed", hint: NOT_KEPT.hint });
+    expect(warned.mock.calls.at(-1)).toEqual([
+      expect.objectContaining({ mediaCode: "media_secret_blocked" }),
+      "media.finished",
+    ]);
+    const errs = await t.api(t.f.cookies.admin, "GET", "/api/admin/errors");
+    expect(errs.body).toContain("media_secret_blocked");
+    expect(errs.body + JSON.stringify(warned.mock.calls)).not.toContain(v);
+    expect(t.files()).toEqual([1, 0]);
+    expect(t.usageRows().map((r) => r.cost_usd)).toEqual(Array(8).fill(0.04));
+  });
+
+  it("C4, C5, C6: one that cannot be looked through to the end, or read: not kept, whatever is known of its cost", async () => {
+    const t = await begin();
+    const any = `${crypto.randomBytes(9).toString("hex")}\u{1F600}`;
+    t.now.answer = pngWith([["tEXt", Buffer.from("plain words ".repeat(20_000))]]);
+    const open = vi.spyOn(fs.promises, "open");
+    open.mockRejectedValueOnce(Object.assign(new Error("EIO"), { code: "EIO" }));
+    expect(await t.make()).toMatchObject({ ...NOT_KEPT, code: "media_failed" });
+    open.mockRestore();
+    knownSecrets.add(any, { fresh: true });
+    try {
+      expect(await t.make()).toMatchObject(BLOCKED);
+      t.now.usage = {};
+      expect(await t.make()).toMatchObject(BLOCKED);
+      t.now.id = "gen-plain-9";
+      expect(await t.make()).toMatchObject(BLOCKED);
+    } finally {
+      knownSecrets.remove(any);
+    }
+    expect(t.costs()).toEqual([
+      { s: "settled", g: null },
+      { s: "settled", g: null },
+      { s: "unconfirmed", g: null },
+      { s: "awaiting_cost", g: "gen-plain-9" },
+    ]);
+    expect(t.files()).toEqual([0, 0]);
+  });
+
+  it("C6: a generation's number is written down only when it may be; its cost is kept either way", async () => {
+    const t = await begin();
+    const v = `gen-${crypto.randomBytes(24).toString("hex")}`;
+    knownSecrets.add(v, { fresh: true });
+    for (const [id, usage] of [
+      ["gen-plain-1", {}],
+      [v, {}],
+      [v, { cost: 0.04 }],
+    ] as const) {
+      Object.assign(t.now, { id, usage });
+      expect((await t.make()).ok).toBe(true);
+    }
+    // A voice's as well: its number is how its cost is asked for, so the bound stays.
+    knownSecrets.add(FIXTURE_GENERATION_ID, { fresh: true });
+    try {
+      const r = await t.app.media!.tools.run("speech", t.scope, { text: "안녕" });
+      expect(r).toMatchObject({ ok: true, output: { costUsd: null } });
+    } finally {
+      knownSecrets.remove(FIXTURE_GENERATION_ID);
+    }
+    expect(t.costs()).toEqual([
+      { s: "awaiting_cost", g: "gen-plain-1" },
+      { s: "unconfirmed", g: null },
+      { s: "settled", g: null },
+      { s: "unconfirmed", g: null },
+    ]);
+    expect(t.requests.filter((q) => q.url.includes("/generation?"))).toEqual([]);
   });
 });

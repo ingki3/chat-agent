@@ -30,6 +30,7 @@ import {
   videoGet,
   videoStatusUrl,
 } from "../src/media/openrouter.js";
+import { UNCHECKED } from "../src/media/reference.js";
 import { stripImage } from "../src/media/strip.js";
 import type { Upright } from "../src/media/upright.js";
 import { VideoError, VideoJobs } from "../src/media/video-jobs.js";
@@ -3472,6 +3473,7 @@ describe("video_generate from a picture (#238, the first frame)", () => {
         expect(t.cards()).toBe(1);
         t.unsent();
         // The image tool judges a reference as it did.
+        t.now.image = undefined;
         const edit = await t.app.media!.tools.run("image", await t.scopeOf(t.conv), {
           prompt: "밝게",
           referenceFileIds: [up],
@@ -3910,8 +3912,33 @@ describe("video_generate from a picture (#238, the first frame)", () => {
         for (const x of [t.video, tools])
           (x as unknown as { o: { secrets: Record<string, string> } }).o.secrets = secrets;
       };
+      /** The tool called as the agent calls it: what the agent is told. */
+      const call = async (name: string, args: object) => {
+        const { url } = await t.app.mcp!.endpoint();
+        const res = await fetch(url, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            accept: "application/json, text/event-stream",
+            authorization: `Bearer ${t.app.runs!.mcpTokens.issue(scope)}`,
+          },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/call",
+            params: { name, arguments: args },
+          }),
+        });
+        const j = (await res.json()) as { result: { content: { text: string }[] } };
+        return JSON.parse(j.result.content[0]!.text) as object;
+      };
+      /** The codes of the admin's error list. */
+      const errors = () =>
+        (t.db.$client.prepare("SELECT code FROM error_log").all() as { code: string }[]).map((e) => e.code);
       return Object.assign(t, {
         w,
+        call,
+        errors,
         edits,
         edit,
         sentImages,
@@ -3947,7 +3974,7 @@ describe("video_generate from a picture (#238, the first frame)", () => {
       expect(t.sentPicture(1)).toEqual(t.w.out);
     });
 
-    it("C4: no note, 1, one that cannot be read, a WebP, a moving one: the same bytes, nothing turned or checked anew", async () => {
+    it("C4: no note, 1, one that cannot be read, a WebP, a moving one: the same bytes, nothing turned", async () => {
       const t = await world();
       const riff = (type: string, data: Buffer) => {
         const size = Buffer.alloc(4);
@@ -3983,7 +4010,7 @@ describe("video_generate from a picture (#238, the first frame)", () => {
         t.db.$client.prepare("UPDATE video_jobs SET status = 'failed' WHERE id = ?").run(card);
       }
       expect(t.w.turned).toEqual([]);
-      expect(bodies).not.toHaveBeenCalled();
+      expect(bodies).toHaveBeenCalledTimes(6);
       expect(checks).toHaveBeenCalledTimes(12); // a card and its approval each, as before
     });
 
@@ -4086,16 +4113,115 @@ describe("video_generate from a picture (#238, the first frame)", () => {
       expect(t.sentImages()).toHaveLength(2);
     });
 
-    it("C4: two with no note, 12 MB together, go as before", async () => {
+    it("C4: two with no note, 12 MB together, go as they are", async () => {
       const t = await world();
       // No text in them: as little to look through as may be.
       const large = [0, 1].map((n) => png(chunk("IDAT", Buffer.alloc(6 * 1024 * 1024, n))));
       const ids = [await t.picture(large[0]), await t.picture(large[1])];
-      const bodies = t.wholeBody();
+      // (The check of a body this long takes seconds: not looked at here.)
+      const bodies = t.wholeBody().mockImplementation(async () => () => {});
       expect((await t.edit(...ids)).ok).toBe(true);
       expect(t.sentImages().map((x, n) => x.equals(large[n]!))).toEqual([true, true]);
       expect(t.w.turned).toEqual([]);
-      expect(bodies).not.toHaveBeenCalled();
+      expect(bodies).toHaveBeenCalledTimes(1);
+    });
+
+    it("#754 C1: an edit goes exactly as it was looked through; a refusal there ends it, whatever changed meanwhile", async () => {
+      const t = await world();
+      const v = synthetic();
+      const marked = await t.picture(png(grouped(v)));
+      const plain = await t.picture(png());
+      const noisy = await t.picture(png(noise(200_000)));
+      const looked = t.wholeBody();
+      expect((await t.edit(marked, plain)).ok, "not known yet").toBe(true);
+      expect(looked).toHaveBeenCalledTimes(1);
+      expect(JSON.stringify(t.edits()[0]!.body)).toBe(JSON.stringify(looked.mock.calls[0]![0]));
+      expect(t.sentImages()).toEqual([png(grouped(v)), png()]);
+      const reserve = vi.spyOn(t.app.usageStore!, "reserveMedia");
+      const rows = t.usage();
+      const long = "가".repeat(16_384);
+      knownSecrets.add(v, { fresh: true });
+      expect(await t.edit(marked)).toMatchObject(SECRET);
+      expect(await t.edit(plain, marked)).toMatchObject(SECRET);
+      // A refusal stands, whatever the list is by then: no second look.
+      const copies = vi.spyOn(knownSecrets, "copy");
+      t.whileBody(() => {
+        knownSecrets.add(synthetic(), { fresh: true });
+        knownSecrets.remove(v);
+      });
+      expect(await t.edit(marked), "a refusal stands").toMatchObject(SECRET);
+      expect(copies).toHaveBeenCalledTimes(1); // one look takes one list
+      copies.mockRestore();
+      knownSecrets.add(v, { fresh: true });
+      // The admin saves the settings during the look: why it was refused is what is kept; what passed is `changed`.
+      const { settings } = t.app.media!;
+      const warned = vi.spyOn(t.app.log, "warn");
+      try {
+        for (const [id, code, shown] of [
+          [marked, "media_secret_blocked", { error: "media_failed" }],
+          [noisy, "media_reference_invalid", { error: "media_reference_invalid", hint: UNCHECKED }],
+          [plain, "media_changed", { error: "media_changed" }],
+        ] as const) {
+          if (id === noisy) knownSecrets.add(long, { fresh: true });
+          t.whileBody(() => settings.set({ ...settings.get() }));
+          const told = await t.call("image_generate", { prompt: "밝게", referenceFileIds: [id] });
+          expect(told, code).toMatchObject(shown);
+          knownSecrets.remove(long);
+          const [fields, event] = warned.mock.calls.at(-1)! as unknown as [object, string];
+          expect([event, fields]).toEqual(["media.finished", expect.objectContaining({ mediaCode: code })]);
+          expect(t.errors(), code).toContain(code);
+          expect(JSON.stringify([told, warned.mock.calls])).not.toContain(v);
+        }
+      } finally {
+        knownSecrets.remove(long);
+      }
+      expect(reserve).not.toHaveBeenCalled();
+      expect(t.usage()).toEqual(rows);
+      expect(t.edits()).toHaveLength(1);
+      expect(t.w.turned).toEqual([]);
+    });
+
+    it("#754 C2: once more when the list grew during the look, and no more; every picture again after it", async () => {
+      const t = await world();
+      const plain = await t.picture(png());
+      const late = synthetic();
+      const marked = await t.picture(png(grouped(late)));
+      const looks = vi.spyOn(knownSecrets, "copy"); // one look takes one list
+      t.whileBody(() => knownSecrets.add(synthetic(), { fresh: true }));
+      expect((await t.edit(plain)).ok, "another value came: looked at once more").toBe(true);
+      expect(looks).toHaveBeenCalledTimes(3); // and the picture that came back
+      const rows = t.usage();
+      const reserve = vi.spyOn(t.app.usageStore!, "reserveMedia");
+      t.whileBody(() => knownSecrets.add(late, { fresh: true }));
+      expect(await t.edit(marked), "this one's").toMatchObject(SECRET);
+      // One more value in each look.
+      looks.mockClear();
+      const grow = vi.spyOn(globalThis, "setImmediate").mockImplementation(((fn: () => void) => {
+        knownSecrets.add(synthetic(), { fresh: true });
+        return setTimeout(fn, 0);
+      }) as never);
+      expect(await t.edit(plain), "again in the second look").toMatchObject(CHANGED);
+      grow.mockRestore();
+      expect(looks).toHaveBeenCalledTimes(2);
+      looks.mockRestore();
+      t.whileBody(() => t.hide(plain));
+      expect(await t.edit(plain), "hidden").toMatchObject(INVALID);
+      t.show();
+      const stop = new AbortController();
+      t.whileBody(() => stop.abort());
+      const input = { prompt: "x", referenceFileIds: [plain] };
+      const stopped = t.app.media!.tools.run("image", await t.scopeOf(t.conv), input, {
+        signal: stop.signal,
+      });
+      expect(await stopped).toMatchObject({ code: "media_cancelled" });
+      const gone = await t.picture(png());
+      reserve.mockClear();
+      t.whileBody(() => t.lose(gone));
+      expect(await t.edit(gone), "its file gone").toMatchObject(INVALID);
+      expect(reserve).not.toHaveBeenCalled();
+      expect(t.usage()).toHaveLength(rows.length + 1); // the last picture's own
+      expect(t.edits()).toHaveLength(1);
+      expect((await t.edit(plain)).ok).toBe(true);
     });
 
     it("C6: an edit that may not go: seen before the turn, in the turned copy, in the whole body, or come meanwhile", async () => {
@@ -4108,8 +4234,11 @@ describe("video_generate from a picture (#238, the first frame)", () => {
         return v;
       };
       const lying = await t.picture(png(note(6)));
-      const v = fresh();
-      const before = await t.edit(await t.picture(inPixels(v, note(6))));
+      const v = synthetic();
+      const [stored, beside] = [await t.picture(inPixels(v, note(6))), await t.picture(png(grouped(v)))];
+      knownSecrets.add(v, { fresh: true });
+      t.now.image = undefined;
+      const before = await t.edit(stored);
       expect(before, "the stored one").toMatchObject(SECRET);
       expect(JSON.stringify(before)).not.toContain(v);
       expect(t.w.turned).toEqual([]);
@@ -4124,8 +4253,10 @@ describe("video_generate from a picture (#238, the first frame)", () => {
       t.w.during = () => knownSecrets.add(late, { fresh: true });
       expect(await t.edit(marked), "registered during the turn").toMatchObject(SECRET);
       t.w.during = () => {};
+      t.now.image = undefined;
       t.whileBody(() => knownSecrets.add(synthetic(), { fresh: true }));
-      expect(await t.edit(lying), "registered during the check").toMatchObject(CHANGED);
+      expect((await t.edit(lying)).ok, "registered during the check: once more").toBe(true);
+      t.server.requests.length = 0;
       // Configured values, too short for the registry.
       for (const [value, out] of [
         ["q7#Zk", inPixels("q7#Zk")],
@@ -4137,7 +4268,6 @@ describe("video_generate from a picture (#238, the first frame)", () => {
       }
       t.configure({});
       t.w.out = clean;
-      const beside = await t.picture(png(grouped(v)));
       expect(await t.edit(lying, beside), "the one beside it").toMatchObject(SECRET);
       t.unedited();
       expect((await t.edit(lying)).ok).toBe(true);
@@ -4528,5 +4658,170 @@ describe("new video models: their price names (#740)", () => {
     });
     expect(t.server.posts()).toHaveLength(0);
     expect(t.usage()).toHaveLength(0);
+  });
+});
+
+describe("a finished video is looked through before it is kept (#754)", () => {
+  afterEach(() => void vi.restoreAllMocks());
+  const MB = 1024 * 1024;
+  const value = () => `skSYNTHETIC${crypto.randomBytes(18).toString("hex")}0`;
+  /** The fixture video with one more box: `data` at `place`. */
+  const holding = (place: number, data: Buffer) => {
+    const base = fixtureMp4();
+    const inner = Buffer.concat([crypto.randomBytes(place - base.length - 8), data, Buffer.alloc(900)]);
+    const head = Buffer.alloc(8);
+    head.writeUInt32BE(inner.length + 8);
+    head.write("free", 4, "latin1");
+    return Buffer.concat([base, head, inner]);
+  };
+  const begin = async (o: { clock?: { t: number } } = {}) => {
+    const now = { content: fixtureMp4() as Buffer, cost: { cost: 0.8 } as { cost?: number } };
+    const server = fakeServer({
+      content: () => new Response(new Uint8Array(now.content), { headers: { "content-type": "video/mp4" } }),
+      poll: (id) => Response.json({ id, status: "completed", usage: now.cost }),
+    });
+    const t = await start({ server, ...o });
+    const files = () => (t.db.$client.prepare("SELECT count(*) n FROM files").get() as { n: number }).n;
+    /** A card approved and driven (`n` passes) to its end. */
+    const make = async (n?: number) => {
+      const { jobId, scope } = await t.card();
+      await t.approve(jobId, 0);
+      t.dueNow();
+      return { jobId, scope, job: await t.drive(jobId, n) };
+    };
+    /** Runs `act` as the next look at a finished video begins. */
+    const whileLooking = (act: () => void) => {
+      const open = fs.promises.open.bind(fs.promises);
+      vi.spyOn(fs.promises, "open").mockImplementationOnce(async (...a) => {
+        expect(path.basename(String(a[0]))).toBe("video.mp4");
+        act();
+        return open(...a);
+      });
+    };
+    const scratch = () => fs.readdirSync(path.join(t.dataDir, "video-scratch"));
+    return { ...t, now, files, make, whileLooking, scratch };
+  };
+  const NOT_KEPT = { status: "failed", errorCode: "video_store_failed" };
+
+  it("C5, C7: kept byte for byte, or not at all; the cost stays; the log says it, without the value", async () => {
+    const t = await begin();
+    const v = value();
+    t.now.content = holding(3 * MB, Buffer.from("made by a machine"));
+    const kept = (await t.make()).job;
+    expect(kept.status).toBe("done");
+    const stored = fs.readFileSync(t.app.files!.pathOf(t.app.files!.get(kept.fileId!)!));
+    expect(stored.equals(t.now.content)).toBe(true);
+    knownSecrets.add(v, { fresh: true });
+    const warned = vi.spyOn(t.app.log, "warn");
+    for (const [n, [place, data]] of (
+      [
+        [2000, Buffer.from(v)],
+        [MB - 20, Buffer.from(v)],
+        [MB - 20, Buffer.from(v, "utf16le")],
+        [MB + 100_000, Buffer.from(v)],
+      ] as [number, Buffer][]
+    ).entries()) {
+      t.now.content = holding(place, data);
+      const { jobId, job } = await t.make();
+      expect(job, String(n)).toMatchObject({ ...NOT_KEPT, costMicros: 800_000 });
+      expect(warned.mock.calls.at(-1)).toEqual([
+        expect.objectContaining({ videoJobId: jobId, videoCode: "video_store_failed" }),
+        "video.failed",
+      ]);
+    }
+    expect(JSON.stringify(warned.mock.calls)).not.toContain(v);
+    expect(t.usage().map((u) => u.s)).toEqual(Array(5).fill("settled"));
+    expect(t.files()).toBe(1);
+    expect(t.scratch()).toEqual([]);
+    // As every video's failure: not in the admin's error list.
+    expect(t.db.$client.prepare("SELECT code FROM error_log").all()).toEqual([]);
+  });
+
+  it("C5, C6: one that cannot be looked through to the end is not kept, with a cost and without", async () => {
+    const t = await begin();
+    const any = `${crypto.randomBytes(9).toString("hex")}\u{1F600}`;
+    t.now.content = holding(300_000, Buffer.from("x"));
+    knownSecrets.add(any, { fresh: true });
+    try {
+      expect((await t.make()).job).toMatchObject({ ...NOT_KEPT, costMicros: 800_000 });
+      t.now.cost = {};
+      expect((await t.make()).job).toMatchObject({ ...NOT_KEPT, costMicros: null });
+    } finally {
+      knownSecrets.remove(any);
+    }
+    expect(t.usage().map((u) => [u.s, u.e])).toEqual([
+      ["settled", expect.anything()],
+      ["unconfirmed", VEO_8S_MICROS],
+    ]);
+    expect(t.files()).toBe(0);
+  });
+
+  it("C5: a file that could not be read is no answer: fetched and looked through again later", async () => {
+    const t = await begin();
+    t.whileLooking(() => {
+      throw Object.assign(new Error("EIO"), { code: "EIO" });
+    });
+    const { jobId, job } = await t.make(1);
+    expect(job).toMatchObject({ status: "downloading", costMicros: 800_000, errorCode: null });
+    expect(t.due(jobId).failures).toBe(1);
+    expect(t.scratch()).toEqual([]);
+    t.dueNow();
+    expect(await t.drive(jobId)).toMatchObject({ status: "done", costMicros: 800_000 });
+    expect(t.usage().map((u) => u.s)).toEqual(["settled"]);
+  });
+
+  it("C5: gone, late or stopped while it is looked through: not kept; after a restart, by the list of then", async () => {
+    const clock = { t: Date.now() };
+    const t = await begin({ clock });
+    const a = await t.card();
+    await t.approve(a.jobId, 0);
+    t.whileLooking(() => t.app.conversations!.delete(a.scope.conversationId));
+    t.dueNow();
+    await t.video.tick();
+    await t.video.idle();
+    expect(t.video.get(a.jobId)).toBeUndefined();
+    expect(t.files()).toBe(0);
+    t.whileLooking(() => void (clock.t += 61 * 60_000));
+    expect((await t.make()).job).toMatchObject({
+      status: "failed",
+      errorCode: "video_timeout",
+      costMicros: 800_000,
+    });
+    const v = value();
+    t.now.content = holding(5000, Buffer.from(v));
+    let stopping: Promise<void> | undefined;
+    t.whileLooking(() => void (stopping = t.video.stop()));
+    const { jobId, job } = await t.make(1);
+    await stopping;
+    expect(job).toMatchObject({ status: "downloading", costMicros: 800_000 });
+    knownSecrets.add(v, { fresh: true });
+    const next = new VideoJobs({
+      db: t.db,
+      files: () => t.app.files,
+      conversations: t.app.conversations!,
+      keys: t.app.media!.keys,
+      settings: t.app.media!.settings,
+      budget: t.app.media!.budget,
+      usage: t.app.usageStore,
+      users: t.app.users!,
+      notifications: () => t.app.notifications,
+      probe: () => fixtureVideoProbe(),
+      dataDir: t.dataDir,
+      fetchImpl: t.server.fetchImpl,
+      now: () => clock.t,
+      limits: { tickMs: 3_600_000 },
+    });
+    next.start();
+    closers.push(() => next.stop());
+    await next.idle();
+    for (let i = 0; i < 3 && next.get(jobId)!.status !== "failed"; i++) {
+      t.dueNow();
+      await next.tick();
+      await next.idle();
+    }
+    expect(next.get(jobId)).toMatchObject({ ...NOT_KEPT, costMicros: 800_000 });
+    expect(t.usage().map((u) => u.s)).toEqual(["settled", "settled", "settled"]);
+    expect(t.files()).toBe(0);
+    expect(t.scratch()).toEqual([]);
   });
 });
