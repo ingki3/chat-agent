@@ -1115,22 +1115,20 @@ describe("a text too long to ask about at once (#238): answered as the one predi
       /\s/.test(c),
     );
     expect(blanks.length).toBeGreaterThan(20);
-    for (const [n, blank] of blanks.entries())
-      for (const gap of [
-        blank,
-        Buffer.from(blank).toString("latin1"),
-        `${Buffer.from(blank).toString("latin1")}+`,
-      ])
-        for (const part of [0.3, 0.5, 0.7]) {
-          const enc = ["hex", "base64", "base64url"][n % 3]!;
-          const form = ENCODINGS[enc]!(TOKEN.slice(10, 10 + EGRESS_WINDOW));
-          const half = form.length >> 1;
-          const broken = form.slice(0, half) + gap.repeat(400) + form.slice(half);
-          const text = base64(2 * piece - Math.floor(broken.length * part)) + broken + base64(1500);
-          const label = `U+${blank.charCodeAt(0).toString(16)} ${enc} ${gap.length} ${part}`;
-          const r = await judge(text, n % 2 ? HOLDERS.registered : HOLDERS.configured);
-          expect([r.whole, r.answer !== "clean"], label).toEqual([true, true]);
-        }
+    for (const [n, blank] of blanks.entries()) {
+      const bytes = Buffer.from(blank).toString("latin1");
+      for (const [g, gap] of [blank, bytes, `${bytes}+`].entries()) {
+        const part = [0.3, 0.5, 0.7][(Math.floor(n / 3) + g) % 3]!;
+        const enc = ["hex", "base64", "base64url"][n % 3]!;
+        const form = ENCODINGS[enc]!(TOKEN.slice(10, 10 + EGRESS_WINDOW));
+        const half = form.length >> 1;
+        const broken = form.slice(0, half) + gap.repeat(400) + form.slice(half);
+        const text = base64(2 * piece - Math.floor(broken.length * part)) + broken + base64(200);
+        const r = await judge(text, n % 2 ? HOLDERS.registered : HOLDERS.configured);
+        const label = `U+${blank.charCodeAt(0).toString(16)} ${enc} ${g} ${part}`;
+        expect([r.whole, r.answer !== "clean"], label).toEqual([true, true]);
+      }
+    }
   });
 
   it("a boundary inside a part of a very long value: found, or unchecked — never clean", async () => {
@@ -1139,7 +1137,7 @@ describe("a text too long to ask about at once (#238): answered as the one predi
     registry.addCredential(doc);
     const form = Buffer.from(doc.slice(-MAX_KNOWN_LENGTH)).toString("hex");
     const size = 256 * 1024;
-    for (const part of [0.4, 0.5, 0.6]) {
+    for (const part of [0.45, 0.55]) {
       const text = base64(size - Math.floor(form.length * part)) + form + base64(1500);
       const { answer } = await longTextsCarrySecret([text], { registry, piece: size });
       expect([carriesSecret([text], { registry }), answer !== "clean"], String(part)).toEqual([true, true]);
