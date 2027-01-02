@@ -69,13 +69,20 @@ async function show(view: ReactNode, qc = newCache()) {
     props.onClick();
     await tick();
   };
+  /** The page's one picture: loaded, or not (`onLoad`, `onError`). */
+  const image = async (event: "onLoad" | "onError") => {
+    const el = nodes().find((x) => x.nodeName === "IMG")!;
+    const k = Object.keys(el).find((x) => x.startsWith("__reactProps"))!;
+    (el as unknown as Record<string, Record<string, () => void>>)[k]![event]!();
+    await tick();
+  };
   const again = async () => {
     void qc.invalidateQueries();
     await tick();
   };
   const has = (id: string) => nodes().some((n) => n.attrs.get("data-testid") === id);
   await tick();
-  return { qc, tick, text, press, again, has };
+  return { qc, tick, text, press, image, again, has };
 }
 const held = <T>() => {
   let yes!: (v: T) => void;
@@ -131,6 +138,7 @@ const video = (over: Partial<VideoJob> = {}): VideoJob => ({
   resolution: "720p",
   aspectRatio: null,
   audio: false,
+  firstFrameFileId: null,
   estimateUsd: 1,
   costUsd: null,
   progress: null,
@@ -546,6 +554,88 @@ describe("…each card's own (#725)", () => {
       t.read.mockResolvedValue(next);
       await t.again();
       expect([t.text().includes(p.was), t.text().includes(LOST)], name).toEqual([true, false]);
+      page!.unmount();
+      vi.restoreAllMocks();
+    }
+  });
+
+  it("영상 with a picture: 승인 waits until the picture is on show, and says why; 닫기 does not wait", async () => {
+    const before = video({ firstFrameFileId: "F" });
+    const p = { ...PRESSES["영상 승인"]!, before };
+    const t = await opened(p);
+    t.act.mockResolvedValue(video({ status: "pending", version: 2, firstFrameFileId: "F" }));
+    expect(t.text()).toContain("그림이 보이면 승인할 수 있어요.");
+    await expect(t.press(p.button)).rejects.toThrow("locked");
+    await t.image("onError");
+    expect(t.text()).toContain("그림을 불러오지 못했어요. 그림이 보여야 승인할 수 있어요.");
+    await expect(t.press(p.button)).rejects.toThrow("locked");
+    const dismiss = vi
+      .spyOn(videoJobs, "dismiss")
+      .mockRejectedValue(new ApiError(503, "video_recovering", {}));
+    await t.press("닫기");
+    expect(dismiss).toHaveBeenCalledWith("V", 1);
+    await t.press("다시 불러오기");
+    await expect(t.press(p.button)).rejects.toThrow("locked");
+    await t.image("onLoad");
+    expect(t.text()).toContain("이 그림에서 시작해요. 승인하면 그림도 영상 모델에 보내요.");
+    await t.press(p.button);
+    // The card as pressed: its version and its picture.
+    expect(t.act.mock.calls).toEqual([["V", before]]);
+    expect(t.text()).toContain(p.now);
+  });
+
+  it("영상 with a picture, done: the picture gone — one line in its place, nothing of an approval", async () => {
+    const t = await opened({
+      ...PRESSES["영상 승인"]!,
+      was: "완성됐어요",
+      before: video({ status: "done", firstFrameFileId: "F" }),
+    });
+    await t.image("onError");
+    expect(t.text()).toContain("그림을 불러오지 못했어요.");
+    expect(t.text()).not.toContain("승인할 수 있어요");
+  });
+
+  it("영상: its model's choices changed — only a card with a picture speaks of the picture", async () => {
+    const ended = { status: "expired", errorCode: "video_options_changed" } as const;
+    for (const [firstFrameFileId, words] of [
+      [null, "모델이 이 길이·해상도·화면비를 더 지원하지 않거나"],
+      ["F", "모델이 이 길이·해상도·화면비나 첫 장면 그림을 더 지원하지 않거나"],
+    ] as const) {
+      const before = video({ ...ended, firstFrameFileId });
+      const t = await opened({ ...PRESSES["영상 승인"]!, was: "비용은 나가지 않았어요.", before });
+      expect(t.text()).toContain(`${words} 비용 상한을 정할 수 없게 돼 카드가 만료됐어요.`);
+      page!.unmount();
+      vi.restoreAllMocks();
+    }
+  });
+
+  it("영상: what an approval sends — the version, and the picture of a card that has one", async () => {
+    const sent: unknown[] = [];
+    vi.stubGlobal("fetch", async (_url: string, init: RequestInit) => {
+      sent.push(JSON.parse(String(init.body)));
+      return Response.json(video());
+    });
+    try {
+      await videoJobs.approve("V", video({ version: 3 }));
+      await videoJobs.approve("V", video({ version: 4, firstFrameFileId: "F" }));
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    expect(sent).toEqual([{ version: 3 }, { version: 4, firstFrameFileId: "F" }]);
+  });
+
+  it("영상 with a picture: refused with the card in the answer — the reason is said, the card stays", async () => {
+    const before = video({ firstFrameFileId: "F" });
+    const p = { ...PRESSES["영상 승인"]!, before };
+    for (const [code, words] of [
+      ["video_frame_unseen", "첫 장면 그림이 보이는 화면에서만 승인할 수 있어요."],
+      ["video_frame_recheck", "다시 승인해 주세요(아직 보내지 않았어요)."],
+    ] as const) {
+      const t = await opened(p);
+      await t.image("onLoad");
+      t.act.mockRejectedValue(new ApiError(409, code, { error: code, job: before }));
+      await t.press(p.button);
+      expect([t.text().includes(words), t.text().includes(p.was)], code).toEqual([true, true]);
       page!.unmount();
       vi.restoreAllMocks();
     }

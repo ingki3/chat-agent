@@ -5,11 +5,13 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  ACCOUNT_HEADER,
   type ArtifactDetail,
   CitationNotePart,
   type MessagePart,
   CreateConversationShareRequest,
   CSRF_HEADER,
+  SharedByMeResponse,
   SharedView,
   UpdateShareRequest,
   type Message,
@@ -32,6 +34,7 @@ import { CitationStore } from "../src/citations/store.js";
 import { projectEvent, projectPart } from "../src/shares/projection.js";
 import { notifyResultSubscribers } from "../src/shares/notify.js";
 import { remapParts } from "../src/shares/fork.js";
+import { ShareStore } from "../src/shares/store.js";
 import { snippetKey } from "../src/citations/store.js";
 import { citationNote } from "../src/citations/checker.js";
 import { knownSecrets } from "../src/secrets/known.js";
@@ -2362,6 +2365,129 @@ describe("read receipts — 열람 확인 (#52, FR-14.6)", () => {
     expect((await mine()).views).toHaveLength(1);
     // The viewer never sees receipts (the share itself is the owner's).
     expect((await w.viewer.get(`/api/shares/${w.share.id}`)).statusCode).toBe(403);
+  });
+});
+
+describe("내가 공유한 것 — every share I made, in pages (#738)", () => {
+  type W = Awaited<ReturnType<typeof start>>;
+  const page = async (who: W["owner"], cursor?: string | null) => {
+    const r = await who.get(`/api/shared-by-me${cursor ? `?cursor=${encodeURIComponent(cursor)}` : ""}`);
+    expect(r.statusCode).toBe(200);
+    return SharedByMeResponse.parse(r.json());
+  };
+  const family = { target: { audience: "family" }, mode: "live" };
+
+  it("gives them newest first, 50 at a time, none missed or twice — ones made at once, turned off and of artifacts too", async () => {
+    const w = await start();
+    const c = w.app.conversations!.create(w.f.users.owner.id, { title: "대화" });
+    const t = await w.say(c.id, "질문");
+    const { artifact } = w.app.artifacts!.create(w.artifactScope(c.id, t.run.id), {
+      kind: "html",
+      title: "표",
+      content: "<p>1</p>",
+    });
+    // Eight by eight in the same millisecond: the ends of both pages are among them. Written at once, not by requests.
+    let now = 0;
+    const store = new ShareStore(w.db, () => now);
+    const made = store.atomically(() =>
+      Array.from({ length: 120 }, (_, i) => {
+        now = 1_000 + Math.floor(i / 8);
+        return store.create({
+          ownerId: w.f.users.owner.id,
+          itemKind: i % 10 ? "conversation" : "artifact",
+          itemId: i % 10 ? c.id : artifact.id,
+          conversationId: c.id,
+          target: { audience: "family" },
+          mode: "live",
+          boundaryMessageId: null,
+          snapshot: [],
+        }).id;
+      }),
+    );
+    expect((await w.owner.send("DELETE", `/api/shares/${made[119]}`)).statusCode).toBe(200);
+
+    const one = await page(w.owner);
+    const two = await page(w.owner, one.nextCursor);
+    const three = await page(w.owner, two.nextCursor);
+    expect([one, two, three].map((p) => p.items.length)).toEqual([50, 50, 20]);
+    expect(three.nextCursor).toBeNull();
+    const all = [one, two, three].flatMap((p) => p.items);
+    expect(new Set(all.map((s) => s.id))).toEqual(new Set(made));
+    expect(all.map((s) => s.createdAt)).toEqual(all.map((s) => s.createdAt).sort((a, b) => b - a));
+    expect(all.filter((s) => s.revokedAt !== null).map((s) => s.id)).toEqual([made[119]]);
+    expect(all.filter((s) => s.itemKind === "artifact")).toHaveLength(12);
+    for (const s of all) expect(s.title).toBe(s.itemKind === "artifact" ? "표" : "대화");
+  });
+
+  it("is the signed-in account's own: no one else's, none without a sign-in, never stored", async () => {
+    const w = await start();
+    const c = w.app.conversations!.create(w.f.users.owner.id, { title: "대화" });
+    await w.share(c.id, { target: { audience: "users", userIds: [w.f.users.shared.id] }, mode: "live" });
+    const r = await w.owner.get("/api/shared-by-me");
+    expect(r.headers["cache-control"]).toBe("no-store");
+    expect(r.json().items).toHaveLength(1);
+    // The one it reaches, and one it does not.
+    const reached = async (who: W["owner"]) => (await who.get("/api/shared-with-me")).json().items.length;
+    expect([await reached(w.viewer), await reached(w.stranger)]).toEqual([1, 0]);
+    for (const who of [w.viewer, w.stranger])
+      expect(await page(who)).toEqual({ items: [], nextCursor: null });
+    const bare = await w.app.inject({ url: "/api/shared-by-me", headers: { host: "localhost:3000" } });
+    expect(bare.statusCode).toBe(401);
+    // A page opened as another account (this browser's sign-in changed meanwhile).
+    const stale = await w.app.inject({
+      url: "/api/shared-by-me",
+      headers: {
+        host: "localhost:3000",
+        cookie: w.f.cookies.owner,
+        [ACCOUNT_HEADER]: w.f.users.stranger.id,
+      },
+    });
+    expect([stale.statusCode, stale.json().error]).toEqual([409, "account_mismatch"]);
+    for (const bad of ["x", "1", "1:", ":a", "1:a b", "1:a:b"])
+      expect((await w.owner.get(`/api/shared-by-me?cursor=${encodeURIComponent(bad)}`)).statusCode).toBe(400);
+  });
+
+  it("gives each share the title of what it shows: an artifact renamed since a snapshot of it has both", async () => {
+    const w = await start();
+    const c = w.app.conversations!.create(w.f.users.owner.id, { title: "대화" });
+    const t = await w.say(c.id, "질문");
+    const at = w.artifactScope(c.id, t.run.id);
+    const { artifact } = w.app.artifacts!.create(at, { kind: "html", title: "옛 표", content: "<p>1</p>" });
+    const share = async (mode: string) =>
+      (await w.owner.send("POST", `/api/artifacts/${artifact.id}/shares`, { ...family, mode })).json<Share>();
+    const old = await share("snapshot");
+    w.app.artifacts!.update(at, artifact.id, { title: "새 표", content: "<p>2</p>" });
+    const now = await share("live");
+    const { items } = await page(w.owner);
+    expect(new Map(items.map((s) => [s.id, s.title]))).toEqual(
+      new Map([
+        [old.id, "옛 표"],
+        [now.id, "새 표"],
+      ]),
+    );
+  });
+
+  it("masks a secret registered after the share in the titles of conversations and artifacts", async () => {
+    const w = await start();
+    const late = `sk-ant-mine${crypto.randomUUID().replaceAll("-", "")}`;
+    const c = w.app.conversations!.create(w.f.users.owner.id, { title: `보고서 ${late}` });
+    const t = await w.say(c.id, "질문");
+    const { artifact } = w.app.artifacts!.create(w.artifactScope(c.id, t.run.id), {
+      kind: "html",
+      title: `문서 ${late}`,
+      content: "<p>1</p>",
+    });
+    await w.share(c.id, family);
+    expect((await w.owner.send("POST", `/api/artifacts/${artifact.id}/shares`, family)).statusCode).toBe(201);
+    try {
+      knownSecrets.add(late);
+      const { items } = await page(w.owner);
+      expect(items.map((s) => s.itemKind).sort()).toEqual(["artifact", "conversation"]);
+      expect(JSON.stringify(items)).not.toContain(late);
+      for (const s of items) expect(s.title).toMatch(s.itemKind === "artifact" ? /^문서 \S/ : /^보고서 \S/);
+    } finally {
+      knownSecrets.remove(late);
+    }
   });
 });
 

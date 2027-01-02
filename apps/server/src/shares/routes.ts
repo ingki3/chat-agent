@@ -3,12 +3,14 @@ import {
   CreateArtifactShareRequest,
   CreateConversationShareRequest,
   IncomingSharesQuery,
+  SharedByMeQuery,
   ShareSubscriptionRequest,
   UpdateShareRequest,
   type ForkResponse,
   type IncomingSharesResponse,
   type Share,
   type ShareAudience,
+  type SharedByMeResponse,
   type SharedView,
   type SharesResponse,
   type ShareTargetsResponse,
@@ -29,6 +31,8 @@ import { meetingPrivate } from "../meetings/private.js";
 
 /** Resource kind of one share: its owner manages it (`share`), the accounts it reaches read it (`read`). */
 export const SHARE_KIND = "share";
+/** How many of my shares one answer of `GET /api/shared-by-me` holds. */
+const MINE_PAGE = 50;
 
 const STATUS: Record<ShareError["code"], number> = {
   invalid_share_target: 400,
@@ -58,6 +62,7 @@ const fail = (reply: FastifyReply, status: number, error: string) =>
  * - `GET /api/shares/:id/view` — the shared item through the projection (owner: the preview; viewer: read-only)
  * - `GET /api/shares/:id/events` — SSE kept open while the share reaches the caller; closed the moment it stops
  * - `GET /api/shared-with-me?q=` — what is shared with the caller (search: titles and projected text only)
+ * - `GET /api/shared-by-me?cursor=` — the shares the caller made, newest first, 50 at a time (#738)
  * - `GET /api/share-targets` — family accounts to share with (ids and names: there is no email anywhere here)
  * - `POST /api/shares/:id/fork` — "이어서 대화하기" (#52): the caller's projection copied into a conversation of theirs
  * - `PUT /api/shares/:id/subscription` — a viewer's "새 결과 알림 받기" for a shared schedule-result conversation (#52)
@@ -450,6 +455,24 @@ export function registerShareRoutes(
         .search(req.ctx.user!.id, q.q || undefined)
         .map((s) => sharing.incoming(s, req.ctx.user!.id));
       return reply.header("Cache-Control", "no-store").send({ items } satisfies IncomingSharesResponse);
+    },
+  );
+
+  app.get(
+    "/api/shared-by-me",
+    { config: { noResource: "lists only the shares the caller made (no id: only the session's user)" } },
+    async (req, reply) => {
+      const q = parse(SharedByMeQuery, req.query, reply);
+      if (!q) return reply;
+      const [at, id] = q.cursor ? (q.cursor.split(":") as [string, string]) : [];
+      const after = at !== undefined && id !== undefined ? { createdAt: Number(at), id } : undefined;
+      const rows = store.madeBy(req.ctx.user!.id, MINE_PAGE + 1, after);
+      const items = rows.slice(0, MINE_PAGE);
+      const last = rows.length > MINE_PAGE ? items.at(-1) : undefined;
+      return reply.header("Cache-Control", "no-store").send({
+        items: items.map((s) => ({ ...toShare(s), title: sharing.incoming(s).title })),
+        nextCursor: last ? `${last.createdAt}:${last.id}` : null,
+      } satisfies SharedByMeResponse);
     },
   );
 

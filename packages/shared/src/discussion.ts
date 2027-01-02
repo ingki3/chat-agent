@@ -2,7 +2,7 @@ import { z } from "zod";
 import { ResearchErrorCode, ResearchStatus } from "./research.js";
 
 /**
- * 토론 (#665, #721, docs/decisions/discussion.md): three to five people, each caring about something else, write a first
+ * 토론 (#665, #721, docs/decisions/discussion.md): three to ten people, each caring about something else, write a first
  * opinion on their own, ask each other (`@이름:`), answer, and revise, saying what changed; a moderator then sums up how
  * the opinions moved. The result is that course itself — not a better answer, and nothing in it is fact-checked. It is a
  * job of the 깊이 조사 engine (`research_jobs.kind`): the same routes, statuses, limits of one job at a time and restarts.
@@ -17,14 +17,12 @@ export const DISCUSSION_LIMITS = {
   wrapUpMs: 10_000,
   concurrency: 3,
   minPeople: 3,
-  maxPeople: 5,
+  maxPeople: 10,
   /** Fewer finished first opinions than this, and there is no discussion. */
   minFirst: 2,
-  /** What one may ask, and what one is given to answer. */
+  /** What one may ask, and what one is given to answer (more, where everyone's first is: `received`). */
   asks: 3,
   answers: 6,
-  /** What one takes (a guess, shown before the approval). */
-  estimateMinutes: 2,
   nameChars: 20,
   careChars: 200,
   bodyChars: 1500,
@@ -53,39 +51,115 @@ export const nameKey = (s: string) =>
  * One line of 1–`n` characters (code points) with something to see on it, kept as written but for the spaces at its
  * ends. A line break or a control character is refused, not turned into a space: what is checked is what is kept.
  */
-const line = (n: number) =>
+const line = (n: number, why: string) =>
   z
     .string()
-    .refine((s) => !/[\p{Cc}\u2028\u2029]/u.test(s), "one line")
+    .refine((s) => !/[\p{Cc}\u2028\u2029]/u.test(s), why)
     .trim()
-    .refine((s) => nameKey(s) !== "" && Array.from(s).length <= n);
+    .refine((s) => nameKey(s) !== "" && Array.from(s).length <= n, why);
+const NAME_RULE = `이름은 ${DISCUSSION_LIMITS.nameChars}자까지 한 줄로 적어 주세요. @와 콜론(:)은 쓸 수 없어요.`;
+const CARE_RULE = `중요하게 보는 것은 ${DISCUSSION_LIMITS.careChars}자까지 한 줄로 적어 주세요.`;
 
-/** The people of a discussion as written — the one rule of the card's edits, the approval and the model's plan (C3). */
+/** How many one may be. */
+const Count = z.number().int().min(1).max(DISCUSSION_LIMITS.maxPeople);
+
+/**
+ * The people of a discussion as written — the one rule of the card's edits, the approval and the model's plan (C3). One
+ * may be several (`count`, #721 C11): they are looked at as they will talk (`cast`). What is refused says what to change.
+ */
 export const DiscussionPeople = z
   .array(
     z
       .object({
         /** Without an `@` or a colon: between those two a question's names are read (#721). */
-        name: line(DISCUSSION_LIMITS.nameChars).refine((s) => !/[@＠:：]/.test(s), "no @ or colon"),
+        name: line(DISCUSSION_LIMITS.nameChars, NAME_RULE).refine((s) => !/[@＠:：]/.test(s), NAME_RULE),
         /** What this person cares about. */
-        care: line(DISCUSSION_LIMITS.careChars),
-        /** The one who is asked to object. */
+        care: line(DISCUSSION_LIMITS.careChars, CARE_RULE),
+        /** The one who is asked to object, however many that one is. */
         against: z.boolean(),
+        /** None (a page from before): one. */
+        count: Count.optional(),
       })
       .strict(),
   )
-  .min(DISCUSSION_LIMITS.minPeople)
-  .max(DISCUSSION_LIMITS.maxPeople)
-  .refine((ps) => new Set(ps.map((p) => nameKey(p.name))).size === ps.length, "names must differ")
-  .refine((ps) => ps.filter((p) => p.against).length === 1, "exactly one objects");
+  .superRefine((ps, ctx) => {
+    const message = refusal(ps);
+    if (message) ctx.addIssue({ code: "custom", message });
+  });
 export type DiscussionPeople = z.infer<typeof DiscussionPeople>;
+
+export const headcount = (ps: DiscussionPeople) => ps.reduce((n, p) => n + (p.count ?? 1), 0);
+/** `no`: which one of several this is (#721 C12) — kept beside the name, which stays as it was written. */
+type Named = { name: string; no?: number | undefined };
+/** The one name shown, compared and told to the model: made of the two (masked) parts here, and never kept. */
+export const personName = (p: Named) => (p.no ? `${p.name} ${p.no}` : p.name);
+/** Everyone who will talk: of one who is several, each by a number. Never more than may. */
+export function cast(ps: DiscussionPeople): (Omit<DiscussionPeople[number], "count"> & Named)[] {
+  const all: ReturnType<typeof cast> = [];
+  for (const { name, care, against, count = 1 } of ps)
+    for (let no = 1; no <= count && all.length < DISCUSSION_LIMITS.maxPeople; no++)
+      all.push({ name, care, against, ...(count > 1 ? { no } : {}) });
+  return all;
+}
+/** What one is called by with others, without the number: of one of several the name, of any other what is before one. */
+const unnumbered = (p: Named) => (p.no ? nameKey(p.name) : /^(.+) \d+$/.exec(nameKey(p.name))?.[1]);
+
+function refusal(ps: DiscussionPeople): string | undefined {
+  const { minPeople, maxPeople, nameChars } = DISCUSSION_LIMITS;
+  const n = headcount(ps);
+  if (!(n >= minPeople && n <= maxPeople))
+    return `사람은 모두 합쳐 ${minPeople}~${maxPeople}명이어야 해요. 지금은 ${n}명이에요.`;
+  // Nobody is made of a count that is none, whatever they come to: its own rule has refused it.
+  if (!ps.every((p) => Count.optional().safeParse(p.count).success)) return undefined;
+  if (ps.filter((p) => p.against).length !== 1) return "반대는 한 사람만 맡을 수 있어요.";
+  for (const { name, count = 1 } of ps) {
+    const room = nameChars - ` ${count}`.length;
+    if (count > 1 && Array.from(name).length > room)
+      return `"${name}": 뒤에 번호가 붙으니 이름을 ${room}자까지로 줄여 주세요.`;
+  }
+  const all = cast(ps);
+  const names = all.map(personName);
+  const keys = names.map(nameKey);
+  for (const [i, name] of names.entries()) {
+    const own = unnumbered(all[i]!);
+    // `@이름:` is all who have it with a number (C13): nobody else has it without — nor, beside several, by hand.
+    const by = all.findIndex((x, j) => keys[j] === own || (x.no && !all[i]!.no && unnumbered(x) === own));
+    const both = keys.indexOf(keys[i]!) < i ? [name] : by >= 0 ? [names[by]!, name] : undefined;
+    if (both)
+      return `이름이 겹쳐요: ${both.map((x) => `"${x}"`).join(", ")}. 한쪽을 다른 이름으로 적어 주세요.`;
+  }
+  return undefined;
+}
+
+/** Who is asked by one name together (#721 C13), of everyone as shown: two or more who differ by a number alone. */
+export function groupsOf<P extends Named>(people: readonly P[]): { name: string; of: P[] }[] {
+  const keys = people.map((p) => nameKey(personName(p)));
+  const by = people.map(unnumbered);
+  return [...new Set(by)].flatMap((one) => {
+    const of = people.filter((_, i) => by[i] === one);
+    // (Names written with a number can become one later, or that of another: then it is nobody's.)
+    const apart = new Set(of.map((p) => nameKey(personName(p)))).size === of.length;
+    return one !== undefined && of.length > 1 && apart && !keys.includes(one) ? [{ name: one, of }] : [];
+  });
+}
+
+/** What one of this many takes (a guess, shown before the approval). */
+export const estimateMinutes = (people: number) =>
+  Math.max(2, Math.ceil(people / DISCUSSION_LIMITS.concurrency));
 
 /** The plan as stored and shown. Its texts are not measured again: a masked one may be longer than what was written. */
 export const DiscussionPlan = z.object({
   title: z.string().min(1),
   mode: DiscussionMode,
   people: z.array(
-    z.object({ id: z.string().min(1).max(16), name: z.string(), care: z.string(), against: z.boolean() }),
+    z.object({
+      id: z.string().min(1).max(16),
+      name: z.string(),
+      care: z.string(),
+      against: z.boolean(),
+      /** Of one who is several alone (`personName`). */
+      no: Count.optional(),
+    }),
   ),
   estimateMinutes: z.number().int().min(1),
 });
@@ -164,7 +238,32 @@ export type DiscussionJob = z.infer<typeof DiscussionJob>;
 /** A question as the one it was asked of has it. `id`: who asked, and which part of what was written. */
 export type DiscussionQuestion = { id: string; from: string; text: string };
 
-/** What `person` was asked: `mine` to answer (everyone's first question before anyone's second), `over` too many. */
+/**
+ * What `from` asks `to` at once, as questions to who wrote them, each by who gets it: one of all of a group (`groupsOf`)
+ * who can be asked is one, by their one name or each by their own (C13). The three one may ask (`splitAsk`) and the
+ * card's sum are both counted here alone.
+ */
+export function questionsTo(
+  to: readonly string[],
+  from: string,
+  people: readonly ({ id: string } & Named)[],
+  out: ReadonlySet<string>,
+): string[][] {
+  const whole = groupsOf(people)
+    .map((g) => g.of.map((p) => p.id).filter((id) => id !== from && !out.has(id)))
+    .filter((ids) => ids.every((id) => to.includes(id)));
+  return [...new Set(to.map((id) => whole.find((ids) => ids.includes(id)) ?? id))].map((q) => [q].flat());
+}
+/** How many questions `a` asks. */
+export const questionsOf = (
+  a: DiscussionAsk,
+  ...by: [people: readonly ({ id: string } & Named)[], out: ReadonlySet<string>]
+) => a.parts.reduce((n, p) => n + questionsTo(p.to, a.person, ...by).length, 0);
+
+/**
+ * What `person` was asked: `mine` to answer (everyone's first question before anyone's second — all of those, however
+ * many talk), `over` too many.
+ */
 export function received(asks: readonly DiscussionAsk[], person: string) {
   const all = asks.flatMap((a, who) =>
     a.parts
@@ -173,7 +272,8 @@ export function received(asks: readonly DiscussionAsk[], person: string) {
       .map(({ q }, nth) => ({ q, nth, who })),
   );
   const qs = all.sort((a, b) => a.nth - b.nth || a.who - b.who).map((x) => x.q);
-  return { mine: qs.slice(0, DISCUSSION_LIMITS.answers), over: qs.slice(DISCUSSION_LIMITS.answers) };
+  const most = Math.max(DISCUSSION_LIMITS.answers, asks.length - 1);
+  return { mine: qs.slice(0, most), over: qs.slice(most) };
 }
 
 /** The questions `a` has no answer to, and what is said of each. */
@@ -194,7 +294,7 @@ export function shownOf(list: readonly { status: DiscussionTurn["status"] }[]): 
 /** Whether what one wrote of what changed says that nothing did. */
 export const unchanged = (changed: string) => /^[\s*"'“‘]*없음/.test(changed);
 
-const COUNT = ["", "하나", "둘", "셋", "넷", "다섯"];
+const COUNT = ["", "하나", "둘", "셋", "넷", "다섯", "여섯", "일곱", "여덟", "아홉", "열"];
 /** How many say their opinion moved; nothing when nobody says so and not everyone says it stayed. */
 export function movedText(turns: readonly DiscussionTurn[]): string {
   const all = turns.filter((t) => t.round === 3);

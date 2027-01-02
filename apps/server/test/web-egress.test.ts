@@ -19,8 +19,8 @@ import { McpTokens } from "../src/isolation/tokens.js";
 import { sanitizeRecord } from "../src/logging.js";
 import { McpService, SKILL_NET_BOOT, skillPolicy } from "../src/mcp/service.js";
 import type { SkillResult } from "@agentlee/mcp-tools";
-import { carriesSecret, EGRESS_WINDOW, SEARCH_DECOY } from "../src/secrets/egress.js";
-import { knownSecrets } from "../src/secrets/known.js";
+import { carriesSecret, EGRESS_WINDOW, longTextsCarrySecret, SEARCH_DECOY } from "../src/secrets/egress.js";
+import { KnownSecrets, knownSecrets, MAX_KNOWN_LENGTH } from "../src/secrets/known.js";
 import {
   blockedByEgress,
   duckDuckGoProvider,
@@ -1036,4 +1036,196 @@ describe("web_search → Google News: redirects are refused, not followed (revie
       }
     },
   );
+});
+
+describe("a text too long to ask about at once (#238): answered as the one predicate answers it whole, or unchecked", () => {
+  // The same made-up bytes at every run: a fixed set of cases, each meaning something of its own.
+  const made = (n: number) => crypto.createHash("shake256", { outputLength: n }).update("made up").digest();
+  const base64 = (n: number) => made(n).toString("base64").slice(0, n);
+  const FILL: Record<string, (n: number) => string> = {
+    base64,
+    "base64, half of it one character": (n) => base64(n).replace(/[A-Za-e]/g, "+"),
+    bytes: (n) => made(n).toString("latin1"),
+    prose: (n) => "a plain note, with words; ".repeat(Math.ceil(n / 26)).slice(0, n),
+  };
+  const piece = 1024;
+  const registered = new KnownSecrets();
+  for (const v of SECRETS) registered.add(v, { fresh: true });
+  const HOLDERS = {
+    registered: { registry: registered },
+    configured: { registry: new KnownSecrets(), config: SECRETS },
+  };
+  const judge = async (text: string, o: Parameters<typeof longTextsCarrySecret>[1]) => ({
+    whole: carriesSecret([text], o),
+    answer: (await longTextsCarrySecret([text], { ...o, piece })).answer,
+  });
+  const same = (r: { whole: boolean; answer: string }, label: string) =>
+    expect(r.answer !== "clean", `${label}: ${r.answer}`).toBe(r.whole || r.answer === "unchecked");
+
+  /** Where a form stands: at either end of the text, and around the first boundary. */
+  const PLACES: Record<string, (form: string) => [before: number, after: number]> = {
+    first: () => [0, 1200],
+    "right before the boundary": (f) => [Math.max(0, piece - f.length), 300],
+    "across the boundary": (f) => [piece - (f.length >> 1), 300],
+    "right after the boundary": () => [piece, 300],
+    last: () => [piece + 300, 0],
+  };
+  for (const [fill, filler] of Object.entries(FILL))
+    it(`every encoding at the ends and around a boundary: ${fill}`, async () => {
+      const payloads = Object.entries(PAYLOADS);
+      let n = 0;
+      for (const [e, enc] of Object.entries(ENCODINGS)) {
+        for (const [place, at] of Object.entries(PLACES)) {
+          const [p, payload] = payloads[n % payloads.length]!;
+          const form = enc(payload);
+          const [before, after] = at(form);
+          const r = await judge(
+            filler(before) + form + filler(after),
+            n++ % 2 ? HOLDERS.registered : HOLDERS.configured,
+          );
+          same(r, `${p} / ${e} / ${place}`);
+          if (fill === "base64" && !/[\s\\%]/.test(form))
+            expect(r.answer, `${p} / ${e} / ${place}`).not.toBe("unchecked");
+        }
+        // One character short of a window.
+        const near = enc(`${TOKEN.slice(0, 7)}~${TOKEN.slice(8, 15)}`);
+        same(await judge(filler(piece - 9) + near + filler(300), HOLDERS.registered), `near / ${e}`);
+      }
+      // A value that is not ASCII, as it is and as its bytes.
+      const korean = PAYLOADS["korean window"]!;
+      for (const form of [korean, Buffer.from(korean).toString("latin1")])
+        for (const [place, at] of Object.entries(PLACES)) {
+          const [before, after] = at(form);
+          const r = await judge(filler(before) + form + filler(after), HOLDERS.registered);
+          expect([r.whole, r.answer !== "clean"], `korean / ${place}`).toEqual([true, true]);
+        }
+    });
+
+  it("a form of no fixed length: found, or unchecked — never clean", async () => {
+    const answers = new Set<string>();
+    for (const [enc, payload] of [
+      ["hex", TOKEN.slice(10, 10 + EGRESS_WINDOW)],
+      ["base64", TOKEN],
+      ["base64url", HEXKEY],
+    ] as const)
+      for (const gap of [1, 5, 40]) {
+        const form = [...ENCODINGS[enc]!(payload)].join("+".repeat(gap));
+        for (const part of [0.1, 0.5, 0.9]) {
+          const at = Math.max(0, 2 * piece - Math.floor(form.length * part));
+          const r = await judge(base64(at) + form + base64(300), HOLDERS.registered);
+          expect(r.whole, `${enc} ${gap}`).toBe(true);
+          expect(r.answer, `${enc} ${gap} ${part}`).not.toBe("clean");
+          answers.add(r.answer);
+        }
+      }
+    // A short value, its escaped forms many times as long.
+    const value = TOKEN.slice(0, EGRESS_WINDOW);
+    const one = new KnownSecrets();
+    one.add(value, { fresh: true });
+    for (const enc of ["json \\uXXXX", "python \\U", "js \\u{X}"])
+      for (const part of [0.1, 0.5, 0.9]) {
+        const form = ENCODINGS[enc]!(value);
+        const text = base64(piece - Math.floor(form.length * part)) + form + base64(300);
+        const r = await judge(text, { registry: one });
+        expect([r.whole, r.answer !== "clean"], `${enc} ${part}`).toEqual([true, true]);
+      }
+    expect([...answers].sort()).toEqual(["found", "unchecked"]);
+  });
+
+  it("a boundary inside a form, however it is broken up: found, or unchecked — never clean", async () => {
+    const blanks = Array.from({ length: 0x10000 }, (_, c) => String.fromCharCode(c)).filter((c) =>
+      /\s/.test(c),
+    );
+    expect(blanks.length).toBeGreaterThan(20);
+    for (const [n, blank] of blanks.entries()) {
+      const bytes = Buffer.from(blank).toString("latin1");
+      for (const [g, gap] of [blank, bytes, `${bytes}+`].entries()) {
+        const part = [0.3, 0.5, 0.7][(Math.floor(n / 3) + g) % 3]!;
+        const enc = ["hex", "base64", "base64url"][n % 3]!;
+        const form = ENCODINGS[enc]!(TOKEN.slice(10, 10 + EGRESS_WINDOW));
+        const half = form.length >> 1;
+        const broken = form.slice(0, half) + gap.repeat(Math.ceil(600 / gap.length)) + form.slice(half);
+        const text = base64(2 * piece - Math.floor(broken.length * part)) + broken + base64(200);
+        const r = await judge(text, n % 2 ? HOLDERS.registered : HOLDERS.configured);
+        const label = `U+${blank.charCodeAt(0).toString(16)} ${enc} ${g} ${part}`;
+        expect([r.whole, r.answer !== "clean"], label).toEqual([true, true]);
+      }
+    }
+  });
+
+  it("a boundary inside a part of a very long value: found, or unchecked — never clean", async () => {
+    const registry = new KnownSecrets();
+    const doc = JSON.stringify({ note: "a".repeat(MAX_KNOWN_LENGTH), more: "가나다라마바사아".repeat(2048) });
+    registry.addCredential(doc);
+    const form = Buffer.from(doc.slice(-MAX_KNOWN_LENGTH)).toString("hex");
+    const size = 256 * 1024;
+    for (const part of [0.45, 0.55]) {
+      const text = base64(size - Math.floor(form.length * part)) + form + base64(1500);
+      const { answer } = await longTextsCarrySecret([text], { registry, piece: size });
+      expect([carriesSecret([text], { registry }), answer !== "clean"], String(part)).toEqual([true, true]);
+    }
+  });
+
+  it("values of any characters, whole and in part: found, or unchecked — never clean", async () => {
+    const part = TOKEN.slice(0, EGRESS_WINDOW - 1);
+    const [one, sameStart, sameEnd] = [0x1f600, 0x1f67f, 0x1fa00].map((c) => String.fromCodePoint(c)) as [
+      string,
+      string,
+      string,
+    ];
+    const bytes = (text: string) => Buffer.from(text).toString("latin1");
+    const answers = new Set<string>();
+    for (const [name, value, form] of [
+      ["end", `${part}${one}${HEXKEY}`, bytes(part + sameStart)],
+      ["start", `${HEXKEY}${one}${part}`, bytes(sameEnd + part)],
+      ["whole", `${part}${one}`, bytes(part + one)],
+      ["end, half", `${part}${one[0]}`, bytes(part + sameStart)],
+      ["start, half", `${one[1]}${part}`, bytes(sameEnd + part)],
+      ["broken", `${part}\uFFFD${HEXKEY}`, `${part}\xff`],
+    ] as const) {
+      const registry = new KnownSecrets();
+      registry.add(value, { fresh: true });
+      for (const o of [{ registry }, { registry: new KnownSecrets(), config: [value] }]) {
+        for (const [place, at] of Object.entries(PLACES))
+          for (const filler of [base64, FILL.bytes!]) {
+            const [before, after] = at(form);
+            const r = await judge(filler(before) + form + filler(after), o);
+            expect([r.whole, r.answer !== "clean"], `${name} / ${place}`).toEqual([true, true]);
+            answers.add(r.answer);
+          }
+        // What fits in one piece is answered, not refused.
+        expect((await judge(FILL.bytes!(piece), o)).answer, name).toBe("clean");
+        expect((await judge(base64(300) + form + base64(300), o)).answer, name).toBe("found");
+      }
+    }
+    expect([...answers].sort()).toEqual(["found", "unchecked"]);
+  });
+
+  it("an ordinary picture's text is checked to the end at the real size; what cannot be is unchecked", async () => {
+    const registry = new KnownSecrets();
+    for (const v of SECRETS) registry.add(v, { fresh: true });
+    const body = JSON.stringify({ prompt: "노을 진 바다", url: `data:image/png;base64,${base64(180_000)}` });
+    expect((await longTextsCarrySecret([body], { registry })).answer).toBe("clean");
+    expect((await longTextsCarrySecret([body.replace(/.{40}"}$/, `${TOKEN}"}`)], { registry })).answer).toBe(
+      "found",
+    );
+    registry.add("가".repeat(16_384), { fresh: true });
+    expect((await longTextsCarrySecret([body], { registry })).answer).toBe("unchecked");
+    expect((await longTextsCarrySecret([body], { registry: new KnownSecrets() })).answer).toBe("clean");
+  });
+
+  it("one answer from one list of values; `grew` says when to ask again", async () => {
+    const registry = new KnownSecrets();
+    registry.add(TOKEN, { fresh: true });
+    registry.add(HEXKEY, { fresh: true });
+    const text = `${base64(5000)}"${TOKEN}`;
+    const gone = longTextsCarrySecret([text], { registry, piece });
+    registry.remove(TOKEN);
+    expect((await gone).answer).toBe("found");
+    expect((await gone).grew()).toBe(false);
+    registry.add(TOKEN, { fresh: true });
+    expect((await gone).grew()).toBe(false);
+    registry.add(KOREAN, { fresh: true });
+    expect((await gone).grew()).toBe(true);
+  });
 });

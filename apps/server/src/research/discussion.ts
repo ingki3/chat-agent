@@ -4,6 +4,8 @@ import {
   DiscussionAsk,
   DiscussionPlan,
   DiscussionTurn,
+  nameKey,
+  personName,
   received,
   RESEARCH_ENDED,
   type DiscussionJob,
@@ -15,7 +17,7 @@ import { ArtifactError, type ArtifactStore } from "../artifacts/store.js";
 import type { ConversationStore } from "../conversations/store.js";
 import type { Db } from "../db/client.js";
 import { seoulDate } from "../instructions/assemble.js";
-import { scrubKnown } from "../secrets/known.js";
+import { KNOWN_PLACEHOLDER, scrubKnown } from "../secrets/known.js";
 import { SecretBlocked, storedJson } from "../secrets/serialized.js";
 import type { Clock } from "./clock.js";
 import { anySignal, pool } from "./concurrency.js";
@@ -72,6 +74,23 @@ export function discussionPlanOf(row: Pick<ResearchJobRow, "plan">): DiscussionP
   const p = DiscussionPlan.safeParse(json(row.plan));
   return p.success ? p.data : null;
 }
+type People = DiscussionPlan["people"];
+/**
+ * The people as they are shown, everywhere: their names masked — and one of several whose name, or that with its number,
+ * cannot stand as it is (or was masked as stored) is `참여자 N` by the place, a whole name: nothing is put after it.
+ */
+export function maskedPeople(people: People, opts?: { tail: boolean }): People {
+  const taken = new Set(people.map((p) => nameKey(personName(p))));
+  const stays = (s: string) => !s.includes(KNOWN_PLACEHOLDER) && scrubKnown(s, opts) === s;
+  return people.map(({ no, ...p }, i) => {
+    if (!no) return { ...p, name: scrubKnown(p.name, opts) };
+    if (stays(p.name) && stays(personName({ ...p, no }))) return { ...p, no };
+    let n = i + 1;
+    // Somebody's name: the next that is nobody's, nor can be another place's.
+    while (taken.has(`참여자 ${n}`)) n += people.length;
+    return { ...p, name: `참여자 ${n}` };
+  });
+}
 export function discussionStateOf(row: Pick<ResearchJobRow, "state">): DiscussionState {
   const s = json(row.state) as Partial<DiscussionState> | null;
   const turns = DiscussionTurn.array().safeParse(s?.turns);
@@ -86,6 +105,8 @@ export function discussionStateOf(row: Pick<ResearchJobRow, "state">): Discussio
     document: s?.document === true,
   };
 }
+/** All that a question's names are read by: who is called what, in this order. */
+const calledBy = (people: People) => JSON.stringify(people.map((p) => [p.id, p.name, p.no]));
 const json = (text: string | null): unknown => {
   try {
     return JSON.parse(text ?? "null");
@@ -127,7 +148,7 @@ function material(row: ResearchJobRow | undefined) {
       row.clarifyQuestion && row.clarifyAnswer
         ? { question: row.clarifyQuestion, answer: row.clarifyAnswer }
         : null,
-    plan,
+    plan: { ...plan, people: maskedPeople(plan.people) },
     turns,
     asks: asks ?? [],
     answers: answers ?? [],
@@ -210,14 +231,15 @@ export class Discussion {
     let firstError: ResearchErrorCode | undefined;
     type Text = { person: string; status: DiscussionTurn["status"] };
     type Stage = "first" | "ask" | "answer" | "revise";
-    /** `read`: what is kept of a finished answer, all of it at once; undefined: nothing was written. */
+    /** `read`: what is kept of a finished answer, all of it at once; undefined: nothing was written. `given`: the people its turn told of. */
     const write = async <T extends Text>(
       stage: Stage,
       t: T,
-      read: (text: string) => Partial<T> | undefined,
+      read: (text: string, given: People) => Partial<T> | undefined,
     ): Promise<void> => {
       if (live.abort.signal.aborted || broken) return;
       let r: StepResult | undefined;
+      let given: ReturnType<typeof material> | undefined;
       const left = end - clock.now();
       if (left > 0) {
         // Every new step looks again (as a 깊이 조사's): still Claude, the connection still there.
@@ -230,14 +252,14 @@ export class Discussion {
           // Its start in the name: written again after a restart, it is another run — its usage is added, not replaced.
           name: `${stage}:${t.person}:${clock.now()}`,
           prompt: stage,
-          text: () => personTurn(material(this.h.store.get(row.id)), t.person, stage),
+          text: () => personTurn((given = material(this.h.store.get(row.id))), t.person, stage),
           ms: Math.min(DISCUSSION_LIMITS.turnMs, left),
           signal,
         });
         // Stopped, or the server is going: nothing is kept of it.
         if (live.abort.signal.aborted || (broken && r.ended !== "done")) return;
       }
-      const kept = r?.ended === "done" ? read(r.text) : undefined;
+      const kept = r?.ended === "done" && given ? read(r.text, given.plan.people) : undefined;
       Object.assign(t, kept ?? {}, { status: kept ? "done" : "missing" });
       if (stage === "first") firstError ??= r?.error;
       if (!save()) stop("runtime_error");
@@ -246,10 +268,12 @@ export class Discussion {
     const run = async <T extends Text>(
       stage: Stage,
       list: T[],
-      read: (text: string, t: T) => Partial<T> | undefined,
+      read: (text: string, t: T, given: People) => Partial<T> | undefined,
     ): Promise<boolean> => {
       const waiting = list.filter((t) => t.status === "waiting");
-      await pool(waiting, DISCUSSION_LIMITS.concurrency, (t) => write(stage, t, (text) => read(text, t)));
+      await pool(waiting, DISCUSSION_LIMITS.concurrency, (t) =>
+        write(stage, t, (text, given) => read(text, t, given)),
+      );
       if (!live.abort.signal.aborted && broken) this.h.fail(row.id, broken, live);
       return !live.abort.signal.aborted && !broken;
     };
@@ -266,11 +290,18 @@ export class Discussion {
     const out = new Set(plan.people.map((p) => p.id).filter((id) => !has.has(id)));
 
     // What is asked and answered is told apart here, once, and saved so: what is stored is never read for it again.
-    const asked = await run("ask", asks, (text, t) => {
-      // The names as the writer was given them: the plan as it is saved by now.
-      const now = discussionPlanOf(this.h.store.get(row.id) ?? row) ?? plan;
-      const people = now.people.map((p) => ({ id: p.id, name: scrubKnown(p.name) }));
-      const parts = readAsk(text, t.person, people, out);
+    const asked = await run("ask", asks, (text, t, given) => {
+      let now: People = [];
+      try {
+        // Made as `given` was: the same names are the same here.
+        now = material(this.h.store.get(row.id)).plan.people;
+      } catch {
+        // Nobody can be told of by now: nobody is asked.
+      }
+      const parts = readAsk(text, t.person, now, out);
+      // Anyone's name is not by now as the writer was given it: sent to nobody, all of it the writer's own word.
+      if (parts && calledBy(now) !== calledBy(given))
+        return { parts: [{ to: [], text: parts.map((p) => p.text).join("\n") }] };
       return parts && { parts };
     });
     if (!asked) return;
@@ -400,7 +431,8 @@ export function toDiscussionJob(row: ResearchJobRow, opts: { owned: boolean; ope
     status: row.status,
     question: row.question,
     clarify: row.clarifyQuestion ? { question: row.clarifyQuestion, answer: row.clarifyAnswer } : null,
-    plan,
+    // Masked as what is stored is.
+    plan: plan && { ...plan, people: maskedPeople(plan.people, { tail: false }) },
     turns: shown(state.turns),
     asks: state.asks && shown(state.asks),
     answers: state.answers && shown(state.answers),

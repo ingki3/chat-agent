@@ -1,8 +1,14 @@
 import { afterEach, describe, expect, it } from "vitest";
 import {
   ApproveDiscussionRequest,
+  cast,
   DISCUSSION_LIMITS,
+  DiscussionPeople,
+  estimateMinutes,
+  groupsOf,
   movedText,
+  personName,
+  questionsOf,
   received,
   shownOf,
   unchanged,
@@ -27,6 +33,7 @@ import {
   splitAnswer,
   splitAsk,
 } from "../src/research/discussion-text.js";
+import { maskedPeople } from "../src/research/discussion.js";
 import { showsKnown } from "../src/artifacts/shown.js";
 import { KNOWN_PLACEHOLDER, knownSecrets, scrubKnown } from "../src/secrets/known.js";
 
@@ -51,6 +58,10 @@ const people = (over: Partial<{ name: string; care: string; against: boolean }>[
     against: i === 3,
     ...over[i],
   }));
+const ten = () => [
+  ...people(),
+  ..."마바사아자차".split("").map((name) => ({ name, care: "x", against: false })),
+];
 const PLAN: DiscussionPlan = planWith("작은 부엌", "analyze", people())!;
 const turn = (person: string, round: 1 | 2 | 3, over: Partial<DiscussionTurn> = {}): DiscussionTurn => ({
   person,
@@ -73,11 +84,8 @@ describe("the people of a discussion: one rule for the card, the approval and th
     ["four people", people(), true],
     ["three", people().slice(1), true],
     ["two", people().slice(2), false],
-    [
-      "six",
-      [...people(), { name: "마", care: "x", against: false }, { name: "바", care: "x", against: false }],
-      false,
-    ],
+    ["ten", ten(), true],
+    ["eleven", [...ten(), { name: "카", care: "x", against: false }], false],
     ["two of one name, spaces aside", people([{}, { name: " 가람 " }]), false],
     ["two who object", people([{ against: true }]), false],
     ["nobody objects", people([{}, {}, {}, { against: false }]), false],
@@ -142,9 +150,19 @@ describe("the people of a discussion: one rule for the card, the approval and th
       people([{ name: value }, { name: KNOWN_PLACEHOLDER }]),
       people([{}, {}, { care: `앞말 ${value} 뒷말` }]),
     ];
-    for (const ps of refused) for (const plan of plans(ps)) expect(plan).toBeDefined();
+    // … nor when they are several (#721 C12): the name as it was written, and with its number.
+    const several = (ps: ReturnType<typeof people>) =>
+      planWith(
+        "t",
+        "create",
+        ps.map((p) => ({ ...p, count: p.against ? 1 : 2 })),
+      );
+    for (const ps of refused) for (const plan of [...plans(ps), several(ps)]) expect(plan).toBeDefined();
     register(value);
-    for (const ps of refused) expect(plans(ps)).toEqual([undefined, undefined]);
+    for (const ps of refused) expect([...plans(ps), several(ps)]).toEqual([undefined, undefined, undefined]);
+    register("가람이네사람 2");
+    expect(several(people())).toBeDefined();
+    expect(several(people([{ name: "가람이네사람" }]))).toBeUndefined();
     // One that is kept as it is stays allowed, and so does the title, whose masked form is what is checked.
     for (const plan of plans(people([{ name: KNOWN_PLACEHOLDER }]))) expect(plan).toBeDefined();
     expect(answer({ title: `제목 ${value}`, mode: "create", people: people() })).toMatchObject({
@@ -420,7 +438,7 @@ const joined = (parts: readonly { text: string }[]) => parts.map((p) => p.text).
 const asked = (
   text: string,
   person = "p1",
-  people: { id: string; name: string }[] = FIVE,
+  people: { id: string; name: string; no?: number | undefined }[] = FIVE,
   out = new Set<string>(),
 ): DiscussionAsk => {
   const parts = splitAsk(text, person, people, out);
@@ -483,14 +501,33 @@ describe("a question goes to who it names, or to nobody (#721 C2, C3)", () => {
       ["p2:1", "p5:2", "p2:3"],
     ],
     ["the number in a name", ["@비용을 보는 사람 2: 왜요?"], ["p4:왜요?"]],
-    // (A name for several is the next part of #721: until then it names nobody.)
-    ["without it", ["@비용을 보는 사람: 왜요?"], []],
-    ["… from one of them", ["@비용을 보는 사람: 왜요?", "p3"], []],
+    [
+      "without it: all who differ by a number alone (C13)",
+      ["@비용을 보는 사람: 왜요?"],
+      ["p3:왜요?", "p4:왜요?"],
+    ],
+    ["… from one of them: the others", ["@비용을 보는 사람: 왜요?", "p3"], ["p4:왜요?"]],
+    ["… '에게' after it, two spaces", ["@비용을  보는 사람에게: 왜요?"], ["p3:왜요?", "p4:왜요?"]],
+    [
+      "… beside another name",
+      ["@쉼을 보는 사람 @비용을 보는 사람: 왜요?"],
+      ["p2:왜요?", "p3:왜요?", "p4:왜요?"],
+    ],
+    [
+      "… with one of them: each once",
+      ["@비용을 보는 사람 1 @비용을 보는 사람: 왜요?"],
+      ["p3:왜요?", "p4:왜요?"],
+    ],
     ["a number nobody has", ["@비용을 보는 사람 11: 왜요?"], []],
     [
       "what is not sent is not one of the three",
-      ["@비용을 보는 사람: 1\n@비용을 보는 사람: 2\n@비용을 보는 사람: 3\n@쉼을 보는 사람: 4"],
+      ["@모르는 사람: 1\n@비용을 보는 사람 3: 2\n@모르는 사람: 3\n@쉼을 보는 사람: 4"],
       ["p2:4"],
+    ],
+    [
+      "one of several is one of the three, however many get it (C13)",
+      ["@비용을 보는 사람: 1\n@비용을 보는 사람: 2\n@비용을 보는 사람: 3\n@쉼을 보는 사람: 4"],
+      ["p3:1", "p4:1", "p3:2", "p4:2", "p3:3", "p4:3"],
     ],
   ])("%s", (_, [text, from], expected) => expect(sentTo(text!, from)).toEqual(expected));
 
@@ -598,6 +635,388 @@ describe("a question goes to who it names, or to nobody (#721 C2, C3)", () => {
     expect(asked("물을 것이 없어요.\n두 번째 줄.").parts).toEqual([
       { to: [], text: "물을 것이 없어요.\n두 번째 줄." },
     ]);
+  });
+});
+
+describe("one person as several (#721 C11–C13)", () => {
+  type Written = { name: string; care: string; against: boolean; count?: number };
+  const P3 = (...over: Partial<Written>[]): Written[] =>
+    ["비용을 보는 사람", "쉼을 보는 사람", "반대하는 사람"].map((name, i) => ({
+      name,
+      care: `${i}`,
+      against: i === 2,
+      ...over[i],
+    }));
+  const names = (ps: unknown) => planWith("t", "create", ps)?.people.map(personName);
+
+  it("each by a number beside the name as written, all caring about the same, and no count is one", () => {
+    const plan = planWith("t", "create", P3({ count: 2 }, {}, { count: 3 }))!;
+    expect(plan.people).toEqual([
+      { id: "p1", name: "비용을 보는 사람", care: "0", against: false, no: 1 },
+      { id: "p2", name: "비용을 보는 사람", care: "0", against: false, no: 2 },
+      { id: "p3", name: "쉼을 보는 사람", care: "1", against: false },
+      { id: "p4", name: "반대하는 사람", care: "2", against: true, no: 1 },
+      { id: "p5", name: "반대하는 사람", care: "2", against: true, no: 2 },
+      { id: "p6", name: "반대하는 사람", care: "2", against: true, no: 3 },
+    ]);
+    expect(plan.people.map(personName)).toEqual([
+      "비용을 보는 사람 1",
+      "비용을 보는 사람 2",
+      "쉼을 보는 사람",
+      "반대하는 사람 1",
+      "반대하는 사람 2",
+      "반대하는 사람 3",
+    ]);
+    const one = P3({ count: 1 }, { count: 1 }, { count: 1 });
+    expect(planWith("t", "create", one)).toEqual(planWith("t", "create", P3()));
+  });
+
+  it.each<[string, Written[], string]>([
+    ["eleven in all", P3({ count: 9 }), "사람은 모두 합쳐 3~10명이어야 해요. 지금은 11명이에요."],
+    ["two in all", P3().slice(1), "사람은 모두 합쳐 3~10명이어야 해요. 지금은 2명이에요."],
+    ["far too many", P3({ count: 2_000_000_000 }), "사람은 모두 합쳐 3~10명이어야 해요."],
+    ["nobody", P3({ count: 0 }), ""],
+    ["a part of one", P3({ count: 1.5 }), ""],
+    [
+      "20 characters, and a number",
+      P3({ name: "가".repeat(20), count: 2 }),
+      `"${"가".repeat(20)}": 뒤에 번호가 붙으니 이름을 18자까지로 줄여 주세요.`,
+    ],
+    [
+      "the ninth fits, the tenth does not",
+      [{ name: "가".repeat(18), care: "x", against: true, count: 10 }],
+      "이름을 17자까지로",
+    ],
+    [
+      "a numbered name somebody has",
+      P3({ count: 2 }, { name: "비용을 보는 사람 2" }),
+      '이름이 겹쳐요: "비용을 보는 사람 2". 한쪽을 다른 이름으로 적어 주세요.',
+    ],
+    [
+      "… told apart as names are",
+      P3({ count: 2 }, { name: "비용을  보는 사람 2" }),
+      '이름이 겹쳐요: "비용을  보는 사람 2"',
+    ],
+    [
+      "the name without a number somebody has",
+      P3({ count: 2 }, { name: "비용을 보는 사람" }),
+      '이름이 겹쳐요: "비용을 보는 사람", "비용을 보는 사람 1". 한쪽을 다른 이름으로 적어 주세요.',
+    ],
+    [
+      "… every one of them written by hand",
+      P3({ name: "가" }, { name: "가 1" }, { name: "가 2" }),
+      '이름이 겹쳐요: "가", "가 1"',
+    ],
+    [
+      "one written with another number, beside several of that name",
+      P3({ name: "가", count: 2 }, { name: "가 5" }),
+      '이름이 겹쳐요: "가 1", "가 5". 한쪽을 다른 이름으로 적어 주세요.',
+    ],
+    [
+      "… two of them",
+      P3({ name: "가", count: 2 }, { name: "가 5" }, { name: "가 6" }),
+      '이름이 겹쳐요: "가 1", "가 5". 한쪽을 다른 이름으로 적어 주세요.',
+    ],
+    [
+      "… before them, and told apart as names are",
+      P3({ name: "가  5" }, { name: "가", count: 2 }),
+      '이름이 겹쳐요: "가 1", "가  5". 한쪽을 다른 이름으로 적어 주세요.',
+    ],
+    ["two who object, before they are several", P3({ against: true }, {}, {}), "반대는 한 사람만"],
+    ["nobody objects", P3({ count: 2 }, {}, { against: false }), "반대는 한 사람만"],
+  ])("refused, and what to change is said: %s", (_, ps, why) => {
+    const r = DiscussionPeople.safeParse(ps);
+    expect(r.success).toBe(false);
+    expect(r.error!.issues.map((i) => i.message).join("\n")).toContain(why);
+    expect(names(ps)).toBeUndefined();
+    expect(ApproveDiscussionRequest.safeParse({ mode: "create", people: ps }).success).toBe(false);
+  });
+
+  it("nobody is made of them before each is as many as one may be, whatever they come to", () => {
+    // Made, the second would be two of the first's name — and that would be said.
+    const of = (a: number, b: number) => [
+      { name: "가 2", care: "x", against: false },
+      { name: "가", care: "x", against: false, count: a },
+      { name: "나", care: "x", against: true, count: b },
+    ];
+    const said = (ps: Written[]) =>
+      DiscussionPeople.safeParse(ps)
+        .error!.issues.map((i) => i.message)
+        .join("\n");
+    expect(said(of(2, 1))).toContain("이름이 겹쳐요");
+    for (const [a, b] of [
+      [11, -5],
+      [12, -3],
+      [2.5, 1.5],
+      [2, 0],
+      [3, -1],
+    ] as const) {
+      expect(said(of(a, b)), `${a}, ${b}`).not.toContain("이름이 겹쳐요");
+      expect(said(of(a, b))).not.toBe("");
+      expect(names(of(a, b))).toBeUndefined();
+    }
+    // … and never more than may talk.
+    for (const counts of [[11], [4, 9], [1, 1, 30]])
+      expect(cast(P3(...counts.map((count) => ({ count }))))).toHaveLength(DISCUSSION_LIMITS.maxPeople);
+  });
+
+  it("names with a number, by hand alone or beside several of another name, are as ever", () => {
+    expect(names(P3({ name: "가 5" }, { name: "가 6" }))).toEqual(["가 5", "가 6", "반대하는 사람"]);
+    const { people } = planWith("t", "create", P3({ name: "가 1", count: 2 }, { name: "가 5" }))!;
+    expect(people.map(personName)).toEqual(["가 1 1", "가 1 2", "가 5", "반대하는 사람"]);
+    expect(groupsOf(people).map((g) => [g.name, g.of.map((p) => p.id)])).toEqual([["가 1", ["p1", "p2"]]]);
+    expect(sentTo("@가 1: q", "p4", people)).toEqual(["p1:q", "p2:q"]);
+    expect(sentTo("@가: q", "p4", people)).toEqual([]);
+  });
+
+  it("as long as they may be, and as many", () => {
+    expect(names(P3({ name: "가".repeat(18), count: 8 }))).toHaveLength(10);
+    expect(names(P3({ name: "가".repeat(20) }))).toHaveLength(3);
+  });
+
+  it("how many one is, is the user's to say: a model's plan with it is none", () => {
+    for (const [ps, kind] of [
+      [P3(), "plan"],
+      [P3({ count: 1 }), undefined],
+    ] as const)
+      expect(
+        parseDiscussionPlan(JSON.stringify({ title: "t", mode: "create", people: ps }), { mayClarify: true })
+          ?.kind,
+      ).toBe(kind);
+  });
+
+  it("a number after a name alone makes nobody one of several", () => {
+    expect(sentTo("@구역: q", "p1", P("묻는 사람", "구역 2", "구역이 3"))).toEqual([]);
+    // … nor do names that have become one since: whose it is cannot be told.
+    expect(sentTo("@[숨김]: q", "p1", P("묻는 사람", "[숨김] 1", "[숨김] 2", "[숨김] 1"))).toEqual([]);
+    // Who has no first opinion is left out of them too.
+    expect(sentTo("@비용을 보는 사람: q", "p1", FIVE, new Set(["p3"]))).toEqual(["p4:q"]);
+  });
+
+  it("a question of all of them is one to who asks, and one to each who gets it", () => {
+    const asks = [
+      asked("@비용을 보는 사람: 모두에게\n@쉼을 보는 사람 @반대하는 사람: 둘에게"),
+      asked("@비용을 보는 사람 1: 하나에게", "p4"),
+    ];
+    expect(asks.map((a) => questionsOf(a, FIVE, new Set()))).toEqual([3, 1]);
+    for (const [who, ids] of [
+      ["p3", ["p1-1", "p4-1"]],
+      ["p4", ["p1-1"]],
+      ["p2", ["p1-2"]],
+    ] as const)
+      expect(received(asks, who).mine.map((q) => q.id)).toEqual(ids);
+    // One of them asks the others; one is out.
+    expect(questionsOf(asked("@비용을 보는 사람: q", "p3"), FIVE, new Set())).toBe(1);
+    const out = new Set(["p3"]);
+    expect(questionsOf(asked("@비용을 보는 사람: q", "p1", FIVE, out), FIVE, out)).toBe(1);
+  });
+
+  it.each<[string, string, string[], number]>([
+    ["their one name", "@값", [], 1],
+    ["each of them by number", "@값 1 @값 2 @값 3", [], 1],
+    ["… in another order", "@값 3 @값 1 @값 2", [], 1],
+    ["their one name and one of them", "@값 2 @값", [], 1],
+    ["two of the three", "@값 1 @값 3", [], 2],
+    ["one of them", "@값 2", [], 1],
+    ["all of them and another", "@값 1 @쉼 @값 2 @값 3", [], 2],
+    ["two of them and another", "@값 1 @값 2 @쉼", [], 3],
+    ["more than three", "@값 1 @값 2 @쉼 @자리", [], 3],
+    ["one is out: their one name", "@값", ["p3"], 1],
+    ["… the two left, by number", "@값 1 @값 2", ["p3"], 1],
+    ["… the three, by number", "@값 1 @값 2 @값 3", ["p3"], 1],
+    ["… one of the two left", "@값 1", ["p3"], 1],
+    ["two are out: the one left", "@값 @쉼", ["p2", "p3"], 2],
+    ["all of them are: the others", "@쉼 @자리", ["p1", "p2", "p3"], 2],
+  ])("as many of the three as the card says: %s", (_, names, out, n) => {
+    const all = P("값 1", "값 2", "값 3", "쉼", "자리", "묻는 사람", "반대");
+    const ask = (from: string) => {
+      const a = asked(
+        [`${names}: q`, ...[1, 2, 3].map((k) => `@반대: ${k}`)].join("\n"),
+        from,
+        all,
+        new Set(out),
+      );
+      const count = (parts: DiscussionAsk["parts"]) => questionsOf({ ...a, parts }, all, new Set(out));
+      const left = a.parts.slice(1).filter((p) => p.to.length).length;
+      // What it took of the three, what the card counts it as, and the card's sum.
+      return [DISCUSSION_LIMITS.asks - left, count(a.parts.slice(0, 1)), count(a.parts)];
+    };
+    expect(ask("p6")).toEqual([n, n, 3]);
+  });
+  it("… one of them asking the others, and however many who is asked can answer", () => {
+    const all = P("값 1", "값 2", "값 3", "쉼", "자리");
+    for (const [names, out, n] of [
+      ["@값", [], 1],
+      ["@값 2 @값 3", [], 1],
+      ["@값 1 @값 2 @값 3", [], 1],
+      ["@값 3", [], 1],
+      ["@값 3 @쉼", [], 2],
+      ["@값 2 @값 3", ["p2"], 1],
+    ] as const) {
+      const gone = new Set<string>(out);
+      const a = asked([1, 2, 3, 4].map((k) => `${names}: ${k}`).join("\n"), "p1", all, gone);
+      expect(
+        a.parts.map((p) => (p.to.length ? 1 : 0)),
+        names,
+      ).toEqual(n === 1 ? [1, 1, 1, 0] : [1, 1, 0, 0]);
+      expect(questionsOf(a, all, gone), names).toBe(3);
+    }
+    const asks = all.map((p) => asked(p.id === "p3" ? "" : "@값 3: 1\n@값 3: 2", p.id, all));
+    expect(received(asks, "p3").over).toHaveLength(2);
+    expect(asks.map((a) => questionsOf(a, all, new Set()))).toEqual([2, 2, 0, 2, 2]);
+  });
+  it("with the number beside the name: asked, counted and called as by names that end with one", () => {
+    const { people } = planWith("t", "create", P3({ count: 3 }, {}, { count: 2 }))!;
+    const byHand = people.map((p) => ({ id: p.id, name: personName(p) }));
+    const ids = (ps: typeof byHand) => groupsOf(ps).map((g) => [g.name, g.of.map((p) => p.id)]);
+    expect(ids(people)).toEqual([
+      ["비용을 보는 사람", ["p1", "p2", "p3"]],
+      ["반대하는 사람", ["p5", "p6"]],
+    ]);
+    expect(ids(people)).toEqual(ids(byHand));
+    for (const names of [
+      "@비용을 보는 사람",
+      "@비용을  보는 사람에게",
+      "@비용을 보는 사람 2",
+      "@비용을 보는 사람 4",
+      "@비용을 보는 사람 1 @비용을 보는 사람 2 @비용을 보는 사람 3",
+      "@비용을 보는 사람 1 @비용을 보는 사람 3",
+      "@반대하는 사람 @비용을 보는 사람",
+      "@쉼을 보는 사람 @반대하는 사람 1",
+    ])
+      for (const from of ["p2", "p4", "p6"])
+        for (const out of [new Set<string>(), new Set(["p3"])]) {
+          const text = [1, 2, 3, 4].map((k) => `${names}: ${k}`).join("\n");
+          const a = asked(text, from, people, out);
+          expect(a, `${names}, ${from}`).toEqual(asked(text, from, byHand, out));
+          expect(questionsOf(a, people, out)).toBe(questionsOf(a, byHand, out));
+        }
+  });
+  it("one of several who cannot be named as written is told by the place, as nobody else is (C12)", () => {
+    const shown = (ps: Written[], ...values: string[]) => {
+      const { people } = planWith("t", "create", ps)!;
+      for (const v of values) register(v);
+      const now = maskedPeople(people);
+      // No number is left to be put after it again, and nobody is told by the name of another.
+      for (const p of now) if (p.name.startsWith("참여자")) expect(p.no).toBeUndefined();
+      expect(new Set(now.map(personName)).size).toBe(now.length);
+      return now;
+    };
+    const [v, w] = ["zq5-k3v-k3v", "zq6-k3v-k3v"];
+    const two = shown(P3({ name: v, count: 2 }, { name: w, count: 2 }), v, w);
+    expect(two.map(personName)).toEqual(["참여자 1", "참여자 2", "참여자 3", "참여자 4", "반대하는 사람"]);
+    for (const p of two)
+      expect(sentTo(`@${personName(p)}: q`, "p5", two)).toEqual(p.id === "p5" ? [] : [`${p.id}:q`]);
+    // As it is stored since: the same.
+    const stored = planWith("t", "create", P3({ name: KNOWN_PLACEHOLDER, count: 2 }))!.people;
+    expect(maskedPeople(stored).map(personName).slice(0, 2)).toEqual(["참여자 1", "참여자 2"]);
+    // One of them alone, and that place somebody's name.
+    const x = "zq7-k3v";
+    const one = shown(P3({ name: x, count: 3 }, { name: "참여자 2" }), `${x} 2`);
+    expect(one.map(personName)).toEqual([`${x} 1`, "참여자 7", `${x} 3`, "참여자 2", "반대하는 사람"]);
+    expect(sentTo("@참여자 2: q", "p5", one)).toEqual(["p4:q"]);
+    expect(sentTo("@참여자 7: q", "p5", one)).toEqual(["p2:q"]);
+  });
+  it("the first opinion: told there are more of them, nobody's words; asking: the name of them all", () => {
+    const plan = planWith("t", "create", P3({ count: 3 }))!;
+    const turns = plan.people.map((p) => turn(p.id, 1));
+    const given = (who: string, stage: "first" | "ask", t = turns) =>
+      personTurn({ question: "q", clarify: null, plan, turns: t, asks: [], answers: [] }, who, stage);
+    expect(given("p2", "first")).toContain("같은 것을 중요하게 보는 사람: 너까지 3명");
+    for (const t of turns) expect(given("p2", "first")).not.toContain(t.body);
+    for (const who of ["비용을 보는 사람 1", "비용을 보는 사람 3", "쉼을 보는 사람"])
+      expect(given("p2", "first")).not.toContain(who);
+    expect(given("p4", "first")).not.toContain("같은 것을 중요하게");
+    const may = (...a: Parameters<typeof given>) => [...given(...a).matchAll(/^(@.+: )$/gm)].map((m) => m[1]);
+    expect(may("p4", "ask")).toEqual([
+      "@비용을 보는 사람 1: ",
+      "@비용을 보는 사람 2: ",
+      "@비용을 보는 사람 3: ",
+      "@반대하는 사람: ",
+      "@비용을 보는 사람: ",
+    ]);
+    // No name for all of them where there is one left to ask.
+    const gone = turns.map((t) => (t.person === "p3" ? turn("p3", 1, { status: "missing" }) : t));
+    expect(may("p1", "ask", gone)).toEqual([
+      "@비용을 보는 사람 2: ",
+      "@쉼을 보는 사람: ",
+      "@반대하는 사람: ",
+    ]);
+    // What each is asked to do with it.
+    const prompts = loadDiscussionPrompts();
+    expect(prompts.first).toMatch(/`같은 것을 중요하게 보는 사람`[^\n]*처지 하나를 스스로 정해/);
+    expect(prompts.ask).toMatch(/번호를 뺀 이름[^\n]*모두에게/);
+    expect(prompts.answer).toMatch(/질문이 넷을 넘으면/);
+  });
+
+  it("the time it is said to take grows with them", () =>
+    expect([3, 4, 5, 6, 7, 9, 10].map(estimateMinutes)).toEqual([2, 2, 2, 2, 3, 3, 4]));
+});
+
+describe("names that had changed before it is asked: each name given is of who gets it (#721 C12, C13)", () => {
+  const [v, w] = ["zq5-k3v-k3v", "zq6-k3v-k3v"];
+  const P3 = (...over: { name: string; count?: number }[]) =>
+    over.map((p, i) => ({ care: "x", against: i === 0, ...p }));
+  it.each<[string, { name: string; count?: number }[], string[]]>([
+    [
+      "one of several, beside two",
+      [{ name: v, count: 2 }, { name: "참여자 1", count: 2 }, { name: "가" }],
+      [v],
+    ],
+    [
+      "… numbered by hand",
+      [{ name: v, count: 2 }, { name: "참여자 1 1" }, { name: "참여자 1 2" }, { name: "가" }],
+      [v],
+    ],
+    [
+      "… one of them alone",
+      [{ name: v, count: 2 }, { name: "참여자 1", count: 2 }, { name: "가" }],
+      [`${v} 1`],
+    ],
+    [
+      "… the second of them",
+      [{ name: v, count: 2 }, { name: "참여자 2", count: 2 }, { name: "가" }],
+      [`${v} 2`],
+    ],
+    ["all of them by the place", [{ name: v, count: 2 }, { name: w, count: 2 }, { name: "참여자" }], [v, w]],
+    [
+      "several beside two by hand",
+      [{ name: "참여자", count: 3 }, { name: v, count: 2 }, { name: "가" }],
+      [v],
+    ],
+    ["one alone, masked", [{ name: v }, { name: w }, { name: `${KNOWN_PLACEHOLDER} 1`, count: 2 }], [v, w]],
+  ])("%s", (_, written, values) => {
+    const plan = planWith("t", "create", P3(...written))!;
+    values.forEach(register);
+    const now = maskedPeople(plan.people);
+    const turns = now.map((p) => turn(p.id, 1));
+    const input = {
+      question: "q",
+      clarify: null,
+      plan: { ...plan, people: now },
+      turns,
+      asks: [],
+      answers: [],
+    };
+    for (const me of now) {
+      const told = personTurn(input, me.id, "ask");
+      const block = (head: string) =>
+        [...(told.split("\n\n").find((x) => x.startsWith(head)) ?? "").matchAll(/^@(.+): $/gm)].map(
+          (m) => m[1]!,
+        );
+      const to = (name: string) => readAsk(`@${name}: 물음`, me.id, now, new Set())!.flatMap((p) => p.to);
+      const others = now.filter((p) => p.id !== me.id);
+      const ones = block("물을 수 있는 사람");
+      expect(ones).toEqual(others.map(personName));
+      // Theirs alone; of two who are masked alike, nobody's.
+      for (const [i, name] of ones.entries())
+        expect(to(name), name).toEqual(
+          now.filter((p) => personName(p) === name).length > 1 ? [] : [others[i]!.id],
+        );
+      const groups = groupsOf(now).map((g) => ({ name: g.name, of: g.of.filter((p) => p.id !== me.id) }));
+      for (const name of block("모두에게 한 번에"))
+        expect(to(name), name).toEqual(groups.find((g) => g.name === name)!.of.map((p) => p.id));
+    }
   });
 });
 
@@ -744,18 +1163,32 @@ describe("a part of what is stored changes later: whose question and answer it i
     ]));
 });
 
-describe("which questions one answers: six, everyone's first before anyone's second (#721 C4)", () => {
+describe("which questions one answers: as many as the people make it, everyone's first before anyone's second (#721 C4, C13)", () => {
   const EIGHT = P(..."abcdefgh");
-  const many = (k: number, size = 7) =>
-    EIGHT.slice(0, size).map((p) =>
-      asked(Array.from({ length: k }, (_, i) => `@h: ${i + 1}`).join("\n"), p.id, EIGHT),
+  /** Everyone's, as they are saved: the first `asking` ask the last one `k` each, the others nothing. */
+  const many = (people: typeof EIGHT, asking: number, k: number) =>
+    people.map((p, i) =>
+      asked(
+        Array.from({ length: i < asking ? k : 0 }, (_, n) => `@${people.at(-1)!.name}: ${n + 1}`).join("\n"),
+        p.id,
+        people,
+      ),
     );
-  it("four who ask two each", () => {
-    const { mine, over } = received(many(2, 4), "p8");
+  it("seven talk, four ask one of them two each: six", () => {
+    const { mine, over } = received(many(EIGHT.slice(0, 7), 4, 2), "p7");
     expect(mine.map((q) => q.id)).toEqual(["p1-1", "p2-1", "p3-1", "p4-1", "p1-2", "p2-2"]);
     expect(over.map((q) => q.id)).toEqual(["p3-2", "p4-2"]);
   });
-  it("seven who ask one each: one is left over", () => expect(received(many(1), "p8").over).toHaveLength(1));
+  it("eight talk, seven ask the eighth: all seven, and no second one (C13)", () => {
+    for (const [k, left] of [
+      [1, 0],
+      [2, 7],
+    ] as const) {
+      const { mine, over } = received(many(EIGHT, 7, k), "p8");
+      expect(mine.map((q) => q.id)).toEqual(EIGHT.slice(0, 7).map((p) => `${p.id}-1`));
+      expect(over).toHaveLength(left);
+    }
+  });
   it("the first is the first asked of that one, not the first written", () =>
     expect(
       received(
@@ -763,6 +1196,13 @@ describe("which questions one answers: six, everyone's first before anyone's sec
         "p8",
       ).mine.map((q) => q.id),
     ).toEqual(["p1-3", "p2-1", "p2-2"]));
+  it("ten: everyone's first is answered, and the second of none (C13)", () => {
+    const all = P(..."abcdefghij");
+    const asks = all.map((p) => asked("@j: 1\n@j: 2", p.id, all));
+    const { mine, over } = received(asks, "p10");
+    expect(mine.map((q) => q.id)).toEqual(all.slice(0, 9).map((p) => `${p.id}-1`));
+    expect(over).toHaveLength(9);
+  });
   it("one line for two is a question of each", () => {
     const a = asked("@b @c: 둘에게", "p1", EIGHT);
     for (const to of ["p2", "p3"])
@@ -816,6 +1256,9 @@ describe("whether one moved is what one wrote (#721 C6)", () => {
         changed.map((c, i) => turn(`p${i + 1}`, 3, c === null ? { status: "missing" } : { changed: c })),
       );
     expect(of("옮겼다", "없음", "옮겼다", "", null)).toBe("다섯 가운데 둘이 달라졌어요");
+    expect(of(...Array<string>(6).fill("옮겼다"), ...Array<string>(4).fill("없음"))).toBe(
+      "열 가운데 여섯이 달라졌어요",
+    );
     expect(of("옮겼다", "옮겼다", "옮겼다")).toBe("셋 모두 달라졌어요");
     expect(of("없음", "없음. 까닭", "없음")).toBe("셋 모두 그대로예요");
     expect(of("없음", "", "없음")).toBe("");

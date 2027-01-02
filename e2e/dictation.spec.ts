@@ -5,6 +5,9 @@ import { tracks, voiceMic, type Opened } from "./voice-helpers.js";
 
 // One after another: the server works on one recording at a time.
 test.describe.configure({ mode: "default" });
+// The service worker taking the page over just as the first `page.route` is set: from then on its requests pass by both
+// the routes and `page.on("request")`.
+test.use({ serviceWorkers: "block" });
 
 /**
  * 🎤 음성으로 입력 (#477) in a real browser: its real MediaRecorder on a microphone made in the page — a tone into a

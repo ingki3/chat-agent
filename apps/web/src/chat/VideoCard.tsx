@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { VIDEO_ENDED, videoEndText, VideoJob, VideoJobRefusal } from "@agentlee/shared";
 import { answerLost, ApiError, errorText, files, videoJobs } from "../api.js";
@@ -84,7 +84,7 @@ export function VideoCard({ jobId }: { jobId: string }) {
     setNotice({ kind: changed ? "changed" : "error", error: e, pressed });
   };
   const approve = useMutation({
-    mutationFn: (job: VideoJob) => videoJobs.approve(jobId, job.version),
+    mutationFn: (job: VideoJob) => videoJobs.approve(jobId, job),
     onMutate: () => setNotice(null),
     onSuccess: (j) => qc.setQueryData<VideoJob>(key(jobId), (old) => newestJob(old, j)),
     onError: settle,
@@ -95,6 +95,8 @@ export function VideoCard({ jobId }: { jobId: string }) {
     onSuccess: (j) => qc.setQueryData<VideoJob>(key(jobId), (old) => newestJob(old, j)),
     onError: settle,
   });
+  /** The picture this card has on show (its file id): an approval sends it, so it must have been seen. */
+  const [shown, setShown] = useState<string | null>(null);
   const job = q.data;
   const headId = `video-card-${jobId}`;
   if (q.isError)
@@ -115,6 +117,7 @@ export function VideoCard({ jobId }: { jobId: string }) {
   const pressed = notice && answerLost(notice.error) ? notice.pressed : job;
   const moved = pressed.status !== job.status || pressed.version !== job.version;
   const waiting = job.status === "awaiting_approval";
+  const seen = !job.firstFrameFileId || shown === job.firstFrameFileId;
   const running = !waiting && !VIDEO_ENDED.has(job.status);
   return (
     <section
@@ -136,7 +139,13 @@ export function VideoCard({ jobId }: { jobId: string }) {
         </span>
       </div>
       {q.note}
-      <p className="video-prompt small">{job.prompt}</p>
+      {job.firstFrameFileId ? (
+        <FirstFrame fileId={job.firstFrameFileId} waiting={waiting} onShown={setShown}>
+          <p className="video-prompt small">{job.prompt}</p>
+        </FirstFrame>
+      ) : (
+        <p className="video-prompt small">{job.prompt}</p>
+      )}
       <dl className="sched-facts small">
         <dt>모델</dt>
         <dd>{job.model}</dd>
@@ -164,7 +173,7 @@ export function VideoCard({ jobId }: { jobId: string }) {
             <button
               type="button"
               className="primary"
-              disabled={busy || !online}
+              disabled={busy || !online || !seen}
               onClick={() => approve.mutate(job)}
               data-testid="video-card-approve"
             >
@@ -202,7 +211,7 @@ export function VideoCard({ jobId }: { jobId: string }) {
           className={job.status === "failed" ? "error small" : "muted small"}
           data-testid="video-card-reason"
         >
-          {videoEndText(job.errorCode, job.costUsd)}
+          {videoEndText(job.errorCode, job.costUsd, job.firstFrameFileId !== null)}
         </p>
       )}
       {notice?.kind === "changed" && (
@@ -216,6 +225,62 @@ export function VideoCard({ jobId }: { jobId: string }) {
         </p>
       )}
     </section>
+  );
+}
+
+/**
+ * The picture the video starts from, small, beside the prompt: an approval sends it along, so 승인 waits until it is on
+ * show (`onShown`: its file id, null when it is not).
+ */
+function FirstFrame(p: {
+  fileId: string;
+  waiting: boolean;
+  onShown: (fileId: string | null) => void;
+  children: ReactNode;
+}) {
+  const [state, setState] = useState<"loading" | "shown" | "failed">("loading");
+  const [tries, setTries] = useState(0);
+  const said = {
+    loading: `그림을 불러오는 중…${p.waiting ? " 그림이 보이면 승인할 수 있어요." : ""}`,
+    shown: `이 그림에서 시작해요.${p.waiting ? " 승인하면 그림도 영상 모델에 보내요." : ""}`,
+    failed: `그림을 불러오지 못했어요.${p.waiting ? " 그림이 보여야 승인할 수 있어요." : ""}`,
+  }[state];
+  return (
+    <div className="video-frame" data-testid="video-card-frame" data-state={state}>
+      {state !== "failed" && (
+        <img
+          key={tries}
+          src={files.url(p.fileId, true)}
+          alt="첫 장면 그림"
+          onLoad={() => {
+            setState("shown");
+            p.onShown(p.fileId);
+          }}
+          onError={() => {
+            setState("failed");
+            p.onShown(null);
+          }}
+        />
+      )}
+      <div>
+        {p.children}
+        <p className="muted small" role="status">
+          {said}
+        </p>
+        {state === "failed" && (
+          <button
+            type="button"
+            className="small"
+            onClick={() => {
+              setState("loading");
+              setTries(tries + 1);
+            }}
+          >
+            다시 불러오기
+          </button>
+        )}
+      </div>
+    </div>
   );
 }
 

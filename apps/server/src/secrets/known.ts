@@ -233,6 +233,13 @@ export class KnownSecrets {
     return [...this.originals.keys()];
   }
 
+  /** The same values in a registry of its own: what a check that takes a while goes by (#238). */
+  copy(): KnownSecrets {
+    const c = new KnownSecrets();
+    for (const [v, kind] of this.originals) c.register(v, { fresh: true }, kind);
+    return c;
+  }
+
   /** Every registered value (for the skill and finance output scrubbers, which pull from here too). */
   list(): string[] {
     return [...this.values];

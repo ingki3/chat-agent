@@ -19,6 +19,10 @@ export const VIDEO_LIMITS = {
   maxBackoffMs: 5 * 60_000,
   /** One status poll or the submit request. */
   requestTimeoutMs: 30_000,
+  /** A first frame's largest file: what the egress check gets through in some 6 s. */
+  frameBytes: 4 * 1024 * 1024,
+  /** The submit of a job with a first frame (up to 4MB of picture goes along, as base64). */
+  frameSubmitTimeoutMs: 120_000,
   /** The download of one result (cut to what is left of the job's deadline). */
   downloadTimeoutMs: 15 * 60_000,
   /**
@@ -69,6 +73,8 @@ export const VIDEO_JOB_CODES = [
   "video_options_changed",
   /** A known secret is in what would be sent: nothing was sent. */
   "video_blocked",
+  /** The first frame is no longer a usable picture of this conversation at approval: nothing was sent. */
+  "video_frame_unavailable",
   /** OpenRouter refused the submit (4xx — not billed). */
   "video_rejected",
   "video_payment",
@@ -111,6 +117,8 @@ export const VideoJob = z.object({
   aspectRatio: z.string().nullable(),
   /** The model's own default for sound (`generate_audio` in its record): on, off, or not stated (null). */
   audio: z.boolean().nullable(),
+  /** The picture of this conversation the video starts from, when one was chosen (shown on the card). */
+  firstFrameFileId: z.string().nullable().default(null),
   /** The most it may cost (the reserved upper bound, USD). */
   estimateUsd: z.number(),
   /** What OpenRouter reported, once it did. */
@@ -138,6 +146,11 @@ export type VideoJob = z.infer<typeof VideoJob>;
 export const VideoJobActionRequest = z.object({ version: z.number().int().nonnegative() }).strict();
 export type VideoJobActionRequest = z.infer<typeof VideoJobActionRequest>;
 
+/** An approval also names the first frame the card showed (none: a page or a card without one). */
+export const VideoJobApproveRequest = VideoJobActionRequest.extend({
+  firstFrameFileId: z.string().min(1).max(64).optional(),
+}).strict();
+
 /** A refused action that changed or re-read the card: the card as it is now. */
 export const VideoJobRefusal = z.object({ error: z.string(), job: VideoJob.optional() });
 
@@ -148,6 +161,7 @@ export const VIDEO_JOB_CODE_TEXT: Record<VideoJobCode, string> = {
   video_options_changed:
     "모델이 이 길이·해상도·화면비를 더 지원하지 않거나 비용 상한을 정할 수 없게 돼 카드가 만료됐어요.",
   video_blocked: "보낼 수 없는 내용(비밀값)이 들어 있어 보내지 않았어요.",
+  video_frame_unavailable: "첫 장면으로 고른 그림을 지금은 쓸 수 없어 보내지 않았어요. 다시 요청해 주세요.",
   video_rejected: "OpenRouter가 이 요청을 받지 않았어요.",
   video_payment: "OpenRouter 잔액이나 키 한도가 부족해요. 관리자에게 알려 주세요.",
   video_rate_limited: "OpenRouter가 잠시 요청을 막았어요. 조금 뒤 다시 요청해 주세요.",
@@ -169,6 +183,7 @@ const UNPAID: ReadonlySet<VideoJobCode> = new Set([
   "video_settings_changed",
   "video_options_changed",
   "video_blocked",
+  "video_frame_unavailable",
   "video_rejected",
   "video_payment",
   "video_rate_limited",
@@ -178,13 +193,17 @@ const UNPAID: ReadonlySet<VideoJobCode> = new Set([
  * How a job ended, for its card (review r2): the reason, then what happened to the cost — none when nothing was paid;
  * OpenRouter's confirmed cost when it reported one (`costUsd`); else the most it may have cost, kept for good.
  */
-export function videoEndText(code: VideoJobCode, costUsd: number | null): string {
+export function videoEndText(code: VideoJobCode, costUsd: number | null, pictured = false): string {
   const cost = UNPAID.has(code)
     ? "비용은 나가지 않았어요."
     : costUsd !== null
       ? "OpenRouter가 알려 준 실제 비용이 기록돼 있어요."
       : "실제 비용을 확인할 수 없어 최대 비용으로 기록돼 있어요.";
-  return `${VIDEO_JOB_CODE_TEXT[code]} ${cost}`;
+  const why = VIDEO_JOB_CODE_TEXT[code];
+  // Only a card with a first frame speaks of it.
+  const said =
+    pictured && code === "video_options_changed" ? why.replace("화면비를", "화면비나 첫 장면 그림을") : why;
+  return `${said} ${cost}`;
 }
 
 /** The card's refused actions (`error` of a 4xx/5xx answer). */
@@ -194,6 +213,10 @@ export const VIDEO_JOB_ERRORS: Record<string, string> = {
     "그사이 모델 가격이 올라 예상 최대 비용을 새로 고쳤어요. 확인하고 다시 승인해 주세요(아직 보내지 않았어요).",
   video_card_refreshed:
     "그사이 모델의 소리 기본값이 바뀌어 카드를 새로 고쳤어요. 확인하고 다시 승인해 주세요(아직 보내지 않았어요).",
+  video_frame_unseen:
+    "첫 장면 그림이 보이는 화면에서만 승인할 수 있어요. 새로 고친 뒤 그림을 확인하고 다시 승인해 주세요(아직 보내지 않았어요).",
+  video_frame_recheck:
+    "그림을 확인하는 사이에 확인할 목록이 바뀌었어요. 다시 승인해 주세요(아직 보내지 않았어요).",
   video_job_expired: "이 카드는 만료됐어요. 다시 요청해 주세요.",
   video_probe_unavailable:
     "이 서버에 ffprobe가 없어 받은 영상을 확인할 수 없어서 보내지 않았어요. 관리자에게 ffmpeg(ffprobe 포함) 설치를 부탁하세요.",

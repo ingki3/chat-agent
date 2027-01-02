@@ -344,6 +344,13 @@
       "when": 1798778815633,
       "tag": "0048_discussion_kind",
       "breakpoints": true
+    },
+    {
+      "idx": 49,
+      "version": "6",
+      "when": 1798855516977,
+      "tag": "0049_video_first_frame",
+      "breakpoints": true
     }
   ]
 }

@@ -807,6 +807,13 @@ export const defaultScript: FakeScript = (input, memory, lastChart) => {
       { call: "video_generate", input: { prompt: video[1]!.trim() } },
       { text: "카드에서 길이와 예상 비용을 확인하고 승인해 주세요." },
     ];
+  const framed = /^\/video-frame\s+(\S+)\s+([\s\S]+)$/.exec(t);
+  if (framed)
+    return [
+      { text: "그림에서 시작하는 영상 카드를 만들게요. " },
+      { call: "video_generate", input: { prompt: framed[2]!.trim(), firstFrameFileId: framed[1]! } },
+      { text: "카드에서 그림과 예상 비용을 확인하고 승인해 주세요." },
+    ];
   const compose = /^\/compose\s+(\S+)$/.exec(t);
   if (compose)
     return [

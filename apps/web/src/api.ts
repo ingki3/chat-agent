@@ -74,6 +74,7 @@ import {
   type SchedulePreviewRequest,
   StartRunResponse,
   Share,
+  SharedByMeResponse,
   SharesResponse,
   SharedView,
   ForkResponse,
@@ -719,12 +720,13 @@ export const settings = {
 
 export const conversations = {
   /** One page of the list; pass the returned cursor for the next one. Says the page's account, as a write does. */
-  list: async (q = "", cursor?: string) => {
+  list: async (q = "", cursor?: string, signal?: AbortSignal) => {
     const a = await ask(
       "GET",
       `/api/conversations?limit=50${q ? `&q=${enc(q)}` : ""}${cursor ? `&cursor=${enc(cursor)}` : ""}`,
       undefined,
       accountHeader(pageAccount),
+      signal,
     );
     return readWith(a, (body) => ({
       items: Conversation.array().parse(field(body, "items")),
@@ -973,8 +975,15 @@ export const discussion = {
 export const videoJobs = {
   get: async (id: string) => read(VideoJob, await ask("GET", `/api/video-jobs/${enc(id)}`)),
   eventsUrl: (id: string) => `/api/video-jobs/${enc(id)}/events`,
-  approve: async (id: string, version: number) =>
-    read(VideoJob, await ask("POST", `/api/video-jobs/${enc(id)}/approve`, { version })),
+  /** Names what the card showed: its version and, when it starts from one, its picture. */
+  approve: async (id: string, j: Pick<VideoJob, "version" | "firstFrameFileId">) =>
+    read(
+      VideoJob,
+      await ask("POST", `/api/video-jobs/${enc(id)}/approve`, {
+        version: j.version,
+        ...(j.firstFrameFileId ? { firstFrameFileId: j.firstFrameFileId } : {}),
+      }),
+    ),
   dismiss: async (id: string, version: number) =>
     read(VideoJob, await ask("POST", `/api/video-jobs/${enc(id)}/dismiss`, { version })),
 };
@@ -1642,6 +1651,8 @@ export const publicLinks = {
 };
 
 export const SHARES_KEY = ["shares"] as const;
+/** `shares.mine`, its pages. */
+export const MY_SHARES_KEY = [...SHARES_KEY, "mine"] as const;
 /**
  * Family sharing (#29): share, change who it is for, revoke, and read what is shared with me — always through the
  * server's projection. Targets are account ids from `targets()`, never an email (FR-14.7).
@@ -1679,6 +1690,18 @@ export const shares = {
         accountHeader(pageAccount),
       ),
     ).items,
+  /** A page of the shares I made, newest first (#738). Says the page's account too. */
+  mine: async (cursor?: string, signal?: AbortSignal) =>
+    read(
+      SharedByMeResponse,
+      await ask(
+        "GET",
+        `/api/shared-by-me${cursor ? `?cursor=${enc(cursor)}` : ""}`,
+        undefined,
+        accountHeader(pageAccount),
+        signal,
+      ),
+    ),
   view: async (id: string) => read(SharedView, await ask("GET", `/api/shares/${enc(id)}/view`)),
   /** SSE that stays open while the share reaches me; a `revoked` event (or a refused reconnect) means it is gone. */
   eventsUrl: (id: string) => `/api/shares/${enc(id)}/events`,
