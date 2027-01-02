@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import { KnownSecrets, knownSecrets, MAX_KNOWN_LENGTH, scrubKnown } from "./known.js";
 
 /**
@@ -69,10 +70,11 @@ const PIECE = 128 * 1024;
 /**
  * `carriesSecret` for texts too long to ask about at once (a picture, a request body with one): the same predicate on
  * pieces that cut no form of any value, other work let in between. "unchecked": such pieces cannot be made — the
- * caller refuses. `grew()`: whether the answer is out of date (asked in the step that acts on it).
+ * caller refuses. A text may come in parts (a file's): "clean" exactly when it would be whole. `grew()`: whether
+ * the answer is out of date (asked in the step that acts on it).
  */
 export async function longTextsCarrySecret(
-  texts: readonly string[],
+  texts: readonly (string | AsyncIterable<string>)[],
   o: EgressCheck & { piece?: number } = {},
 ): Promise<{ answer: "clean" | "found" | "unchecked"; grew: () => boolean }> {
   const live = o.registry ?? knownSecrets;
@@ -114,30 +116,85 @@ export async function longTextsCarrySecret(
     await new Promise((r) => setImmediate(r));
     return hit;
   };
-  for (const t of texts)
-    for (let i = 0; i < t.length; i++) {
-      if (!inForms[t.charCodeAt(i)]) continue;
-      let from = i;
-      while (i < t.length && inForms[t.charCodeAt(i)]) i++;
-      if (i - from < shortest) continue;
-      for (;;) {
-        const end = Math.min(i, from + piece);
-        if (size + end - from > piece && (await found())) return { answer: "found", grew };
-        batch.push(t.slice(from, end));
-        size += end - from;
-        if (end === i) break;
-        from = end;
-        for (let n = 0; n < overlap;) {
-          if (end - from >= piece / 2) return { answer: "unchecked", grew };
-          if (t[--from] !== "+") n++;
+  let run = ""; // what is not asked about yet of the characters in a row that a form can have
+  const ask = async (ended: boolean): Promise<"found" | "unchecked" | undefined> => {
+    while (ended || run.length > piece) {
+      const end = Math.min(run.length, piece);
+      if (size + end > piece && (await found())) return "found";
+      batch.push(run.slice(0, end));
+      size += end;
+      let from = end;
+      if (end === run.length) {
+        run = "";
+        return undefined;
+      }
+      for (let n = 0; n < overlap;) {
+        if (end - from >= piece / 2) return "unchecked";
+        if (run[--from] !== "+") n++;
+      }
+      // In each reading the predicate takes of it (`carriesSecret`: as given, and as on the wire).
+      const shared = run.slice(from, end);
+      if (/[\s\\%]/.test(shared) || /\s/.test(Buffer.from(shared, "latin1").toString("utf8")))
+        return "unchecked";
+      run = run.slice(from);
+    }
+    return undefined;
+  };
+  for (const text of texts) {
+    for await (const t of typeof text === "string" ? [text] : text) {
+      for (let i = 0; i < t.length; i++) {
+        const from = i;
+        while (i < t.length && inForms[t.charCodeAt(i)]) i++;
+        const ended = i < t.length;
+        if (ended && run.length + i - from < shortest) {
+          run = "";
+          continue;
         }
-        // In each reading the predicate takes of it (`carriesSecret`: as given, and as on the wire).
-        const shared = t.slice(from, end);
-        if (/[\s\\%]/.test(shared) || /\s/.test(Buffer.from(shared, "latin1").toString("utf8")))
-          return { answer: "unchecked", grew };
+        run += t.slice(from, i);
+        const no = await ask(ended);
+        if (no) return { answer: no, grew };
+      }
+      // A part is done with (not held by its slices) before the next is read.
+      if (typeof text !== "string" && (await found())) return { answer: "found", grew };
+    }
+    const no = run.length < shortest ? undefined : await ask(true);
+    if (no) return { answer: no, grew };
+    run = "";
+  }
+  return { answer: (await found()) ? "found" : "clean", grew };
+}
+
+/** Read at once from a file below. */
+const FILE_PART = 1024 * 1024;
+
+/**
+ * Whether a file another server made may be kept: no known or configured secret in its bytes read as text, either way
+ * (`longTextsCarrySecret`: as if asked about whole, by the values known when it began). False also when it could not be
+ * told, or was stopped; a file that cannot be read to its end throws.
+ */
+export async function fileIsClean(
+  file: string,
+  config: readonly string[],
+  signal?: AbortSignal,
+): Promise<boolean> {
+  const fd = await fs.promises.open(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+  try {
+    const { size } = await fd.stat();
+    const part = Buffer.alloc(Math.min(size, FILE_PART));
+    async function* text(zeros: boolean) {
+      for (let at = 0; at < size && !signal?.aborted;) {
+        const { bytesRead } = await fd.read(part, 0, part.length, at);
+        if (!bytesRead) throw new Error("the file ended early");
+        at += bytesRead;
+        const t = part.toString("latin1", 0, bytesRead);
+        yield zeros ? t : t.replaceAll("\0", "");
       }
     }
-  return { answer: (await found()) ? "found" : "clean", grew };
+    const { answer } = await longTextsCarrySecret([text(true), text(false)], { config });
+    return answer === "clean" && !signal?.aborted;
+  } finally {
+    await fd.close();
+  }
 }
 
 /**
@@ -234,12 +291,20 @@ function windowsOf(values: readonly string[]): Windows {
     else for (let i = 0; i + EGRESS_WINDOW <= v.length; i++) long.add(v.slice(i, i + EGRESS_WINDOW));
   }
   const shorts = [...short];
+  // The characters of the long ones: no window covers a place that holds another (most of a picture's places do).
+  const inLong = new Uint8Array(0x10000);
+  for (const w of long) for (let i = 0; i < w.length; i++) inLong[w.charCodeAt(i)] = 1;
   return {
     empty: !long.size && !shorts.length,
     matches(view) {
       if (long.size)
-        for (let i = 0; i + EGRESS_WINDOW <= view.length; i++)
-          if (long.has(view.slice(i, i + EGRESS_WINDOW))) return true;
+        for (let i = 0; i + EGRESS_WINDOW <= view.length; i++) {
+          let k = EGRESS_WINDOW - 1;
+          while (k >= 0 && inLong[view.charCodeAt(i + k)]) k--;
+          if (k >= 0)
+            i += k; // the next start is after it
+          else if (long.has(view.slice(i, i + EGRESS_WINDOW))) return true;
+        }
       return shorts.some((s) => view.includes(s));
     },
   };

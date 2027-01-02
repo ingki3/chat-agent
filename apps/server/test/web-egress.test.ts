@@ -6,7 +6,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import type { Duplex } from "node:stream";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { GOOGLE_NEWS_SKILL, SELFTEST_SKILL } from "@agentlee/mcp-tools/skills";
 import { UserStore } from "../src/auth/users.js";
 import { AppEvents } from "../src/events.js";
@@ -19,7 +19,14 @@ import { McpTokens } from "../src/isolation/tokens.js";
 import { sanitizeRecord } from "../src/logging.js";
 import { McpService, SKILL_NET_BOOT, skillPolicy } from "../src/mcp/service.js";
 import type { SkillResult } from "@agentlee/mcp-tools";
-import { carriesSecret, EGRESS_WINDOW, longTextsCarrySecret, SEARCH_DECOY } from "../src/secrets/egress.js";
+import {
+  carriesSecret,
+  decodedViews,
+  EGRESS_WINDOW,
+  fileIsClean,
+  longTextsCarrySecret,
+  SEARCH_DECOY,
+} from "../src/secrets/egress.js";
 import { KnownSecrets, knownSecrets, MAX_KNOWN_LENGTH } from "../src/secrets/known.js";
 import {
   blockedByEgress,
@@ -1212,6 +1219,131 @@ describe("a text too long to ask about at once (#238): answered as the one predi
     registry.add("가".repeat(16_384), { fresh: true });
     expect((await longTextsCarrySecret([body], { registry })).answer).toBe("unchecked");
     expect((await longTextsCarrySecret([body], { registry: new KnownSecrets() })).answer).toBe("clean");
+  });
+
+  it("given in parts, wherever they are cut: clean exactly when it is whole", async () => {
+    const answers = new Set<string>();
+    async function* cut(text: string, n: number) {
+      for (let i = 0; i < text.length; i += n) yield text.slice(i, i + n);
+    }
+    let n = 0;
+    for (const filler of Object.values(FILL))
+      for (const [e, enc] of Object.entries(ENCODINGS)) {
+        const form = enc(TOKEN);
+        const text = filler(piece * 2 - (form.length >> 1)) + form + filler(700);
+        const o = { ...(n++ % 2 ? HOLDERS.registered : HOLDERS.configured), piece };
+        const { answer } = await longTextsCarrySecret([text], o);
+        answers.add(answer);
+        for (const size of [13, piece - 1, piece * 2])
+          expect((await longTextsCarrySecret([cut(text, size)], o)).answer === "clean", `${e} ${size}`).toBe(
+            answer === "clean",
+          );
+      }
+    expect([...answers].sort()).toEqual(["found", "unchecked"]);
+    expect(
+      (await longTextsCarrySecret([cut(base64(5000), 13)], { registry: registered, piece })).answer,
+    ).toBe("clean");
+  });
+
+  it("a file: answered as its text asked about whole; by one list of values from its start", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agentlee-egress-file-"));
+    const file = path.join(dir, "f");
+    const MB = 1024 * 1024;
+    const v = `skSYNTHETIC${made(18).toString("hex")}0`;
+    const wide = (text: string, pad: number) =>
+      Buffer.concat([...text].map((c) => Buffer.concat([Buffer.from(c), Buffer.alloc(pad)])));
+    /** `data` at `place`, made-up bytes around it, before them a run of one byte no form has. */
+    const around = (place: number, data: Buffer, after = 1000) =>
+      Buffer.concat([Buffer.alloc(place - 2000, "!"), made(2000), data, made(after)]);
+    try {
+      knownSecrets.add(v, { fresh: true });
+      for (const [n, [data, clean]] of (
+        [
+          [around(MB + 5, Buffer.from("words")), true],
+          [around(MB - 20, Buffer.from(v)), false],
+          [around(MB - 41, Buffer.from(v, "utf16le")), false],
+          [around(MB - 160_000, wide(v.slice(3, 19), 20_000)), false],
+          [around(MB - 9, Buffer.from(v.slice(3, 19))), false],
+          [around(MB - 9, Buffer.from(`~${v.slice(3, 18)}~`)), true],
+          [around(MB + 9, Buffer.from(v), 0), false],
+          [Buffer.alloc(0), true],
+        ] as [Buffer, boolean][]
+      ).entries()) {
+        fs.writeFileSync(file, data);
+        const bytes = data.toString("latin1").replace(/!{1000,}/, "!"); // its run cut short: seconds otherwise
+        expect(carriesSecret([bytes, bytes.replaceAll("\0", "")]), `${n}, whole`).toBe(!clean);
+        expect(await fileIsClean(file, []), `${n}`).toBe(clean);
+      }
+      fs.writeFileSync(file, around(2 * MB, Buffer.from(v, "utf16le")));
+      // What the list loses or gains once the look has begun changes nothing.
+      const copy = knownSecrets.copy.bind(knownSecrets);
+      const during = (act: () => void) =>
+        vi.spyOn(knownSecrets, "copy").mockImplementationOnce(() => {
+          const c = copy();
+          act();
+          return c;
+        });
+      during(() => knownSecrets.remove(v));
+      expect(await fileIsClean(file, []), "gone meanwhile").toBe(false);
+      during(() => knownSecrets.add(v, { fresh: true }));
+      expect(await fileIsClean(file, []), "come meanwhile").toBe(true);
+      expect(await fileIsClean(file, []), "the next look").toBe(false);
+      knownSecrets.remove(v);
+      expect(await fileIsClean(file, [v]), "configured").toBe(false);
+      const odd = `${v.slice(20, 30)}\0${v.slice(30, 40)}`;
+      fs.writeFileSync(file, around(3000, Buffer.from(odd)));
+      expect(await fileIsClean(file, [odd]), "configured, another").toBe(false);
+      const stop = new AbortController();
+      expect(await fileIsClean(file, [], stop.signal)).toBe(true);
+      stop.abort();
+      expect(await fileIsClean(file, [], stop.signal), "stopped").toBe(false);
+      await expect(fileIsClean(path.join(dir, "none"), [])).rejects.toThrow();
+      // It ends before its size says: no answer.
+      const open = fs.promises.open.bind(fs.promises);
+      vi.spyOn(fs.promises, "open").mockImplementationOnce(async (...a) => {
+        const fd = await open(...a);
+        const { size } = await fd.stat();
+        vi.spyOn(fd, "stat").mockResolvedValue({ size: size + 1 } as never);
+        return fd;
+      });
+      await expect(fileIsClean(file, [])).rejects.toThrow("ended early");
+    } finally {
+      vi.restoreAllMocks();
+      knownSecrets.remove(v);
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("a fixed set of texts: answered as a plain search answers them", () => {
+    const bytes = made(40_000);
+    let at = 0;
+    const next = (n: number) => bytes.readUInt16LE((at = (at + 2) % 39_998)) % n;
+    const SETS = ["abcXYZ019-_", "ABCDEFabcdef0123456789", "가나다라마바사", "é½ß", "😀😁🙂", " \n%+"];
+    const str = (n: number, set: string) => Array.from({ length: n }, () => set[next(set.length)]!).join("");
+    let hits = 0;
+    for (let i = 0; i < 600; i++) {
+      const set = SETS[i % SETS.length]! + (i % 3 ? "" : SETS[next(SETS.length)]!);
+      const value = str([15, 16, 17, 31, 48][next(5)]!, set);
+      const part = [
+        value,
+        value.slice(0, 16),
+        value.slice(-16),
+        value.slice(1, 16),
+        `${value.slice(0, 7)}~${value.slice(8)}`,
+      ][next(5)]!;
+      const text = str(next(50), set) + part + str(next(50), set);
+      const windows =
+        value.length < 16
+          ? [value]
+          : Array.from({ length: value.length - 15 }, (_, k) => value.slice(k, k + 16));
+      const plain = decodedViews(text).some((view) => windows.some((w) => view.includes(w)));
+      const registry = new KnownSecrets();
+      registry.add(value, { fresh: true });
+      expect(carriesSecret([text], { registry }), `${i}`).toBe(plain);
+      if (plain) hits++;
+    }
+    expect(hits).toBeGreaterThan(150);
+    expect(hits).toBeLessThan(450);
   });
 
   it("one answer from one list of values; `grew` says when to ask again", async () => {
