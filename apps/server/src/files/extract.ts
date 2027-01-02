@@ -525,14 +525,20 @@ export class FileExtracts {
     const scrubbed = rows.some((r) => r.cut)
       ? units.map((u) => scrubFile([{ text: u.text, marks: u.marks }])[0]!)
       : scrubFile(units);
+    // All their places at once: a scan or two for the file, not one for each string of each unit (#769).
+    const locators = scrubKnownDeep(
+      rows.map((r): unknown => {
+        try {
+          return JSON.parse(r.locator);
+        } catch {
+          return undefined; // stored by `save` as JSON
+        }
+      }),
+      { tail: false },
+    );
     const out = rows.map((r, i): SegmentRow => {
       const s = scrubbed[i]!;
-      let locator = r.locator;
-      try {
-        locator = JSON.stringify(scrubKnownDeep(JSON.parse(r.locator) as unknown, { tail: false }));
-      } catch {
-        // stored by `save` as JSON
-      }
+      const locator = locators[i] === undefined ? r.locator : JSON.stringify(locators[i]);
       return {
         ...r,
         locator,

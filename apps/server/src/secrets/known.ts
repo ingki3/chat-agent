@@ -1672,6 +1672,61 @@ function scrubPartsWith<P>(
   return out;
 }
 
+/** Strings up to this long are looked at together (`unmasked`): a longer one costs about its own scan anyway. */
+const TOGETHER_CHARS = 256;
+
+/**
+ * Whether `text` may be looked at together with others: nothing in it can start an encoded form or a decoded view and
+ * no surrogate (`wellFormed`), so a known value is in it only as it is or in base64 or hex — found wherever the text
+ * stands — and its own scan could not run out of its budget (`scanCore`: at most `n - i + 1` steps for each value that
+ * starts with the character at `i`), which would mask it for that alone.
+ */
+function together(text: string, m: Compiled): boolean {
+  const n = text.length;
+  if (n > TOGETHER_CHARS) return false;
+  let steps = 0;
+  for (let i = 0; i < n; i++) {
+    const c = text.charCodeAt(i);
+    if (isSpecial(c) || (c >= 0xd800 && c <= 0xdfff)) return false;
+    steps += (m.byFirst.get(c)?.length ?? 0) * (n - i + 1);
+  }
+  return steps <= 65_536;
+}
+
+/**
+ * The strings of `value` that `scrubKnown` (full matches only, `tail: false`) surely leaves as they are (#769): every
+ * different short one in a single scan, NUL between two, instead of a scan each — the places of a file's thousands of
+ * lines cost one. Whatever is in one of them is in the whole at the same place, so a string no range touches holds
+ * nothing; one a range does touch — also by what only the joining made — is not in the answer and is scrubbed on its own.
+ */
+function unmasked(value: unknown, m: Compiled, opts: { registry?: KnownSecrets; keys?: boolean }) {
+  const texts = new Set<string>();
+  const collect = (v: unknown, depth: number): void => {
+    if (typeof v === "string") texts.add(v);
+    else if (typeof v === "number" || typeof v === "bigint") texts.add(String(v));
+    else if (!v || typeof v !== "object" || depth > 64) return;
+    else if (Array.isArray(v)) for (const x of v) collect(x, depth + 1);
+    else
+      for (const [k, x] of Object.entries(v)) {
+        if (opts.keys !== false) texts.add(k);
+        collect(x, depth + 1);
+      }
+  };
+  collect(value, 0);
+  for (const t of texts) if (!together(t, m)) texts.delete(t);
+  const ranges = knownMasks([...texts].join("\0"), { ...opts, tail: false });
+  const out = new Map<string, string>();
+  let at = 0;
+  let j = 0;
+  for (const t of texts) {
+    const end = at + t.length;
+    while (j < ranges.length && ranges[j]![1] <= at) j++;
+    if (j === ranges.length || ranges[j]![0] >= end) out.set(t, t);
+    at = end + 1;
+  }
+  return out;
+}
+
 /**
  * `scrubKnown` on every string (and object key) of a JSON-like value. Returns the same value when nothing changed.
  * `keys: false` (#297, a stored structured column): object keys are left as they are — a key that holds a known value
@@ -1682,18 +1737,25 @@ export function scrubKnownDeep<T>(
   value: T,
   opts: { tail?: boolean; registry?: KnownSecrets; numberMask?: string | null; keys?: boolean } = {},
 ): T {
-  if (!(opts.registry ?? knownSecrets).matcher()) return value;
+  const m = (opts.registry ?? knownSecrets).matcher();
+  if (!m) return value;
+  // Full matches only: each different string once — the same one is masked the same way wherever it stands.
+  const done = opts.tail === false ? unmasked(value, m, opts) : undefined;
+  const scrub = (t: string): string => {
+    let out = done?.get(t);
+    if (out === undefined) {
+      out = scrubKnown(t, opts);
+      done?.set(t, out);
+    }
+    return out;
+  };
   const walk = (v: unknown, depth: number): unknown => {
-    if (typeof v === "string") return scrubKnown(v, opts);
+    if (typeof v === "string") return scrub(v);
     // A number is compared by its canonical text (round 25: an all-digit secret returned as a JSON number). It
     // becomes the marker — or `numberMask` (null for chart and table data, which treat it as missing).
     if (typeof v === "number" || typeof v === "bigint") {
       const t = String(v);
-      return scrubKnown(t, opts) === t
-        ? v
-        : opts.numberMask === undefined
-          ? KNOWN_PLACEHOLDER
-          : opts.numberMask;
+      return scrub(t) === t ? v : opts.numberMask === undefined ? KNOWN_PLACEHOLDER : opts.numberMask;
     }
     if (!v || typeof v !== "object") return v;
     if (depth > 64) {
@@ -1720,7 +1782,7 @@ export function scrubKnownDeep<T>(
     let changed = false;
     const out: Record<string, unknown> = {};
     for (const [k, x] of Object.entries(v)) {
-      const k2 = opts.keys === false ? k : scrubKnown(k, opts);
+      const k2 = opts.keys === false ? k : scrub(k);
       const y = walk(x, depth + 1);
       if (k2 !== k || y !== x) changed = true;
       out[k2] = y;
