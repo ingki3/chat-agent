@@ -1,3 +1,5 @@
+import { readHtml } from "../public-links/html-links.js";
+
 /**
  * How `deckHtml` starts its slides, before the styles and since: `main` with `tabindex` as its first attribute and right
  * in it a slide. Neither a `main` nor a `data-style` of a page of one's own is enough.
@@ -5,8 +7,41 @@
 const DECK =
   '<main tabindex="0"(?: class="st st-[a-z]+" data-style="[a-z]+")?><section class="md" aria-label="1 / [0-9]+">';
 
+/**
+ * Whether a page's text, from its first `<main` on, starts as a deck does (#738). For its name on screen only, never for
+ * access or trust: the same text in a page of one's own would be called a deck too.
+ */
+export const startsDeck = (main: string): boolean => new RegExp(`^${DECK}`).test(main);
+/** As many characters of it as that looks at, and more. */
+export const DECK_START = 200;
+
 /** Whether a page may be a deck: it has that text. In a comment or an example too, so `fitTables` asks the page itself. */
 export const maybeDeck = (html: string): boolean => new RegExp(DECK).test(html);
+
+/**
+ * Whether a page is a deck, by its first `main` element as a browser's parser reads the page (#738): the text of one in a
+ * comment before it is none. Only the page's start is read: what stands before a deck's `main` is under 1,000 of the
+ * parser's steps in every style.
+ */
+export function isDeck(html: string): boolean {
+  if (!maybeDeck(html)) return false;
+  let main = "";
+  const more = (text: string) => void (main &&= main + text);
+  readHtml(
+    html,
+    {
+      attribute: () => {},
+      text: more,
+      element: (name, attrs) => {
+        const tag = `<${name}${attrs.map((a) => ` ${a.name}="${a.value}"`).join("")}>`;
+        if (main) more(tag);
+        else if (name === "main") main = tag;
+      },
+    },
+    10_000,
+  );
+  return startsDeck(main);
+}
 
 /**
  * A deck's wide tables in its PNG and PDF (#621). On screen such a table scrolls; a picture and paper cannot. Run in the

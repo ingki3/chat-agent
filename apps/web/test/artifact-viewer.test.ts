@@ -10,6 +10,7 @@ import {
   artifactKey,
   fenceFor,
   fenced,
+  kindLabel,
   type ArtifactViewer,
   useArtifactViewer,
 } from "../src/artifacts/viewer.js";
@@ -883,5 +884,24 @@ describe("a 깊이 조사 report: its name and its frame (#386)", () => {
     expect(card(1)).toContain(">깊이 조사 보고서 · v1 만듦<");
     expect(card(2)).toContain(">마크다운 아티팩트 · v2 새 버전<");
     expect(card(3)).toContain(">깊이 조사 보고서 · v3 복원<");
+  });
+
+  it("a deck is called one, by its version too; any other page is HTML (#738)", () => {
+    expect(kindLabel("html", { deck: true })).toBe("발표 자료");
+    expect(kindLabel("html", {})).toBe("HTML");
+    expect(kindLabel("html", undefined)).toBe("HTML");
+    const versions = [ver(1, { deck: true as const }), ver(2)];
+    const qc = new QueryClient();
+    qc.setQueryData(artifactKey("r1"), { ...data, kind: "html", latestVersion: 2, versions });
+    const card = (version: number) =>
+      renderToStaticMarkup(
+        createElement(
+          QueryClientProvider,
+          { client: qc },
+          createElement(MemoryRouter, null, createElement(ArtifactCard, { id: "r1", version })),
+        ),
+      );
+    expect(card(1)).toContain(">발표 자료 · v1 만듦<");
+    expect(card(2)).toContain(">HTML 아티팩트 · v2 새 버전<");
   });
 });
