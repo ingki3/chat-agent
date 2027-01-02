@@ -291,7 +291,13 @@ export class Discussion {
 
     // What is asked and answered is told apart here, once, and saved so: what is stored is never read for it again.
     const asked = await run("ask", asks, (text, t, given) => {
-      const now = maskedPeople((discussionPlanOf(this.h.store.get(row.id) ?? row) ?? plan).people);
+      let now: People = [];
+      try {
+        // Made as `given` was: the same names are the same here.
+        now = material(this.h.store.get(row.id)).plan.people;
+      } catch {
+        // Nobody can be told of by now: nobody is asked.
+      }
       const parts = readAsk(text, t.person, now, out);
       // Anyone's name is not by now as the writer was given it: sent to nobody, all of it the writer's own word.
       if (parts && calledBy(now) !== calledBy(given))

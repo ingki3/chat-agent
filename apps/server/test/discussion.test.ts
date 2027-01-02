@@ -2037,6 +2037,38 @@ describe("토론: one person as several, ten in all (#721 C11–C13)", () => {
     },
   );
 
+  it.each([
+    ["as they were given", true],
+    ["one of them changed", false],
+  ])("a question goes to who it is for while the names are the same: %s", async (_, same) => {
+    const [first, ask] = [`d-same-${same}-first`, `d-same-${same}-ask`];
+    const t = await start({
+      rescrub: { delayMs: 600_000 },
+      script: talk((who, n) =>
+        who !== AGAINST
+          ? undefined
+          : n === "first"
+            ? [{ gate: first }, { text: "첫 글." }]
+            : n === "ask"
+              ? [{ gate: ask }, { text: `@${TIME}: 물음` }]
+              : undefined,
+      ),
+    });
+    const { id } = await begin(t);
+    await statusIs(t.app, id, "awaiting_approval");
+    const v = nameValue();
+    const people = DISCUSSION_FIXTURE.people.map((p, i) => (i ? p : { ...p, name: `${v}"님` }));
+    expect((await t.act(id, "approve", { mode: "analyze", people })).statusCode).toBe(200);
+    await until(() => t.sent("first").length === 4, "the first opinions");
+    if (same) register(`${v}\\"`);
+    releaseGate(first);
+    await until(() => t.sent("ask").some((x) => whose(x) === AGAINST), "asking");
+    if (!same) register(`${v}\\"`);
+    releaseGate(ask);
+    await statusIs(t.app, id, "done");
+    expect((await t.view(id)).asks![3]!.parts).toEqual([{ to: same ? ["p2"] : [], text: `@${TIME}: 물음` }]);
+  });
+
   it("… and written again after a restart: by the names as they are given then; an answer goes by its number, whatever the names", async () => {
     const db = createTestDb();
     const also = nameValue();
