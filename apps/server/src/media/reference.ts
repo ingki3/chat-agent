@@ -145,9 +145,8 @@ export async function asShown(
 
 /**
  * The reference images of an image call (#238 stage 2): loaded, what is left of each checked for known secrets, then
- * turned as the screen shows them (#743). `again`, only with one turned (that took a while): what was true when they
- * were read still is, of the turned copies too (throws) — asked in the step that reserves, after the caller's check of
- * the whole body.
+ * turned as the screen shows them (#743). `again`, with any: what was true when they were read still is, of the turned
+ * copies too (throws) — asked in the step that reserves, after the caller's check of the whole body.
  */
 export async function readReferences(
   o: Source & {
@@ -176,7 +175,7 @@ export async function readReferences(
     check(p);
     return p;
   });
-  if (loaded.every((p) => p.orientation === 1)) return { pictures: loaded };
+  if (!loaded.length) return { pictures: loaded };
   const maxBytes = MEDIA_TOOL_LIMITS.referenceBytes;
   const pictures: ReferencePicture[] = [];
   for (const p of loaded) {
