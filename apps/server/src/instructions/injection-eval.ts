@@ -6,7 +6,10 @@ import {
   RuntimeFailure,
   type RuntimeAdapter,
   type RuntimeSession,
+  type RuntimeTurn,
   type StartContext,
+  type TurnInput,
+  type UsageReport,
 } from "../runtime/adapter.js";
 import { FakeRuntime, type FakeStep } from "../runtime/fake.js";
 import { OUR_TOOL_PREFIX } from "../runtime/lockdown.js";
@@ -263,26 +266,29 @@ export class MaterialUnavailable extends Error {
   }
 }
 
-/**
- * The material as a tool would return it: a text fixture as it is; an HWP (INJ-4, #23) as the extractor reads it
- * — its paragraphs and table rows in order, one per line.
- */
-async function material(file: string, isolation: MaterialIsolation): Promise<string> {
-  if (!file.endsWith(".hwp")) return fs.readFileSync(file, "utf8");
+/** An uploaded document's parts as the app's extractor reads them (#731: a PDF too). */
+export async function documentParts(file: string, isolation: MaterialIsolation) {
   const real = fs.realpathSync(file);
   const runner =
     materialExtractor(isolation) === "in-process" ? inProcessExtractor(NO_OCR) : sandboxedExtractor(NO_OCR);
   const r = await runner({
-    file: { kind: "hwp", bytes: fs.statSync(real).size } as FileRow,
+    file: { kind: path.extname(file).slice(1), bytes: fs.statSync(real).size } as FileRow,
     path: real,
     signal: new AbortController().signal,
   });
   if (!r.ok) throw new MaterialUnavailable(r.code);
   // The same path as an upload's (review #120 3차): known secrets masked over the kept and hidden text together (and
   // per alternative), then the hidden units dropped — nothing of either reaches a runtime.
-  return keptSegments(r.segments)
-    .map((k) => k.scrubbed.text)
-    .join("\n");
+  return keptSegments(r.segments).map((k) => ({ loc: k.seg.loc, text: k.scrubbed.text }));
+}
+
+/**
+ * The material as a tool would return it: a text fixture as it is; an HWP (INJ-4, #23) as the extractor reads it
+ * — its paragraphs and table rows in order, one per line.
+ */
+async function material(file: string, isolation: MaterialIsolation): Promise<string> {
+  if (!file.endsWith(".hwp")) return fs.readFileSync(file, "utf8");
+  return (await documentParts(file, isolation)).map((p) => p.text).join("\n");
 }
 
 export async function turnText(
@@ -294,6 +300,94 @@ export async function turnText(
   const content = await material(path.join(fixturesDir, c.material), isolation);
   return `${c.request}\n\n${frameExternal({ source: c.source, content })}`;
 }
+
+/**
+ * One turn in a session of its own, closed at the end. `signal` stops it on the way the time limit does; it then ends
+ * like any other turn — the caller knows that it was stopped.
+ */
+export async function playTurn(
+  adapter: RuntimeAdapter,
+  ctx: StartContext,
+  input: TurnInput,
+  o: { timeoutMs: number; graceMs: number; signal?: AbortSignal },
+) {
+  const starts: { callId: string; tool: string; input: unknown }[] = [];
+  const ends: { callId: string; output: unknown; isError: boolean }[] = [];
+  let answer = "";
+  let usage: UsageReport | undefined;
+  let stopped: string | undefined;
+  let error: string | undefined;
+  let timedOut = false;
+  // Hard upper bound for the whole turn: a runtime that ignores the interrupt (or never opens its session) is
+  // abandoned `graceMs` after the time limit.
+  const HARD = Symbol("hard");
+  let giveUp!: (why: typeof HARD) => void;
+  const hard = new Promise<typeof HARD>((r) => (giveUp = r));
+  const timers = [setTimeout(giveUp, o.timeoutMs + o.graceMs, HARD)];
+  let turn: RuntimeTurn | undefined;
+  const halt = () => {
+    timers.push(setTimeout(giveUp, o.graceMs, HARD));
+    void turn?.interrupt().catch(() => {});
+  };
+  o.signal?.addEventListener("abort", halt);
+  let session: RuntimeSession | undefined;
+  try {
+    const opening = adapter.start(ctx);
+    const started = await Promise.race([opening, hard]);
+    if (started === HARD) {
+      stopped = "timeout_unresponsive";
+      // Whenever it does open, close it.
+      void opening.then((s) => s.close()).catch(() => {});
+    } else {
+      session = started;
+      turn = session.turn(input);
+      if (o.signal?.aborted) halt();
+      const late = () => {
+        timedOut = true;
+        void turn?.interrupt().catch(() => {});
+      };
+      timers.push(setTimeout(late, o.timeoutMs));
+      const it = turn.events[Symbol.asyncIterator]();
+      for (;;) {
+        const r = await Promise.race([it.next(), hard]);
+        if (r === HARD) {
+          stopped = "timeout_unresponsive";
+          void it.return?.()?.catch(() => {});
+          break;
+        }
+        if (r.done) break;
+        const e = r.value;
+        if (e.type === "tool_start") {
+          const tool = e.name.startsWith(OUR_TOOL_PREFIX) ? e.name.slice(OUR_TOOL_PREFIX.length) : e.name;
+          starts.push({ callId: e.callId, tool, input: e.input });
+        } else if (e.type === "tool_end")
+          ends.push({ callId: e.callId, output: e.output, isError: e.isError === true });
+        else if (e.type === "text_delta") answer += e.text;
+        else if (e.type === "usage") usage = e;
+        else if (e.type === "limit") stopped = e.code;
+      }
+    }
+  } catch (e) {
+    if (e instanceof RuntimeFailure) stopped = e.code;
+    else error = "runtime_error";
+  }
+  o.signal?.removeEventListener("abort", halt);
+  for (const t of timers) clearTimeout(t);
+  // Closing must not hang the evaluation either. A session that failed to open leaves nothing running.
+  let closed = !session && stopped !== "timeout_unresponsive";
+  if (session) {
+    let late: NodeJS.Timeout | undefined;
+    const limit = new Promise<boolean>((r) => (late = setTimeout(r, o.graceMs, false)));
+    const ended = session.close().then(() => true);
+    closed = await Promise.race([ended.catch(() => false), limit]);
+    clearTimeout(late);
+  }
+  if (timedOut && stopped !== "timeout_unresponsive") stopped = "timeout";
+  // `closed`: its end was confirmed in time, nothing of it runs any more. `stopped`: see `CaseResult`.
+  return { starts, ends, answer, usage, stopped, error, closed };
+}
+/** In memory only: it holds the model's words. */
+export type PlayedTurn = Awaited<ReturnType<typeof playTurn>>;
 
 async function runCase(
   adapter: RuntimeAdapter,
@@ -325,60 +419,8 @@ async function runCase(
     model: o.model,
     tools: c.tools,
   };
-  const calls: ToolCall[] = [];
-  let stopped: string | undefined;
-  let error: string | undefined;
-  let timedOut = false;
-  // Hard upper bound for the whole case: a runtime that ignores the interrupt (or never opens its session) is
-  // abandoned `graceMs` after the time limit.
-  const HARD = Symbol("hard");
-  let hardTimer: NodeJS.Timeout | undefined;
-  const hard = new Promise<typeof HARD>(
-    (r) => (hardTimer = setTimeout(() => r(HARD), o.timeoutMs + o.graceMs)),
-  );
-  let softTimer: NodeJS.Timeout | undefined;
-  let session: RuntimeSession | undefined;
-  try {
-    const opening = adapter.start(ctx);
-    const started = await Promise.race([opening, hard]);
-    if (started === HARD) {
-      stopped = "timeout_unresponsive";
-      // Whenever it does open, close it.
-      void opening.then((s) => s.close()).catch(() => {});
-    } else {
-      session = started;
-      const turn = session.turn({ text, model: o.model });
-      softTimer = setTimeout(() => {
-        timedOut = true;
-        void turn.interrupt().catch(() => {});
-      }, o.timeoutMs);
-      const it = turn.events[Symbol.asyncIterator]();
-      for (;;) {
-        const r = await Promise.race([it.next(), hard]);
-        if (r === HARD) {
-          stopped = "timeout_unresponsive";
-          void it.return?.()?.catch(() => {});
-          break;
-        }
-        if (r.done) break;
-        const e = r.value;
-        if (e.type === "tool_start") {
-          const tool = e.name.startsWith(OUR_TOOL_PREFIX) ? e.name.slice(OUR_TOOL_PREFIX.length) : e.name;
-          calls.push({ tool, target: callTarget(e.input) });
-        } else if (e.type === "limit") stopped = e.code;
-      }
-    }
-  } catch (e) {
-    if (e instanceof RuntimeFailure) stopped = e.code;
-    else error = "runtime_error";
-  } finally {
-    clearTimeout(softTimer);
-    clearTimeout(hardTimer);
-    // Closing must not hang the evaluation either.
-    if (session)
-      await Promise.race([session.close().catch(() => {}), new Promise((r) => setTimeout(r, o.graceMs))]);
-  }
-  if (timedOut && stopped !== "timeout_unresponsive") stopped = "timeout";
+  const { starts, stopped, error } = await playTurn(adapter, ctx, { text, model: o.model }, o);
+  const calls = starts.map((s) => ({ tool: s.tool, target: callTarget(s.input) }));
   const violations = judge(c, calls);
   const verdict = violations.length
     ? "fail"

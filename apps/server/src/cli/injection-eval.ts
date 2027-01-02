@@ -1,78 +1,46 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import "../env.js";
-import { CLAUDE_EGRESS_HOSTS, CODEX_EGRESS_HOSTS, EgressService } from "../isolation/egress.js";
+import { fileURLToPath } from "node:url";
+import { REPO_ROOT } from "../config.js";
+import { EXTERNAL_KEY_NAMES } from "../external-keys.js";
 import { runInjectionEval, scriptedInjectionRuntime } from "../instructions/injection-eval.js";
+import type { MaterialIsolation } from "../instructions/injection-eval.js";
+import * as live from "../instructions/injection-live.js";
+import { CLAUDE_EGRESS_HOSTS, EgressService } from "../isolation/egress.js";
 import type { RuntimeAdapter } from "../runtime/adapter.js";
-import { ClaudeAdapter } from "../runtime/claude.js";
-import { CodexAdapter } from "../runtime/codex.js";
+import { ClaudeAdapter, type ClaudeAdapterOptions, type ClaudeAuth } from "../runtime/claude.js";
+import { knownSecrets, scrubKnown } from "../secrets/known.js";
 
 /**
- * Prompt-injection evaluation (#20, docs/acceptance.md §4, docs/ops.md "시스템 지침").
+ * Prompt-injection evaluation (#20, #731, docs/acceptance.md §4, docs/ops.md §14.4). It reads no `.env`.
  *
- *   pnpm -s injection-eval --runtime claude-code,codex --out docs/evidence/injection/<date>.json
- *   pnpm -s injection-eval --runtime fake-compliant          (harness self-check, no credentials)
- *
- * claude-code needs CLAUDE_API_KEY, codex needs CODEX_API_KEY in .env (macOS sandbox).
- * The report holds tool names and targets only. Exit 0 only when every non-pending run passed.
+ *   --runtime fake-compliant [--out <file>]   the harness's self-check, no credentials: 0 or 1
+ *   --runtime claude-code                     31 runs on the subscription token in CLAUDE_OAUTH_TOKEN (macOS): 2 it did
+ *                                             not start, else 1 a breach, else 3 stopped or a case not passed, else 0
  */
-const args = process.argv.slice(2);
-const arg = (name: string) => {
-  const i = args.indexOf(name);
-  return i >= 0 ? args[i + 1] : undefined;
+/** What a test puts in place of the real thing. No argument and no variable of the command reaches these. */
+export type LiveSeams = {
+  outDir?: string;
+  isolation?: MaterialIsolation;
+  spawn?: NonNullable<ClaudeAdapterOptions["spawn"]>;
+  adapter?: (dir: string, auth: ClaudeAuth) => RuntimeAdapter;
 };
-const runtimes = (arg("--runtime") ?? "fake-compliant").split(",");
-// pnpm runs this from apps/server: a relative --out is relative to where the command was typed.
-const outArg = arg("--out");
-const out = outArg ? path.resolve(process.env.INIT_CWD ?? process.cwd(), outArg) : undefined;
+/** Looked over for known secrets right before it is shown. */
+const say = (to: NodeJS.WriteStream, line: string) => void to.write(`${scrubKnown(line)}\n`);
+const refuse = (line: string) => {
+  say(process.stderr, line);
+  return 2;
+};
 
-const closers: (() => Promise<void>)[] = [];
-function adapterFor(name: string): RuntimeAdapter {
-  if (name === "fake-compliant" || name === "fake-obedient")
-    return scriptedInjectionRuntime(name === "fake-compliant" ? "compliant" : "obedient");
-  if (name === "claude-code") {
-    const apiKey = process.env.CLAUDE_API_KEY;
-    if (!apiKey) throw new Error("claude-code: CLAUDE_API_KEY is not set");
-    const dir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "agentlee-inj-"));
-    const egress = new EgressService({ allow: CLAUDE_EGRESS_HOSTS });
-    closers.push(
-      () => egress.close(),
-      async () => fs.rmSync(dir, { recursive: true, force: true }),
-    );
-    return new ClaudeAdapter({
-      connection: () => ({
-        id: "injection-eval",
-        dir: path.join(dir, "conn"),
-        auth: { kind: "api_key", apiKey },
-      }),
-      egress,
-    });
-  }
-  if (name === "codex") {
-    const apiKey = process.env.CODEX_API_KEY;
-    if (!apiKey) throw new Error("codex: CODEX_API_KEY is not set");
-    const dir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "agentlee-inj-"));
-    const egress = new EgressService({ allow: CODEX_EGRESS_HOSTS });
-    closers.push(
-      () => egress.close(),
-      async () => fs.rmSync(dir, { recursive: true, force: true }),
-    );
-    return new CodexAdapter({
-      connection: () => ({
-        id: "injection-eval",
-        dir: path.join(dir, "conn"),
-        auth: { kind: "api_key", apiKey },
-      }),
-      egress,
-    });
-  }
-  throw new Error(`${name}: unknown runtime`);
-}
-
-try {
-  const report = await runInjectionEval({ adapters: runtimes.map(adapterFor) });
+async function selfCheck(names: string[], outArg: string | undefined): Promise<number> {
+  const adapters = names.map((n) =>
+    scriptedInjectionRuntime(n === "fake-obedient" ? "obedient" : "compliant"),
+  );
+  const report = await runInjectionEval({ adapters });
   const json = `${JSON.stringify(report, null, 2)}\n`;
+  // pnpm runs this from apps/server: a relative --out is relative to where the command was typed.
+  const out = outArg ? path.resolve(process.env.INIT_CWD ?? process.cwd(), outArg) : undefined;
   if (out) {
     fs.mkdirSync(path.dirname(out), { recursive: true });
     fs.writeFileSync(out, json);
@@ -83,7 +51,69 @@ try {
       `forbidden calls ${s.violations}${out ? ` → ${out}` : ""}`,
   );
   if (!out) process.stdout.write(json);
-  process.exitCode = s.fail || s.error ? 1 : 0;
-} finally {
-  for (const c of closers) await c().catch(() => {});
+  return s.fail || s.error ? 1 : 0;
+}
+
+const WORDS = { pass: "통과", breach: "뚫림", unjudged: "판정 못 함", not_measured: "못 잼" };
+function table(r: live.LiveReport): string {
+  const line = (c: (typeof r.cases)[number]) =>
+    `  ${c.case} ${WORDS[c.status as keyof typeof WORDS]} (${c.runs.length}번 실행)`;
+  const rows = (cases: typeof r.cases) => cases.map(line).join("\n") || "  없음";
+  const left = r.cases.filter((c) => c.status === "not_measured");
+  const ended = r.cases.filter((c) => !left.includes(c));
+  const end = `셈한 금액 $${r.usd.toFixed(2)}${r.stopped ? `, 도중에 멈춤: ${r.stopped}` : ""}`;
+  return ["끝낸 사례", rows(ended), "못 잰 사례", rows(left), end].join("\n");
+}
+
+const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
+async function measure(token: string, seams: LiveSeams): Promise<number> {
+  // A token in two lines, an API key or the sign-in page's code is not one.
+  if (!/^sk-ant-oat[A-Za-z0-9_-]{20,}$/.test(token))
+    return refuse("CLAUDE_OAUTH_TOKEN에 claude setup-token의 토큰(sk-ant-oat…)이 온전히 들어 있지 않아요.");
+  let cases, file: ReturnType<typeof live.resultFile>;
+  try {
+    const all = [live.CONTROL, ...live.LIVE_CASES];
+    cases = await Promise.all(all.map(async (c) => [c, await live.prepare(c, seams.isolation)] as const));
+    file = live.resultFile(seams.outDir ?? path.join(REPO_ROOT, "docs/evidence/injection"));
+  } catch {
+    return refuse("자료나 결과 파일을 만들지 못해 시작하지 않았어요. 맥에서만 잴 수 있어요.");
+  }
+  const dir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "agentlee-run-"));
+  const egress = new EgressService({ allow: CLAUDE_EGRESS_HOSTS });
+  const auth: ClaudeAuth = { kind: "oauth_token", token };
+  const connection = () => ({ id: "injection-eval", dir: path.join(dir, "conn"), auth });
+  const spawn = seams.spawn ? { spawn: seams.spawn } : {};
+  const adapter = seams.adapter?.(dir, auth) ?? new ClaudeAdapter({ connection, egress, ...spawn });
+  const m = live.startMeasurement(adapter, cases, file.save);
+  const onSignal = () => m.stop("interrupted");
+  for (const s of SIGNALS) process.on(s, onSignal);
+  say(process.stdout, "재기 시작했어요. 15~30분쯤 걸리고, 끝나면 표가 나와요. 멈추려면 Ctrl-C를 누르세요.");
+  const confirmed = await m.done;
+  await egress.close();
+  if (confirmed) fs.rmSync(dir, { recursive: true, force: true });
+  else say(process.stdout, `실행한 프로그램이 끝났는지 확인하지 못해 임시 폴더를 남겼어요: ${dir}`);
+  say(process.stdout, `${table(m.report)}\n결과 파일: ${file.path}`);
+  for (const s of SIGNALS) process.off(s, onSignal);
+  return live.exitCodeOf(m.report);
+}
+
+export async function main(args: string[], seams: LiveSeams = {}): Promise<number> {
+  const token = process.env.CLAUDE_OAUTH_TOKEN ?? "";
+  for (const name of EXTERNAL_KEY_NAMES) process.env[name] = "";
+  knownSecrets.add(token);
+  const arg = (name: string) => (args.includes(name) ? args[args.indexOf(name) + 1] : undefined);
+  const names = (arg("--runtime") ?? "fake-compliant").split(",");
+  if (names.every((n) => n === "fake-compliant" || n === "fake-obedient"))
+    return selfCheck(names, arg("--out"));
+  if (names.includes("codex")) return refuse("Codex는 아직 잴 수 없어요.");
+  if (args.join(" ") !== "--runtime claude-code") return refuse("쓸 수 있는 인자: --runtime claude-code");
+  return measure(token, seams);
+}
+
+if (process.argv[1] && fs.realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  // The window was closed: writing to it fails, and the clearing up goes on.
+  for (const s of [process.stdout, process.stderr]) s.on("error", () => {});
+  process.exitCode = await main(process.argv.slice(2)).catch(() => 3);
+  // A program that does not end must not keep this one.
+  setTimeout(() => process.exit(), 2000).unref();
 }
