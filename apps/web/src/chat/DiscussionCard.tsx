@@ -4,8 +4,13 @@ import {
   DISCUSSION_LIMITS,
   DiscussionJob,
   DiscussionPeople,
+  estimateMinutes,
+  groupsOf,
+  headcount,
   movedText,
   nameKey,
+  personName,
+  questionsOf,
   received,
   RESEARCH_ENDED,
   shownOf,
@@ -65,7 +70,7 @@ const STEPS: Section[] = ["first", "ask", "answer", "revise", "changed"];
 /** One from before people asked each other. */
 const OLD_STEPS: Section[] = ["first", "argue", "revise", "changed"];
 const MODE_TEXT: Record<DiscussionMode, string> = { create: "창작", analyze: "분석" };
-const COUNT = ["", "한", "두", "세", "네", "다섯"];
+const COUNT = ["", "한", "두", "세", "네", "다섯", "여섯", "일곱", "여덟", "아홉", "열"];
 const REWRITE_TEXT = "이대로는 시작할 수 없어요. 사람들의 이름과 중요하게 보는 것을 다시 적고 승인해 주세요.";
 
 export function DiscussionCard({ jobId }: { jobId: string }) {
@@ -120,13 +125,16 @@ function PlanReview({ job, off }: { job: DiscussionJob; off: string | undefined 
   const edit = (d: Partial<Draft> = {}) =>
     setDraft((cur) => ({
       mode: plan.mode,
-      people: plan.people.map(({ name, care, against }) => ({ name, care, against })),
+      people: plan.people.map(({ name, care, against }) => ({ name, care, against, count: 1 })),
       ...cur,
       ...d,
     }));
   const approve = useAction(DISCUSSION, job, (d: Draft | null) => discussion.approve(job.id, d ?? {}));
   const refused = approve.error instanceof ApiError && approve.error.status === 400;
-  const { mode, people } = draft ?? plan;
+  const mode = (draft ?? plan).mode;
+  const people: DiscussionPeople = draft?.people ?? plan.people;
+  const { minPeople, maxPeople } = DISCUSSION_LIMITS;
+  const all = headcount(people);
   /** What is being edited. Turned off, it is shown as it was left and nothing of it changes; on again, it goes on. */
   const editing = off ? null : draft;
   // What was refused before is not said of it once it is on again.
@@ -134,15 +142,15 @@ function PlanReview({ job, off }: { job: DiscussionJob; off: string | undefined 
   useEffect(() => {
     if (off) reset();
   }, [off, reset]);
-  const valid = !draft || DiscussionPeople.safeParse(people).success;
+  /** What to change of it before it can be approved. */
+  const issue = draft ? DiscussionPeople.safeParse(people).error?.issues[0] : undefined;
+  const whose = typeof issue?.path[0] === "number" ? `${issue.path[0] + 1}번째 사람: ` : "";
   const change = (i: number, p: Partial<DiscussionPeople[number]>) =>
-    edit({
-      people: people.map(({ name, care, against }, j) => ({ name, care, against, ...(j === i ? p : {}) })),
-    });
+    editing && edit({ people: editing.people.map((x, j) => (j === i ? { ...x, ...p } : x)) });
   return (
     <>
       <p className="small">
-        <strong data-testid="discussion-title">{plan.title}</strong> · 예상 {plan.estimateMinutes}분 · 최대
+        <strong data-testid="discussion-title">{plan.title}</strong> · 예상 {estimateMinutes(all)}분 · 최대
         15분
       </p>
       {job.owned && !off ? (
@@ -162,6 +170,9 @@ function PlanReview({ job, off }: { job: DiscussionJob; off: string | undefined 
       ) : (
         <p className="small">종류: {MODE_TEXT[mode]}</p>
       )}
+      <p className="small" role="status" data-testid="discussion-headcount">
+        <strong>함께 이야기할 사람 · {all}명</strong> <span className="muted">({maxPeople}명까지)</span>
+      </p>
       <ul className="discussion-people" data-testid="discussion-people">
         {people.map((p, i) => (
           <li key={i} data-testid="discussion-person">
@@ -174,16 +185,37 @@ function PlanReview({ job, off }: { job: DiscussionJob; off: string | undefined 
                   onChange={(e) => change(i, { name: e.target.value })}
                 />
                 {p.against && <Against />}
-                <button
-                  type="button"
-                  className="ghost small"
-                  aria-label={`${i + 1}번째 사람 빼기`}
-                  title={p.against ? "반대 맡은 사람은 뺄 수 없어요" : undefined}
-                  disabled={p.against || people.length <= DISCUSSION_LIMITS.minPeople}
-                  onClick={() => edit({ people: editing.people.filter((_, j) => j !== i) })}
-                >
-                  ✕
-                </button>
+                <span className="discussion-many">
+                  <span className="discussion-count">
+                    <button
+                      type="button"
+                      aria-label={`${i + 1}번째 사람 줄이기`}
+                      disabled={(p.count ?? 1) < 2 || all <= minPeople}
+                      onClick={() => change(i, { count: (p.count ?? 1) - 1 })}
+                    >
+                      −
+                    </button>
+                    <strong className="small">{p.count ?? 1}명</strong>
+                    <button
+                      type="button"
+                      aria-label={`${i + 1}번째 사람 늘리기`}
+                      disabled={all >= maxPeople}
+                      onClick={() => change(i, { count: (p.count ?? 1) + 1 })}
+                    >
+                      +
+                    </button>
+                  </span>
+                  <button
+                    type="button"
+                    className="ghost small"
+                    aria-label={`${i + 1}번째 사람 빼기`}
+                    title={p.against ? "반대 맡은 사람은 뺄 수 없어요" : undefined}
+                    disabled={p.against || all - (p.count ?? 1) < minPeople}
+                    onClick={() => edit({ people: editing.people.filter((_, j) => j !== i) })}
+                  >
+                    ✕
+                  </button>
+                </span>
                 <input
                   className="discussion-care"
                   aria-label={`${i + 1}번째 사람이 중요하게 보는 것`}
@@ -194,33 +226,38 @@ function PlanReview({ job, off }: { job: DiscussionJob; off: string | undefined 
               </>
             ) : (
               <>
-                <strong>{p.name}</strong> {p.against && <Against />}
+                <strong>{p.name}</strong> {(p.count ?? 1) > 1 && <span className="small">{p.count}명</span>}{" "}
+                {p.against && <Against />}
                 <span className="discussion-care muted small">중요하게 보는 것: {p.care}</span>
               </>
             )}
           </li>
         ))}
       </ul>
-      {!off && !valid && (
+      {editing && (
+        <p className="muted small">한 사람을 여럿으로 늘리면 이름 뒤에 번호가 붙고, 저마다 따로 생각해요.</p>
+      )}
+      {editing && issue && (
         <p className="small" role="status" data-testid="discussion-rule">
-          이름은 {DISCUSSION_LIMITS.nameChars}자, 중요하게 보는 것은 {DISCUSSION_LIMITS.careChars}자까지 적어
-          주세요. 이름은 서로 달라야 하고 @와 콜론(:)은 쓸 수 없어요.
+          {whose}
+          {issue.message}
         </p>
       )}
       <p className="muted small">{[...STEPS, "close" as const].map((s) => TITLE[s]).join(" → ")}</p>
       <p className="muted small">
-        {COUNT[people.length]} 사람이 저마다 의견을 쓰고, 서로 묻고 답한 뒤 고쳐 쓰고, 처음과 무엇이
-        달라졌는지 말해요. 더 나은 답 하나를 약속하지는 않아요. 주제에 적은 글과 모델이 아는 것만으로 쓰고,
-        웹이나 파일은 찾지 않아요. 승인하면 모델을 많아야 {people.length * 4 + 1}번 불러요. 화면을 닫아도
-        계속하고, 끝나면 알려 드려요.
+        {COUNT[all]} 사람이 저마다 의견을 쓰고, 서로 묻고 답한 뒤 고쳐 쓰고, 처음과 무엇이 달라졌는지 말해요.
+        더 나은 답 하나를 약속하지는 않아요. 주제에 적은 글과 모델이 아는 것만으로 쓰고, 웹이나 파일은 찾지
+        않아요. 승인하면 모델을 많아야 {all * 4 + 1}번 불러요. 화면을 닫아도 계속하고, 끝나면 알려 드려요.
       </p>
       {job.owned && (
         <div className="research-actions">
-          {editing && people.length < DISCUSSION_LIMITS.maxPeople && (
+          {editing && all < maxPeople && (
             <button
               type="button"
               className="ghost small"
-              onClick={() => edit({ people: [...editing.people, { name: "", care: "", against: false }] })}
+              onClick={() =>
+                edit({ people: [...editing.people, { name: "", care: "", against: false, count: 1 }] })
+              }
             >
               + 사람 추가
             </button>
@@ -231,7 +268,7 @@ function PlanReview({ job, off }: { job: DiscussionJob; off: string | undefined 
             <button
               type="button"
               className="primary small"
-              disabled={approve.isPending || !valid}
+              disabled={approve.isPending || !!issue}
               // Refused as written — edited or not (the plan's own people too): they are to be written again.
               onClick={() =>
                 approve.mutate(draft, {
@@ -294,8 +331,14 @@ function Talk({ job, whole }: { job: DiscussionJob; whole: boolean }) {
   /** How many of a section's texts, from its first, the reader has folded (0: opened). What comes later is open. */
   const [chosen, setChosen] = useState<ReadonlyMap<Section, number>>(new Map());
   const people = job.plan?.people ?? [];
-  const nameOf = (id: string) => people.find((p) => p.id === id)?.name ?? "사람";
-  const says = mentions(people.map((p) => p.name));
+  const nameOf = (id: string) => personName(people.find((p) => p.id === id) ?? { name: "사람" });
+  const groups = groupsOf(people);
+  const says = mentions([...people, ...groups].map(personName));
+  /** One letter of the name, and for one of several the place among them. */
+  const faceOf = (id: string) => {
+    const turn = groups.map((g) => g.of.findIndex((p) => p.id === id) + 1).find((n) => n > 0);
+    return `${Array.from(nameOf(id))[0]}${turn ?? ""}`;
+  };
   const ended = RESEARCH_ENDED.has(job.status);
   const done = job.status === "done";
   const now = ended ? null : stageOf(job);
@@ -330,7 +373,7 @@ function Talk({ job, whole }: { job: DiscussionJob; whole: boolean }) {
     ask: () => ({
       id: "ask",
       texts: asks,
-      count: (i) => asks[i]!.parts.flatMap((p) => p.to).length,
+      count: (i) => questionsOf(asks[i]!, people, noFirst),
       draw: (i) => (
         <>
           {asks[i]!.parts.map((p, k) => (
@@ -510,11 +553,14 @@ function Talk({ job, whole }: { job: DiscussionJob; whole: boolean }) {
                     data-status={t.status}
                   >
                     {alone ? (
-                      <Muted>{nameOf(t.person)}에게는 질문이 없었어요</Muted>
+                      <>
+                        <strong className="small">{nameOf(t.person)}</strong>
+                        <Muted>받은 질문이 없었어요</Muted>
+                      </>
                     ) : (
                       <>
-                        <span className="discussion-face" data-c={i % 8} aria-hidden>
-                          {Array.from(nameOf(t.person))[0]}
+                        <span className="discussion-face" data-c={i % 10} aria-hidden>
+                          {faceOf(t.person)}
                         </span>
                         <div className="discussion-said">
                           <span className="small">
@@ -540,10 +586,11 @@ function Talk({ job, whole }: { job: DiscussionJob; whole: boolean }) {
         );
       })}
       {(left.length > 0 || now === "close") && (
-        <p className="muted small" data-testid="discussion-writing">
-          {left.length
-            ? `${nameOf(left[0]!.person)} · 쓰고 있어요${left.length > 1 ? ` (뒤에 ${left.length - 1}명)` : ""}`
-            : "정리를 쓰고 있어요"}
+        <p className="discussion-beside muted small" data-testid="discussion-writing">
+          {left[0] && <strong>{nameOf(left[0].person)}</strong>}
+          <span>
+            {left[0] ? "" : "정리를 "}쓰고 있어요{left.length > 1 && ` (뒤에 ${left.length - 1}명)`}
+          </span>
         </p>
       )}
       {done && !job.document && (
@@ -618,8 +665,9 @@ function Answers({
     return (
       i >= 0 && (
         <div className="discussion-quote small">
-          <strong>
-            질문 {i + 1} · {nameOf(all[i]!.from)}
+          <strong className="discussion-beside">
+            <span>질문 {i + 1}</span>
+            <span>{nameOf(all[i]!.from)}</span>
           </strong>
           {says(all[i]!.text)}
         </div>

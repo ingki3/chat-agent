@@ -7,6 +7,7 @@ import {
   CSRF_HEADER,
   DISCUSSION_FAILURE_TEXT,
   DiscussionJob,
+  personName,
   RuntimeOption,
   type DiscussionTurn,
   type MessagePart,
@@ -533,7 +534,14 @@ describe("토론: the plan (C2, C3)", () => {
   it("an edited name that would not be kept as written: refused as any other, all as it was, not a word of it", async () => {
     const value = nameValue();
     const edited = (over: object) => DISCUSSION_FIXTURE.people.map((p, i) => (i ? p : { ...p, ...over }));
-    const unkept = [{ name: value }, { name: `${value} 님` }, { care: `앞 ${value}` }].map(edited);
+    const unkept = [
+      { name: value },
+      { name: `${value} 님` },
+      { care: `앞 ${value}` },
+      // Several (#721 C12): as it was written, and with its number.
+      { name: value, count: 2 },
+      { name: value.slice(0, 12), count: 2 },
+    ].map(edited);
     // Nothing else is wrong with them.
     for (const people of unkept) expect(planWith("t", "create", people)).toBeDefined();
     let log = "";
@@ -1728,6 +1736,393 @@ describe("토론: asking and answering (#721)", () => {
       if (stage !== "revise") expect(statuses(job, "revise")).toEqual(Array(4).fill("missing"));
       expect(job.closing).toBe(true);
     });
+  });
+});
+
+describe("토론: one person as several, ten in all (#721 C11–C13)", () => {
+  /** The fixture's people, this many of each. */
+  const many = (...counts: number[]) =>
+    DISCUSSION_FIXTURE.people.map((p, i) => ({ ...p, count: counts[i] ?? 1 }));
+  const TEN = [
+    ...[1, 2, 3, 4].map((n) => `${COST} ${n}`),
+    ...[1, 2, 3].map((n) => `${TIME} ${n}`),
+    SPACE,
+    ...[1, 2].map((n) => `${AGAINST} ${n}`),
+  ];
+  /** Everyone asks 자리 alone; the first 비용, every 시간 by their one name too. */
+  const asks = (who: string) =>
+    who === SPACE
+      ? "물을 것이 없어요."
+      : `@${SPACE}: ${who}의 물음${who === TEN[0] ? `\n@${TIME}: 모두에게 묻는 말` : ""}`;
+  const whose = (x: string) => /^너의 이름: (.+)$/m.exec(x)![1]!;
+  async function ten(t: T) {
+    const d = await begin(t);
+    await statusIs(t.app, d.id, "awaiting_approval");
+    const r = await t.act(d.id, "approve", { mode: "analyze", people: many(4, 3, 1, 2) });
+    expect(r.statusCode, r.body).toBe(200);
+    return d;
+  }
+
+  it("from the approval to the record: who is who, who is asked, and no more than 41 calls", async () => {
+    let now = 0;
+    let most = 0;
+    const t = await start({
+      script: talk((who, n) => (n === "ask" ? [{ text: asks(who) }] : undefined)),
+    });
+    const step = t.counting.start.bind(t.counting);
+    vi.spyOn(t.counting, "start").mockImplementation(async (ctx) => {
+      most = Math.max(most, ++now);
+      const s = await step(ctx);
+      return { ...s, close: async () => (now--, s.close()) };
+    });
+    const { c, id } = await ten(t);
+    await statusIs(t.app, id, "done");
+    const job = await t.view(id);
+    expect(saidAll(job)).toBe(true);
+    expect(job.plan!.people.map((p) => [p.id, personName(p), p.against])).toEqual(
+      TEN.map((name, i) => [`p${i + 1}`, name, name.startsWith(AGAINST)]),
+    );
+    // Stored a person each: the name as it was written, the number beside it — and none of who is one alone.
+    const { people } = JSON.parse(t.app.research!.get(id)!.plan!);
+    const [cost, , space] = DISCUSSION_FIXTURE.people;
+    expect([people[1], people[7]]).toEqual([
+      { id: "p2", ...cost, no: 2 },
+      { id: "p8", ...space },
+    ]);
+    for (const n of ["first", "ask", "revise"] as const)
+      expect(t.sent(n).map(whose).sort()).toEqual([...TEN].sort());
+    // On their own: nobody else's words, nor name; told that there are more who care about the same.
+    for (const x of t.sent("first")) {
+      expect(TEN.filter((name) => x.includes(`${name}\n`))).toEqual([whose(x)]);
+      for (const name of TEN) expect(x).not.toContain(fixtureText(name, "first"));
+      expect(x.includes("같은 것을 중요하게 보는 사람: ")).toBe(whose(x) !== SPACE);
+      expect(x.includes("반대를 맡았다")).toBe(whose(x).startsWith(AGAINST));
+    }
+    // Asked by the one name, each of them answers, and that alone; 자리 is given the first question of all nine.
+    expect(job.asks![0]!.parts.map((p) => p.to)).toEqual([["p8"], ["p5", "p6", "p7"]]);
+    const given = new Map(t.sent("answer").map((x) => [whose(x), x]));
+    expect([...given.keys()].sort()).toEqual([...TEN.slice(4, 7), SPACE].sort());
+    for (const name of TEN.slice(4, 7)) {
+      expect(given.get(name)).toContain(`질문 1 (${TEN[0]}): @${TIME}: 모두에게 묻는 말`);
+      expect(given.get(name)).not.toMatch(/^질문 2 /m);
+    }
+    expect([...given.get(SPACE)!.matchAll(/^질문 \d+ \((.+)\): .*의 물음$/gm)].map((m) => m[1])).toEqual(
+      TEN.filter((name) => name !== SPACE),
+    );
+    expect(job.answers![7]!.parts.map((p) => p.q)).toEqual(
+      job.asks!.filter((a) => a.person !== "p8").map((a) => `${a.person}-1`),
+    );
+    expect(t.counting.turns.length - 1).toBe(10 + 10 + 4 + 10 + 1);
+    expect(most).toBe(3);
+    const md = docText(t, c);
+    expect(md).toContain(" · 10명");
+    for (const name of TEN) expect(md).toContain(fixtureText(name, "revise"));
+    expect(md).not.toContain("질문이 많아 답하지 못했어요");
+  });
+
+  it("a restart while it is answered: what each was asked stays, and only what was not written is written", async () => {
+    const db = createTestDb();
+    const t1 = await start({
+      db,
+      script: talk((who, n) =>
+        n === "ask"
+          ? [{ text: asks(who) }]
+          : n === "answer" && who !== TEN[4]
+            ? [{ text: "쓰던 글" }, { gate: "d-ten" }]
+            : undefined,
+      ),
+    });
+    const { id } = await ten(t1);
+    await until(() => t1.sent("answer").length === 4, "answering");
+    await until(() => statuses(stored(t1, id), "answer")[4] === "done", "one saved");
+    await t1.app.close();
+    const before = stored(t1, id);
+    const t2 = await start({ db, family: t1.f });
+    await statusIs(t2.app, id, "done");
+    const after = stored(t2, id);
+    expect([after.asks, after.answers![4]]).toEqual([before.asks, before.answers![4]]);
+    expect(STAGES.map((n) => t2.sent(n).length)).toEqual([0, 0, 3, 10]);
+    expect(t2.sent("answer").map(whose).sort()).toEqual([TEN[5], TEN[6], SPACE].sort());
+    expect(saidAll(after)).toBe(true);
+    expect(JSON.stringify(after)).not.toContain("쓰던 글");
+  });
+
+  it.each<[string, (v: string) => string, (v: string) => string, boolean]>([
+    ["a part of it", (v) => v.slice(0, 12), (v) => v, false],
+    ["all of it", (v) => v, (v) => v, false],
+    ["with its number", (v) => v.slice(0, 7), (v) => `${v.slice(0, 7)} 2`, true],
+    ["a part, with its number", (v) => v.slice(0, 6), (v) => `${v.slice(0, 6)} 2${v}`, true],
+  ])(
+    "a name that changes while they talk: of several as of one, before a restart and after it: %s",
+    async (_, nameOf, valueOf, numbered) => {
+      const M = KNOWN_PLACEHOLDER;
+      /** One discussion whose first person is this; what is kept, given and shown of it since. */
+      const talked = async (count: number) => {
+        // The value of the one before can begin as this one's name does.
+        knownSecrets.clear();
+        const v = nameValue();
+        // One alone has the number in the name.
+        const name = numbered && count === 1 ? `${nameOf(v)} 2` : nameOf(v);
+        const db = createTestDb();
+        const script = (gate: string | undefined) =>
+          talk((who, n, turn) =>
+            n === "first"
+              ? [...(who === AGAINST && gate ? [{ gate: `${gate}-1` }] : []), { text: "첫 글." }]
+              : n === "ask"
+                ? [
+                    ...(gate ? [{ gate: `${gate}-2` }] : []),
+                    // 시간 asks the last one of them, by the name as it is given.
+                    {
+                      text: `@${who === TIME ? [...turn.matchAll(/^@(.+): $/gm)][count - 1]![1] : SPACE}: 물음`,
+                    },
+                  ]
+                : undefined,
+          );
+        const gate = `d-since-${v}`;
+        const t = await start({ db, script: script(gate) });
+        const { c, id } = await begin(t);
+        await statusIs(t.app, id, "awaiting_approval");
+        const people = DISCUSSION_FIXTURE.people.map((p, i) => (i ? p : { ...p, name, count }));
+        expect((await t.act(id, "approve", { mode: "analyze", people })).statusCode).toBe(200);
+        await until(() => t.sent("first").length === 3 + count, "the first opinions");
+        register(valueOf(v));
+        releaseGate(`${gate}-1`);
+        await until(() => t.sent("ask").length === 3, "asking");
+        const before = t.sent("ask");
+        await t.app.close();
+        const t2 = await start({ db, script: script(undefined), family: t.f });
+        await statusIs(t2.app, id, "done");
+        expect(t2.sent("ask").slice(0, 3)).toEqual(before);
+        const view = await t2.view(id);
+        const given = [...t2.counting.turns, docText(t2, c)];
+        for (const text of given) expect(text).not.toContain(numbered ? `${nameOf(v)} 2` : nameOf(v));
+        expect(JSON.stringify(view)).not.toContain(valueOf(v));
+        expect(saidAll(view)).toBe(true);
+        expect(view.asks![count]!.parts.map((p) => p.to)).toEqual([[`p${count}`]]);
+        // Every line with the name in it, its numbers aside. One of several is told by the place.
+        const named = count === 1 ? M : "참여자";
+        const lines = given.map((x) => x.split("\n").filter((l) => l.includes(named)));
+        return {
+          kept: (
+            JSON.parse(t2.app.research!.get(id)!.plan!) as { people: { name: string; no?: number }[] }
+          ).people.slice(0, count),
+          card: view.plan!.people.slice(0, count).map((p) => personName(p).replace(nameOf(v), "이름")),
+          lines: [...new Set(lines.flat().map((l) => l.replaceAll(named, M).replace(/ ?\d+/g, "")))].sort(),
+          shown: lines.flat(),
+        };
+      };
+      const [one, two] = [await talked(1), await talked(2)];
+      // The card's too, and the number is never a part of what is kept as the name.
+      const masked = one.card[0] === M;
+      expect(two.card).toEqual([masked && !numbered ? "참여자 1" : "이름 1", masked ? "참여자 2" : "이름 2"]);
+      expect(two.kept.map((p) => [/ \d+$/.test(p.name), p.no])).toEqual([
+        [false, 1],
+        [false, 2],
+      ]);
+      expect(one.lines.length).toBeGreaterThan(5);
+      expect(two.lines).toEqual(one.lines);
+      expect(two.shown).toContain("### `참여자 2`");
+    },
+  );
+
+  it("one of several is told by the place where the name cannot be: one name everywhere, for everyone, after a restart too", async () => {
+    const [name, value] = [`가나가나${KNOWN_PLACEHOLDER}`, `가나${KNOWN_PLACEHOLDER} 2`];
+    const db = createTestDb();
+    const script = (gate?: string) =>
+      talk((who, n) =>
+        n === "first" && who === AGAINST && gate
+          ? [{ gate }, { text: "첫 글." }]
+          : n === "ask" && who === TIME
+            ? [{ text: "@참여자 2: 물음" }]
+            : undefined,
+      );
+    const t = await start({ db, script: script("d-place") });
+    const { c, id } = await begin(t);
+    await statusIs(t.app, id, "awaiting_approval");
+    const people = DISCUSSION_FIXTURE.people.map((p, i) => (i ? p : { ...p, name, count: 2 }));
+    expect((await t.act(id, "approve", { mode: "analyze", people })).statusCode).toBe(200);
+    await until(() => t.sent("first").length === 5, "the first opinions");
+    register(value);
+    await t.app.storedRescrub!.idle();
+    shareWithShared(t.f, c);
+    const names = ["참여자 1", "참여자 2", TIME, SPACE, AGAINST];
+    const seen = async (x: T) => {
+      for (const who of ["owner", "shared"] as const) {
+        const { plan } = await x.view(id, x.f.cookies[who]);
+        expect(plan!.people.map(personName), who).toEqual(names);
+        expect(plan!.people.filter((p) => p.no)).toEqual([]);
+      }
+    };
+    await seen(t);
+    await t.app.close();
+    const t2 = await start({ db, script: script(), family: t.f });
+    await seen(t2);
+    await statusIs(t2.app, id, "done");
+    await seen(t2);
+    expect((await t2.view(id)).asks![2]!.parts.map((p) => p.to)).toEqual([["p2"]]);
+    expect(t2.sent("ask").map(whose).sort()).toEqual([...names].sort());
+    for (const text of [...t2.counting.turns, docText(t2, c)]) expect(text).not.toContain(value);
+    for (const n of names) expect(docText(t2, c)).toContain(`### \`${n}\``);
+  });
+
+  /** People whose first name can change: one or several of it, two of another, and 반대. */
+  const CLASH = "참여자 1";
+  async function clash(script: FakeScript, o: { db?: Db; count?: number; also?: string } = {}) {
+    const v = nameValue();
+    const t = await start({ script, ...(o.db ? { db: o.db } : {}) });
+    const { id } = await begin(t);
+    await statusIs(t.app, id, "awaiting_approval");
+    const [cost, time, , against] = DISCUSSION_FIXTURE.people;
+    const people = [
+      { ...cost!, name: v, count: o.count ?? 2 },
+      { ...time!, name: CLASH, count: 2 },
+      { ...against!, count: 1 },
+      ...(o.also ? [{ ...time!, name: o.also, count: 1 }] : []),
+    ];
+    expect((await t.act(id, "approve", { mode: "analyze", people })).statusCode).toBe(200);
+    return { t, id, v };
+  }
+  /** … as a name of both. */
+  const TOLD = new RegExp(`묻는 이름:\\n(@.+: \\n)*@${CLASH}: `);
+  const WRITTEN = `한마디 먼저.\n@${CLASH}: 물음\n이어서`;
+  /** 반대 asks the two by their one name, once the gate is open; one of them asks 반대 before that. */
+  const asking = (gate: string) =>
+    talk((who, n) =>
+      n !== "ask"
+        ? undefined
+        : who === AGAINST
+          ? [{ gate }, { text: WRITTEN }]
+          : [{ text: who === `${CLASH} 2` ? `@${AGAINST}: 먼저 물음` : "물을 것이 없어요." }],
+    );
+
+  it.each<[string, number, ((v: string) => string) | undefined, boolean]>([
+    ["one of several", 2, (v) => v, false],
+    ["one alone", 1, (v) => v, false],
+    ["by its number alone", 2, (v) => `${v} 2`, false],
+    ["nobody's: another value", 2, () => nameValue(), true],
+    ["nobody's", 2, undefined, true],
+  ])(
+    "a name that changes while a question is written: sent to nobody, a word of the writer's own: %s",
+    async (what, count, valueOf, sent) => {
+      const gate = `d-clash-${what.replace(/\W/g, "")}`;
+      const { t, id, v } = await clash(asking(gate), { count });
+      const last = count + 2;
+      await until(
+        () => t.sent("ask").length === last + 1 && statuses(stored(t, id), "ask")[last - 1] === "done",
+        "asking",
+      );
+      // The two are told of by this name.
+      expect(t.sent("ask").find((x) => whose(x) === AGAINST)).toMatch(TOLD);
+      if (valueOf) register(valueOf(v));
+      releaseGate(gate);
+      await statusIs(t.app, id, "done");
+      const { asks, answers } = await t.view(id);
+      const two = [`p${count + 1}`, `p${count + 2}`];
+      expect(asks![last]).toEqual({
+        person: `p${last + 1}`,
+        status: "done",
+        parts: sent
+          ? [
+              { to: [], text: "한마디 먼저." },
+              { to: two, text: `@${CLASH}: 물음\n이어서` },
+            ]
+          : [{ to: [], text: WRITTEN }],
+      });
+      // What was asked before it stays, and who is asked nothing writes nothing.
+      expect(asks![last - 1]!.parts.map((p) => p.to)).toEqual([[`p${last + 1}`]]);
+      expect(answers!.filter((a) => a.parts.length).map((a) => a.person)).toEqual([
+        ...(sent ? two : []),
+        `p${last + 1}`,
+      ]);
+    },
+  );
+
+  it.each([
+    ["as they were given", true],
+    ["one of them changed", false],
+  ])("a question goes to who it is for while the names are the same: %s", async (_, same) => {
+    const [first, ask] = [`d-same-${same}-first`, `d-same-${same}-ask`];
+    const t = await start({
+      rescrub: { delayMs: 600_000 },
+      script: talk((who, n) =>
+        who !== AGAINST
+          ? undefined
+          : n === "first"
+            ? [{ gate: first }, { text: "첫 글." }]
+            : n === "ask"
+              ? [{ gate: ask }, { text: `@${TIME}: 물음` }]
+              : undefined,
+      ),
+    });
+    const { id } = await begin(t);
+    await statusIs(t.app, id, "awaiting_approval");
+    const v = nameValue();
+    const people = DISCUSSION_FIXTURE.people.map((p, i) => (i ? p : { ...p, name: `${v}"님` }));
+    expect((await t.act(id, "approve", { mode: "analyze", people })).statusCode).toBe(200);
+    await until(() => t.sent("first").length === 4, "the first opinions");
+    if (same) register(`${v}\\"`);
+    releaseGate(first);
+    await until(() => t.sent("ask").some((x) => whose(x) === AGAINST), "asking");
+    if (!same) register(`${v}\\"`);
+    releaseGate(ask);
+    await statusIs(t.app, id, "done");
+    expect((await t.view(id)).asks![3]!.parts).toEqual([{ to: same ? ["p2"] : [], text: `@${TIME}: 물음` }]);
+  });
+
+  it("… and written again after a restart: by the names as they are given then; an answer goes by its number, whatever the names", async () => {
+    const db = createTestDb();
+    const also = nameValue();
+    const { t, id, v } = await clash(asking("d-clash-never"), { db, also });
+    await until(() => t.sent("ask").length === 6, "asking");
+    register(v);
+    await t.app.close();
+    const gate = "d-clash-answer";
+    const t2 = await start({
+      db,
+      family: t.f,
+      script: talk((who, n) =>
+        n === "ask" && who === AGAINST
+          ? [{ text: WRITTEN }]
+          : n === "answer" && who === CLASH
+            ? [{ gate }, { text: "답 1: 그 답" }]
+            : undefined,
+      ),
+    });
+    await until(() => t2.sent("answer").some((x) => whose(x) === CLASH), "answering");
+    // Given as the name of the first alone, it is the first who is asked.
+    const turn = t2.sent("ask").find((x) => whose(x) === AGAINST)!;
+    expect(turn).toContain(`\n@${CLASH}: \n@참여자 2: \n`);
+    expect(turn).not.toMatch(TOLD);
+    register(also);
+    releaseGate(gate);
+    await statusIs(t2.app, id, "done");
+    const { asks, answers, plan } = await t2.view(id);
+    expect(asks![4]!.parts.map((p) => p.to)).toEqual([[], ["p1"]]);
+    expect(plan!.people[5]!.name).toBe(KNOWN_PLACEHOLDER);
+    expect(answers![0]!.parts).toEqual([{ q: "p5-2", text: "답 1: 그 답" }]);
+  });
+
+  it("looked at as they will be: refused with nothing changed; without a count each is one, as ever", async () => {
+    const t = await start({ script: talk(() => [{ gate: "d-count" }]) });
+    const { id } = await begin(t);
+    await statusIs(t.app, id, "awaiting_approval");
+    const before = await t.view(id);
+    const named = (i: number, over: object) => many(2).map((p, k) => (k === i ? { ...p, ...over } : p));
+    for (const people of [
+      many(4, 3, 2, 2),
+      many(0),
+      named(0, { count: "2" }),
+      named(1, { name: `${COST} 2` }),
+      named(1, { name: COST }),
+      named(1, { name: `${COST} 5` }),
+      named(0, { name: "가".repeat(19) }),
+      named(1, { against: true }),
+    ])
+      expect((await t.act(id, "approve", { mode: "analyze", people })).statusCode).toBe(400);
+    expect(await t.view(id)).toEqual(before);
+    const people = DISCUSSION_FIXTURE.people.map((p, i) => (i ? p : { ...p, name: "가".repeat(20) }));
+    expect((await t.act(id, "approve", { mode: "analyze", people })).statusCode).toBe(200);
+    expect((await t.view(id)).plan!.people).toEqual(people.map((p, i) => ({ id: `p${i + 1}`, ...p })));
   });
 });
 

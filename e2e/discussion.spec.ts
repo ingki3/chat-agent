@@ -144,9 +144,9 @@ test("from the topic to the record: the plan edited and approved, each text as i
   expect((await approved).postDataJSON()).toEqual({
     mode: "create",
     people: [
-      { ...DISCUSSION_FIXTURE.people[0], name: "살림하는 사람" },
-      DISCUSSION_FIXTURE.people[2],
-      DISCUSSION_FIXTURE.people[3],
+      { ...DISCUSSION_FIXTURE.people[0], name: "살림하는 사람", count: 1 },
+      { ...DISCUSSION_FIXTURE.people[2], count: 1 },
+      { ...DISCUSSION_FIXTURE.people[3], count: 1 },
     ],
   });
 
@@ -219,8 +219,8 @@ test("read again once over: what changed alone; the rest opened stage by stage, 
 
   await card.getByTestId("discussion-all").click();
   await expect(textsOf(card)).toHaveCount(20);
-  await expect(textsOf(card, "answer").first()).toContainText(`질문 2 · ${NAMES[3]!}`);
-  await expect(textsOf(card, "answer").last()).toHaveText(`${NAMES[3]!}에게는 질문이 없었어요`);
+  await expect(textsOf(card, "answer").first()).toContainText(`질문 2${NAMES[3]!}`);
+  await expect(textsOf(card, "answer").last()).toHaveText(`${NAMES[3]!}받은 질문이 없었어요`);
   const steps = card.getByRole("navigation", { name: "차례로 건너뛰기" });
   await steps.getByRole("button", { name: "답하기" }).click();
   const answers = card.getByRole("heading", { name: "답하기" });
@@ -254,7 +254,12 @@ test("still going: whoever ends first, each text comes under the ones there, and
   // The second and the third are over before the first: none of theirs yet.
   told(going(101, (k) => firsts(k) || k === "ask-p2" || k === "ask-p3"));
   await page.reload();
-  await expect(writing).toHaveText(`${NAMES[0]!} · 쓰고 있어요 (뒤에 3명)`);
+  await expect(writing).toHaveText(`${NAMES[0]!}쓰고 있어요 (뒤에 3명)`);
+  // The name by itself: what is said of it is no part of the same line of text.
+  expect(await writing.evaluate((e) => (e as HTMLElement).innerText.split("\n").filter(Boolean))).toEqual([
+    NAMES[0]!,
+    "쓰고 있어요 (뒤에 3명)",
+  ]);
   expect(await shown()).toEqual(all("first"));
   await expect(card.getByTestId("discussion-stage")).toContainText("묻기 (0/4)");
   await readUp(page, 300);
@@ -263,7 +268,7 @@ test("still going: whoever ends first, each text comes under the ones there, and
 
   // The first ends: three at once.
   told(going(102, (k) => firsts(k) || /^ask-p[123]/.test(k)));
-  await expect(writing).toHaveText(`${NAMES[3]!} · 쓰고 있어요`, { timeout: 10_000 });
+  await expect(writing).toHaveText(`${NAMES[3]!}쓰고 있어요`, { timeout: 10_000 });
   expect(await shown()).toEqual([...all("first"), ...all("ask", 3)]);
   expect(await topOf(reading)).toBe(before);
 
@@ -404,11 +409,27 @@ test("asked back once, the answer makes a new plan; an edit undone; people who c
   await name(1).fill("가".repeat(20));
   await expect(rule).toHaveCount(0);
   await card.getByRole("button", { name: "+ 사람 추가" }).click();
-  await expect(card.getByRole("button", { name: "+ 사람 추가" })).toHaveCount(0);
   await expect(approve).toBeDisabled();
   await name(5).fill("새 사람");
   await card.getByRole("textbox", { name: "5번째 사람이 중요하게 보는 것" }).fill("빛");
   await expect(approve).toBeEnabled();
+  // As many of one as ten in all (#721 C11); what its number makes of a name is said (C12).
+  const more = card.getByRole("button", { name: "1번째 사람 늘리기" });
+  for (let n = 6; n <= 10; n++) {
+    await more.click();
+    await expect(card.getByTestId("discussion-headcount")).toHaveText(
+      `함께 이야기할 사람 · ${n}명 (10명까지)`,
+    );
+  }
+  await expect(more).toBeDisabled();
+  await expect(card.getByRole("button", { name: "+ 사람 추가" })).toHaveCount(0);
+  await expect(rule).toContainText("이름을 18자까지로 줄여 주세요");
+  await name(1).fill("새 사람 1");
+  await name(5).fill("새 사람 1 2");
+  await expect(rule).toHaveText('이름이 겹쳐요: "새 사람 1 2". 한쪽을 다른 이름으로 적어 주세요.');
+  await expect(approve).toBeDisabled();
+  await name(5).fill("새 사람 2");
+  await expect(rule).toHaveCount(0);
   await pressAtEnd(page, card.getByTestId("discussion-cancel"));
   await at(card, "cancelled");
   await expect(card.getByTestId("discussion-ended")).toHaveText("취소했어요.");
@@ -431,9 +452,20 @@ test("approved as it is and refused (400): the card stays, asks for the people a
   const first = card.getByRole("textbox", { name: "1번째 사람의 이름" });
   await expect(first).toHaveValue(NAMES[0]!);
   await first.fill("다시 적은 이름");
+  // … and one of them several, ten in all (#721 C11–C13).
+  for (let n = 1; n < 7; n++) await card.getByRole("button", { name: "1번째 사람 늘리기" }).click();
+  await expect(card).toContainText("승인하면 모델을 많아야 41번 불러요.");
   await pressAtEnd(page, card.getByTestId("discussion-approve"));
   await at(card, "done");
-  await expect(card).toContainText("다시 적은 이름");
+  await expect(textsOf(card, "first")).toHaveCount(10);
+  for (let n = 1; n <= 7; n++)
+    await expect(textsOf(card, "first").nth(n - 1)).toContainText(
+      fixtureText(`다시 적은 이름 ${n}`, "first"),
+    );
+  for (const width of [390, 1280]) {
+    await page.setViewportSize({ width, height: 844 });
+    expect(await sideways(page), `ten at ${width}`).toEqual([]);
+  }
 });
 
 test("중지 while it is read: every stage and text there stands where it stood, and the first lines come under them (#721 C6, C8)", async ({

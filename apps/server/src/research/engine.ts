@@ -510,12 +510,11 @@ export class ResearchEngine {
     this.stillClaude(row);
     if (this.busy(userId)) throw new ResearchError("research_busy", 409);
     // Edited or not, the people are held to the rule now, as they would be kept (C3); refused as the request's own.
-    const { mode, people } = "people" in edits ? edits : plan;
-    const approved = planWith(
-      plan.title,
-      mode,
-      people.map(({ name, care, against }) => ({ name, care, against })),
-    );
+    const { mode, people } =
+      "people" in edits
+        ? edits
+        : { ...plan, people: plan.people.map(({ name, care, against }) => ({ name, care, against })) };
+    const approved = planWith(plan.title, mode, people);
     if (!approved) throw new ResearchError("invalid_request", 400);
     const now = this.clock.now();
     this.saveOwned(
