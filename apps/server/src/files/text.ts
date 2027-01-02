@@ -362,6 +362,28 @@ function shownEnd(p: Part, offset: number, room: number): number {
   }
   return lo;
 }
+/** What `file_read` gives of a file. */
+type ReadRange = {
+  from?: number | undefined;
+  to?: number | undefined;
+  sheet?: string | undefined;
+  cursor?: string | undefined;
+};
+type ShownPart = Part & { offset: number; end: number };
+/** A part as it is given: the line that says where it is (none: not known), and the file's own text. */
+export type DrawnPart = { head?: string; text: string };
+function drawn(f: Pick<FileRow, "kind">, p: ShownPart): DrawnPart {
+  const own = locatorLabel(p.locator) || NO_PLACE;
+  const model = forModel(p.locator, p.sheetNo).label;
+  // The sheet's own name only here, inside the block — an XLSX sheet's ⟦ ⟧ doubled like its cells'.
+  const name = f.kind === "xlsx" ? escapeMarks(p.locator.sheet ?? "") : p.locator.sheet;
+  const head = own === model ? own : `${model} — ${name}`;
+  const cont = p.offset > 0 ? ` (계속, ${p.offset}자부터)` : "";
+  return { head: `[${head}${cont}]`, text: shownText(p, p.offset, p.end) };
+}
+/** Parts as one text. */
+export const joined = (parts: readonly DrawnPart[]) =>
+  parts.map((p) => (p.head === undefined ? p.text : `${p.head}\n${p.text}`)).join("\n\n");
 /** `file_read`'s cursor: `<seq>.<sub>.<offset>` — the part and the character inside it to go on from. */
 const CURSOR = /^(\d{1,9})\.(\d{1,6})\.(\d{1,9})$/;
 
@@ -459,21 +481,67 @@ export class FileTools {
    * in file order, at most `READ_CHARS` characters. `cursor` (from `next`) goes on exactly where the last call
    * stopped — inside a long unit, and on to the next sheet — with the same range and sheet.
    */
-  async read(
-    scope: ToolScope,
-    input: {
-      fileId: string;
-      from?: number | undefined;
-      to?: number | undefined;
-      sheet?: string | undefined;
-      cursor?: string | undefined;
-    },
-  ): Promise<Result> {
+  async read(scope: ToolScope, input: { fileId: string } & ReadRange): Promise<Result> {
     const f = this.fileFor(scope, input.fileId);
     if (!f) return { ok: false, code: "file_not_found" };
     const extract = await this.ready(f);
     if (extract.status !== "ok")
       return clean({ ok: true, output: { fileId: f.id, extract: this.describe(extract) } });
+    const r = this.partsNow(f, input);
+    if (!r.ok) return r;
+    return clean({
+      ok: true,
+      output: {
+        fileId: f.id,
+        extract: this.describe(extract),
+        items: r.shown.map((p) => {
+          const m = forModel(p.locator, p.sheetNo);
+          return {
+            locator: m.locator,
+            label: m.label,
+            characters: p.end - p.offset,
+            ...(p.offset > 0 || p.end < p.text.length ? { range: [p.offset, p.end] } : {}),
+          };
+        }),
+        next: r.next,
+        content: frameExternal({
+          source: `file:${f.id}`,
+          content: joined(r.shown.map((p) => drawn(f, p))) || "(no text in this range)",
+        }),
+      },
+    });
+  }
+
+  /**
+   * The text `read` gives from the file's start, as it is at this very moment and with no wait (#721 C19): part by part,
+   * where a part is apart from its text, so that how much is the file's own is known. `more`: the file goes on.
+   * `truncated`: not all of its text was taken out, scanned pages not read among it (as a web PDF's, `web/pdf.ts`).
+   * Undefined: there is no text to read now.
+   */
+  textNow(
+    scope: ToolScope,
+    fileId: string,
+  ): { parts: DrawnPart[]; more: boolean; truncated: boolean } | undefined {
+    const f = this.fileFor(scope, fileId);
+    const extract = f && toFileExtract(f, this.extracts.get(f.id));
+    const r = extract?.status === "ok" ? this.partsNow(f!, {}) : undefined;
+    if (!r?.ok || !r.shown.length) return undefined;
+    const parts = r.shown.map((p) => drawn(f!, p));
+    const text = joined(parts);
+    // As `clean`: once more, all of it together. Changed by that, where its parts are is not known: one part.
+    const masked = scrubKnown(text, { tail: false });
+    return {
+      parts: masked === text ? parts : [{ text: masked }],
+      more: !!r.next,
+      truncated: extract!.truncated || extract!.ocr === "partial" || extract!.ocr === "unavailable",
+    };
+  }
+
+  /** What `read` shows of `f`, whose text is there. */
+  private partsNow(
+    f: FileRow,
+    input: ReadRange,
+  ): { ok: true; shown: ShownPart[]; next: { cursor: string } | null } | { ok: false; code: string } {
     const from = input.from ?? 1;
     const to = input.to ?? Number.MAX_SAFE_INTEGER;
     if (to < from) return { ok: false, code: "file_bad_input" };
@@ -535,7 +603,7 @@ export class FileTools {
     // Resume after the cursor: earlier parts skipped, the cursor's part from its offset.
     const start = parts.findIndex((p) => p.seq > at.seq || (p.seq === at.seq && p.sub >= at.sub));
     const todo = start === -1 ? [] : parts.slice(start);
-    const shown: (Part & { offset: number; end: number })[] = [];
+    const shown: ShownPart[] = [];
     let used = 0;
     let next: { cursor: string } | null = null;
     for (const p of todo) {
@@ -560,38 +628,7 @@ export class FileTools {
         break;
       }
     }
-    return clean({
-      ok: true,
-      output: {
-        fileId: f.id,
-        extract: this.describe(extract),
-        items: shown.map((p) => {
-          const m = forModel(p.locator, p.sheetNo);
-          return {
-            locator: m.locator,
-            label: m.label,
-            characters: p.end - p.offset,
-            ...(p.offset > 0 || p.end < p.text.length ? { range: [p.offset, p.end] } : {}),
-          };
-        }),
-        next,
-        content: frameExternal({
-          source: `file:${f.id}`,
-          content:
-            shown
-              .map((p) => {
-                const own = locatorLabel(p.locator) || NO_PLACE;
-                const model = forModel(p.locator, p.sheetNo).label;
-                // The sheet's own name only here, inside the block — an XLSX sheet's ⟦ ⟧ doubled like its cells'.
-                const name = f.kind === "xlsx" ? escapeMarks(p.locator.sheet ?? "") : p.locator.sheet;
-                const head = own === model ? own : `${model} — ${name}`;
-                const cont = p.offset > 0 ? ` (계속, ${p.offset}자부터)` : "";
-                return `[${head}${cont}]\n${shownText(p, p.offset, p.end)}`;
-              })
-              .join("\n\n") || "(no text in this range)",
-        }),
-      },
-    });
+    return { ok: true, shown, next };
   }
 
   async search(

@@ -128,6 +128,10 @@ const DISCUSSION_CARD: AnswerCard<"card.discussion"> = {
         "e2e/discussion.spec.ts",
         "자료를 먼저 모으기: what is looked for edited, what is found under its number, and gone to from a text that names it (#721 C14–C18)",
       ),
+      t(
+        "e2e/discussion.spec.ts",
+        "with files (#721 C19, C20): refused, both stay in the composer; started, the card says how many, never which",
+      ),
     ],
     T2: [
       t(
@@ -137,6 +141,10 @@ const DISCUSSION_CARD: AnswerCard<"card.discussion"> = {
       t(
         "e2e/discussion.spec.ts",
         "nothing found: ended before anyone writes, and said so; 주어진 것만으로 then goes as ever (#721 C14, C17)",
+      ),
+      t(
+        `${SERVER}discussion.test.ts`,
+        "one that cannot be read is said to be, and they go on — with none of them read too",
       ),
     ],
     T3: NOT_WRITTEN,

@@ -40,9 +40,11 @@ import {
   renderDiscussion,
   type DiscussionPromptId,
 } from "./discussion-text.js";
+import { filesAs, filesOf, type FilesGiven } from "./discussion-files.js";
 import type { Live, RunCtx } from "./engine.js";
 import type { StepResult } from "./step.js";
 import {
+  fileIdsOf,
   shown as activityShown,
   type DiscussionState,
   type JobPatch,
@@ -58,7 +60,7 @@ import {
  * person once per stage, a stage only once the one before it is over. `writing`: the closing, then the record document,
  * the card's message and `done` in one transaction. No step but the gathering has a tool. Only a text whose step ended by itself
  * is one: what a limit, an error or a stop cut off is not written (`missing`). A page is told of nothing that is not
- * saved.
+ * saved. The files sent with the topic are given to who plans and who talks, never to who gathers or closes (C19, C20).
  */
 export type DiscussionHost = {
   db: Db;
@@ -88,6 +90,8 @@ export type DiscussionHost = {
   ): Promise<
     (Pick<DiscussionMaterial, "items"> & { lines: ReadonlySet<unknown>; step: StepResult }) | undefined
   >;
+  /** The files sent with the topic (#721 C19), for one step: `readFiles`; undefined: there are none. */
+  files(row: ResearchJobRow, ms: number, signal: AbortSignal): Promise<(() => FilesGiven) | undefined>;
   save(id: string, patch: JobPatch, from: readonly ResearchStatus[], live: Live): boolean;
   fail(id: string, code: ResearchErrorCode, live: Live): void;
   /** Whether `live` is still the job's own execution, not stopped. */
@@ -131,6 +135,7 @@ export function discussionStateOf(row: Pick<ResearchJobRow, "state">): Discussio
     asks: talked ? asks.data : null,
     answers: talked ? answers.data : null,
     ...(found.success && { material: found.data }),
+    ...(typeof s?.files === "number" && { files: s.files }),
     closing: s?.closing === true,
     document: s?.document === true,
   };
@@ -147,7 +152,7 @@ const json = (text: string | null): unknown => {
 
 const nothing = { after: null, items: [], found: 0, cut: false };
 /** Everyone's texts, in the order they are read, none written yet; and what is to be gathered before them. */
-export const firstState = (plan: DiscussionPlan): DiscussionState => ({
+export const firstState = (plan: DiscussionPlan, files?: number): DiscussionState => ({
   turns: ([1, 3] as const).flatMap((round) =>
     plan.people.map((p): DiscussionTurn => ({
       person: p.id,
@@ -162,6 +167,7 @@ export const firstState = (plan: DiscussionPlan): DiscussionState => ({
   asks: plan.people.map((p) => ({ person: p.id, status: "waiting", parts: [] })),
   answers: plan.people.map((p) => ({ person: p.id, status: "waiting", parts: [] })),
   ...(plan.gather !== undefined && { material: { status: "waiting", ...nothing } }),
+  ...(files !== undefined && { files }),
   closing: false,
   document: false,
 });
@@ -205,7 +211,10 @@ export class Discussion {
       row.clarifyQuestion && row.clarifyAnswer
         ? { question: row.clarifyQuestion, answer: row.clarifyAnswer }
         : null;
+    const state = discussionStateOf(row);
     for (const again of [false, true]) {
+      const files = await this.h.files(row, end - clock.monotonic(), live.abort.signal);
+      if (live.abort.signal.aborted) return;
       const ctx = this.h.stepCtx(row);
       if (typeof ctx === "string") return this.h.fail(row.id, ctx, live);
       const ms = end - clock.monotonic();
@@ -218,7 +227,9 @@ export class Discussion {
         text: () => {
           late = clock.monotonic() >= end;
           if (late) throw new Error("no time left for the plan");
-          return discussionPlanTurn({ question: row.question, clarify }, again);
+          const given = files?.();
+          if (given) state.files = filesAs(given.files);
+          return discussionPlanTurn({ question: row.question, clarify }, again, given);
         },
         ms,
         signal: live.abort.signal,
@@ -235,6 +246,7 @@ export class Discussion {
         made.kind === "clarify"
           ? { status: "clarifying", clarifyQuestion: made.question, activeMs }
           : { status: "awaiting_approval", plan: made.plan, activeMs };
+      if (state.files !== undefined) patch.state = state;
       return void this.h.save(row.id, patch, ["planning"], live);
     }
     this.h.fail(row.id, "plan_failed", live);
@@ -265,7 +277,8 @@ export class Discussion {
         text: () => {
           const given = material(this.h.store.get(row.id));
           sought = gatherLines(given.plan.gather ?? "");
-          return gatherTurn(given);
+          // Who asked back may have read the files: only what the user wrote goes where there are tools (C20).
+          return gatherTurn(given, !fileIdsOf(row).length);
         },
         ms: Math.min(DISCUSSION_LIMITS.gatherMs, left),
         signal,
@@ -334,6 +347,7 @@ export class Discussion {
       t: T,
       read: (text: string, given: People) => Partial<T> | undefined,
     ): Promise<void> => {
+      const files = await this.h.files(row, end - clock.now(), signal);
       if (live.abort.signal.aborted || broken) return;
       let r: StepResult | undefined;
       let given: ReturnType<typeof material> | undefined;
@@ -349,7 +363,11 @@ export class Discussion {
           // Its start in the name: written again after a restart, it is another run — its usage is added, not replaced.
           name: `${stage}:${t.person}:${clock.now()}`,
           prompt: stage,
-          text: () => personTurn((given = material(this.h.store.get(row.id))), t.person, stage),
+          text: () => {
+            const read = files?.();
+            if (read) state.files = filesAs(read.files);
+            return personTurn((given = material(this.h.store.get(row.id))), t.person, stage, read);
+          },
           ms: Math.min(DISCUSSION_LIMITS.turnMs, left),
           signal,
         });
@@ -488,6 +506,7 @@ export class Discussion {
               content: renderDiscussion({
                 ...material(saved),
                 gatheredAt: gatheredAt(saved.approvedAt, state.material),
+                files: filesShown(row, state),
                 date: seoulDate(new Date(clock.now())),
                 closing,
               }),
@@ -511,6 +530,12 @@ export class Discussion {
   }
 }
 
+/** The files it was started with, as they are told of; none: undefined. */
+function filesShown(row: ResearchJobRow, state: DiscussionState) {
+  const { length } = fileIdsOf(row);
+  return length ? filesOf(length, state.files) : undefined;
+}
+
 /**
  * A 토론 as the API shows it — reading it, its live stream and every action's answer alike. Only what is named here
  * goes out; a text still being written when the job ended is one that was not written, and one that was not begun is
@@ -523,6 +548,7 @@ export function toDiscussionJob(
   const plan = discussionPlanOf(row);
   const state = discussionStateOf(row);
   const ended = RESEARCH_ENDED.has(row.status);
+  const files = filesShown(row, state);
   const shown = <T extends { status: DiscussionTurn["status"] }>(list: T[]) =>
     list.map((t) => ({ ...t, status: ended && t.status === "running" ? ("missing" as const) : t.status }));
   return {
@@ -539,6 +565,7 @@ export function toDiscussionJob(
     asks: state.asks && shown(state.asks),
     answers: state.answers && shown(state.answers),
     ...(state.material && { material: state.material }),
+    ...(files && { files }),
     // What is being read is the owner's to see (as a 깊이 조사's).
     ...(opts.owned &&
       !ended &&
