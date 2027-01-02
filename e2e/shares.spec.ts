@@ -391,6 +391,10 @@ test.describe("the lists of /shared, to their ends (#738)", () => {
     await share(page, baseURL!, to, `conversations/${a.id}`);
     expect((await page.request.delete(`/api/shares/${off}`, { headers: csrf(baseURL!) })).status()).toBe(200);
 
+    // As many accounts as a family has: each of the 50 shares lists them, and here every other test's are among them.
+    await page.route("**/api/share-targets", (route) =>
+      route.fulfill({ json: { items: [{ id: to.id, name: to.name }] } }),
+    );
     await page.goto("/shared");
     const all = mine(page).getByTestId("my-share");
     await expect(all).toHaveCount(50);
@@ -401,7 +405,7 @@ test.describe("the lists of /shared, to their ends (#738)", () => {
     lost.lose();
     await expect(mine(page).getByRole("alert")).toHaveText(UNREACHED);
     await expect(all).toHaveCount(50);
-    await page.unrouteAll({ behavior: "ignoreErrors" });
+    await page.unroute(MINE);
     await more(mine(page)).click();
     await expect(all).toHaveCount(52);
     await expect(more(mine(page))).toHaveCount(0);
