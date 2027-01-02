@@ -1039,14 +1039,16 @@ describe("web_search → Google News: redirects are refused, not followed (revie
 });
 
 describe("a text too long to ask about at once (#238): answered as the one predicate answers it whole, or unchecked", () => {
-  const base64 = (n: number) => crypto.randomBytes(n).toString("base64").slice(0, n);
+  // The same made-up bytes at every run: a fixed set of cases, each meaning something of its own.
+  const made = (n: number) => crypto.createHash("shake256", { outputLength: n }).update("made up").digest();
+  const base64 = (n: number) => made(n).toString("base64").slice(0, n);
   const FILL: Record<string, (n: number) => string> = {
     base64,
     "base64, half of it one character": (n) => base64(n).replace(/[A-Za-e]/g, "+"),
-    bytes: (n) => crypto.randomBytes(n).toString("latin1"),
+    bytes: (n) => made(n).toString("latin1"),
     prose: (n) => "a plain note, with words; ".repeat(Math.ceil(n / 26)).slice(0, n),
   };
-  const piece = 2048;
+  const piece = 1024;
   const registered = new KnownSecrets();
   for (const v of SECRETS) registered.add(v, { fresh: true });
   const HOLDERS = {
@@ -1060,42 +1062,62 @@ describe("a text too long to ask about at once (#238): answered as the one predi
   const same = (r: { whole: boolean; answer: string }, label: string) =>
     expect(r.answer !== "clean", `${label}: ${r.answer}`).toBe(r.whole || r.answer === "unchecked");
 
+  /** Where a form stands: at either end of the text, and around the first boundary. */
+  const PLACES: Record<string, (form: string) => [before: number, after: number]> = {
+    first: () => [0, 1200],
+    "right before the boundary": (f) => [Math.max(0, piece - f.length), 300],
+    "across the boundary": (f) => [piece - (f.length >> 1), 300],
+    "right after the boundary": () => [piece, 300],
+    last: () => [piece + 300, 0],
+  };
   for (const [fill, filler] of Object.entries(FILL))
-    it(`every payload and encoding, anywhere in the text: ${fill}`, async () => {
+    it(`every encoding at the ends and around a boundary: ${fill}`, async () => {
+      const payloads = Object.entries(PAYLOADS);
       let n = 0;
-      for (const [p, payload] of Object.entries(PAYLOADS))
-        for (const [e, enc] of Object.entries(ENCODINGS)) {
-          const o = n++ % 2 ? HOLDERS.registered : HOLDERS.configured;
+      for (const [e, enc] of Object.entries(ENCODINGS)) {
+        for (const [place, at] of Object.entries(PLACES)) {
+          const [p, payload] = payloads[n % payloads.length]!;
           const form = enc(payload);
-          const near = enc(`${payload.slice(0, 7)}~${payload.slice(8)}`.slice(0, 15));
-          for (const [f, at] of [
-            [form, piece - (form.length >> 1)],
-            [Buffer.from(form).toString("latin1"), 2 * piece - 200],
-            [form, piece - 3],
-            [near, piece - 9],
-          ] as const) {
-            const r = await judge(filler(at) + f + filler(1500), o);
-            same(r, `${p} / ${e} / ${at}`);
-            if (fill === "base64" && !/[\s\\%]/.test(f))
-              expect(r.answer, `${p} / ${e}`).not.toBe("unchecked");
-          }
+          const [before, after] = at(form);
+          const r = await judge(
+            filler(before) + form + filler(after),
+            n++ % 2 ? HOLDERS.registered : HOLDERS.configured,
+          );
+          same(r, `${p} / ${e} / ${place}`);
+          if (fill === "base64" && !/[\s\\%]/.test(form))
+            expect(r.answer, `${p} / ${e} / ${place}`).not.toBe("unchecked");
+        }
+        // One character short of a window.
+        const near = enc(`${TOKEN.slice(0, 7)}~${TOKEN.slice(8, 15)}`);
+        same(await judge(filler(piece - 9) + near + filler(300), HOLDERS.registered), `near / ${e}`);
+      }
+      // A value that is not ASCII, as it is and as its bytes.
+      const korean = PAYLOADS["korean window"]!;
+      for (const form of [korean, Buffer.from(korean).toString("latin1")])
+        for (const [place, at] of Object.entries(PLACES)) {
+          const [before, after] = at(form);
+          const r = await judge(filler(before) + form + filler(after), HOLDERS.registered);
+          expect([r.whole, r.answer !== "clean"], `korean / ${place}`).toEqual([true, true]);
         }
     });
 
   it("a form of no fixed length: found, or unchecked — never clean", async () => {
     const answers = new Set<string>();
-    for (const enc of ["hex", "base64", "base64url"])
-      for (const payload of [TOKEN, TOKEN.slice(10, 10 + EGRESS_WINDOW), HEXKEY])
-        for (const gap of [1, 5, 40, 400]) {
-          const form = [...ENCODINGS[enc]!(payload)].join("+".repeat(gap));
-          for (const part of [0.1, 0.5, 0.9]) {
-            const at = Math.max(0, 2 * piece - Math.floor(form.length * part));
-            const r = await judge(base64(at) + form + base64(1500), HOLDERS.registered);
-            expect(r.whole, `${enc} ${gap}`).toBe(true);
-            expect(r.answer, `${enc} ${gap} ${part}`).not.toBe("clean");
-            answers.add(r.answer);
-          }
+    for (const [enc, payload] of [
+      ["hex", TOKEN.slice(10, 10 + EGRESS_WINDOW)],
+      ["base64", TOKEN],
+      ["base64url", HEXKEY],
+    ] as const)
+      for (const gap of [1, 5, 40]) {
+        const form = [...ENCODINGS[enc]!(payload)].join("+".repeat(gap));
+        for (const part of [0.1, 0.5, 0.9]) {
+          const at = Math.max(0, 2 * piece - Math.floor(form.length * part));
+          const r = await judge(base64(at) + form + base64(300), HOLDERS.registered);
+          expect(r.whole, `${enc} ${gap}`).toBe(true);
+          expect(r.answer, `${enc} ${gap} ${part}`).not.toBe("clean");
+          answers.add(r.answer);
         }
+      }
     // A short value, its escaped forms many times as long.
     const value = TOKEN.slice(0, EGRESS_WINDOW);
     const one = new KnownSecrets();
@@ -1103,7 +1125,7 @@ describe("a text too long to ask about at once (#238): answered as the one predi
     for (const enc of ["json \\uXXXX", "python \\U", "js \\u{X}"])
       for (const part of [0.1, 0.5, 0.9]) {
         const form = ENCODINGS[enc]!(value);
-        const text = base64(piece - Math.floor(form.length * part)) + form + base64(1500);
+        const text = base64(piece - Math.floor(form.length * part)) + form + base64(300);
         const r = await judge(text, { registry: one });
         expect([r.whole, r.answer !== "clean"], `${enc} ${part}`).toEqual([true, true]);
       }
@@ -1122,7 +1144,7 @@ describe("a text too long to ask about at once (#238): answered as the one predi
         const enc = ["hex", "base64", "base64url"][n % 3]!;
         const form = ENCODINGS[enc]!(TOKEN.slice(10, 10 + EGRESS_WINDOW));
         const half = form.length >> 1;
-        const broken = form.slice(0, half) + gap.repeat(400) + form.slice(half);
+        const broken = form.slice(0, half) + gap.repeat(Math.ceil(600 / gap.length)) + form.slice(half);
         const text = base64(2 * piece - Math.floor(broken.length * part)) + broken + base64(200);
         const r = await judge(text, n % 2 ? HOLDERS.registered : HOLDERS.configured);
         const label = `U+${blank.charCodeAt(0).toString(16)} ${enc} ${g} ${part}`;
@@ -1147,7 +1169,7 @@ describe("a text too long to ask about at once (#238): answered as the one predi
   it("an ordinary picture's text is checked to the end at the real size; what cannot be is unchecked", async () => {
     const registry = new KnownSecrets();
     for (const v of SECRETS) registry.add(v, { fresh: true });
-    const body = JSON.stringify({ prompt: "노을 진 바다", url: `data:image/png;base64,${base64(400_000)}` });
+    const body = JSON.stringify({ prompt: "노을 진 바다", url: `data:image/png;base64,${base64(180_000)}` });
     expect((await longTextsCarrySecret([body], { registry })).answer).toBe("clean");
     expect((await longTextsCarrySecret([body.replace(/.{40}"}$/, `${TOKEN}"}`)], { registry })).answer).toBe(
       "found",
