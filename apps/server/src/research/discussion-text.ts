@@ -10,6 +10,7 @@ import {
   groupsOf,
   movedText,
   nameKey,
+  questionsTo,
   received,
   RESEARCH_LIMITS,
   sentenceSpans,
@@ -232,20 +233,22 @@ export function parseDiscussionPlan(
 /**
  * A plan of these people, the model's and the approved one alike, each who is several as that many (`cast`): their ids
  * and the estimate are the server's. None when they break the rule (`DiscussionPeople`), or when a name, or what someone
- * cares about, would not be stored as it was written — the people that were checked are the ones kept (C3).
+ * cares about, would not be stored as it was written — as one and as the many they are alike: the people that were
+ * checked are the ones kept (C3).
  */
 export function planWith(title: string, mode: DiscussionMode, written: unknown): DiscussionPlan | undefined {
   const people = DiscussionPeople.safeParse(written);
   if (!people.success) return undefined;
-  const all = cast(people.data);
-  const plan: DiscussionPlan = {
-    title,
-    mode,
-    people: all.map((p, i) => ({ id: `p${i + 1}`, ...p })),
-    estimateMinutes: estimateMinutes(all.length),
+  const planOf = (ps: DiscussionPeople): DiscussionPlan => {
+    const all = cast(ps).map((p, i) => ({ id: `p${i + 1}`, ...p }));
+    return { title, mode, people: all, estimateMinutes: estimateMinutes(all.length) };
   };
-  const kept = storedJson(plan, { column: "research_jobs.plan" });
-  return kept.ok && JSON.stringify(kept.value.people) === JSON.stringify(plan.people) ? plan : undefined;
+  const stays = (plan: DiscussionPlan) => {
+    const kept = storedJson(plan, { column: "research_jobs.plan" });
+    return kept.ok && JSON.stringify(kept.value.people) === JSON.stringify(plan.people);
+  };
+  const plan = planOf(people.data);
+  return stays(planOf(people.data.map((p) => ({ ...p, count: 1 })))) && stays(plan) ? plan : undefined;
 }
 
 /**
@@ -360,8 +363,8 @@ function named(raw: string, people: readonly Named[]): string | undefined {
 /**
  * Who each part of what one wrote is asked of (#721 C2, C3): a line that asks begins a question, which goes on to the
  * next such line. All of its names must each be one person's, or it is sent to nobody; nor is it to oneself, to who has
- * no first opinion (`out`), or once three are. A line with two names is two questions; the one name of several people
- * (`groupsOf`) is one, sent to each of them (C13). Done once, as it is saved.
+ * no first opinion (`out`), or once three are. A line with two names is two questions; all of several people
+ * (`groupsOf`) are one, sent to each of them (`questionsTo`, C13). Done once, as it is saved.
  */
 export function splitAsk(
   text: string,
@@ -376,15 +379,11 @@ export function splitAsk(
     (groups.find((g) => g.id === id)?.of ?? [id]).filter((p) => p !== from && !out.has(p));
   return partsBy(text, askingLine).map(({ head, lines }) => {
     const ids = head?.names.map((n) => named(n, names)) ?? [];
-    const asked =
-      head && !empty(head.rest, lines) && ids.every((id) => id !== undefined)
-        ? [...new Set(ids)]
-            .map(whose)
-            .filter((to) => to.length)
-            .slice(0, left)
-        : [];
+    const to =
+      head && !empty(head.rest, lines) && ids.every((id) => id !== undefined) ? ids.flatMap(whose) : [];
+    const asked = questionsTo(to, from, people, out).slice(0, left);
     left -= asked.length;
-    return { to: [...new Set(asked.flat())], text: lines.join("\n") };
+    return { to: asked.flat(), text: lines.join("\n") };
   });
 }
 

@@ -60,6 +60,9 @@ const line = (n: number, why: string) =>
 const NAME_RULE = `이름은 ${DISCUSSION_LIMITS.nameChars}자까지 한 줄로 적어 주세요. @와 콜론(:)은 쓸 수 없어요.`;
 const CARE_RULE = `중요하게 보는 것은 ${DISCUSSION_LIMITS.careChars}자까지 한 줄로 적어 주세요.`;
 
+/** How many one may be. */
+const Count = z.number().int().min(1).max(DISCUSSION_LIMITS.maxPeople);
+
 /**
  * The people of a discussion as written — the one rule of the card's edits, the approval and the model's plan (C3). One
  * may be several (`count`, #721 C11): they are looked at as they will talk (`cast`). What is refused says what to change.
@@ -75,7 +78,7 @@ export const DiscussionPeople = z
         /** The one who is asked to object, however many that one is. */
         against: z.boolean(),
         /** None (a page from before): one. */
-        count: z.number().int().min(1).max(DISCUSSION_LIMITS.maxPeople).optional(),
+        count: Count.optional(),
       })
       .strict(),
   )
@@ -86,20 +89,24 @@ export const DiscussionPeople = z
 export type DiscussionPeople = z.infer<typeof DiscussionPeople>;
 
 export const headcount = (ps: DiscussionPeople) => ps.reduce((n, p) => n + (p.count ?? 1), 0);
-/** Everyone who will talk: of one who is several, each by a number after the name (#721 C12). */
-export const cast = (ps: DiscussionPeople) =>
-  ps.flatMap(({ name, care, against, count = 1 }) =>
-    Array.from({ length: count }, (_, i) => ({ name: count > 1 ? `${name} ${i + 1}` : name, care, against })),
-  );
+/** Everyone who will talk: of one who is several, each by a number after the name (#721 C12). Never more than may. */
+export function cast(ps: DiscussionPeople): Omit<DiscussionPeople[number], "count">[] {
+  const all: ReturnType<typeof cast> = [];
+  for (const { name, care, against, count = 1 } of ps)
+    for (let i = 1; i <= count && all.length < DISCUSSION_LIMITS.maxPeople; i++)
+      all.push({ name: count > 1 ? `${name} ${i}` : name, care, against });
+  return all;
+}
 /** A name's own part, of one that ends with a number. */
 const unnumbered = (name: string) => /^(.+) \d+$/.exec(nameKey(name))?.[1];
 
 function refusal(ps: DiscussionPeople): string | undefined {
   const { minPeople, maxPeople, nameChars } = DISCUSSION_LIMITS;
   const n = headcount(ps);
-  // (Before they are made: the count is as it was written.)
   if (!(n >= minPeople && n <= maxPeople))
     return `사람은 모두 합쳐 ${minPeople}~${maxPeople}명이어야 해요. 지금은 ${n}명이에요.`;
+  // Nobody is made of a count that is none, whatever they come to: its own rule has refused it.
+  if (!ps.every((p) => Count.optional().safeParse(p.count).success)) return undefined;
   if (ps.filter((p) => p.against).length !== 1) return "반대는 한 사람만 맡을 수 있어요.";
   for (const { name, count = 1 } of ps) {
     const room = nameChars - ` ${count}`.length;
@@ -218,20 +225,27 @@ export type DiscussionJob = z.infer<typeof DiscussionJob>;
 /** A question as the one it was asked of has it. `id`: who asked, and which part of what was written. */
 export type DiscussionQuestion = { id: string; from: string; text: string };
 
-/** How many questions `a` asks, to who wrote them: one of all of a group (`groupsOf`) who can be asked is one (C13). */
-export function questionsOf(
-  a: DiscussionAsk,
+/**
+ * What `from` asks `to` at once, as questions to who wrote them, each by who gets it: one of all of a group (`groupsOf`)
+ * who can be asked is one, by their one name or each by their own (C13). The three one may ask (`splitAsk`) and the
+ * card's sum are both counted here alone.
+ */
+export function questionsTo(
+  to: readonly string[],
+  from: string,
   people: readonly { id: string; name: string }[],
   out: ReadonlySet<string>,
-): number {
-  const groups = groupsOf(people).map((g) =>
-    g.of.map((p) => p.id).filter((id) => id !== a.person && !out.has(id)),
-  );
-  return a.parts.reduce((n, { to }) => {
-    const whole = groups.filter((ids) => ids.length > 1 && ids.every((id) => to.includes(id)));
-    return n + to.length - whole.reduce((m, ids) => m + ids.length - 1, 0);
-  }, 0);
+): string[][] {
+  const whole = groupsOf(people)
+    .map((g) => g.of.map((p) => p.id).filter((id) => id !== from && !out.has(id)))
+    .filter((ids) => ids.every((id) => to.includes(id)));
+  return [...new Set(to.map((id) => whole.find((ids) => ids.includes(id)) ?? id))].map((q) => [q].flat());
 }
+/** How many questions `a` asks. */
+export const questionsOf = (
+  a: DiscussionAsk,
+  ...by: [people: readonly { id: string; name: string }[], out: ReadonlySet<string>]
+) => a.parts.reduce((n, p) => n + questionsTo(p.to, a.person, ...by).length, 0);
 
 /**
  * What `person` was asked: `mine` to answer (everyone's first question before anyone's second — all of those, however

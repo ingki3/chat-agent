@@ -533,7 +533,14 @@ describe("토론: the plan (C2, C3)", () => {
   it("an edited name that would not be kept as written: refused as any other, all as it was, not a word of it", async () => {
     const value = nameValue();
     const edited = (over: object) => DISCUSSION_FIXTURE.people.map((p, i) => (i ? p : { ...p, ...over }));
-    const unkept = [{ name: value }, { name: `${value} 님` }, { care: `앞 ${value}` }].map(edited);
+    const unkept = [
+      { name: value },
+      { name: `${value} 님` },
+      { care: `앞 ${value}` },
+      // Several (#721 C12): as it was written, and with its number.
+      { name: value, count: 2 },
+      { name: value.slice(0, 12), count: 2 },
+    ].map(edited);
     // Nothing else is wrong with them.
     for (const people of unkept) expect(planWith("t", "create", people)).toBeDefined();
     let log = "";

@@ -333,11 +333,10 @@ function Talk({ job, whole }: { job: DiscussionJob; whole: boolean }) {
   const nameOf = (id: string) => people.find((p) => p.id === id)?.name ?? "사람";
   const groups = groupsOf(people);
   const says = mentions([...people, ...groups].map((p) => p.name));
-  /** One letter of the name, and the number of one of several. */
+  /** One letter of the name, and for one of several the place among them. */
   const faceOf = (id: string) => {
-    const name = nameOf(id);
-    const several = groups.some((g) => g.of.some((p) => p.id === id));
-    return Array.from(name)[0] + (several ? /\d+$/.exec(nameKey(name))![0] : "");
+    const turn = groups.map((g) => g.of.findIndex((p) => p.id === id) + 1).find((n) => n > 0);
+    return `${Array.from(nameOf(id))[0]}${turn ?? ""}`;
   };
   const ended = RESEARCH_ENDED.has(job.status);
   const done = job.status === "done";

@@ -448,6 +448,25 @@ describe("the card", () => {
     expect(faces.map((m) => m[2])).toEqual([...[1, 2, 3, 4, 5, 6, 7].map((n) => `값${n}`), "나", "다", "라"]);
     expect(new Set(faces.map((m) => m[1])).size).toBe(10);
   });
+  it("the number on a face is one's place among several, whatever the name ends with (#721 C12)", () => {
+    const facesOf = (...names: string[]) => {
+      const people = names.map((name, i) => ({ id: `p${i + 1}`, name, care: "값", against: i === 2 }));
+      const html = render(
+        job({
+          status: "writing",
+          plan: { title: "작은 부엌", mode: "analyze", people, estimateMinutes: 2 },
+          turns: ([1, 3] as const).flatMap((r) => people.map((p) => turn(p.id, r))),
+          asks: null,
+          answers: null,
+        }),
+      );
+      return [...html.matchAll(/class="discussion-face"[^>]*>(.*?)</g)].slice(0, 3).map((m) => m[1]);
+    };
+    expect(facesOf("값 1", "값 2", "나루")).toEqual(["값1", "값2", "나"]);
+    expect(facesOf("값 90210334", "값 77120945", "값 1")).toEqual(["값1", "값2", "값3"]);
+    expect(facesOf("값 90210334", "나루 77120945", "다온")).toEqual(["값", "나", "다"]);
+    expect(facesOf("값 007", "값 2027", "다온 3")).toEqual(["값1", "값2", "다"]);
+  });
   const asking: Partial<DiscussionJob> = {
     ...waiting,
     status: "clarifying",
