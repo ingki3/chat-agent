@@ -3730,6 +3730,16 @@ describe("video_generate from a picture (#238, the first frame)", () => {
       expect(t.cards()).toBe(0);
     });
 
+    it("C4: the prompt is looked at last of all, for a card without a picture too", async () => {
+      let onLookup = () => {};
+      const t = await begin({ catalog: () => (onLookup(), [PICTURED]) });
+      const v = synthetic();
+      onLookup = () => knownSecrets.add(v, { fresh: true });
+      const scope = await t.scopeOf(t.conv);
+      expect(await t.app.media!.tools.run("video", scope, { prompt: `글 ${v}` })).toMatchObject(SECRET);
+      expect(t.cards()).toBe(0);
+    });
+
     it("C4: the settings, the key or the picture changed in any check: no card, told as before", async () => {
       const t = await begin();
       const { settings, keys } = t.app.media!;
