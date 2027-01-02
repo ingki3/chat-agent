@@ -6,8 +6,8 @@ import {
   QueryObserver,
   type InfiniteData,
 } from "@tanstack/react-query";
-import type { Run } from "@agentlee/shared";
-import { rereadQuery } from "../src/chat/reread.js";
+import type { Conversation, Run } from "@agentlee/shared";
+import { conversationChanged, rereadQuery } from "../src/chat/reread.js";
 import {
   forgetReadsAfterEnd,
   limitedSignal,
@@ -312,6 +312,58 @@ describe("the read after an end: a real new read, never one that cannot answer (
     answerFirst("before");
     await p;
     expect(qc.getQueryData(["messages", "c1"])).toBe("after");
+    unsubscribe();
+  });
+
+  it("a change of a conversation: of its answer only what was changed is taken, over any read from before it, and it is read again (#724)", async () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const queryKey = ["conversation", "c1"];
+    const now = () => qc.getQueryData(queryKey);
+    const before = { id: "c1", kind: "normal", researchMode: false, settings: "A" };
+    const answer = { ...before, settings: "B" } as unknown as Conversation;
+    // Nothing read of it: the answer is all there is to show, until it is read.
+    await conversationChanged(qc, answer, ["settings"]);
+    expect([now(), qc.getQueryState(queryKey)?.isInvalidated]).toEqual([answer, true]);
+    // Its screen left while it was being read: that late answer does not come over it either.
+    let late!: (v: unknown) => void;
+    const left = qc.fetchQuery({ queryKey, queryFn: () => new Promise<unknown>((r) => (late = r)) });
+    left.catch(() => {});
+    await flush();
+    await conversationChanged(qc, { ...answer, settings: "C" } as never, ["settings"]);
+    late(before);
+    await flush();
+    expect([now(), qc.getQueryState(queryKey)?.isInvalidated]).toEqual([{ ...answer, settings: "C" }, true]);
+    qc.clear();
+    const asked: { yes: (v: unknown) => void; no: (e: unknown) => void }[] = [];
+    const unsubscribe = new QueryObserver(qc, {
+      queryKey,
+      queryFn: () => new Promise<unknown>((yes, no) => asked.push({ yes, no })),
+    }).subscribe(() => {});
+    await flush();
+    asked[0]!.yes(before);
+    await flush();
+    // A meeting began since the answer was made; a read from before both is still on its way.
+    const meeting = { ...before, kind: "meeting", meetingCardSeq: 3 };
+    qc.setQueryData(queryKey, meeting);
+    void qc.invalidateQueries({ queryKey });
+    await flush();
+    expect(asked).toHaveLength(2);
+    await conversationChanged(qc, answer, ["settings"]);
+    await flush();
+    expect([now(), asked.length]).toEqual([{ ...meeting, settings: "B" }, 3]);
+    asked[1]!.yes(before);
+    await flush();
+    expect(now()).toEqual({ ...meeting, settings: "B" });
+    // That read fails: what was set stays. One answered: as the server has it.
+    asked[2]!.no(new Error("no"));
+    await flush();
+    expect(now()).toEqual({ ...meeting, settings: "B" });
+    await conversationChanged(qc, { ...answer, researchMode: true } as Conversation, ["researchMode"]);
+    await flush();
+    expect(now()).toEqual({ ...meeting, settings: "B", researchMode: true });
+    asked.at(-1)!.yes({ ...meeting, settings: "C", researchMode: true });
+    await flush();
+    expect(now()).toEqual({ ...meeting, settings: "C", researchMode: true });
     unsubscribe();
   });
 

@@ -209,6 +209,60 @@ describe("P2: the start screen asks for the chip's own choice", () => {
   });
 });
 
+describe("#724: a start in a used conversation is translated only on the connection choice its page showed", () => {
+  const here = async (t: App) => {
+    const api = (method: "GET" | "POST" | "PUT", path: string, body?: object) =>
+      t.api(t.f.cookies.owner, method, path, body);
+    const { id } = (
+      await api("POST", "/api/conversations", {
+        runtime: "claude-code",
+        model: "fake-large",
+        useShared: false,
+      })
+    ).json<{ id: string }>();
+    const start = (useShared?: boolean | null, targetLang: string | null = "en") =>
+      api("POST", `/api/conversations/${id}/meeting`, { targetLang, useShared });
+    const choose = async (useShared: boolean) => {
+      const r = await api("PUT", `/api/conversations/${id}/settings`, { useShared });
+      expect(r.statusCode, r.body).toBe(200);
+    };
+    const all = () =>
+      ["conversations", "messages", "meetings", "meeting_translation_targets"].map((table) =>
+        t.db.$client.prepare(`select * from ${table}`).all(),
+      );
+    return { id, start, choose, all };
+  };
+
+  for (const shown of [false, true])
+    it(`${shown ? "공용으로 쓰기" : "개인"} shown and not so: refused, nothing made; shown as it is: sent only there`, async () => {
+      const t = await app({ needsConnection: true });
+      const c = connect(t);
+      const { id, start, choose, all } = await here(t);
+      await choose(!shown);
+      const before = all();
+      for (const said of [shown, null, undefined]) {
+        const r = await start(said);
+        expect([r.statusCode, r.json().error]).toEqual([409, "meeting_connection_changed"]);
+      }
+      expect(all()).toEqual(before);
+      expect(used(t)).toEqual([]);
+      const made = await start(!shown);
+      expect(made.statusCode, made.body).toBe(201);
+      await choose(shown);
+      await feed(t, made.json(), [1, 2]);
+      expect(t.app.meetings!.get(id)!.translationConnectionId).toBe(shown ? c.personal : c.shared);
+      expect(new Set(used(t))).toEqual(new Set([shown ? c.personal : c.shared]));
+    });
+
+  it("no translation asked for: the choice is not asked about", async () => {
+    const t = await app({ needsConnection: true });
+    connect(t);
+    const { start, choose } = await here(t);
+    await choose(true);
+    expect((await start(false, null)).statusCode).toBe(201);
+  });
+});
+
 describe("P2: tries are counted per input", () => {
   it("three batches dropped by three registrations never use up the tries of the masked line sent next", async () => {
     const values = ["zzSYNTHr2triesOne", "zzSYNTHr2triesTwo", "zzSYNTHr2triesThree"];

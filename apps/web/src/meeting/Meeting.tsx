@@ -12,6 +12,7 @@ import { Link, useNavigate } from "react-router";
 import {
   MEETING_CLOSED,
   MEETING_CODE_TEXT,
+  MEETING_ERRORS,
   MEETING_FAILED_TEXT,
   MEETING_LANG_TEXT,
   MEETING_PLACE_TEXT,
@@ -42,12 +43,20 @@ import {
 import { ApiError, errorCode, errorText, meetingsApi } from "../api.js";
 import { CONVERSATIONS_KEY } from "../Sidebar.js";
 import { onStreamOpen } from "../build-version.js";
-import { useOutbox } from "../chat/outbox.js";
-import { recorder, unsupportedReason, WEB_END_TEXT, WEB_FAIL_TEXT, type RecorderState } from "./recorder.js";
+import { firstOutcome, useOutbox } from "../chat/outbox.js";
+import { conversationChanged, rereadQuery } from "../chat/reread.js";
+import {
+  recorder,
+  Start,
+  unsupportedReason,
+  WEB_END_TEXT,
+  WEB_FAIL_TEXT,
+  type RecorderState,
+  type StartFailure,
+} from "./recorder.js";
 import {
   CaptureError,
   captureFailureText,
-  closeSource,
   hasMic,
   isSystem,
   openSource,
@@ -94,23 +103,30 @@ export function minSec(ms: number): string {
 
 /**
  * The start (#277, review R3, R8): the chosen sources opened — the share first in the tab modes, the click's user
- * activation — then the meeting made and handed to the recorder with them. Until the handover the sources are this
- * flow's: any failure (a refused share or microphone, the settings, the meeting not made) closes them; from the
- * handover on, the recording owns them.
+ * activation — then the meeting made and handed to the recorder with them. What is opened is the recorder's `start`
+ * from the moment it is there (#724), closed by it on any failure and when its account leaves; never closed here.
  */
 export async function startMeeting<T>(
   mode: SourceMode,
-  steps: { make: () => Promise<T>; hand: (source: Source, made: T) => void; open?: typeof openSource },
+  {
+    make,
+    hand,
+    open = openSource,
+    start = new Start(),
+  }: {
+    make: () => Promise<T>;
+    hand: (source: Source, made: T) => void;
+    open?: typeof openSource;
+    start?: Start;
+  },
 ): Promise<T> {
-  let source: Source | undefined = await (steps.open ?? openSource)(mode);
   try {
-    const made = await steps.make();
-    steps.hand(source, made);
-    // Handed over: the recording's now (a handover that threw is closed here, as before #277).
-    source = undefined;
+    start.hold(await open(mode, undefined, start.signal));
+    const made = await make();
+    start.give((source) => hand(source, made));
     return made;
   } finally {
-    if (source) closeSource(source);
+    start.close();
   }
 }
 
@@ -184,14 +200,40 @@ const SOURCES: { mode: SourceMode; label: string; help: string }[] = [
   { mode: "system", label: "시스템 소리만", help: "이 Mac에서 나는 소리 전체를 녹음해요." },
 ];
 
+/** Whether two choices of the chip go to the same connection (#724): what translation is started on. */
+const sameConnection = (a: ChatSettings | null, b: ChatSettings | null) =>
+  a?.runtime === b?.runtime && a?.useShared === b?.useShared;
+
+/** The start whose answer was lost (#724): whether the meeting began is the conversation's to show. */
+export const START_LOST = "start_lost";
+const START_LOST_TEXT =
+  "회의가 시작됐는지 확인하지 못했어요. 이 대화에 회의 카드가 생겼으면 '녹음 중단'을 누르고, 새 대화에서 다시 시작해 주세요.";
+
+/**
+ * #724: what a failed start `here` says, in its panel and in the bar alike. A refusal of a meeting — whatever its status,
+ * a full disk's 507 too — is the server's own word that nothing was made: its reason. Lost: no such word came.
+ */
+export function hereFailure(e: unknown): StartFailure {
+  const code = errorCode(e);
+  const said =
+    code === "account_unsure" ||
+    (e instanceof ApiError && Object.hasOwn(MEETING_ERRORS, code)) ||
+    firstOutcome(e) === "refused";
+  return said ? { code, text: errorText(e) } : { code: START_LOST, text: START_LOST_TEXT };
+}
+
 /**
  * "🎙️ 회의록 모드로 시작" (shown only while the admin's switch is on and this account may transcribe). Checks the
  * browser first — nothing is made where it cannot record — then opens the chosen sound source (#277: the microphone,
  * the meeting tab or — #301 — the system's sound, with the microphone or alone), then makes the meeting; on any
  * failure what was opened is closed at once. A second click while starting does nothing. The choice is not remembered: the microphone each time.
+ *
+ * `here` (#724): the same in a used conversation, in its composer's place — it goes on when the screen is left, and its
+ * answer is that conversation's whatever is on screen by then.
  */
 export function MeetingStart(props: {
-  settings: () => Promise<ChangeSettingsRequest | undefined>;
+  here?: { id: string; onClose: () => void };
+  settings?: () => Promise<ChangeSettingsRequest | undefined>;
   /** The chip's runtime now (#287: translation only on Claude). */
   runtime?: RuntimeId | null | undefined;
   /**
@@ -210,24 +252,33 @@ export function MeetingStart(props: {
   const navigate = useNavigate();
   const qc = useQueryClient();
   const state = useQuery({ queryKey: MEETINGS_KEY, queryFn: meetingsApi.state });
-  const sel = props.selection ?? null;
+  const { here } = props;
+  const now = props.selection ?? null;
+  // `here`: the choice shown as the panel was opened.
+  const [opened] = useState(now);
+  const sel = here ? opened : now;
   const access = useQuery({
     queryKey: translationAccessKey(sel),
     queryFn: () => meetingsApi.translationAccess(sel),
     enabled: !!state.data?.enabled && !props.checking && (!sel || sel.runtime === "claude-code"),
   });
-  const [starting, setStarting] = useState(false);
-  const [notice, setNotice] = useState<string | null>(null);
+  const conversationId = here?.id ?? null;
+  const shown = useSyncExternalStore(recorder.subscribe, recorder.starting);
+  const starting = !!shown && !shown.failed;
+  const failed = shown?.conversationId === conversationId ? shown.failed : undefined;
+  // Told here: not again by the bar once this screen is left. (`StartHere` does so for its own.)
+  const told = !!failed && !here;
+  useEffect(() => (told ? recorder.forget : undefined), [told]);
   const [mode, setMode] = useState<SourceMode>("mic");
   // #287: the source language (fixed for the meeting) and the translation (off by default).
   const [sourceLang, setSourceLang] = useState<MeetingSourceLang>("ko");
   const [targetLang, setTargetLang] = useState<MeetingTargetLang | null>(null);
   // #465: where it is held (fixed for the meeting).
   const [place, setPlace] = useState<MeetingPlace>("usual");
-  const busy = useRef(false);
   const outbox = useOutbox();
   const s = state.data;
-  if (!s?.enabled) return null;
+  // (An open panel stays when the switch goes off: the server says so to a press, and it can be closed.)
+  if (!s || !(s.enabled || here)) return null;
   // The chip's own choice is asked about (RA9): its answer, or 확인 중 / 확인 실패 — never the default's meanwhile.
   const claudeChoice = !!sel && sel.runtime === "claude-code";
   const choiceAccess = props.checking
@@ -240,6 +291,13 @@ export function MeetingStart(props: {
           ? { available: false, reason: START_CHECKING }
           : (access.data ?? { available: false, reason: START_CHECK_FAILED });
   const noTranslation = startTranslationReason(props.runtime ?? sel?.runtime, choiceAccess);
+  // With translation, no start on a connection other than the one shown: the panel is opened again first.
+  const unseen =
+    !!here &&
+    !noTranslation &&
+    targetLang !== null &&
+    (!sameConnection(opened, now) || failed?.code === "meeting_connection_changed");
+  const notice = unseen ? MEETING_ERRORS.meeting_connection_changed : failed?.text;
   // Lock L3: standard features only; where they are missing the tab's or the system's choices are off and say why.
   const noTab = tabAudioSupport();
   const noSystem = systemAudioSupport();
@@ -249,32 +307,33 @@ export function MeetingStart(props: {
     if (!outbox.sure) throw new ApiError(0, "account_unsure");
   };
   const start = async () => {
-    if (busy.current || props.blocked) return;
+    const mine = props.blocked ? null : recorder.press(outbox.account, conversationId);
+    if (!mine) return;
     const why = unsupportedReason() ?? offOf(mode);
     if (why) {
-      setNotice(why);
+      recorder.end(mine, { code: "unsupported", text: why });
       return;
     }
-    busy.current = true;
-    setStarting(true);
-    setNotice(null);
     try {
       const made = await startMeeting(mode, {
+        start: mine,
         make: async () => {
-          const settings = await props.settings();
+          const settings = await props.settings?.();
           checkAccount();
-          return meetingsApi.create(
-            settings,
-            { sourceLang, targetLang: noTranslation ? null : targetLang, place },
-            outbox.account,
-          );
+          const langs = { sourceLang, targetLang: noTranslation ? null : targetLang, place };
+          if (!here) return meetingsApi.create(settings, langs, outbox.account);
+          // The connection choice this page showed: the server starts translation with no other.
+          const choice = { ...langs, useShared: sel?.useShared ?? null };
+          return meetingsApi.startHere(here.id, choice, outbox.account);
         },
         hand: (source, m) => {
           checkAccount();
-          qc.setQueryData(["conversation", m.conversation.id], m.conversation);
+          if (here) void conversationChanged(qc, m.conversation, ["kind", "meetingCardId", "meetingCardSeq"]);
+          else qc.setQueryData(["conversation", m.conversation.id], m.conversation);
           qc.setQueryData(meetingKey(m.conversation.id), m.meeting);
           recorder.begin(source, {
             conversationId: m.conversation.id,
+            account: outbox.account,
             session: m.recorderSession,
             pieceSeconds: s.pieceSeconds,
             maxSeconds: s.maxSeconds,
@@ -283,33 +342,71 @@ export function MeetingStart(props: {
       });
       void qc.invalidateQueries({ queryKey: CONVERSATIONS_KEY });
       void qc.invalidateQueries({ queryKey: MEETINGS_KEY });
-      navigate(`/c/${made.conversation.id}`);
+      if (here) {
+        // Its card is a message the list does not have yet.
+        void rereadQuery(qc, ["messages", here.id]);
+        here.onClose();
+      } else navigate(`/c/${made.conversation.id}`);
+      recorder.end(mine, null);
     } catch (e) {
-      if (e instanceof CaptureError) setNotice(captureFailureText(e.kind, mode));
-      else {
-        // (Blocked meanwhile: said by the page, #480.)
-        if (errorCode(e) !== "runtime_not_chosen") setNotice(errorText(e));
-        void qc.invalidateQueries({ queryKey: MEETINGS_KEY });
+      if (e instanceof CaptureError) {
+        recorder.end(mine, { code: e.kind, text: captureFailureText(e.kind, mode) });
+        return;
       }
-    } finally {
-      busy.current = false;
-      setStarting(false);
+      const code = errorCode(e);
+      const failure = here ? hereFailure(e) : { code, text: errorText(e) };
+      // (Blocked meanwhile: said by the page, #480.)
+      if (!recorder.end(mine, code === "runtime_not_chosen" ? null : failure)) return;
+      void qc.invalidateQueries({ queryKey: MEETINGS_KEY });
+      // It may have begun there, or the conversation is not what this page knew: read as it is now.
+      if (here) for (const key of ["conversation", "messages"]) void rereadQuery(qc, [key, here.id]);
     }
   };
   return (
-    <div className="meeting-start" data-testid="meeting-start">
-      {s.open ? (
+    <div className={`meeting-start${here ? " here" : ""}`} data-testid="meeting-start">
+      {here && <h3>🎙️ 이 대화에서 회의 시작</h3>}
+      {s.open && !here ? (
         <button type="button" onClick={() => navigate(`/c/${s.open!.conversationId}`)}>
           🎙️ 녹음 중인 회의로 가기
         </button>
       ) : (
         <>
-          <button type="button" className="primary" disabled={starting} onClick={() => void start()}>
-            {starting
-              ? `${mode === "mic" ? "마이크" : isSystem(mode) ? "시스템 소리" : "회의 탭"} 준비 중…`
-              : "🎙️ 회의록 모드로 시작"}
-          </button>
-          <fieldset className="meeting-source" data-testid="meeting-source" disabled={starting}>
+          {!here && (
+            <button type="button" className="primary" disabled={starting} onClick={() => void start()}>
+              {starting
+                ? `${mode === "mic" ? "마이크" : isSystem(mode) ? "시스템 소리" : "회의 탭"} 준비 중…`
+                : "🎙️ 회의록 모드로 시작"}
+            </button>
+          )}
+          {here && (
+            <fieldset className="meeting-langs" disabled={starting}>
+              <label className="small">
+                소리{" "}
+                <select
+                  value={mode}
+                  onChange={(e) => setMode(e.target.value as SourceMode)}
+                  data-testid="meeting-source-choice"
+                >
+                  {SOURCES.map((o) => (
+                    <option key={o.mode} value={o.mode} disabled={!!offOf(o.mode)}>
+                      {o.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <p className="muted small">
+                {SOURCES.find((o) => o.mode === mode)!.help}
+                {isSystem(mode) && " 공유 창에서 전체 화면을 고르고 '시스템 오디오 공유'를 켜 주세요."}
+                {(noTab ?? noSystem) && ` ${noTab ?? noSystem}.`} 녹음 사실을 참석자에게 알려 주세요.
+              </p>
+            </fieldset>
+          )}
+          <fieldset
+            className="meeting-source"
+            data-testid="meeting-source"
+            disabled={starting}
+            hidden={!!here}
+          >
             <legend className="small">소리 출처</legend>
             {SOURCES.map((o) => (
               <label key={o.mode} className="meeting-source-option small">
@@ -413,6 +510,12 @@ export function MeetingStart(props: {
           </fieldset>
         </>
       )}
+      {here && (
+        <p className="small" data-testid="meeting-here-private">
+          🔒 회의를 넣으면 이 대화는 <b>나만 볼 수 있어요</b>. 대화를 통째로 공유할 수 없고, 다 쓴 회의록은
+          따로 공유할 수 있어요.
+        </p>
+      )}
       <p className="muted small" data-testid="meeting-privacy">
         {MEETING_PRIVACY_NOTICE}
       </p>
@@ -420,6 +523,21 @@ export function MeetingStart(props: {
         <p className="notice warn small" role="alert" data-testid="meeting-start-notice">
           {notice}
         </p>
+      )}
+      {here && (
+        <div className="meeting-here-actions">
+          <button
+            type="button"
+            className="primary"
+            disabled={starting || unseen}
+            onClick={() => void start()}
+          >
+            {starting ? "시작하는 중…" : "녹음 시작"}
+          </button>
+          <button type="button" className="ghost" disabled={starting} onClick={here.onClose}>
+            취소
+          </button>
+        </div>
       )}
     </div>
   );
@@ -520,7 +638,7 @@ export const retryPending = (pressed: number | null, v: Pick<MeetingView, "minut
   pressed !== null && (v?.minutes?.attempt ?? 0) <= pressed;
 
 /** Ticks every second while `on` (the elapsed time). */
-function useNow(on: boolean): number {
+export function useNow(on: boolean): number {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
     if (!on) return;
@@ -536,7 +654,7 @@ function useNow(on: boolean): number {
  */
 function useMeetingFollow(
   conversationId: string,
-  onSnapshot?: (t: MeetingTranscript) => void,
+  onSnapshot?: (t: MeetingTranscript, v: MeetingView) => void,
 ): { state: MeetingFollowState; reopen: () => void; provisional: StreamProvisional | null } {
   const qc = useQueryClient();
   // This panel's own subscription's snapshots (PR #289 r11 — the follower already drops another connection's).
@@ -559,7 +677,7 @@ function useMeetingFollow(
       onData: (ev) => {
         qc.setQueryData(meetingKey(conversationId), ev.view);
         qc.setQueryData(meetingTranscriptKey(conversationId), ev.transcript);
-        snapshot.current?.(ev.transcript);
+        snapshot.current?.(ev.transcript, ev.view);
         setProvisional(ev.provisional ? { p: ev.provisional, transcript: ev.transcript } : null);
       },
       onState: setState,
@@ -786,6 +904,14 @@ export function shownTranscript(
   };
 }
 
+const STARTED = new Intl.DateTimeFormat("ko-KR", {
+  month: "long",
+  day: "numeric",
+  hour: "2-digit",
+  minute: "2-digit",
+  hourCycle: "h23",
+});
+
 /** Narrow screens start with the transcript list folded (the bar and the composer first). */
 const NARROW = "(max-width: 600px)";
 const startsFolded = () =>
@@ -793,12 +919,37 @@ const startsFolded = () =>
   typeof window.matchMedia === "function" &&
   window.matchMedia(NARROW).matches;
 
-/** The meeting conversation's side panel (its owner only): the bar, the input level, the live transcript. */
+const isOpen = (v: MeetingView | undefined) => v?.status === "recording" || v?.status === "finishing";
+
+/** Tells the recorder whether this meeting's bar is wholly in view (#724: else the page's own stands at the top). */
+function useInView(conversationId: string) {
+  const bar = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!bar.current || typeof IntersectionObserver === "undefined") return;
+    const seen = new IntersectionObserver(
+      (all) => recorder.view(conversationId, all.at(-1)!.intersectionRatio > 0.95),
+      { threshold: [0, 0.95, 1] },
+    );
+    seen.observe(bar.current);
+    return () => {
+      seen.disconnect();
+      recorder.view(conversationId, false);
+    };
+  }, [conversationId]);
+  return bar;
+}
+
+/**
+ * The meeting (its owner only): the bar, the input level, the live transcript — in its card in the conversation (#724,
+ * `card`), or beside a conversation whose meeting has none.
+ */
 export function MeetingPanel({
   conversationId,
+  card,
   translationSeed,
 }: {
   conversationId: string;
+  card?: boolean;
   /** A snapshot this panel's subscription already sent (server-rendered tests only; a page never passes it). */
   translationSeed?: MeetingTranscript;
 }) {
@@ -810,7 +961,13 @@ export function MeetingPanel({
       ? translationSourceReducer(TRANSLATION_SOURCE, { type: "snapshot", transcript: seed })
       : TRANSLATION_SOURCE,
   );
-  const live = useMeetingFollow(conversationId, (t) => dispatchTr({ type: "snapshot", transcript: t }));
+  // A card opens by the meeting's state as it is first told of — then only a press changes it (until then, by what
+  // this page knew of it).
+  const [fold, setFold] = useState(() => (card ? null : startsFolded()));
+  const live = useMeetingFollow(conversationId, (t, now) => {
+    dispatchTr({ type: "snapshot", transcript: t });
+    setFold((f) => f ?? !isOpen(now));
+  });
   const view = useQuery<MeetingView>({
     queryKey: meetingKey(conversationId),
     queryFn: () => meetingsApi.view(conversationId),
@@ -822,7 +979,7 @@ export function MeetingPanel({
     queryFn: () => meetingsApi.transcript(conversationId),
     enabled: false,
   });
-  const open = v?.status === "recording" || v?.status === "finishing";
+  const open = isOpen(v);
   const now = useNow(open || recordingHere);
   const tabMode = !!mine && mine.source !== "mic";
   const level = useLevel(conversationId, mine?.phase === "recording" && !tabMode);
@@ -830,7 +987,8 @@ export function MeetingPanel({
   const tabLost = tabLostText(mine);
   const [stopping, setStopping] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [folded, setFolded] = useState(startsFolded);
+  const folded = fold ?? !open;
+  const bar = useInView(conversationId);
   const [retried, setRetried] = useState<number | null>(null);
   const retrying = retryPending(retried, v);
   /** Asked for again while the failure is still the state shown: the wait is told instead of it. */
@@ -883,7 +1041,7 @@ export function MeetingPanel({
   };
   const onFold = () => {
     if (folded) reveal();
-    setFolded((f) => !f);
+    setFold(!folded);
     setNaming("closed");
   };
   // The minutes followed as any reply (PR #278 replan RP2): whenever their state differs from the one last applied —
@@ -992,8 +1150,18 @@ export function MeetingPanel({
   const canChoose = !!tv && tv.available && !halted;
   const translated = shownTranslated;
   return (
-    <section className="meeting" aria-label="회의 녹음" data-testid="meeting-panel">
-      <div className="meeting-bar" data-testid="meeting-bar">
+    <section
+      className={card ? "meeting-in-card" : "meeting"}
+      aria-label="회의 녹음"
+      data-testid="meeting-panel"
+    >
+      {card && (
+        <div className="meeting-card-head">
+          <b>🎙️ 회의{v && ` · ${STARTED.format(v.startedAt)}`}</b>
+          <span className="muted small">나만 볼 수 있어요</span>
+        </div>
+      )}
+      <div className="meeting-bar" data-testid="meeting-bar" ref={bar}>
         <span className={`meeting-dot${open ? " live" : ""}`} aria-hidden="true" />
         {!remaking && <b data-testid="meeting-status">{v ? meetingStatusText(v) : "…"}</b>}
         <span className="muted" data-testid="meeting-elapsed">
@@ -1078,6 +1246,9 @@ export function MeetingPanel({
           </span>
         )}
       </div>
+      {card && v?.status === "finalizing" && (
+        <p className="muted small">녹음은 끝났어요. 화면을 닫아도 계속하고, 다 되면 알려 드려요.</p>
+      )}
       {v?.status === "recording" && !recordingHere && (
         <p className="notice warn small" data-testid="meeting-elsewhere">
           이 창에서는 녹음하고 있지 않아요. 다른 창에서 녹음 중이거나 녹음이 끊겼어요.

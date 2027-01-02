@@ -877,7 +877,7 @@ describe("the turn's note, the instructions and the memory rule (review R2, R3, 
       String(t.db.$client.prepare("select instructions from runs where id = ?").pluck().get(r1.id)).split(
         ",",
       ),
-    ).toContain("meeting@4");
+    ).toContain("meeting@5");
     // R3: a meeting conversation counts as having outside material (memory proposals are never auto-applied).
     expect(t.app.memoryProposals!.externalInHistory(id)).toBe(true);
   });
@@ -930,7 +930,7 @@ describe("the turn's note, the instructions and the memory rule (review R2, R3, 
     expect(assembleInstructions({ ...base, tools: ["web_search"] }).versions).toEqual(["common@24"]);
     expect(assembleInstructions({ ...base, tools: ["meeting_transcript"] }).versions).toEqual([
       "common@24",
-      "meeting@4",
+      "meeting@5",
     ]);
     expect(t.app.memoryProposals!.externalInHistory(c.id)).toBe(false);
   });

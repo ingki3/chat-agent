@@ -44,7 +44,8 @@ import {
   meetingTranslationTargets,
 } from "../db/schema.js";
 import type { SettingsStore } from "../db/settings-store.js";
-import type { ConversationRow, ConversationStore } from "../conversations/store.js";
+import { meetingCardId, type ConversationRow, type ConversationStore } from "../conversations/store.js";
+import { ShareStore } from "../shares/store.js";
 import type { AudioState } from "../audio/packages.js";
 import type { AudioRunner } from "../audio/runner.js";
 import { workFolders, type Fail } from "../audio/runner.js";
@@ -269,7 +270,7 @@ const DEFAULT_LIMITS: MeetingLimits = {
 export type MeetingServiceOptions = {
   db: Db;
   dataDir: string;
-  conversations: Pick<ConversationStore, "create" | "get" | "onDeleted" | "append">;
+  conversations: Pick<ConversationStore, "create" | "get" | "onDeleted" | "append" | "becomeMeeting">;
   /** Stage ④: the run manager — the minutes are a standard run (`begin`), followed by its row. */
   runs?: Pick<RunManager, "begin" | "get" | "active" | "interrupt">;
   /** Stage ④: the notifications (bound late, as every publishing point's). */
@@ -1050,7 +1051,10 @@ export class MeetingService {
     return this.o.db.select().from(meetings).where(eq(meetings.conversationId, conversationId)).get();
   }
 
-  /** The meeting conversation and its row, in one transaction. The token goes to the recording tab only. */
+  /**
+   * The meeting conversation — a new one, or (#724) `into`, one its owner already has — with its card and its row, in
+   * one transaction: refused, nothing is changed. The token goes to the recording tab only.
+   */
   create(
     userId: string,
     start: { settings: ChatSettings | null; fallback: boolean; limitedUntil?: number | undefined },
@@ -1058,7 +1062,10 @@ export class MeetingService {
       sourceLang?: MeetingSourceLang | undefined;
       targetLang?: MeetingTargetLang | null | undefined;
       place?: MeetingPlace | undefined;
+      /** #724, with `into`: 공용으로 쓰기 as the page that asks shows it. */
+      useShared?: boolean | null | undefined;
     } = {},
+    into?: string,
   ): { conversation: ConversationRow; meeting: MeetingRow; token: string } {
     const no = this.refusal(userId);
     if (no) throw new MeetingRefusal(no, no === "meeting_unavailable" ? 503 : 403);
@@ -1068,6 +1075,8 @@ export class MeetingService {
     // that connection is pinned (P1): every batch goes on it or not at all.
     let pin: Approval | undefined;
     if (targetLang !== null) {
+      if (into !== undefined && langs.useShared !== (start.settings?.useShared ?? null))
+        throw new MeetingRefusal("meeting_connection_changed", 409);
       const p = this.translationPin(userId, { settings: start.settings });
       if ("code" in p) throw new MeetingRefusal(p.code, 409);
       pin = p;
@@ -1086,12 +1095,22 @@ export class MeetingService {
         const mine = open.find((m) => m.ownerId === userId);
         if (mine) throw new MeetingRefusal("meeting_open", 409, { conversationId: mine.id });
         if (open.length) throw new MeetingRefusal("meeting_busy", 409);
-        const conversation = this.o.conversations.create(userId, {
-          title: `회의 ${TITLE_TIME.format(t)}`,
-          kind: "meeting",
-          settings: start.settings,
-          fallback: start.fallback,
-          limitedUntil: start.limitedUntil,
+        const name = `회의 ${TITLE_TIME.format(t)}`;
+        const conversation =
+          into !== undefined
+            ? this.take(into, userId)
+            : this.o.conversations.create(userId, {
+                title: name,
+                kind: "meeting",
+                settings: start.settings,
+                fallback: start.fallback,
+                limitedUntil: start.limitedUntil,
+              });
+        // Its card (#724): an answer's place, so an older version shows one plain line there and the title stays.
+        this.o.conversations.append(conversation.id, {
+          id: meetingCardId(conversation.id),
+          role: "assistant",
+          parts: [{ type: "text", text: name }],
         });
         const meeting: MeetingRow = {
           conversationId: conversation.id,
@@ -1145,6 +1164,20 @@ export class MeetingService {
     if (targetLang !== null) this.translator?.activate(made.conversation.id);
     logEvent(this.o.log, "info", "meeting.started", { userId, conversationId: made.conversation.id });
     return { ...made, token };
+  }
+
+  /** #724: the conversation a meeting starts in, made the meeting's — inside the start's transaction; or why not. */
+  private take(id: string, userId: string): ConversationRow {
+    const c = this.o.conversations.get(id);
+    if (!c || c.ownerId !== userId) throw new MeetingRefusal("not_found", 404);
+    if (c.kind === "meeting") throw new MeetingRefusal("meeting_here_already", 409);
+    if (c.kind !== "normal") throw new MeetingRefusal("meeting_not_here", 409);
+    if (this.o.runs?.active(id)) throw new MeetingRefusal("meeting_reply_running", 409);
+    // Shared with the family, it or a document of it, in any way.
+    if (new ShareStore(this.o.db).activeInConversation(id).length)
+      throw new MeetingRefusal("meeting_shared_here", 409);
+    if (!this.o.conversations.becomeMeeting(id)) throw new MeetingRefusal("meeting_not_here", 409);
+    return this.o.conversations.get(id)!;
   }
 
   /**

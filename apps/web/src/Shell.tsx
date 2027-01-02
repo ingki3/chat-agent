@@ -13,6 +13,7 @@ import type { AuthState, AuthUser } from "@agentlee/shared";
 import { NOTIFICATIONS_KEY } from "./api.js";
 import { PUSH_DEVICES_KEY, syncPush } from "./push.js";
 import { CONVERSATIONS_KEY, Sidebar } from "./Sidebar.js";
+import { RecordingBar } from "./meeting/RecordingBar.js";
 import { FileDropContext, FileDropLayer } from "./chat/FileDrop.js";
 import type { DropRegistry } from "./chat/file-drop.js";
 
@@ -110,9 +111,13 @@ export function Shell({ user, onSignedOut }: { user: AuthUser; onSignedOut: (s: 
             onNavigate={() => setDrawer(false)}
           />
           {drawer && <div className="scrim" data-testid="scrim" onClick={close} />}
-          <main className="main" inert={drawer || undefined}>
-            <Outlet />
-          </main>
+          {/* The bar above `main`, not in it: a screen longer than a low window scrolls there (#724). */}
+          <div className="main-frame" inert={drawer || undefined}>
+            <RecordingBar />
+            <main className="main" inert={drawer || undefined}>
+              <Outlet />
+            </main>
+          </div>
           {/* Outside `main`: the open drawer makes `main` inert, and a drop on the drawer still attaches (#361). */}
           <FileDropLayer registry={drops} />
         </div>

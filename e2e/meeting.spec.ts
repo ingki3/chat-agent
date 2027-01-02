@@ -130,10 +130,11 @@ test(
     await start.dblclick();
     await expect(page).toHaveURL(/\/c\/[^/?]+$/);
     const id = new URL(page.url()).pathname.split("/")[2]!;
-    // The meeting beside the conversation.
-    const side = page.getByTestId("meeting-side");
+    // The meeting's card in the conversation (#724), nothing beside it.
+    const side = page.getByTestId("meeting-card");
     const panel = side.getByTestId("meeting-panel");
     await expect(side).toBeVisible();
+    await expect(page.getByTestId("meeting-side")).toHaveCount(0);
     await expect(panel.getByTestId("meeting-status")).toHaveText("녹음 중");
     await expect(panel.getByTestId("meeting-finish")).toBeVisible();
     await expect(page.getByTestId("meeting-composer-notice")).toHaveText(PRIVACY);
@@ -224,6 +225,8 @@ test(
     const box = (await panel.boundingBox())!;
     expect(box.x).toBeGreaterThanOrEqual(0);
     expect(box.x + box.width).toBeLessThanOrEqual(390);
+    // The card is among the messages (#724): gone to by the bar that stands while it is out of sight.
+    await panel.getByTestId("meeting-finish").scrollIntoViewIfNeeded();
     await expect(panel.getByTestId("meeting-finish")).toBeInViewport();
     await expect(page.getByLabel("메시지 입력")).toBeInViewport();
     await panel.getByTestId("meeting-fold").click();
@@ -359,8 +362,8 @@ test(
     await page.goto("/");
     await expect(page.getByRole("button", { name: "🎙️ 회의록 모드로 시작" })).toBeEnabled();
 
-    // Opened directly with nothing cached (its conversation answered late): the panel is only added beside the
-    // conversation — the draft typed meanwhile stays, and the thread still follows a long reply to its end.
+    // Opened directly with nothing cached (its conversation answered late): the card only takes its message's place in
+    // the conversation (#724) — the draft typed meanwhile stays, and the thread still follows a long reply to its end.
     const direct = await browser.newContext({ baseURL: baseURL! });
     await direct.addCookies(await page.context().cookies());
     const d = await direct.newPage();
@@ -372,7 +375,7 @@ test(
     await d.goto(`/c/${id}`);
     const box2 = d.getByLabel("메시지 입력");
     await box2.fill("초안 그대로");
-    await expect(d.getByTestId("meeting-side")).toBeVisible();
+    await expect(d.getByTestId("meeting-card").getByTestId("meeting-status")).toHaveText("완료");
     await expect(box2).toHaveValue("초안 그대로");
     // A question in the finished meeting is answered, then stopped. The minutes' card above and the answer are there to
     // see: the user scrolls up to the card with the wheel (#279: only the user's own moves stop the following) and comes
@@ -416,12 +419,14 @@ test(
     );
     await direct.close();
 
-    // At 390 px from the start: the list folded, the bar, the notice and the composer shown — and a question works.
+    // At 390 px from the start: the list of a meeting that is over folded (on any screen, #724), the bar, the notice and
+    // the composer shown — and a question works.
     await page.setViewportSize({ width: 390, height: 844 });
     await instrument(page);
     await page.goto(`/c/${id}`);
     const narrow = page.getByTestId("meeting-panel");
     await expect(narrow.getByTestId("meeting-status")).toHaveText("완료");
+    await narrow.getByTestId("meeting-minutes-link").scrollIntoViewIfNeeded();
     await expect(narrow.getByTestId("meeting-minutes-link")).toBeInViewport();
     await expect(narrow.getByTestId("meeting-fold")).toHaveText("받아쓰기 펼치기");
     await expect(narrow.getByTestId("meeting-transcript")).toHaveCount(0);
@@ -478,7 +483,7 @@ test("실시간 번역 (#287): chosen at the start, under each confirmed line, h
   await start.getByRole("button", { name: "🎙️ 회의록 모드로 시작" }).click();
   await expect(page).toHaveURL(/\/c\/[^/?]+$/);
   const id = new URL(page.url()).pathname.split("/")[2]!;
-  const panel = page.getByTestId("meeting-side").getByTestId("meeting-panel");
+  const panel = page.getByTestId("meeting-card").getByTestId("meeting-panel");
   await expect(panel.getByTestId("meeting-translation-target")).toHaveValue("en");
   // A confirmed line: its original as it was, its translation under it (the scripted runtime's `[en] …`).
   const done = panel.locator('[data-testid="meeting-translation"][data-state="done"]');
@@ -617,7 +622,7 @@ test("실시간 잠정 문장 (#286): dimmed '받아쓰는 중…' after the con
   await page.getByTestId("meeting-start").getByRole("button", { name: "🎙️ 회의록 모드로 시작" }).click();
   await expect(page).toHaveURL(/\/c\/[^/?]+$/);
   const id = new URL(page.url()).pathname.split("/")[2]!;
-  const panel = page.getByTestId("meeting-side").getByTestId("meeting-panel");
+  const panel = page.getByTestId("meeting-card").getByTestId("meeting-panel");
   await expect(panel.getByTestId("meeting-status")).toHaveText("녹음 중");
   // The e2e server's provisional worker (FAKE_RUNTIME) answers `잠정 받아쓰기 <n>번`: shown dimmed at the end.
   const provisional = panel.getByTestId("meeting-provisional");
@@ -670,7 +675,7 @@ test("잠정 번역 (#300): an agreed provisional sentence translated under '받
   await start.getByRole("button", { name: "🎙️ 회의록 모드로 시작" }).click();
   await expect(page).toHaveURL(/\/c\/[^/?]+$/);
   const id = new URL(page.url()).pathname.split("/")[2]!;
-  const panel = page.getByTestId("meeting-side").getByTestId("meeting-panel");
+  const panel = page.getByTestId("meeting-card").getByTestId("meeting-panel");
   await expect(panel.getByTestId("meeting-status")).toHaveText("녹음 중");
   // The e2e run's 4-second pieces leave a provisional line a fraction of each piece: every provisional translation the
   // page draws is recorded as it appears (its text and how it is drawn), not looked for at one moment.

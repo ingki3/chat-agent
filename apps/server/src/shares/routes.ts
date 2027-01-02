@@ -335,7 +335,10 @@ export function registerShareRoutes(
         // Read again inside the lock and the transaction: a revoke while waiting is seen.
         read: () => {
           const s = store.get(req.params.id);
-          const p: Projection | null = s ? sharing.project(s, user.id) : null;
+          // …and whether it is a meeting's, asked again as it is stored (#724).
+          const own =
+            !s || meetingPrivate(app, s.conversationId, s.itemKind === "artifact" ? s.itemId : undefined);
+          const p: Projection | null = own ? null : sharing.project(s, user.id);
           return s && p ? { share: s, source: sharing.forkSource(s, p) } : null;
         },
       });
