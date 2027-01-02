@@ -3,7 +3,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ComposeTimeline } from "@agentlee/shared";
 import {
   findBrowser,
@@ -29,6 +29,7 @@ import {
 } from "../src/media/compose-captions.js";
 import { muxArgs, type Plan } from "../src/media/compose-plan.js";
 import { sandboxedComposer, type ComposeOutcome } from "../src/media/compose-run.js";
+import { runIsolated, type RunIsolatedOptions } from "../src/isolation/sandbox.js";
 import { knownSecrets } from "../src/secrets/known.js";
 
 /**
@@ -55,6 +56,10 @@ const register = (value: string) => {
   knownSecrets.add(value);
   closers.push(() => knownSecrets.remove(value));
 };
+
+/** How long a test waits for what it started. */
+const until = (ok: () => boolean) =>
+  vi.waitFor(() => expect(ok()).toBe(true), { timeout: 20_000, interval: 5 });
 
 type Cue = { startSec: number; endSec: number; text: string };
 const subs = (subtitles?: Cue[]) => ({ clips: [], subtitles }) as unknown as ComposeTimeline;
@@ -124,6 +129,10 @@ describe("subtitles to draw into the picture (pure)", () => {
       /^subtitles\[1, 3\]: over two lines .*split each/,
     );
     expect(captionHint(each("보이는 자막", "\u2060\n".repeat(40)), WIDE)).toBeUndefined();
+    // Many of them: the first twenty by number, and how many there are.
+    const all = (n: number) => captionHint(each(...Array.from({ length: n }, () => long)), WIDE);
+    expect(all(20)).toMatch(/^subtitles\[0, .*, 19\]: over two lines /);
+    expect(all(25)).toMatch(/^subtitles\[0, .*, 19\] and 5 more \(25 in all\): over two lines .*split each/);
   });
 
   it("C2: each subtitle on its frames; a full sheet goes on with the next; none without a frame of its own", () => {
@@ -196,6 +205,20 @@ describe("subtitles to draw into the picture (pure)", () => {
     expect(graph(WIDE)).toContain("crop=1280:144:0:'144*(1*between(n,0,29)+2*between(n,30,59))'");
     expect(graph(WIDE)).toContain("overlay=0:540:");
     expect(graph(TALL)).toContain("overlay=0:957:");
+  });
+
+  it("C2: every input of the run that lays them over has the limits of the other runs", () => {
+    const sheets = captionSheets(each(...Array.from({ length: 50 }, (_, i) => `${i}`)), WIDE)!;
+    const args = burnArgs(WIDE, sheets);
+    const io = ["-protocol_whitelist", "file,pipe", "-threads", "2", "-f"];
+    expect(args.slice(0, args.indexOf("-filter_complex"))).toEqual([
+      ...["-nostdin", "-hide_banner", "-nostats", "-v", "error", "-filter_threads", "1"],
+      ...["-filter_complex_threads", "1", "-progress", "pipe:1"],
+      ...[...io, "concat", "-safe", "1", "-i", "list.ffconcat"],
+      ...[...io, "png_pipe", "-i", "captions-0.png"],
+      ...[...io, "png_pipe", "-i", "captions-1.png"],
+    ]);
+    expect(args.slice(-1)).toEqual(["burned.mp4"]);
   });
 });
 
@@ -341,19 +364,38 @@ describe("subtitles drawn by the real browser", { tags: ["browser"], timeout: 60
     });
     const sheet = captionSheets(each(`앞 ${value} 뒤`), WIDE)![0]!;
     const log: string[] = [];
-    let first!: () => void;
-    const asked = new Promise<void>((done) => (first = done));
     const draw = (name: string) => {
       const job = sheetJob(sheet, WIDE);
-      const lateBody = () => (log.push(name), first(), job.lateBody!());
+      const lateBody = () => (log.push(name), job.lateBody!());
       return r.render({ ...job, lateBody }).then((x) => (log.push(`${name} drawn`), x));
     };
     const both = [draw("one"), draw("two")];
-    await asked;
+    await until(() => log.length > 0);
     register(value);
     for (const x of await Promise.all(both)) expect(sheetFits(png(x), sheet, WIDE)).toBe(true);
     expect(log).toEqual(["one", "one drawn", "two", "two drawn"]);
     expect(seen.map((x) => x.trim())).toEqual([expect.any(String), "앞 [숨김] 뒤"]);
+  });
+
+  it("C6: a text that changes just before it is drawn is not drawn", async (ctx) => {
+    if (!needBrowser()) return ctx.skip();
+    const value = `syn-${crypto.randomBytes(12).toString("hex")}`;
+    let opened = 0;
+    const { r, left } = renderer({ test: { afterLoad: async () => void opened++ } });
+    const sheet = captionSheets(each(`앞 ${value} 뒤`), WIDE)![0]!;
+    const job = sheetJob(sheet, WIDE);
+    const lateBody = () => {
+      const made = job.lateBody!();
+      register(value);
+      return made;
+    };
+    expect(await r.render({ ...job, lateBody })).toEqual({ ok: false, code: "export_failed" });
+    expect([opened, left()]).toEqual([0, [0, []]]);
+    // Made once more, it is drawn with what is known now; a page of its own is masked and drawn as before.
+    expect(sheetFits(png(await r.render(job)), sheet, WIDE)).toBe(true);
+    const doc = { ...job.doc, body: `<p>${value}</p>` };
+    expect((await r.render({ format: "png", scripts: false, doc })).ok).toBe(true);
+    expect(opened).toBe(2);
   });
 
   it("C5: no page to draw: the render fails and leaves nothing", async (ctx) => {
@@ -370,17 +412,25 @@ describe("subtitles drawn by the real browser", { tags: ["browser"], timeout: 60
 
 const REAL = { tags: ["browser"], timeout: 60_000 };
 describe.skipIf(!HAVE_FFMPEG || !BROWSER)("a video with its subtitles in the picture", REAL, () => {
+  /** A program of the test itself: ended for good when it does not end. */
+  const END = { timeout: 30_000, killSignal: "SIGKILL" } as const;
   const ff = (...a: string[]) =>
-    execFileSync(FFMPEG, ["-nostdin", "-v", "error", ...a], { maxBuffer: 1 << 30, timeout: 30_000 });
+    execFileSync(FFMPEG, ["-nostdin", "-v", "error", ...a], { maxBuffer: 1 << 30, ...END });
   const ROW = 144;
 
   /** Two pictures of one grey each: what is darker or brighter in the result is a subtitle. */
   async function compose(
-    r: Renderer,
+    r: Pick<Renderer, "render">,
     timeline: Partial<ComposeTimeline>,
     o: { signal?: AbortSignal } = {},
-  ): Promise<{ out: ComposeOutcome; dir: string }> {
-    const composer = sandboxedComposer({ dataDir: tmp(), ffmpegPath: FFMPEG, renderer: () => r })!;
+  ): Promise<{ out: ComposeOutcome; dir: string; runs: RunIsolatedOptions[] }> {
+    const runs: RunIsolatedOptions[] = [];
+    const composer = sandboxedComposer({
+      dataDir: tmp(),
+      ffmpegPath: FFMPEG,
+      renderer: () => r,
+      run: (x) => (runs.push(x), runIsolated(x)),
+    })!;
     expect(composer.draws!()).toBe(true);
     const dir = composer.workdir();
     const inputs = [];
@@ -403,7 +453,7 @@ describe.skipIf(!HAVE_FFMPEG || !BROWSER)("a video with its subtitles in the pic
       deadlineAt: Date.now() + 50_000,
       onProgress: () => {},
     });
-    return { out, dir };
+    return { out, dir, runs };
   }
   /** Per frame, the subtitle's box (left, right) and its top, in points of the result; null: none. */
   function boxes(out: ComposeOutcome, width: number, height: number) {
@@ -432,7 +482,7 @@ describe.skipIf(!HAVE_FFMPEG || !BROWSER)("a video with its subtitles in the pic
   it.each(["slideleft", "dissolve", "wiperight"] as const)(
     "C2: on its frames and in its place while the scene changes (%s); no subtitle track",
     async (type) => {
-      const { out } = await compose(renderer().r, {
+      const { out, dir, runs } = await compose(renderer().r, {
         clips: [
           { fileId: "a", durationSec: 1, fit: "crop", transition: { type, durationSec: 0.5 } },
           { fileId: "b", durationSec: 1, fit: "crop" },
@@ -449,11 +499,13 @@ describe.skipIf(!HAVE_FFMPEG || !BROWSER)("a video with its subtitles in the pic
       const [x1, x2, y1, y2] = all[20]!;
       expect(Math.abs(x1! + x2! - 1279)).toBeLessThanOrEqual(4); // in the middle
       expect([y1! >= 720 - 36 - ROW, y2! <= 720 - 36]).toEqual([true, true]);
-      const streams = execFileSync(FFPROBE, [
-        ...["-v", "error", "-show_entries", "stream=codec_type", "-of", "csv=p=0"],
-        (out as { file: string }).file,
-      ]);
+      const show = ["-v", "error", "-show_entries", "stream=codec_type", "-of", "csv=p=0"];
+      const streams = execFileSync(FFPROBE, [...show, (out as { file: string }).file], END);
       expect(streams.toString().trim().split("\n")).toEqual(["video", "audio"]);
+      // Laid over from what was made before, in its own folder: the inputs are not read again.
+      const work = [path.join(dir, "work")];
+      const over = runs.filter((x) => x.args.at(-1) === "burned.mp4");
+      expect(over.map((x) => [x.read, x.write])).toEqual([[work, work]]);
     },
   );
 
@@ -530,7 +582,7 @@ describe.skipIf(!HAVE_FFMPEG || !BROWSER)("a video with its subtitles in the pic
     busy = true;
     const sheet = captionSheets(each("앞의 것"), WIDE)![0]!;
     const other = r.render(sheetJob(sheet, WIDE));
-    while (!release.length) await new Promise((go) => setTimeout(go, 5));
+    await until(() => release.length > 0);
     await fails([{ startSec: 0, endSec: 1, text: "자막" }]);
     release[0]!();
     expect((await other).ok).toBe(true);
@@ -549,23 +601,28 @@ describe.skipIf(!HAVE_FFMPEG || !BROWSER)("a video with its subtitles in the pic
           afterLoad: async () => new Promise<void>((go) => release.push(go)),
         },
       });
-      const held = async (n: number) => {
-        while (release.length < n) await new Promise((go) => setTimeout(go, 5));
-      };
+      const held = (n: number) => until(() => release.length >= n);
       const sheet = captionSheets(each("앞의 것"), WIDE)![0]!;
       const other = when === "waiting" ? r.render(sheetJob(sheet, WIDE)) : undefined;
       if (other) await held(1);
       const stop = new AbortController();
+      // A render that was asked for has its place, drawn or in the queue, when the call is back.
+      let asked = 0;
+      const render: Renderer["render"] = (job) => {
+        const drawing = r.render(job);
+        asked++;
+        return drawing;
+      };
       const run = compose(
-        r,
+        { render },
         {
           ...scene,
           subtitles: range(0, 50).map((i) => ({ startSec: i / 30, endSec: (i + 1) / 30, text: `${i}` })),
         },
         { signal: stop.signal },
       );
-      if (other) await new Promise((go) => setTimeout(go, 300));
-      else await held(1);
+      await until(() => asked === 1);
+      if (!other) await held(1);
       stop.abort();
       if (other) {
         release[0]!();
@@ -576,7 +633,7 @@ describe.skipIf(!HAVE_FFMPEG || !BROWSER)("a video with its subtitles in the pic
       await other;
       expect(out).toEqual({ ok: false, code: "compose_failed" });
       expect(files(dir)).toEqual([[], []]);
-      expect(drawn).toBe(other ? 2 : 1); // 50 of them take two sheets: the second is never drawn
+      expect([asked, drawn]).toEqual([1, other ? 2 : 1]); // 50 of them take two sheets: the second is never drawn
       expect(left()).toEqual([0, []]);
     },
   );

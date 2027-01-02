@@ -140,7 +140,7 @@ export type RenderJob = {
   scripts: boolean;
   /** A PNG without the white page behind it (#238: subtitles laid over a video). */
   clear?: boolean;
-  /** #238: the body in place of `doc`'s, asked for just before the page is opened. Undefined: no picture. */
+  /** #238: the body in place of `doc`'s, asked for just before the page is opened, masked. Undefined: no picture. */
   lateBody?: () => string | undefined;
 };
 export type RenderResult =
@@ -648,7 +648,9 @@ export class Renderer {
       if (job.lateBody) {
         const late = job.lateBody();
         if (late === undefined) throw new Error("nothing to draw");
-        body = scrubKnown(late, { tail: false }); // as `render` does with `doc`'s
+        // The same mask as `doc`'s in `render`, already put on by the caller: a text that changes now is not drawn.
+        if (scrubKnown(late, { tail: false }) !== late) throw new Error("the text changed");
+        body = late;
       }
       // Both at once: if the browser goes away during the navigation, both reject and both are handled here.
       // The reply is checked as it comes: a bad one fails the render without waiting for a load that may never be.

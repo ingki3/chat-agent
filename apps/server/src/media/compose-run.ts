@@ -869,7 +869,8 @@ export function sandboxedComposer(o: {
     }
     fs.writeFileSync(path.join(work, "list.ffconcat"), concatList(plan), { flag: "wx", mode: 0o600 });
     if (burn) {
-      const code = await step(burnArgs(plan, sheets), burn, plan.frames / FPS, local);
+      const own = { read: [work], write: [work] };
+      const code = await step(burnArgs(plan, sheets), burn, plan.frames / FPS, own);
       if (code) return { ok: false, code };
       if (plainSize(path.join(work, "burned.mp4")) === undefined)
         return { ok: false, code: "compose_failed" };

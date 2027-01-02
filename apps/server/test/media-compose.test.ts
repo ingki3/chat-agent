@@ -4,6 +4,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { z } from "zod";
 import {
   COMPOSE_LIMITS,
@@ -12,7 +14,7 @@ import {
   FILE_LIMITS,
   MEDIA_TOOL_HINTS,
   type ComposeJob,
-  type ComposeTimeline,
+  ComposeTimeline,
   type FileKind,
   type MediaSettings,
   type Run,
@@ -70,6 +72,7 @@ import { RuntimeRegistry } from "../src/runtime/adapter.js";
 import { FakeRuntime } from "../src/runtime/fake.js";
 import { storagePaths } from "../src/storage/paths.js";
 import { runIsolated } from "../src/isolation/sandbox.js";
+import { captionSheets } from "../src/media/compose-captions.js";
 import { createFamily } from "./helpers/permission-matrix.js";
 import { silentMp3 } from "../src/media/fixture.js";
 import { newestComposeJob } from "../../web/src/chat/compose-card.js";
@@ -2302,7 +2305,7 @@ describe("review r1: the plan (pure)", () => {
 /** The real inputs when ffmpeg is here; else files of the right kinds (the fixture composer never reads them). */
 function inputsOrFake() {
   if (HAVE_FFMPEG) return inputs();
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agentlee-compose-fake-"));
+  const dir = tmp();
   const w = (n: string, b: string) => (fs.writeFileSync(path.join(dir, n), b), path.join(dir, n));
   return {
     png: w("a.png", "png"),
@@ -4261,6 +4264,10 @@ describe.skipIf(!HAVE_FFMPEG)("the real composition (local ffmpeg, sandboxed)", 
   });
 });
 
+/** What the input form answers to a track with an empty text. */
+const EMPTY_REFUSED =
+  "MCP error -32602: Input validation error: Invalid arguments for tool compose_video: Too small: expected string to have >=1 characters at timeline.subtitles[1].text\nnot only whitespace at timeline.subtitles[1].text";
+
 describe("burnSubtitles: the call and the job", () => {
   const one = (text: string) => [{ startSec: 0, endSec: 1, text }];
 
@@ -4290,6 +4297,114 @@ describe("burnSubtitles: the call and the job", () => {
     expect(t.jobs.view(t.job(id))).toMatchObject({ status: "done", burned: true, subtitles: false });
     const vtt = await t.api(t.f.cookies.owner, "GET", `/api/compose-jobs/${id}/subtitles.vtt`);
     expect(vtt.statusCode).toBe(404);
+  });
+
+  /** A call as an agent makes it: over MCP, the tool's input form first. Its answer, or the form's refusal. */
+  async function asAgent(
+    t: Awaited<ReturnType<typeof start>>,
+    s: { userId: string; conversationId: string; runId: string },
+    timeline: unknown,
+  ) {
+    const { url } = await t.app.mcp!.endpoint();
+    const token = t.app.runs!.mcpTokens.issue(s, 60_000);
+    const client = new Client({ name: "t", version: "0" });
+    await client.connect(
+      new StreamableHTTPClientTransport(new URL(url), {
+        requestInit: { headers: { Authorization: `Bearer ${token}` } },
+      }),
+    );
+    closers.push(() => client.close());
+    const r = (await client.callTool({ name: "compose_video", arguments: { timeline } })) as {
+      content: { text: string }[];
+    };
+    const text = r.content[0]!.text;
+    return (text.startsWith("{") ? JSON.parse(text) : text) as unknown;
+  }
+
+  it("C4: an empty text among the subtitles counts as none: the others are drawn, wherever and whenever it stands", async () => {
+    const t = await start();
+    const s = await t.scopeOf();
+    const clips = [{ fileId: await t.putFile(s, inputsOrFake().png, "png"), durationSec: 2 }];
+    const cue = (startSec: number, endSec: number, text: string) => ({ startSec, endSec, text });
+    const burn = (...subtitles: unknown[]) => asAgent(t, s, { clips, burnSubtitles: true, subtitles });
+    for (const [subtitles, hint] of [
+      [[cue(0, 1, ""), cue(1, 2, " \n\t")], "no subtitle to draw"],
+      // The others keep their numbers.
+      [[cue(0, 1, ""), cue(1, 2, "가 ".repeat(60))], "subtitles[1]: over two lines"],
+      [
+        [cue(0, 1, "하나"), cue(1, 2, ""), cue(0.5, 2, "둘")],
+        "subtitles[2]: starts before subtitles[0] ends",
+      ],
+    ] as const)
+      expect(await burn(...subtitles)).toMatchObject({
+        error: "compose_invalid_timeline",
+        hint: expect.stringContaining(hint) as unknown,
+      });
+    const made = (await burn(
+      cue(0, 0, ""),
+      cue(0, 1, "하나"),
+      cue(0.5, 1.5, " ".repeat(300)),
+      cue(1, 2, "둘"),
+      cue(5, 9, ""),
+    )) as { jobId: string };
+    expect(made).toMatchObject({ status: "queued", durationSec: 2 });
+    // What is stored is read again by the same form, for the card and for the job.
+    const stored = ComposeTimeline.parse(JSON.parse(t.job(made.jobId).timelineJson));
+    expect(captionSheets(stored, { width: 1280, height: 720, frames: 60 } as Plan)).toEqual([
+      {
+        rows: 3,
+        cues: [
+          { start: 0, end: 30, raw: "하나" },
+          { start: 30, end: 60, raw: "둘" },
+        ],
+      },
+    ]);
+    await t.drive();
+    expect(t.jobs.view(t.job(made.jobId))).toMatchObject({ status: "done", burned: true, subtitles: false });
+  });
+
+  it("C1: a track's empty text is refused as before; the input form an agent sees says the same", async () => {
+    const t = await start();
+    const s = await t.scopeOf();
+    const clips = [{ fileId: await t.putFile(s, inputsOrFake().png, "png"), durationSec: 2 }];
+    const subtitles = [...one("자막"), { startSec: 1, endSec: 2, text: "" }];
+    for (const burnSubtitles of [{}, { burnSubtitles: false }])
+      expect(await asAgent(t, s, { clips, subtitles, ...burnSubtitles })).toBe(EMPTY_REFUSED);
+    expect(await t.call(s, { clips, subtitles: one(" \n") })).toEqual({
+      ok: false,
+      code: "compose_invalid_timeline",
+      hint: "timeline.subtitles.0.text: not only whitespace",
+    });
+    // A text that shows nothing still has its time in a track.
+    const late = [{ startSec: 1, endSec: 2, text: "\u2060" }, ...one("자막")];
+    expect(await asAgent(t, s, { clips, subtitles: late })).toMatchObject({
+      hint: "subtitles[1]: starts before subtitles[0] ends (in order, no overlap)",
+    });
+    // Anything else amiss is refused in the same words, asked to draw or not.
+    const tool = COMPOSE_VIDEO_TOOL.input.timeline as z.ZodType;
+    const issues = (form: z.ZodType, input: unknown) =>
+      JSON.stringify(z.strictObject({ timeline: form }).safeParse(input).error?.issues);
+    for (const input of [
+      {},
+      { timeline: undefined },
+      { timeline: null },
+      { timeline: "x" },
+      { timeline: [] },
+      { timeline: { clips, subtitles: [{ text: "" }, 1] } },
+      { timeline: { clips, burnSubtitles: "true", subtitles: one("") } },
+      { timeline: { clips, burnSubtitles: true, subtitles: "x" } },
+      {
+        timeline: { clips, burnSubtitles: true, subtitles: [null, { text: 1 }, { startSec: 0, endSec: 1 }] },
+      },
+      { timeline: { clips, burnSubtitles: true, subtitles: one("가".repeat(201)), more: 1 } },
+      { timeline: { clips, subtitles } },
+    ]) {
+      expect(issues(tool, input)).toBe(issues(ComposeTimeline, input));
+      expect(issues(tool, input)).toBeDefined();
+    }
+    const form = (f: z.ZodType) =>
+      z.toJSONSchema(z.strictObject({ timeline: f.describe("-") }), { target: "draft-7", io: "input" });
+    expect(form(tool)).toEqual(form(ComposeTimeline));
   });
 
   it("C1: without it the card is as before, and its words in a subtitle say nothing", async () => {
@@ -4333,6 +4448,8 @@ describe("burnSubtitles: the call and the job", () => {
     expect(t.scratch()).toEqual([]);
   });
 
+  /** How long a test waits for what it started. */
+  const WAIT = { timeout: 20_000, interval: 5 };
   /** The real composer with a stand-in for the browser: the sheets come before any ffmpeg run. */
   const drawnBy =
     (render: (job: RenderJob) => Promise<RenderResult>) =>
@@ -4352,13 +4469,10 @@ describe("burnSubtitles: the call and the job", () => {
       let n = 0;
       let go!: () => void;
       const gate = new Promise<void>((r) => (go = r));
-      let began!: () => void;
-      const drawing = new Promise<void>((r) => (began = r));
       const t = await start({
         limits: how === "deadline" ? { timeoutMs: 100 } : {},
         composer: drawnBy(async () => {
           n++;
-          began();
           await gate;
           return { ok: false, code: "export_failed" };
         }),
@@ -4367,13 +4481,13 @@ describe("burnSubtitles: the call and the job", () => {
       const clips = [{ fileId: await t.putFile(s, inputs().png, "png"), durationSec: 20 }];
       const id = await t.queue(s, { clips, ...many(Array.from({ length: 40 }, (_, i) => `자막 ${i}`)) });
       const run = t.drive();
-      await drawing;
+      await vi.waitFor(() => expect(n).toBe(1), WAIT);
       if (how === "delete")
         expect(
           (await t.api(t.f.cookies.owner, "DELETE", `/api/conversations/${s.conversationId}`)).statusCode,
         ).toBeLessThan(300);
       else {
-        await vi.waitFor(() => expect(t.job(id).status).toBe("failed"));
+        await vi.waitFor(() => expect(t.job(id).status).toBe("failed"), WAIT);
         expect(t.job(id).errorCode).toBe("compose_timeout");
       }
       expect(t.scratch()).toEqual([id]);

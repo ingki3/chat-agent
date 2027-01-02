@@ -1,7 +1,17 @@
 import { nameKey, type ComposeTimeline } from "@agentlee/shared";
 import { RENDER_LIMITS, type RenderJob } from "../artifacts/export.js";
 import { scrubKnown } from "../secrets/known.js";
-import { cueText, FF_COMMON, FPS, H264, PROGRESS, timedCues, type Plan } from "./compose-plan.js";
+import {
+  cueText,
+  FF_COMMON,
+  FF_THREADS,
+  FPS,
+  H264,
+  PROGRESS,
+  seen,
+  timedCues,
+  type Plan,
+} from "./compose-plan.js";
 
 /**
  * Subtitles drawn into the picture (#238, `burnSubtitles`): this server's ffmpeg draws no text, so the isolated browser
@@ -32,8 +42,6 @@ const lineEm = (f: Frame) => (f.width * 0.9) / unit(f) / LOOK.font - (2 * LOOK.p
 
 /** A cue's text as it is drawn. */
 export const drawnText = (raw: string) => cueText(raw).normalize("NFC");
-/** Whether there is something to see in it. */
-const seen = (raw: string) => nameKey(drawnText(raw)) !== "";
 
 /** About how many lines a cue takes, wrapped at spaces (a longer word is broken). */
 export function captionLines(text: string, f: Frame): number {
@@ -67,8 +75,9 @@ export function captionHint(t: ComposeTimeline, f: Frame): string | undefined {
   const long = (t.subtitles ?? []).flatMap((s, i) =>
     seen(s.text) && captionLines(s.text, f) > 2 ? [i] : [],
   );
+  const more = long.length > 20 ? ` and ${long.length - 20} more (${long.length} in all)` : "";
   return long.length
-    ? `subtitles[${long.slice(0, 20).join(", ")}]: over two lines when drawn into the picture (a line is about ${Math.floor(lineEm(f))} Korean characters) — split each into shorter cues`
+    ? `subtitles[${long.slice(0, 20).join(", ")}]${more}: over two lines when drawn into the picture (a line is about ${Math.floor(lineEm(f))} Korean characters) — split each into shorter cues`
     : undefined;
 }
 
@@ -144,25 +153,17 @@ export function burnArgs(plan: Plan, sheets: readonly CaptionSheet[]): string[] 
       `[v${i}][c${i}]overlay=0:${y}:shortest=1[v${i + 1}]`,
     );
   }
+  const io = ["-protocol_whitelist", "file,pipe", "-threads", String(FF_THREADS), "-f"];
   return [
     ...FF_COMMON,
     ...PROGRESS,
-    "-protocol_whitelist",
-    "file,pipe",
-    "-f",
+    ...io,
     "concat",
     "-safe",
     "1",
     "-i",
     "list.ffconcat",
-    ...sheets.flatMap((_, i) => [
-      "-protocol_whitelist",
-      "file,pipe",
-      "-f",
-      "png_pipe",
-      "-i",
-      `captions-${i}.png`,
-    ]),
+    ...sheets.flatMap((_, i) => [...io, "png_pipe", "-i", `captions-${i}.png`]),
     "-filter_complex",
     graph.join(";"),
     "-map",
