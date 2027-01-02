@@ -37,20 +37,20 @@ export function discussionSteps(t: string): FakeStep[] | undefined {
   }
   const slow: FakeStep[] = /느린 토론/.test(t) ? [{ delayMs: 1000 }] : [];
   if (t.startsWith(DISCUSSION_MARK.gather)) {
-    if (/자료 없이/.test(t)) return [...slow, { text: "못 찾음: 1, 2, 3\nDONE" }, usage];
+    if (/자료 없이/.test(t)) return [...slow, { text: "DONE" }, usage];
     const [a, b] = KITCHEN_PAGES as [FixturePage, FixturePage];
-    const note = (claim: string, sourceId: string, quote: string) =>
-      `NOTE ${JSON.stringify({ claim, sourceId, quote })}\n`;
+    const note = (line: number, claim: string, sourceId: string, quote: string) =>
+      `NOTE ${JSON.stringify({ line, claim, sourceId, quote })}\n`;
     return [
       { call: "web_fetch", input: { url: a.url } },
       { call: "web_fetch", input: { url: b.url } },
       ...slow,
       {
         textRefs:
-          note("조리대의 절반은 물건으로 덮여 있다", "{{$0.sourceId}}", a.text.split("\n")[0]!) +
-          note("벽 선반의 값은 세 배까지 다르다", "{{$1.sourceId}}", b.text) +
-          note("벽 선반은 모두 무료다", "{{$1.sourceId}}", "벽 선반은 무료로 달아 준다.") +
-          "못 찾음: 3\nDONE",
+          note(1, "조리대의 절반은 물건으로 덮여 있다", "{{$0.sourceId}}", a.text.split("\n")[0]!) +
+          note(2, "벽 선반의 값은 세 배까지 다르다", "{{$1.sourceId}}", b.text) +
+          note(3, "벽 선반은 모두 무료다", "{{$1.sourceId}}", "벽 선반은 무료로 달아 준다.") +
+          "DONE",
       },
       usage,
     ];

@@ -316,6 +316,15 @@
 .discussion-material .discussion-quote {
   margin: 0;
 }
+.discussion-gathered {
+  overflow-wrap: anywhere;
+}
+.discussion-gathered :is(p, ul) {
+  margin: 0;
+}
+.discussion-gathered ul {
+  padding-left: 18px;
+}
 /* A material's number in someone's words: pressed, it goes there. */
 .discussion-ref {
   display: inline;

@@ -17,9 +17,11 @@ import { loadConfig } from "../src/config.js";
 import { createTestDb, type Db } from "../src/db/client.js";
 import { defaultTemplates } from "../src/instructions/assemble.js";
 import { compose } from "../src/notifications/compose.js";
-import { ManualClock } from "../src/research/clock.js";
+import { McpTokens } from "../src/isolation/tokens.js";
+import { ManualClock, realClock } from "../src/research/clock.js";
 import { DISCUSSION_MARK, planWith, readClosing } from "../src/research/discussion-text.js";
 import { TURN_MARK } from "../src/research/prompts.js";
+import { runStep } from "../src/research/step.js";
 import { ResearchStore } from "../src/research/store.js";
 import { RuntimeRegistry } from "../src/runtime/adapter.js";
 import { FakeRuntime, releaseGate, type FakeScript, type FakeStep } from "../src/runtime/fake.js";
@@ -2423,18 +2425,22 @@ describe("토론: 자료를 먼저 모으기 (#721 C14–C18)", () => {
   const [PAGE, OTHER] = FIXTURE_PAGES as [(typeof FIXTURE_PAGES)[number], (typeof FIXTURE_PAGES)[number]];
   const QUOTE = PAGE.text.split("\n")[1]!;
   const STATS = OTHER.text.split("\n")[0]!;
-  const LINES = ["메모리 가격", "수출 통계"];
-  const note = (claim: string, quote: string, call = 0) =>
-    `NOTE ${JSON.stringify({ claim, sourceId: `{{$${call}.sourceId}}`, quote })}\n`;
+  /** What is looked for: one text, a thing a line. */
+  const SOUGHT = "메모리 가격\n수출 통계";
+  /** A note of the `call`th page, for a line of what is looked for when `line` says so. */
+  const note = (claim: string, quote: string, call = 0, line?: unknown) =>
+    `NOTE ${JSON.stringify({ line, claim, sourceId: `{{$${call}.sourceId}}`, quote })}\n`;
   const FETCH: FakeStep = { call: "web_fetch", input: { url: PAGE.url } };
-  /** Two that are in their pages, one that is not, and one line nothing was found for. */
+  /** Two that are in their pages, one for the first line and one for none; and the second line's, which is not. */
   const FOUND: FakeStep[] = [
     FETCH,
     { call: "web_fetch", input: { url: OTHER.url } },
     {
-      textRefs: `${note("메모리 가격이 올랐다", QUOTE)}${note("통계는 28%다", STATS, 1)}${note("없는 말", "페이지에 없는 구절")}못 찾음: 2\nDONE`,
+      textRefs: `${note("메모리 가격이 올랐다", QUOTE, 0, 1)}${note("통계는 28%다", STATS, 1)}${note("없는 말", "페이지에 없는 구절", 0, 2)}DONE`,
     },
   ];
+  /** The record of nothing found for the second line. */
+  const LACKING = "**찾지 못한 것**\n\n- `수출 통계`\n\n";
   const isGather = (x: string) => x.startsWith(DISCUSSION_MARK.gather);
   const gathers = (t: T) => t.counting.turns.filter(isGather);
   /** The tools of the sessions of one kind of step, in the order they were begun. */
@@ -2460,7 +2466,7 @@ describe("토론: 자료를 먼저 모으기 (#721 C14–C18)", () => {
     script = by;
     t.counting.turns.length = t.fake.contexts.length = 0;
   }
-  async function gathering(t: T, gather: string[] = LINES) {
+  async function gathering(t: T, gather = SOUGHT) {
     const d = await begin(t);
     await statusIs(t.app, d.id, "awaiting_approval");
     const r = await t.act(d.id, "approve", { gather });
@@ -2484,7 +2490,8 @@ describe("토론: 자료를 먼저 모으기 (#721 C14–C18)", () => {
       title: OTHER.title,
       site: OTHER.site,
       url: OTHER.url,
-      publishedAt: "2026-11-10",
+      // As the page writes it: eight in the morning there, the day before by UTC.
+      publishedAt: "2026-11-11",
     },
   ];
 
@@ -2493,13 +2500,13 @@ describe("토론: 자료를 먼저 모으기 (#721 C14–C18)", () => {
     await statusIs(t.app, id, "awaiting_approval");
     // Nothing is looked for before it is approved.
     expect(gathers(t)).toEqual([]);
-    expect((await t.act(id, "approve", { gather: LINES })).statusCode).toBe(200);
+    expect((await t.act(id, "approve", { gather: SOUGHT })).statusCode).toBe(200);
     await statusIs(t.app, id, "done");
     expect(gathers(t)).toEqual([
       [
         DISCUSSION_MARK.gather,
         "주제: 작은 부엌을 어떻게 넓게 쓸까",
-        `찾을 것:\n1. ${LINES[0]}\n2. ${LINES[1]}`,
+        "찾을 것:\n1. 메모리 가격\n2. 수출 통계",
       ].join("\n\n"),
     ]);
     expect(t.counting.turns.findIndex(isGather)).toBe(1);
@@ -2508,11 +2515,9 @@ describe("토론: 자료를 먼저 모으기 (#721 C14–C18)", () => {
     ]);
     expect(toolsAt(t, false)).toEqual(Array(t.counting.turns.length - 1).fill([]));
     const { material, plan } = await t.view(id);
-    expect(plan!.gather).toEqual(LINES);
-    expect(material).toMatchObject({ status: "done", missing: [2], dropped: 1, cut: false });
-    expect(material!.items).toEqual(
-      ITEMS.map((x) => ({ ...x, publishedAt: expect.stringMatching(/^2026-11-1/) })),
-    );
+    expect(plan!.gather).toBe(SOUGHT);
+    // The second line's was said, but is in no page: nothing was found for it (C17).
+    expect(material).toEqual({ status: "done", after: 0, items: ITEMS, found: [true, false], cut: false });
     // Each in a frame of its own, the same to the letter in every turn after it.
     const frames = (x: string) =>
       x.split("\n\n").filter((p) => p.includes("[자료 1]\n") || p.includes("[자료 2]\n"));
@@ -2522,15 +2527,16 @@ describe("토론: 자료를 먼저 모으기 (#721 C14–C18)", () => {
     expect(given).toHaveLength(2);
     for (const [i, f] of given.entries()) {
       expect(f).toMatch(/^<external_content/);
-      for (const v of [ITEMS[i]!.claim, ITEMS[i]!.quote, ITEMS[i]!.site]) expect(f).toContain(v);
+      for (const v of ["claim", "quote", "site", "publishedAt"] as const) expect(f).toContain(ITEMS[i]![v]);
     }
     for (const x of all) {
       expect(frames(x)).toEqual(given);
       expect(x).not.toContain("없는 말");
     }
     const doc = docText(t, c);
-    for (const v of ["## 자료", QUOTE, PAGE.url, OTHER.site, `찾지 못한 것`, LINES[1]!])
+    for (const v of ["## 자료", QUOTE, PAGE.url, OTHER.site, "2026-11-10", "2026-11-11"])
       expect(doc).toContain(v);
+    expect(doc).toContain(LACKING);
   });
 
   it("without it nothing is looked for: the plan as it is, edited, or approved from an old page", async () => {
@@ -2538,7 +2544,7 @@ describe("토론: 자료를 먼저 모으기 (#721 C14–C18)", () => {
       answered(gatherThen(FOUND));
       const { c, id } = await begin(t);
       await statusIs(t.app, id, "awaiting_approval");
-      expect((await t.view(id)).plan!.gather).toEqual(DISCUSSION_FIXTURE.gather);
+      expect((await t.view(id)).plan!.gather).toBe(DISCUSSION_FIXTURE.gather.join("\n"));
       await t.act(id, "approve", body);
       await statusIs(t.app, id, "done");
       expect(gathers(t)).toEqual([]);
@@ -2552,13 +2558,13 @@ describe("토론: 자료를 먼저 모으기 (#721 C14–C18)", () => {
   it("edited with it: the lines as they were written, up to five of 200 characters; more is refused", async () => {
     const { id } = await begin(t);
     await statusIs(t.app, id, "awaiting_approval");
-    for (const gather of [Array(6).fill("줄"), ["가".repeat(201)], ["두\n줄"], ["  "], "줄"])
+    for (const gather of ["줄\n".repeat(6), "가".repeat(201), "두\u2028줄", " ".repeat(4001), ["줄"]])
       expect((await t.act(id, "approve", { gather })).statusCode).toBe(400);
     const people = DISCUSSION_FIXTURE.people.map((p, i) => ({ ...p, count: i ? 1 : 2 }));
-    expect((await t.act(id, "approve", { mode: "create", people, gather: [] })).statusCode).toBe(200);
+    expect((await t.act(id, "approve", { mode: "create", people, gather: " \n" })).statusCode).toBe(200);
     await statusIs(t.app, id, "done");
     expect(gathers(t)[0]).toMatch(/찾을 것: 적은 것이 없다/);
-    expect((await t.view(id)).plan).toMatchObject({ mode: "create", gather: [] });
+    expect((await t.view(id)).plan).toMatchObject({ mode: "create", gather: " \n" });
   });
 
   it("only the tools the account has; with none the model is not asked", async () => {
@@ -2584,7 +2590,7 @@ describe("토론: 자료를 먼저 모으기 (#721 C14–C18)", () => {
   it("nothing that is in a page: ended before the first opinion is asked for, and said so", async () => {
     for (const steps of [
       [{ text: "DONE" }],
-      [FETCH, { textRefs: note("없는 말", "페이지에 없는 구절") }],
+      [FETCH, { textRefs: note("없는 말", "페이지에 없는 구절", 0, 1) }],
       // A file's is no material, whoever's it is.
       [{ text: `NOTE ${JSON.stringify({ claim: "파일 말", fileId: "f1", quote: "글" })}` }],
     ] as FakeStep[][]) {
@@ -2601,9 +2607,11 @@ describe("토론: 자료를 먼저 모으기 (#721 C14–C18)", () => {
   });
 
   it("four minutes, or twelve calls: what was found by then is gone on with", async () => {
-    const some = [FETCH, { textRefs: note("메모리 가격이 올랐다", QUOTE) }];
+    const some = [FETCH, { textRefs: note("메모리 가격이 올랐다", QUOTE, 0, 1) }];
+    // The second line was not come to, and nobody was left to say so: counted all the same (C17).
+    const cut = { cut: true, items: [{ quote: QUOTE }], found: [true, false] };
     answered(gatherThen([...some, { gate: "d-gather" }]));
-    const { id } = await gathering(t);
+    const { c, id } = await gathering(t);
     await until(() => gathers(t).length === 1, "gathering");
     await reading(t, id);
     await new Promise((r) => setTimeout(r, 30));
@@ -2612,12 +2620,122 @@ describe("토론: 자료를 먼저 모으기 (#721 C14–C18)", () => {
     expect((await t.view(id)).material!.status).toBe("running");
     clock.advance(1);
     await statusIs(t.app, id, "done");
-    expect((await t.view(id)).material).toMatchObject({ cut: true, items: [{ quote: QUOTE }] });
+    expect((await t.view(id)).material).toMatchObject({ ...cut, after: 240 });
+    expect(docText(t, c)).toContain(LACKING);
 
     answered(gatherThen([...some, ...Array<FakeStep>(12).fill(FETCH), { textRefs: note("늦은 말", STATS) }]));
     const d = await gathering(t);
     await statusIs(t.app, d.id, "done");
-    expect((await t.view(d.id)).material).toMatchObject({ cut: true, items: [{ quote: QUOTE }] });
+    expect((await t.view(d.id)).material).toMatchObject(cut);
+  });
+
+  it("notes written between the calls, without a line's end: each is one (C15)", async () => {
+    const bare = (...of: Parameters<typeof note>) => ({ textRefs: note(...of).trimEnd() });
+    const [first, second] = FOUND as [FakeStep, FakeStep];
+    answered(
+      gatherThen([
+        first,
+        bare("메모리 가격이 올랐다", QUOTE, 0, 1),
+        second,
+        bare("통계는 28%다", STATS, 1, 2),
+      ]),
+    );
+    const { id } = await gathering(t);
+    await statusIs(t.app, id, "done", "failed");
+    expect((await t.view(id)).material).toMatchObject({ items: ITEMS, found: [true, true] });
+  });
+
+  it("a step's text is as it came unless it is asked to keep the calls apart: a 깊이 조사's is the same to the letter", async () => {
+    const script = (): FakeStep[] => [{ text: "가" }, { tool: "a", ms: 0 }, { text: "나" }, { text: "다" }];
+    const text = async (apart?: boolean) =>
+      (
+        await runStep(
+          {
+            stepId: `s:${apart}`,
+            userId: "u",
+            conversationId: "c",
+            adapter: new FakeRuntime({ script }),
+            connectionId: null,
+            connectionVersion: null,
+            model: "fake-large",
+            effort: null,
+            systemPrompt: "조사",
+            text: "글",
+            tools: [],
+            ms: 10_000,
+            signal: new AbortController().signal,
+            apart,
+          },
+          { mcpTokens: new McpTokens(), clock: realClock },
+        )
+      ).text;
+    expect([await text(), await text(true)]).toEqual(["가나다", "가\n나다"]);
+  });
+
+  it("a line is found by what is in a page alone: one passage is for every line it is given for, a number that is none for no line (C17)", async () => {
+    const more = "업계는 연말까지 증가세가 이어질 것으로 본다.";
+    const wrong = [0, 4, "3", 1.5, null, [3]].map((n) => note("틀린 번호", more, 0, n)).join("");
+    answered(
+      gatherThen([
+        FETCH,
+        { textRefs: `${note("하나", QUOTE, 0, 1)}${note("같은 구절", QUOTE, 0, 2)}${wrong}못 찾음: 1\nDONE` },
+      ]),
+    );
+    const { id } = await gathering(t, `${SOUGHT}\n셋째 줄`);
+    await statusIs(t.app, id, "done");
+    const { material } = await t.view(id);
+    expect(material!.items.map((x) => x.claim)).toEqual(["하나", "틀린 번호"]);
+    expect(material!.found).toEqual([true, true, false]);
+  });
+
+  it("what is looked for goes through the same masking as the first opinions: as it is kept, shared and given to the model", async () => {
+    const value = `gather-${crypto.randomBytes(20).toString("hex")}`;
+    const [a, b] = Buffer.from(value)
+      .toString("base64")
+      .match(/.{1,32}/g) as [string, string];
+    const text = `앞의 것\n${a}\n${b}\n뒤의 것`;
+    const clean = (where: string, x: string) => {
+      for (const v of [a, b]) expect(x, where).not.toContain(v);
+      for (const v of ["앞의 것", "뒤의 것"]) expect(x, where).toContain(v);
+    };
+    const planOf = async (id: string) => ({
+      kept: t.app.research!.get(id)!.plan!,
+      card: JSON.stringify((await t.view(id)).plan),
+      shared: JSON.stringify((await t.view(id, t.f.cookies.shared)).plan),
+    });
+    // Registered after it was kept …
+    const late = await gathering(t, text);
+    shareWithShared(t.f, late.c);
+    await statusIs(t.app, late.id, "done");
+    expect((await t.view(late.id)).plan!.gather).toBe(text);
+    register(value);
+    await t.app.storedRescrub!.idle();
+    for (const [where, x] of Object.entries(await planOf(late.id))) clean(where, x);
+    // … and before.
+    answered(gatherThen(FOUND));
+    const early = await gathering(t, text);
+    shareWithShared(t.f, early.c);
+    await statusIs(t.app, early.id, "done");
+    for (const [where, x] of Object.entries(await planOf(early.id))) clean(where, x);
+    clean("model", gathers(t)[0]!);
+    for (const x of [docText(t, early.c), ...t.counting.turns])
+      for (const v of [a, b]) expect(x).not.toContain(v);
+  });
+
+  it("what was gathered goes through the same masking as the first opinions: the rest of it stays as it was", async () => {
+    answered(gatherThen([...FOUND, { gate: "d-at" }]));
+    const { id } = await gathering(t);
+    await reading(t, id);
+    clock.advance(61_000);
+    releaseGate("d-at");
+    await statusIs(t.app, id, "done");
+    const before = await t.view(id);
+    const at = String(t.app.research!.get(id)!.approvedAt! + 61_000);
+    for (const v of [at, at.slice(0, 9)]) register(v);
+    await t.app.storedRescrub!.idle();
+    const state = JSON.parse(t.app.research!.get(id)!.state);
+    expect(state).toMatchObject({ turns: before.turns, asks: before.asks, material: before.material });
+    expect(before.material!.after).toBe(61);
   });
 
   it("a number nothing was gathered under is said to be none, in every text; without gathering nothing of a text is touched", async () => {

@@ -69,10 +69,19 @@ const NAME_RULE = `이름은 ${DISCUSSION_LIMITS.nameChars}자까지 한 줄로 
 const CARE_RULE = `중요하게 보는 것은 ${DISCUSSION_LIMITS.careChars}자까지 한 줄로 적어 주세요.`;
 
 const GATHER_RULE = `찾을 것은 ${DISCUSSION_LIMITS.gatherLines}줄까지, 한 줄에 ${DISCUSSION_LIMITS.gatherLineChars}자까지 적어 주세요.`;
+const GatherLine = line(DISCUSSION_LIMITS.gatherLineChars, GATHER_RULE);
+/** The lines of what is looked for, as they are shown and counted. What is kept and sent is the text itself, whole. */
+export const gatherLines = (text: string) => text.split(/\r?\n/).flatMap((l) => l.trim() || []);
 /** What is looked for on the web before anyone writes (#721 C14), one thing a line; none: what the topic asks for. */
 export const DiscussionGather = z
-  .array(line(DISCUSSION_LIMITS.gatherLineChars, GATHER_RULE))
-  .max(DISCUSSION_LIMITS.gatherLines, GATHER_RULE);
+  .string()
+  .max(4 * DISCUSSION_LIMITS.gatherLines * DISCUSSION_LIMITS.gatherLineChars, GATHER_RULE)
+  .refine((text) => {
+    const lines = gatherLines(text);
+    return (
+      lines.length <= DISCUSSION_LIMITS.gatherLines && lines.every((l) => GatherLine.safeParse(l).success)
+    );
+  }, GATHER_RULE);
 
 /** How many one may be. */
 const Count = z.number().int().min(1).max(DISCUSSION_LIMITS.maxPeople);
@@ -181,7 +190,7 @@ export const DiscussionPlan = z.object({
    * What is looked for first (#721 C14). Before the approval, what the moderator proposes; after it, what was approved —
    * without it nothing is gathered. (A plan from before has none.)
    */
-  gather: z.array(z.string()).optional(),
+  gather: z.string().optional(),
 });
 export type DiscussionPlan = z.infer<typeof DiscussionPlan>;
 export type DiscussionPerson = DiscussionPlan["people"][number];
@@ -229,8 +238,8 @@ export type DiscussionAnswer = z.infer<typeof DiscussionAnswer>;
  */
 export const DiscussionMaterial = z.object({
   status: z.enum(["waiting", "running", "done"]),
-  /** When it was gathered; the rest is empty until then. */
-  at: z.number().int().nullable(),
+  /** When it was gathered, in seconds from the approval (`gatheredAt`); the rest is empty until then. */
+  after: z.number().int().nullable(),
   items: z.array(
     z.object({
       /** In the model's words: only `quote` was looked for in the page. */
@@ -239,18 +248,31 @@ export const DiscussionMaterial = z.object({
       title: z.string(),
       site: z.string(),
       url: z.string(),
-      /** As the page says; null: it does not. */
+      /** The day the page writes, in its own zone; null: it writes none. */
       publishedAt: z.string().nullable(),
     }),
   ),
-  /** Which lines of the plan's `gather` nothing was found for, by number, as the one who looked says. */
-  missing: z.array(z.number().int().min(1)),
-  /** How many were left out: their passage is not in the page. */
-  dropped: z.number().int().min(0),
+  /** Of each line that was looked for (`gatherLines`), whether one of `items` is for it. */
+  found: z.array(z.boolean()),
   /** Ended by the time, the calls or an error: it may not have come to all of it. */
   cut: z.boolean(),
 });
 export type DiscussionMaterial = z.infer<typeof DiscussionMaterial>;
+
+/** When it was gathered. */
+export const gatheredAt = (approvedAt: number | null, m: DiscussionMaterial | undefined) =>
+  approvedAt === null || !m || m.after === null ? null : approvedAt + m.after * 1000;
+/**
+ * What nothing was found for (#721 C17), of `gather`: how many, and which they are — none of them when it has other
+ * lines by now than were looked for: one is never named for another.
+ */
+export function notFound(m: DiscussionMaterial, gather = ""): { count: number; lines: string[] } {
+  const lines = gatherLines(gather);
+  return {
+    count: m.found.filter((f) => !f).length,
+    lines: lines.length === m.found.length ? lines.filter((_, i) => !m.found[i]) : [],
+  };
+}
 
 /** How a text points at one (#721 C16): this form alone. */
 export const MATERIAL_REF = /\[자료 ?(\d+)\]/g;

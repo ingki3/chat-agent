@@ -7,6 +7,8 @@ import {
   DiscussionJob,
   DiscussionPeople,
   estimateMinutes,
+  gatheredAt,
+  gatherLines,
   groupsOf,
   hasMask,
   headcount,
@@ -14,7 +16,9 @@ import {
   materialDay,
   movedText,
   nameKey,
+  notFound,
   personName,
+  placeAsOf,
   questionsOf,
   received,
   RESEARCH_ENDED,
@@ -147,9 +151,9 @@ function PlanReview({ job, off }: { job: DiscussionJob; off: string | undefined 
     }));
   /** Whether it is gathered first, and what is looked for, one a line (#721 C14): beside the draft, no edit of it. */
   const [gather, setGather] = useState(true);
-  const [sought, setSought] = useState(plan.gather?.join("\n") ?? "");
-  const lines = sought.split("\n").flatMap((l) => l.trim() || []);
-  const unfit = gather ? DiscussionGather.safeParse(lines).error?.issues[0]?.message : undefined;
+  const [sought, setSought] = useState(plan.gather ?? "");
+  const lines = gatherLines(sought);
+  const unfit = gather ? DiscussionGather.safeParse(sought).error?.issues[0]?.message : undefined;
   const approve = useAction(DISCUSSION, job, (d: ApproveDiscussionRequest) => discussion.approve(job.id, d));
   const refused = approve.error instanceof ApiError && approve.error.status === 400;
   const mode = (draft ?? plan).mode;
@@ -352,7 +356,7 @@ function PlanReview({ job, off }: { job: DiscussionJob; off: string | undefined 
               // Refused as written — edited or not (the plan's own people too): they are to be written again.
               onClick={() =>
                 approve.mutate(
-                  { ...draft, ...(gather && { gather: lines }) },
+                  { ...draft, ...(gather && { gather: sought }) },
                   { onError: (e) => void (e instanceof ApiError && e.status === 400 && edit()) },
                 )
               }
@@ -676,7 +680,9 @@ function Talk({ job, whole }: { job: DiscussionJob; whole: boolean }) {
                 );
               })}
             </ul>
-            {p.id === "gather" && <Lacking m={material!} lines={job.plan?.gather ?? []} />}
+            {p.id === "gather" && (
+              <Gathered m={material!} at={gatheredAt(job.approvedAt, material)} gather={job.plan?.gather} />
+            )}
           </section>
         );
       })}
@@ -711,7 +717,10 @@ function jump(to: Element | null | undefined, block: "start" | "center") {
   to.focus({ preventScroll: true });
 }
 
-/** One thing that was gathered (#721 C16): what it says in the model's words, the page's own, and where it is from. */
+/**
+ * One thing that was gathered (#721 C16): what it says in the model's words, the page's own, and where it is from, each
+ * by itself.
+ */
 function Material({ n, m }: { n: number; m: DiscussionMaterial["items"][number] }) {
   const href = hasMask(m.url) ? null : safeHref(m.url);
   const title = m.title || m.site || "웹 페이지";
@@ -720,25 +729,54 @@ function Material({ n, m }: { n: number; m: DiscussionMaterial["items"][number] 
       <strong className="small">자료 {n}</strong>
       <div className="md plain">{m.claim}</div>
       <div className="discussion-quote small md plain">{m.quote}</div>
-      <span className="muted small">
+      <div className="small">
         {href ? (
           <a href={href} target="_blank" rel="noopener noreferrer">
             {title}
           </a>
         ) : (
           title
-        )}{" "}
-        · {[m.site, materialDay(m.publishedAt)].filter(Boolean).join(" · ")}
-      </span>
+        )}
+      </div>
+      <div className="discussion-beside muted small">
+        {m.site && <span>{m.site}</span>}
+        <span>{materialDay(m.publishedAt)}</span>
+      </div>
+      <div className="muted small" data-testid="discussion-address">
+        {m.url}
+      </div>
     </li>
   );
 }
-/** What was not found, and that it was cut short. */
-function Lacking({ m, lines }: { m: DiscussionMaterial; lines: readonly string[] }) {
-  const missing = m.missing.flatMap((n) => lines[n - 1] ?? []);
+/** Of all of it: when it was gathered, what was not found, and that it was cut short. */
+function Gathered({
+  m,
+  at,
+  gather,
+}: {
+  m: DiscussionMaterial;
+  at: number | null;
+  gather: string | undefined;
+}) {
+  const missing = notFound(m, gather);
   return (
-    <div data-testid="discussion-lacking">
-      {missing.length > 0 && <Muted>찾지 못한 것: {missing.join(" / ")}</Muted>}
+    <div className="discussion-gathered" data-testid="discussion-gathered">
+      {at !== null && (
+        <p className="discussion-beside muted small">
+          <span>모은 때</span>
+          <time dateTime={new Date(at).toISOString()}>{placeAsOf(at)}</time>
+        </p>
+      )}
+      {missing.count > 0 && (
+        <div className="muted small" data-testid="discussion-lacking">
+          <p>{missing.lines.length ? "찾지 못한 것" : `${missing.count}가지를 찾지 못했어요.`}</p>
+          <ul>
+            {missing.lines.map((l, i) => (
+              <li key={i}>{l}</li>
+            ))}
+          </ul>
+        </div>
+      )}
       {m.cut && <Muted>모으다가 끊겨서 그때까지 확인한 것만 썼어요.</Muted>}
     </div>
   );

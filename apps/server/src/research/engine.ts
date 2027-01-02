@@ -7,6 +7,7 @@ import {
   RESEARCH_LIMITS,
   ResearchBackendId,
   type ApproveDiscussionRequest,
+  type DiscussionMaterial,
   type FileLocator,
   type MessagePart,
   ResearchErrorCode,
@@ -48,6 +49,7 @@ import { anySignal, pool } from "./concurrency.js";
 import { Discussion, discussionPlanOf, discussionStateOf, firstState } from "./discussion.js";
 import {
   loadDiscussionPrompts,
+  noteLine,
   planWith,
   type DiscussionPromptId,
   type DiscussionPrompts,
@@ -961,7 +963,7 @@ export class ResearchEngine {
   private step(
     row: ResearchJobRow,
     ctx: RunCtx,
-    s: Pick<StepSpec, "text" | "tools" | "ms" | "toolCalls" | "signal"> & {
+    s: Pick<StepSpec, "text" | "tools" | "ms" | "toolCalls" | "apart" | "signal"> & {
       name: string;
       /** A step of the job's own kind. */
       prompt: ResearchPromptId | DiscussionPromptId;
@@ -986,6 +988,7 @@ export class ResearchEngine {
         tools: s.tools,
         ms: Math.max(1, s.ms),
         toolCalls: s.toolCalls,
+        apart: s.apart,
         signal: s.signal,
         ...this.hooks(row, s.live, s.question),
       },
@@ -1407,7 +1410,10 @@ export class ResearchEngine {
     };
   }
 
-  /** A 토론's material (#721 C15, C16): the web's notes alone, each whose passage is in its page. */
+  /**
+   * A 토론's material (#721 C15, C16): the web's notes alone, each whose passage is in its page — and the lines they say
+   * they are for (one passage may be for several).
+   */
   private async gather(
     row: ResearchJobRow,
     ctx: RunCtx,
@@ -1422,26 +1428,33 @@ export class ResearchEngine {
       tools,
       toolCalls: DISCUSSION_LIMITS.gatherCalls,
       question: "gather",
+      apart: true,
     });
-    const raw = parseNotesCounted(step.text, DISCUSSION_LIMITS.materials).notes;
-    const { notes, unverified } = await this.verifyNotes(row, raw, new Set());
-    const items = notes.flatMap((n) => {
-      const src = this.deps.sources.get(row.conversationId, n.sourceId!);
-      const url = src && (src.finalUrl ?? src.url);
-      return url
-        ? [
-            {
-              claim: n.claim,
-              quote: n.quote,
-              title: src.title ?? "",
-              site: src.site ?? "",
-              url,
-              publishedAt: src.publishedAt ?? null,
-            },
-          ]
-        : [];
+    const items: DiscussionMaterial["items"] = [];
+    const lines = new Set<unknown>();
+    const seen = new Set<string>();
+    const written = step.text.split(/\r?\n/).flatMap((text) => {
+      const [raw] = parseNotesCounted(text, 1).notes;
+      return raw ? [{ raw, line: noteLine(text) }] : [];
     });
-    return { items, dropped: unverified.length, step };
+    for (const { raw, line } of written.slice(0, DISCUSSION_LIMITS.materials)) {
+      const [n] = (await this.verifyNotes(row, [raw], new Set())).notes;
+      const src = n && this.deps.sources.get(row.conversationId, n.sourceId!);
+      if (!src) continue;
+      lines.add(line);
+      // One passage of one page once (as `verifyNotes`).
+      if (seen.has(noteKey(n))) continue;
+      seen.add(noteKey(n));
+      items.push({
+        claim: n.claim,
+        quote: n.quote,
+        title: src.title,
+        site: src.site,
+        url: src.finalUrl ?? src.url,
+        publishedAt: this.deps.sources.writtenDay(src.id) ?? null,
+      });
+    }
+    return { items, lines, step };
   }
 
   // ---- 3. write ----

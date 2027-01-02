@@ -430,7 +430,7 @@ describe("hand-serialized JSON columns, held to their structure (C1, C6, P1-1)",
         { id: "p2", name: "둘", care: "그대로인 글", against: true },
       ],
       estimateMinutes: 4,
-      gather: ["그대로인 줄", `찾을 것 ${RAWS}`],
+      gather: `그대로인 줄\n찾을 것 ${RAWS}`,
     };
     const turn: DiscussionTurn = { person: "p1", round: 1, status: "done", ...texts };
     const other: DiscussionTurn = {
@@ -472,7 +472,7 @@ describe("hand-serialized JSON columns, held to their structure (C1, C6, P1-1)",
       url: "https://a.test/1",
       publishedAt: null,
     };
-    const found = { status: "done" as const, at: 7, missing: [2], dropped: 3, cut: true };
+    const found = { status: "done" as const, after: 7, found: [true, false], cut: true };
     const material: NonNullable<DiscussionState["material"]> = {
       ...found,
       items: [
@@ -507,7 +507,7 @@ describe("hand-serialized JSON columns, held to their structure (C1, C6, P1-1)",
       ]);
       expect(p.people[1]).toEqual(plan.people[1]);
       for (const x of [p.title, p.people[0]!.name, p.people[0]!.care]) expect(x).toContain(KNOWN_PLACEHOLDER);
-      expect(p.gather).toEqual(["그대로인 줄", expect.stringMatching(/^찾을 것 .*\[숨김\]/s)]);
+      expect(p.gather).toMatch(/^그대로인 줄\n찾을 것 .*\[숨김\]/s);
       const s = discussionStateOf(row);
       // What was gathered (C18): its words alone, each in its place; the rest to the letter.
       const { items, ...rest } = s.material!;

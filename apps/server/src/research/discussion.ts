@@ -5,6 +5,8 @@ import {
   DiscussionMaterial,
   DiscussionPlan,
   DiscussionTurn,
+  gatheredAt,
+  gatherLines,
   knownRefs,
   nameKey,
   personName,
@@ -28,7 +30,6 @@ import {
   closingTurn,
   discussionPlanTurn,
   gatherTurn,
-  missingLines,
   parseDiscussionPlan,
   personTurn,
   readAnswer,
@@ -83,7 +84,9 @@ export type DiscussionHost = {
     row: ResearchJobRow,
     ctx: RunCtx,
     s: { text: () => string; ms: number; signal: AbortSignal; live: Live },
-  ): Promise<(Pick<DiscussionMaterial, "items" | "dropped"> & { step: StepResult }) | undefined>;
+  ): Promise<
+    (Pick<DiscussionMaterial, "items"> & { lines: ReadonlySet<unknown>; step: StepResult }) | undefined
+  >;
   save(id: string, patch: JobPatch, from: readonly ResearchStatus[], live: Live): boolean;
   fail(id: string, code: ResearchErrorCode, live: Live): void;
   /** Whether `live` is still the job's own execution, not stopped. */
@@ -141,7 +144,7 @@ const json = (text: string | null): unknown => {
   }
 };
 
-const nothing = { at: null, items: [], missing: [], dropped: 0, cut: false };
+const nothing = { after: null, items: [], found: [], cut: false };
 /** Everyone's texts, in the order they are read, none written yet; and what is to be gathered before them. */
 export const firstState = (plan: DiscussionPlan): DiscussionState => ({
   turns: ([1, 3] as const).flatMap((round) =>
@@ -256,8 +259,13 @@ export class Discussion {
       if (typeof ctx === "string") return fail(ctx);
       state.material = { status: "running", ...nothing };
       if (!save()) return fail("runtime_error");
+      let sought: string[] = [];
       const made = await this.h.gather(row, ctx, {
-        text: () => gatherTurn(material(this.h.store.get(row.id))),
+        text: () => {
+          const given = material(this.h.store.get(row.id));
+          sought = gatherLines(given.plan.gather ?? "");
+          return gatherTurn(given);
+        },
         ms: Math.min(DISCUSSION_LIMITS.gatherMs, left),
         signal,
         live,
@@ -266,10 +274,12 @@ export class Discussion {
       error = made?.step.error;
       state.material = {
         status: "done",
-        at: this.h.clock.now(),
+        after: Math.min(
+          DISCUSSION_LIMITS.totalMs / 1000,
+          Math.max(0, Math.floor((this.h.clock.now() - row.approvedAt!) / 1000)),
+        ),
         items: made?.items ?? [],
-        missing: missingLines(made?.step.text ?? "", discussionPlanOf(row)?.gather?.length ?? 0),
-        dropped: made?.dropped ?? 0,
+        found: sought.map((_, i) => !!made?.lines.has(i + 1)),
         cut: !!made && made.step.ended !== "done",
       };
       if (!save()) return fail("runtime_error");
@@ -476,6 +486,7 @@ export class Discussion {
               title: `토론 기록 — ${plan.title}`,
               content: renderDiscussion({
                 ...material(saved),
+                gatheredAt: gatheredAt(saved.approvedAt, state.material),
                 date: seoulDate(new Date(clock.now())),
                 closing,
               }),

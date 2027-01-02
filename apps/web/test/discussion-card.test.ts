@@ -64,7 +64,7 @@ const ASKS: DiscussionAsk[] = [
   { person: "p3", status: "done", parts: [{ to: [], text: "다온은 묻지 않는다" }] },
 ];
 /** What is looked for first, and what was found (#721 C14, C16). */
-const GATHER = ["선반의 값", "이웃집의 사례"];
+const GATHER = "선반의 값\n이웃집의 사례";
 const ITEMS: DiscussionMaterial["items"] = [
   {
     claim: "선반의 값은 다르다",
@@ -72,7 +72,7 @@ const ITEMS: DiscussionMaterial["items"] = [
     title: "값 비교",
     site: "가나다 신문",
     url: "https://a.test/1",
-    publishedAt: "2026-10-02T09:00:00+09:00",
+    publishedAt: "2026-10-02",
   },
   {
     claim: "다른 말",
@@ -471,27 +471,41 @@ describe("the card", () => {
 
   const gathered = (over: Partial<DiscussionMaterial> = {}): Partial<DiscussionJob> => ({
     plan: { ...job().plan!, gather: GATHER },
-    material: { status: "done", at: 1, items: ITEMS, missing: [2], dropped: 1, cut: false, ...over },
+    approvedAt: Date.UTC(2026, 9, 3, 1, 2),
+    material: { status: "done", after: 60, items: ITEMS, found: [true, false], cut: false, ...over },
   });
   /** Each thing that was gathered, as it is read. */
   const materials = (html: string) =>
     [...html.matchAll(/<li class="discussion-material".*?<\/li>/gs)].map((m) => m[0]);
-  it("what was gathered: its number, what it says, the passage, where it is from and its day; what was not found (#721 C16, C17)", () => {
+  it("what was gathered: its number, what it says, the passage, where it is from with its address and its day, each by itself; when, and what was not found (#721 C16, C17)", () => {
     const over = words(render(job(gathered())));
     expect(over).toContain("세 사람 · 자료 2개 · 질문 3개");
     expect(over).toContain("자료 2개펼치기");
     const html = render(upTo(1, gathered()));
     const [one, two] = materials(html);
-    expect(words(one!)).toBe(
-      "자료 1선반의 값은 다르다값이 세 배까지 차이 난다값 비교 · 가나다 신문 · 2026-10-02",
-    );
+    /** Each text by itself, as the elements hold them. */
+    const texts = (html: string) => html.split(/<[^>]*>/).filter(Boolean);
+    expect(texts(one!.replace("자료 <!-- -->1", "자료 1"))).toEqual([
+      "자료 1",
+      "선반의 값은 다르다",
+      "값이 세 배까지 차이 난다",
+      "값 비교",
+      "가나다 신문",
+      "2026-10-02",
+      "https://a.test/1",
+    ]);
     expect(one).toContain('<a href="https://a.test/1" target="_blank" rel="noopener noreferrer">값 비교</a>');
-    expect(words(two!)).toContain("다른 자료 · 다른 누리집 · 날짜 없음");
-    expect(words(html)).toContain("찾지 못한 것: 이웃집의 사례");
-    expect(words(html)).not.toContain("끊겨서");
-    expect(words(render(upTo(1, gathered({ cut: true, missing: [] }))))).toMatch(
-      /날짜 없음모으다가 끊겨서 그때까지 확인한 것만 썼어요\.(?!.*찾지 못한 것)/,
-    );
+    expect(texts(two!).slice(-3)).toEqual(["다른 누리집", "날짜 없음", "https://b.test/2"]);
+    const all = (html: string) => texts(/<div class="discussion-gathered".*?<\/section>/s.exec(html)![0]);
+    expect(all(html)).toEqual(["모은 때", "2026-10-03 10:03 KST", "찾지 못한 것", "이웃집의 사례"]);
+    const of = (found: boolean[], gather = "하나\n둘\n셋") =>
+      all(render(upTo(1, { ...gathered({ found }), plan: { ...job().plan!, gather } }))).slice(2);
+    expect(of([false, true, false])).toEqual(["찾지 못한 것", "하나", "셋"]);
+    // By now other lines than were looked for: none is named for another.
+    expect(of([false, true, false], "[숨김]\n셋")).toEqual(["2가지를 찾지 못했어요."]);
+    expect(all(render(upTo(1, gathered({ cut: true, found: [true, true] })))).slice(2)).toEqual([
+      "모으다가 끊겨서 그때까지 확인한 것만 썼어요.",
+    ]);
     // An address with a part of it masked goes nowhere, nor one that is no page's.
     for (const url of ["https://a.test/?q=[숨김]", "javascript:alert(1)"]) {
       const [only] = materials(render(upTo(1, gathered({ items: [{ ...ITEMS[0]!, url }] }))));
@@ -525,7 +539,7 @@ describe("the card", () => {
   it("while it is gathered: that alone is going, what is read now for its owner; none found, ended there (#721 C15, C17)", () => {
     const going = {
       ...upTo(-1),
-      ...gathered({ status: "running", at: null, items: [], missing: [], dropped: 0 }),
+      ...gathered({ status: "running", after: null, items: [], found: [] }),
     };
     const activity = { kind: "fetch" as const, label: "페이지 읽는 중 · 2번째 페이지", at: 1 };
     const mine = words(render({ ...going, activity }));
@@ -541,7 +555,7 @@ describe("the card", () => {
     const failed = endedAt(going, {
       status: "failed",
       errorCode: "no_findings",
-      ...gathered({ items: [], missing: [1, 2] }),
+      ...gathered({ items: [], found: [false, false] }),
     });
     const html = render(failed);
     expect(words(html)).toContain("쓸 만한 자료를 찾지 못했어요.");
@@ -550,6 +564,7 @@ describe("the card", () => {
   it("shared with someone: what was gathered and where it is from, as its owner sees it (#721 C18)", () => {
     const theirs = render(upTo(1, { ...gathered(), owned: false, open: undefined }));
     expect(materials(theirs)).toEqual(materials(render(upTo(1, gathered()))));
+    for (const s of ["2026-10-03 10:03 KST", "https://a.test/1"]) expect(words(theirs)).toContain(s);
     const plan = words(render(job({ ...waiting, ...gathered(), material: undefined, owned: false })));
     expect(plan).toContain("자료를 먼저 모을지는 승인할 때 정해요.선반의 값이웃집의 사례");
   });
@@ -1041,7 +1056,7 @@ describe("the card as it is used", () => {
     expect(approve).toHaveBeenCalledWith("j1", {
       mode: "analyze",
       people: PEOPLE.map(({ name, care, against }, i) => ({ name, care, against, count: [6, 1, 2][i] })),
-      gather: [],
+      gather: "",
     });
   });
   it("gathered first unless the reader says not to, and what is looked for as they write it (#721 C14)", async () => {
@@ -1049,7 +1064,7 @@ describe("the card as it is used", () => {
     vi.spyOn(discussion, "get").mockResolvedValue(job({ ...waiting, plan }));
     const approve = vi.spyOn(discussion, "approve").mockReturnValue(new Promise(() => {}));
     const t = await show();
-    expect(t.sought()).toEqual([GATHER.join("\n")]);
+    expect(t.sought()).toEqual([GATHER]);
     expect(t.text()).toContain("모델을 한 번 더 부르고, 그 안에서 검색 도구를 최대 12번 써요.");
     for (const [lines, ok] of [
       [Array(5).fill("줄"), true],
@@ -1061,9 +1076,10 @@ describe("the card as it is used", () => {
       expect(t.text().includes("찾을 것은 5줄까지, 한 줄에 200자까지 적어 주세요.")).toBe(!ok);
       expect(t.disabled().includes("승인")).toBe(!ok);
     }
+    // Sent as it was written, one text.
     await t.seek("  벽 선반의 값 \n\n조리대의 크기\n");
     await t.press("승인");
-    expect(approve).toHaveBeenLastCalledWith("j1", { gather: ["벽 선반의 값", "조리대의 크기"] });
+    expect(approve).toHaveBeenLastCalledWith("j1", { gather: "  벽 선반의 값 \n\n조리대의 크기\n" });
   });
   it("주어진 것만으로: said and asked for as before there was any gathering (#721 C14)", async () => {
     const plan = { ...job().plan!, gather: GATHER };

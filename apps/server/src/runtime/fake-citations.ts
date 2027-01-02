@@ -127,7 +127,8 @@ export const KITCHEN_PAGES: readonly FixturePage[] = [
     text: "조사한 집의 조리대 가운데 절반은 물건으로 덮여 있었다.\n벽 선반을 단 집은 조리대가 평균 한 뼘 넓어졌다.",
   },
   {
-    url: u("/kitchen/cost.html"),
+    // A long address without a place to break it at, as one with a search in it is.
+    url: u(`/kitchen/cost.html?q=${"%EB%B6%80%EC%97%8C".repeat(8)}`),
     title: "부엌 선반 값 비교",
     site: "가나다 신문",
     text: "벽 선반은 재료와 길이에 따라 값이 세 배까지 차이 난다.",
@@ -550,7 +551,7 @@ export function fixtureWebWorker(fallback?: WebWorker): WebWorker {
           finalUrl: p.url,
           title: p.title,
           site: p.site,
-          ...(p.publishedAt ? { publishedAt: p.publishedAt } : {}),
+          ...(p.publishedAt ? { publishedAt: p.publishedAt, writtenDay: p.publishedAt.slice(0, 10) } : {}),
           contentType: "text/html",
           text: p.text,
           truncated: false,

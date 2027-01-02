@@ -149,7 +149,7 @@ test("from the topic to the record: the plan edited and approved, each text as i
       { ...DISCUSSION_FIXTURE.people[2], count: 1 },
       { ...DISCUSSION_FIXTURE.people[3], count: 1 },
     ],
-    gather: DISCUSSION_FIXTURE.gather,
+    gather: DISCUSSION_FIXTURE.gather.join("\n"),
   });
 
   // Written one under the other, each whole as it comes; who is writing is said once, under them.
@@ -202,7 +202,7 @@ test("자료를 먼저 모으기: what is looked for edited, what is found under
   const approved = page.waitForRequest((r) => r.method() === "POST" && /\/approve$/.test(r.url()));
   await pressAtEnd(page, card.getByTestId("discussion-approve"));
   expect((await approved).postDataJSON()).toEqual({
-    gather: ["덮인 조리대의 비율", "벽 선반의 값", "옆집의 사례"],
+    gather: "덮인 조리대의 비율\n벽 선반의 값\n옆집의 사례",
   });
 
   // Nobody writes until it is there; then it stands first, and the texts come under it.
@@ -211,9 +211,13 @@ test("자료를 먼저 모으기: what is looked for edited, what is found under
   await expect(textsOf(card)).toHaveCount(0);
   const found = card.getByTestId("discussion-material");
   await expect(found).toHaveCount(2);
-  await expect(found.nth(1)).toContainText("부엌 선반 값 비교 · 가나다 신문 · 날짜 없음");
+  for (const s of ["부엌 선반 값 비교", "가나다 신문", "날짜 없음", KITCHEN_PAGES[1]!.url])
+    await expect(found.nth(1).getByText(s, { exact: true })).toBeVisible();
+  await expect(found.nth(0).getByText("2026-10-02", { exact: true })).toBeVisible();
+  const when = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2} KST$/;
+  await expect(card.getByTestId("discussion-gathered").getByText(when)).toBeVisible();
   await expect(found.nth(0).getByRole("link")).toHaveAttribute("href", KITCHEN_PAGES[0]!.url);
-  await expect(card.getByTestId("discussion-lacking")).toHaveText("찾지 못한 것: 옆집의 사례");
+  await expect(card.getByTestId("discussion-lacking").getByRole("listitem")).toHaveText(["옆집의 사례"]);
   await expect(textsOf(card, "first").first()).toContainText("값은 달라요 [자료 2]. 길이도요 [없는 자료].");
   await at(card, "done", 20_000);
 
@@ -249,6 +253,8 @@ test("자료를 먼저 모으기: what is looked for edited, what is found under
   await seen.getByRole("button", { name: "고쳐 쓴 의견 4개" }).click();
   await textsOf(seen, "revise").first().getByRole("button", { name: "[자료 2]" }).click();
   await expect(seen.getByTestId("discussion-material").nth(1)).toBeFocused();
+  await expect(seen.getByTestId("discussion-gathered").getByText(when)).toBeVisible();
+  await expect(seen.getByTestId("discussion-address").nth(1)).toHaveText(KITCHEN_PAGES[1]!.url);
   await expect(seen.getByTestId("discussion-material").nth(0).getByRole("link")).toHaveAttribute(
     "href",
     KITCHEN_PAGES[0]!.url,

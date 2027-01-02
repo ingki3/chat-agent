@@ -482,7 +482,7 @@ const COLUMN: Readonly<Record<string, ColumnSpec>> = {
       title: "text",
       subQuestions: [{ question: "text" }],
       people: [{ name: "text", care: "text" }],
-      gather: ["text"],
+      gather: "text",
     },
   },
   "research_jobs.state": { free: STATE_FREE },

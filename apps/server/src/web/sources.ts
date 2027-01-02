@@ -17,6 +17,8 @@ export type PageInput = {
   title: string;
   site: string;
   publishedAt?: string | undefined;
+  /** The calendar day of `publishedAt` as the page writes it, in its own zone. */
+  writtenDay?: string | undefined;
   contentType: string;
   body: string;
   truncated: boolean;
@@ -135,6 +137,15 @@ export class SourceStore {
     private readonly now: () => number = Date.now,
   ) {}
 
+  /** The day the latest fetched pages write (`writtenDay`), by their rows' ids: not stored, so gone at a restart. */
+  private readonly days = new Map<string, string>();
+  private static readonly DAYS = 1000;
+
+  /** The calendar day a page fetched by this process writes it was published on; the row has its UTC time alone. */
+  writtenDay(id: string): string | undefined {
+    return this.days.get(id);
+  }
+
   private owns(scope: SourceScope): boolean {
     const c = this.db
       .select({ ownerId: conversations.ownerId })
@@ -145,7 +156,17 @@ export class SourceStore {
   }
 
   /** Stores a fetched page. Undefined when the scope does not own the conversation. */
-  addPage(scope: SourceScope, raw: PageInput): SourceRow | undefined {
+  addPage(scope: SourceScope, { writtenDay, ...raw }: PageInput): SourceRow | undefined {
+    const row = this.pageRow(scope, raw);
+    if (row && writtenDay) {
+      this.days.delete(row.id);
+      this.days.set(row.id, writtenDay);
+      if (this.days.size > SourceStore.DAYS) this.days.delete(this.days.keys().next().value!);
+    }
+    return row;
+  }
+
+  private pageRow(scope: SourceScope, raw: Omit<PageInput, "writtenDay">): SourceRow | undefined {
     if (!this.owns(scope)) return undefined;
     // A fetched page never stores a known secret (review round 23) — e.g. a key the model put in the URL.
     const p = scrubKnownDeep(raw);

@@ -968,15 +968,17 @@ describe("what is gathered before anyone writes (#721 C14–C18)", () => {
     };
     expect(plan()).toBeUndefined();
     expect(plan("줄")).toBeUndefined();
-    expect(plan([])).toEqual([]);
-    expect(plan([" 집값 ", 3, "", "가".repeat(201), "두\n줄", "전셋값"])).toEqual(["집값", "전셋값"]);
-    expect(plan(["1", "2", "3", "4", "5", "6"])).toEqual(["1", "2", "3", "4", "5"]);
+    expect(plan([])).toBe("");
+    expect(plan([" 집값 ", 3, "", "가".repeat(201), "두\n줄", "전\u2028세", "전셋값"])).toBe(
+      "집값\n두\n줄\n전셋값",
+    );
+    expect(plan(["1", "2", "3", "4", "5", "6"])).toBe("1\n2\n3\n4\n5");
   });
 
   it("its turn has the topic, the answer given and the lines — and nothing else", () => {
     const t = { question: "주제", clarify: { question: "누가?", answer: "셋이요" } };
-    expect(gatherTurn({ ...t, plan: { ...PLAN, gather: ["집값"] } })).toBe(
-      "[토론 · 자료 모으기]\n\n주제: 주제\n\n확인 질문: 누가?\n\n사용자의 답: 셋이요 (다시 묻지 않는다)\n\n찾을 것:\n1. 집값",
+    expect(gatherTurn({ ...t, plan: { ...PLAN, gather: "집값\n\n  전셋값 " } })).toBe(
+      "[토론 · 자료 모으기]\n\n주제: 주제\n\n확인 질문: 누가?\n\n사용자의 답: 셋이요 (다시 묻지 않는다)\n\n찾을 것:\n1. 집값\n2. 전셋값",
     );
   });
 
@@ -1453,6 +1455,34 @@ describe("the record document (C14)", () => {
       closing: "## 모인 곳\n\n- 작게 한다.",
       ...over,
     });
+
+  it("what was gathered: each thing of one is a line of its own, and what was not found by its own line (#721 C16, C17)", () => {
+    const gather = "집값\n전셋값\n월세";
+    const item = {
+      claim: "말",
+      quote: "구절",
+      title: "제목",
+      site: "이름",
+      url: "https://a.test/1",
+      publishedAt: "2026-11-11",
+    };
+    const found = [false, true, false];
+    const gathered = (over: { found?: boolean[]; gather?: string } = {}) =>
+      record({
+        plan: { ...PLAN, gather: over.gather ?? gather },
+        material: { status: "done", after: 60, items: [item], found: over.found ?? found, cut: false },
+        gatheredAt: Date.UTC(2026, 10, 11, 1, 2),
+      });
+    expect(gathered()).toContain("웹에서 모았어요(2026-11-11 10:02 KST)");
+    expect(gathered()).toContain(
+      "\n\n- 제목: `제목`\n- 출처: `이름`\n- 쓴 날: 2026-11-11\n- 주소: `https://a.test/1`\n\n**찾지 못한 것**\n\n- `집값`\n- `월세`\n\n",
+    );
+    // By now other lines than were looked for: none is named for another.
+    const fewer = gathered({ gather: "[숨김]\n월세" });
+    expect(fewer).toContain("**찾지 못한 것**\n\n2가지를 찾지 못했어요.\n\n");
+    expect(fewer).not.toContain("월세");
+    expect(gathered({ found: [true, true, true] })).not.toContain("찾지 못한");
+  });
 
   it("everything, in the order it was written, the closing last", () => {
     const md = record();

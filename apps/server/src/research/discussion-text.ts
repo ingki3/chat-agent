@@ -8,10 +8,12 @@ import {
   DiscussionPeople,
   estimateMinutes,
   frameExternal,
+  gatherLines,
   groupsOf,
   materialDay,
   movedText,
   nameKey,
+  notFound,
   personName,
   placeAsOf,
   questionsTo,
@@ -82,21 +84,19 @@ export const discussionPlanTurn = (t: Topic, again = false) =>
   [DISCUSSION_MARK.plan, ...topicLines(t), ...(again ? [PLAN_AGAIN] : [])].join("\n\n");
 
 /** The gathering (#721 C15): of all there is, the topic and what is looked for alone. */
-export const gatherTurn = (t: Topic & { plan: Pick<DiscussionPlan, "gather"> }) =>
-  [
+export const gatherTurn = (t: Topic & { plan: Pick<DiscussionPlan, "gather"> }) => {
+  const lines = gatherLines(t.plan.gather ?? "");
+  return [
     DISCUSSION_MARK.gather,
     ...topicLines(t),
-    t.plan.gather?.length
-      ? ["찾을 것:", ...t.plan.gather.map((l, i) => `${i + 1}. ${l}`)].join("\n")
+    lines.length
+      ? ["찾을 것:", ...lines.map((l, i) => `${i + 1}. ${l}`)].join("\n")
       : "찾을 것: 적은 것이 없다. 주제를 이야기할 때 사실이 필요한 것을 스스로 고른다.",
   ].join("\n\n");
-/** The lines it says it found nothing for (`못 찾음: 2, 3`), of `count`. */
-export const missingLines = (text: string, count: number) => {
-  const said = [...text.matchAll(/^\s*(?:[-*]\s+)?못 찾음\s*[:：](.*)$/gm)].flatMap(
-    (m) => m[1]!.match(/\d+/g) ?? [],
-  );
-  return [...new Set(said.map(Number))].filter((n) => n >= 1 && n <= count).sort((a, b) => a - b);
 };
+/** The number of the line a note (`parseNotesCounted` has read it) says it is for, as written: any value, or none. */
+export const noteLine = (note: string): unknown =>
+  (JSON.parse(note.slice(note.indexOf("{"), note.lastIndexOf("}") + 1)) as { line?: unknown }).line;
 
 const MODE_LABEL: Record<DiscussionMode, string> = { create: "창작", analyze: "분석" };
 const STAGE_LABEL = { first: "첫 의견", ask: "묻기", answer: "답하기", revise: "고쳐 쓴 의견" } as const;
@@ -116,7 +116,7 @@ const gathered = (s: Said) =>
   (s.material?.items ?? []).map((m, i) =>
     frameExternal({
       source: "web",
-      content: `[자료 ${i + 1}]\n출처: ${m.site} — ${m.title} (${materialDay(m.publishedAt)})\n내용: ${m.claim}\n원문: ${m.quote}`,
+      content: `[자료 ${i + 1}]\n출처: ${m.site}\n제목: ${m.title}\n쓴 날: ${materialDay(m.publishedAt)}\n내용: ${m.claim}\n원문: ${m.quote}`,
     }),
   );
 const nameIn = (plan: DiscussionPlan) => (id: string) =>
@@ -263,9 +263,10 @@ export function parseDiscussionPlan(
   const title = typeof v.title === "string" ? clip(firstLine(scrubKnown(v.title)), 120) : "";
   // What cannot be a line to look for is left out of it, never the plan: the reader writes them over.
   const gather = Array.isArray(v.gather)
-    ? v.gather
-        .flatMap((l) => DiscussionGather.safeParse([l]).data ?? [])
+    ? gatherLines(scrubKnown(v.gather.filter((l) => typeof l === "string").join("\n")))
+        .filter((l) => DiscussionGather.safeParse(l).success)
         .slice(0, DISCUSSION_LIMITS.gatherLines)
+        .join("\n")
     : undefined;
   const plan = planWith(title || "토론", mode.data, v.people, gather);
   return plan && { kind: "plan", plan };
@@ -281,7 +282,7 @@ export function planWith(
   title: string,
   mode: DiscussionMode,
   written: unknown,
-  gather?: string[],
+  gather?: string,
 ): DiscussionPlan | undefined {
   const people = DiscussionPeople.safeParse(written);
   if (!people.success) return undefined;
@@ -291,7 +292,7 @@ export function planWith(
     mode,
     people: all,
     estimateMinutes: estimateMinutes(all.length),
-    ...(gather && { gather }),
+    ...(gather !== undefined && { gather }),
   };
   const stays = (ps: typeof all) => {
     const kept = storedJson({ ...plan, people: ps }, { column: "research_jobs.plan" });
@@ -483,6 +484,7 @@ export type DiscussionRecord = Topic &
   Said & {
     /** "2027-01-01" (Asia/Seoul). */
     date: string;
+    gatheredAt?: number | null;
     closing: string | undefined;
   };
 
@@ -496,19 +498,29 @@ function boxed(text: string): string {
 }
 
 /** What was gathered, whole, and what was not found (#721 C17). Its addresses as code: nothing of them is changed. */
-function materialSection(m: DiscussionMaterial, lines: readonly string[]): string[] {
-  const missing = m.missing.flatMap((n) => lines[n - 1] ?? []);
+function materialSection(m: DiscussionMaterial, at: DiscussionRecord["gatheredAt"], gather = ""): string[] {
+  const missing = notFound(m, gather);
   return [
     "## 자료",
-    `토론하기 전에 웹에서 모았어요(${placeAsOf(m.at ?? 0)}). ‘원문’은 서버가 그 페이지에서 확인한 구절이고, 그 위의 설명은 모델이 썼어요.`,
+    `토론하기 전에 웹에서 모았어요${at ? `(${placeAsOf(at)})` : ""}. ‘원문’은 서버가 그 페이지에서 확인한 구절이고, 그 위의 설명은 모델이 썼어요.`,
     ...m.items.flatMap((x, i) => [
       `### 자료 ${i + 1}`,
       boxed(x.claim),
       "**원문**",
       boxed(x.quote),
-      `${codeSpan(x.title)} — ${codeSpan(x.site)} · ${materialDay(x.publishedAt)} · ${codeSpan(x.url)}`,
+      [
+        `- 제목: ${codeSpan(x.title)}`,
+        `- 출처: ${codeSpan(x.site)}`,
+        `- 쓴 날: ${materialDay(x.publishedAt)}`,
+        `- 주소: ${codeSpan(x.url)}`,
+      ].join("\n"),
     ]),
-    ...(missing.length ? ["**찾지 못한 것**", missing.map((l) => `- ${codeSpan(l)}`).join("\n")] : []),
+    ...(missing.count
+      ? [
+          "**찾지 못한 것**",
+          missing.lines.map((l) => `- ${codeSpan(l)}`).join("\n") || `${missing.count}가지를 찾지 못했어요.`,
+        ]
+      : []),
     ...(m.cut ? ["모으다가 끊겨서 그때까지 확인한 것만 썼어요."] : []),
   ];
 }
@@ -595,7 +607,7 @@ export function renderDiscussion(r: DiscussionRecord): string {
     r.plan.people
       .map((p) => `- ${name(p.id)}: ${codeSpan(p.care)}${p.against ? " — 반대를 맡음" : ""}`)
       .join("\n"),
-    ...(r.material ? materialSection(r.material, r.plan.gather ?? []) : []),
+    ...(r.material ? materialSection(r.material, r.gatheredAt, r.plan.gather) : []),
     ...section(STAGE_LABEL.first, bodies(1)),
     ...section(STAGE_LABEL.ask, asked),
     ...section(STAGE_LABEL.answer, answered),
