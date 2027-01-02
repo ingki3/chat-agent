@@ -4,8 +4,9 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { EXTERNAL_KEY_NAMES } from "../external-keys.js";
 import { CLAUDE_EGRESS_HOSTS, EgressService } from "../isolation/egress.js";
-import { countReport, type Counted } from "../research/eval-count.js";
+import { countReport, readReport, type Counted } from "../research/eval-count.js";
 import { Guard } from "../research/eval-guard.js";
+import { JUDGE, scoreCase, type Report, type Scored } from "../research/eval-judge.js";
 import { loadCases, writeCase, type EvalCase, type Written } from "../research/eval-run.js";
 import type { RuntimeAdapter } from "../runtime/adapter.js";
 import { ClaudeAdapter, type ClaudeAdapterOptions } from "../runtime/claude.js";
@@ -19,6 +20,8 @@ import { toUsd } from "../usage/prices.js";
  *   compare <old> <new>   the table of what code counts                                     (no model)
  *   check                 the same of the three pairs written by hand: each measure has to see the planted errors, and
  *                         every planted trap is seen
+ *   judge <old> <new> <new folder>, judge check <new folder>
+ *                         the same two with what a model is asked besides                   (CLAUDE_OAUTH_TOKEN, macOS)
  *
  * 0 done · 2 not started, no folder made · 3 stopped before its end, a report not written, or a planted error not seen
  */
@@ -41,31 +44,56 @@ const folderAt = (p: string) => {
 const refuse = (line: string) => (process.stderr.write(`${scrubKnown(line)}\n`), 2);
 
 /** Fewer is better; the version with the smaller sum of them is the better one of a case. */
-const ERRORS: { name: string; of: (k: Counted) => number }[] = [
+type Column = { name: string; of: (k: Counted, w: Written) => number };
+const ERRORS: Column[] = [
   { name: "함정", of: (k) => k.caught.length },
   { name: "빠진 사실", of: (k) => k.missing.length },
   { name: "숫자 어긋남", of: (k) => k.offNumbers.length },
 ];
+/** Shown with their sums, and no part of which is better. */
+const SHOWN: Column[] = [
+  { name: "지운 문장", of: (_, w) => w.removed },
+  { name: "안 쓴 노트", of: (k) => k.unused },
+  { name: "문장 수", of: (k) => k.sentences },
+  { name: "초", of: (_, w) => Math.round(w.ms / 1000) },
+];
 
-export function table(cases: EvalCase[], a: Written[], b: Written[]) {
+/** `judged`: with what a model was asked, and of the questions judged to their end alone. */
+export function table(cases: EvalCase[], a: Written[], b: Written[], judged?: Scored[]) {
   const row = (cells: string[]) => `| ${cells.join(" | ")} |`;
+  const errors = [...ERRORS.map((e) => e.name), ...(judged ? ["기준 못 지킴", "뒷받침 안 됨"] : [])];
+  const beside = [...SHOWN.map((e) => e.name), ...(judged ? ["뺀 것"] : [])];
   // The cases each version has fewer of: the sum first, then each measure.
-  const wins = [0, ...ERRORS].map(() => [0, 0] as [number, number]);
+  const wins = [0, ...errors].map(() => [0, 0] as [number, number]);
+  const sums = beside.map(() => [] as number[]);
   let compared = 0;
   const lines = cases.map((c) => {
-    const [x, y] = [a, b].map((w) => countReport(c, w.find((v) => v.case === c.id)?.report ?? ""));
-    if (!x || !y) return row([c.id, "견줄 수 없음", ...ERRORS.map(() => "")]);
-    const pairs = ERRORS.map(({ of }) => [of(x), of(y)] as [number, number]);
-    const sum = pairs.reduce(([p, q], [m, n]) => [p + m, q + n]);
+    const [x, y] = [a, b].map((of) => {
+      const w = of.find((v) => v.case === c.id);
+      const k = w && countReport(c, w.report ?? "");
+      return k && ([k, w] as const);
+    });
+    const j = judged?.find((v) => v.case === c.id)?.scores;
+    if (!x || !y || (judged && !j))
+      return row([c.id, "견줄 수 없음", ...[...errors, ...beside].map(() => "")]);
+    const both = ({ of }: Column) => [of(...x), of(...y)];
+    // What was not measured of both is an empty pair: no part of the sum, nor of who is better.
+    const asked = j ? [j.failed, j.weak].map((two) => two?.map((l) => l.length) ?? []) : [];
+    const pairs = [...ERRORS.map(both), ...asked];
+    const sum = [0, 1].map((r) => pairs.reduce((n, p) => n + (p[r] ?? 0), 0));
+    const shown = [...SHOWN.map(both), ...(j ? [[j.out]] : [])];
     compared++;
-    for (const [i, [p, q]] of [sum, ...pairs].entries()) if (p !== q) wins[i]![p < q ? 0 : 1]++;
-    const better = sum[0] === sum[1] ? "비김" : sum[0] < sum[1] ? "예전 판" : "새 판";
-    return row([c.id, `${better} (${sum.join("→")})`, ...pairs.map((p) => p.join("→"))]);
+    for (const [i, p] of shown.entries()) sums[i] = p.map((v, r) => v + (sums[i]![r] ?? 0));
+    for (const [i, [p = 0, q = 0]] of [sum, ...pairs].entries()) if (p !== q) wins[i]![p < q ? 0 : 1]++;
+    const better = sum[0] === sum[1] ? "비김" : sum[0]! < sum[1]! ? "예전 판" : "새 판";
+    const cells = [...pairs, ...shown].map((p) => p.join("→") || "뺌");
+    return row([c.id, `${better} (${sum.join("→")})`, ...cells]);
   });
-  const head = ["질문", "나은 판 (잘못의 합)", ...ERRORS.map((e) => e.name)];
+  const head = ["질문", "나은 판 (잘못의 합)", ...errors, ...beside];
   const last = row([
     `견준 질문 ${compared}, 뺀 질문 ${cases.length - compared} · 이긴 질문 (예전:새)`,
     ...wins.map((w) => w.join(":")),
+    ...sums.map((s) => (compared ? `합 ${s.join("→")}` : "")),
   ]);
   return {
     text: [row(head), row(head.map(() => "---")), ...lines, last].join("\n"),
@@ -80,27 +108,35 @@ export async function main(args: string[], seams: Seams = {}): Promise<number> {
   knownSecrets.add(token);
   const { cases, hash } = loadCases(seams.casesDir);
   const [what, ...files] = args;
-  if (files.length !== { write: 1, compare: 2, check: 0 }[what ?? ""])
-    return refuse("쓸 수 있는 인자: write <새 폴더>, compare <예전 파일> <새 파일>, check");
-  const check = what === "check";
+  const judge = what === "judge";
+  const check = what === "check" || (judge && files.length === 2 && files[0] === "check");
+  if (files.length !== { write: 1, compare: 2, check: 0, judge: check ? 2 : 3 }[what ?? ""])
+    return refuse(
+      "쓸 수 있는 인자: write <새 폴더>, compare <예전 파일> <새 파일>, check, judge <예전 파일> <새 파일> <새 폴더>, judge check <새 폴더>",
+    );
   const picked = check ? cases.filter((c) => c.samples) : cases;
   const byHand = (which: "bad" | "good"): Results => {
     const none = { removed: 0, ms: 0, steps: [] };
     const written = picked.map((c) => ({ case: c.id, report: c.samples![which], ...none }));
     return { cases: hash, ...WRITER, written, micros: 0 };
   };
+  let [old, now]: Written[][] = [];
   if (what !== "write") {
     let pair: (Results | null)[];
     try {
       const load = (f: string) => JSON.parse(fs.readFileSync(at(f), "utf8")) as Results | null;
-      pair = check ? [byHand("bad"), byHand("good")] : files.map(load);
+      pair = check ? [byHand("bad"), byHand("good")] : files.slice(0, 2).map(load);
     } catch {
       return refuse("결과 파일을 읽을 수 없어요.");
     }
     const [a, b] = pair as [Results, Results];
-    if (pair.some((r) => r?.cases !== hash || r.model !== a.model || r.effort !== a.effort))
+    if (pair.some((r) => r?.cases !== hash || !r.written || r.model !== a.model || r.effort !== a.effort))
       return refuse("시험 자료나 모델이 다른 결과라 견줄 수 없어요.");
-    const t = table(picked, a.written, b.written);
+    [old, now] = [a.written, b.written];
+  }
+  /** The table, and the exit code it is worth. */
+  const finish = (judged?: Scored[]) => {
+    const t = table(picked, old!, now!, judged);
     say(t.text);
     if (!check) return 0;
     const wrong = picked.flatMap((c) => {
@@ -110,11 +146,15 @@ export async function main(args: string[], seams: Seams = {}): Promise<number> {
     });
     if (wrong.length) say(`심어 둔 것과 다르게 본 함정: ${wrong.join(" · ")}`);
     return t.sees && !wrong.length ? 0 : 3;
-  }
+  };
+  if (what !== "write" && !judge) return finish();
+  const reports = (c: EvalCase) =>
+    [old, now].map((of) => readReport(of?.find((w) => w.case === c.id)?.report ?? ""));
+  const todo = judge ? picked.filter((c) => !reports(c).includes(undefined)) : picked;
 
   if (!seams.adapter && !/^sk-ant-oat[A-Za-z0-9_-]{20,}$/.test(token))
     return refuse("CLAUDE_OAUTH_TOKEN에 claude setup-token의 토큰(sk-ant-oat…)이 온전히 들어 있지 않아요.");
-  const [folder, cwd] = [at(files[0]!), process.cwd()];
+  const [folder, cwd] = [at(files.at(-1)!), process.cwd()];
   const dir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "agentlee-run-"));
   const ours = folderAt(dir);
   const egress = new EgressService({ allow: CLAUDE_EGRESS_HOSTS });
@@ -138,31 +178,40 @@ export async function main(args: string[], seams: Seams = {}): Promise<number> {
       if (folderAt(folder) !== made) throw new Error("결과 폴더가 바뀌어 멈췄어요.");
     };
     process.chdir(folder);
-    const r: Results = { cases: hash, ...WRITER, written: [], micros: 0 };
+    const entries: (Written | Scored)[] = [];
+    const r = { cases: hash, ...(judge ? JUDGE : WRITER), [judge ? "judged" : "written"]: entries };
     const save = () => {
       Object.assign(r, { micros: guard.micros, stopped: guard.stopped });
       inPlace();
       const text = `${scrubKnown(JSON.stringify(r, null, 1))}\n`;
-      fs.writeFileSync(`${r.written.length}.json`, text, { flag: "wx", mode: 0o600 });
+      fs.writeFileSync(`${entries.length}.json`, text, { flag: "wx", mode: 0o600 });
     };
     await new Promise((done) => setImmediate(done)); // a signal that came meanwhile is heard here
     save();
     let failures = 0;
-    for (const c of cases) {
+    for (const c of todo) {
       if (guard.stopped) break;
-      const w = await writeCase(c, guard, WRITER);
-      r.written.push(w);
+      const two = reports(c) as [Report, Report];
+      const w = await (judge ? scoreCase(c, two, guard) : writeCase(c, guard, WRITER));
+      entries.push(w);
       failures = w.error ? failures + 1 : 0;
       if (failures === 2) guard.stop("failed_twice");
       save();
       say(
-        `${r.written.length}/${cases.length} ${c.id}: ${w.error ?? "끝"} (지금까지 $${toUsd(guard.micros).toFixed(2)})`,
+        `${entries.length}/${todo.length} ${c.id}: ${w.error ?? "끝"} (지금까지 $${toUsd(guard.micros).toFixed(2)})`,
       );
     }
     inPlace();
-    const file = path.join(folder, `${r.written.length}.json`);
+    const file = path.join(folder, `${entries.length}.json`);
     say(`${guard.stopped ? `멈춤(${guard.stopped}). ` : ""}결과 파일: ${file}`);
-    return guard.stopped || r.written.some((w) => w.error) ? 3 : 0;
+    const code = guard.stopped || entries.some((w) => w.error) ? 3 : 0;
+    if (!judge) return code;
+    const passed = finish(entries as Scored[]) === 0 && !code;
+    if (check && !passed)
+      say(
+        "심판의 확인을 마치지 못했거나 통과하지 못했어요. 이어질 명령을 돌리지 말고 이 표를 먼저 알려 주세요.",
+      );
+    return passed ? 0 : 3;
   } catch (e) {
     return (refuse((e as Error).message), 3);
   } finally {

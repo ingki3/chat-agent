@@ -89,7 +89,13 @@ export function countReport(c: EvalCase, report: string) {
   if (!r) return undefined;
   const sentences = sentencesOf(r.body);
   const cited = sentences.map(markersOf);
+  const flat = (t: string) => norm(t).replace(/\s+/g, "");
+  const quoted = [...r.passages.values()].flat().map(flat);
+  const used = (quote: string) => quoted.some((p) => p.includes(quote) || quote.includes(p));
   return {
+    sentences: sentences.length,
+    /** Notes no passage of the report is of, whole or a part. */
+    unused: c.notes.filter((n) => !used(flat(n.quote))).length,
     /** Sentences naming an amount none of their cited passages has. */
     offNumbers: sentences.filter((s, i) => {
       const known = amounts(cited[i]!.flatMap((n) => r.passages.get(n)!).join(" | "));
