@@ -117,6 +117,7 @@ import { registerMediaRoutes } from "./media/routes.js";
 import { fixtureOpenRouterFetch, fixtureSpeechAudio } from "./media/fixture.js";
 import { MediaGenerator } from "./media/generate.js";
 import { MediaRecovery, MediaSettler } from "./media/settle.js";
+import { sandboxedUpright, type Upright } from "./media/upright.js";
 import { VideoJobs, type VideoJobsOptions } from "./media/video-jobs.js";
 import { fixtureVideoProbe, sandboxedVideoProbe, type VideoProbe } from "./media/video-probe.js";
 import { registerVideoRoutes } from "./media/video-routes.js";
@@ -462,6 +463,8 @@ export type BuildOptions = {
      */
     speechAudio?: () => SpeechAudio | undefined;
     split?: SpeechSplitLimits;
+    /** What turns a photo upright (#743; default: the sandboxed ffmpeg; in tests none, unless given). */
+    upright?: () => Upright | undefined;
     /**
      * 영상 생성 (#238 stage 3). `start`: run the job engine as the lock-holding start does (`dataLock`) — tests drive
      * it with `tick()`; `probe`: the MP4 check (default: the sandboxed ffprobe; in tests none, unless given);
@@ -844,7 +847,14 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
     if (opts.dataLock || opts.media?.recoverAtStart) mediaRecovery.runAtStart();
     app.addHook("preClose", async () => mediaRecovery.stop());
     // image_generate / speech_generate (#238 stage 2): offered while the kind is on (관리자 → 미디어 생성).
+    // A photo turned upright before it is sent (#743): the same sandboxed ffmpeg, resolved per use.
+    const upright =
+      opts.media?.upright ??
+      (config.env === "test" || config.fakeRuntime
+        ? undefined
+        : () => sandboxedUpright({ dataDir: config.dataDir, ffmpegPath: config.audioFfmpeg }));
     const mediaTools = new MediaGenerator({
+      upright,
       video: () => videoRef.jobs,
       compose: () => composeRef.jobs,
       db: opts.db!,
@@ -885,6 +895,7 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
             () => fixtureVideoProbe(config.dataDir)
           : () => sandboxedVideoProbe({ dataDir: config.dataDir, ffmpegPath: config.audioFfmpeg }));
     const video = new VideoJobs({
+      upright,
       db: opts.db!,
       files: () => app.files,
       conversations: app.conversations!,

@@ -50,7 +50,16 @@ import {
   sweepVideoScratch,
   type VideoProbe,
 } from "./video-probe.js";
-import { loadPicture, PictureError, usablePicture } from "./reference.js";
+import {
+  asShown,
+  loadPicture,
+  NOT_UPRIGHT,
+  PictureError,
+  stillUsable,
+  UNCHECKED,
+  type LoadedPicture,
+} from "./reference.js";
+import type { Upright } from "./upright.js";
 import { isPlanError, planVideo, replanVideo, videoRecordOf, type VideoRecord } from "./video-plan.js";
 
 /**
@@ -123,9 +132,6 @@ export type VideoNotify = {
 const FRAME_HINT =
   "첫 장면은 이 대화의 png·jpg·webp 그림(4MB 이하) 하나만 쓸 수 있어요. 웹에서 가져온 그림은 쓸 수 없어요. file_list의 fileId를 쓰세요.";
 
-const FRAME_UNCHECKED =
-  "이 그림은 보내도 되는지 끝까지 확인하지 못해 쓸 수 없어요. 더 작게 줄이거나 다시 저장해 올려 주세요.";
-
 type Limits = {
   cardTtlMs: number;
   deadlineMs: number;
@@ -161,6 +167,8 @@ export type VideoJobsOptions = {
   filesPending?: (conversationId: string) => number;
   /** ffprobe, resolved per approval and per check (undefined: not on this server — nothing is approved). */
   probe: () => VideoProbe | undefined;
+  /** Turns a photo upright before it is sent (#743), resolved per use (undefined: such a photo is refused). */
+  upright?: (() => Upright | undefined) | undefined;
   dataDir: string;
   fetchImpl?: typeof fetch | undefined;
   /** The `.env` skill secrets: the egress check knows them too. */
@@ -481,20 +489,22 @@ export class VideoJobs {
         "이 영상 모델은 첫 장면 그림을 받지 않아요. firstFrameFileId를 빼거나, 관리자에게 첫 장면을 받는 모델을 부탁하세요.",
       );
     if (frame && !this.o.files()) throw new ToolError("media_lookup_failed");
-    const picture = frame ? this.picture(scope, frame) : undefined;
-    if (frame && !picture) throw new ToolError("media_reference_invalid", FRAME_HINT);
+    const loaded = frame ? this.picture(scope, frame) : undefined;
+    if (frame && !loaded) throw new ToolError("media_reference_invalid", FRAME_HINT);
+    const picture = loaded && (await this.asShown(loaded, o.signal));
+    if (loaded && !picture) throw new ToolError("media_reference_invalid", NOT_UPRIGHT);
     const plan = planVideo(record, { ...input, firstFrame: picture }, settings.videoDefaultSec);
     if (isPlanError(plan)) throw new ToolError(plan.code, "hint" in plan ? plan.hint : undefined);
     const checked =
-      picture &&
+      loaded &&
       (await this.checkPicture(
-        picture.original,
+        loaded.original,
         this.bodyOf({ model, prompt: input.prompt, ...plan }, picture),
       ));
     if (checked?.grew()) throw new ToolError("media_changed");
     if (checked?.answer === "found") throw new ToolError("media_secret_blocked");
-    if (checked?.answer === "unchecked") throw new ToolError("media_reference_invalid", FRAME_UNCHECKED);
-    if (frame && picture && !this.stillUsable(scope, frame, picture.sha256))
+    if (checked?.answer === "unchecked") throw new ToolError("media_reference_invalid", UNCHECKED);
+    if (frame && loaded && !this.stillUsable(scope, frame, loaded.sha256))
       throw new ToolError("media_reference_invalid", FRAME_HINT);
     // The admin may have changed something meanwhile.
     const nowKind = this.o.settings.get().kinds.video;
@@ -590,14 +600,16 @@ export class VideoJobs {
     }
   }
 
+  /** The picture as the screen shows it (undefined: it could not be turned so — never sent lying). */
+  private asShown(p: LoadedPicture, signal?: AbortSignal) {
+    return asShown(p, this.o.upright, { maxBytes: VIDEO_LIMITS.frameBytes, signal });
+  }
+
   /** Whether the picture read before is still a usable one of this conversation, its stored file there too. */
   private stillUsable(who: { userId: string; conversationId: string }, fileId: string, sha256: string) {
     const store = this.o.files();
     if (!store) throw new VideoError("video_engine_unavailable", 503);
-    const f = usablePicture({ store }, who, fileId, VIDEO_LIMITS.frameBytes);
-    const fd = f?.sha256 === sha256 ? store.open(f) : undefined;
-    if (fd !== undefined) fs.closeSync(fd);
-    return fd !== undefined;
+    return stillUsable({ store }, who, fileId, sha256, VIDEO_LIMITS.frameBytes);
   }
 
   /** The submit's body: exactly what is checked and sent. */
@@ -775,23 +787,27 @@ export class VideoJobs {
       if (!r) throw new VideoError("video_job_changed", 409, this.get(id));
       return r;
     };
-    // The first frame, read and checked again now and sent as read here — before the card may be shown anew below: a
-    // picture that cannot go ends it, unpaid.
+    // The first frame, read, turned upright and checked again now and sent as checked here — before the card may be
+    // shown anew below: a picture that cannot go ends it, unpaid.
     const frame = row.firstFrameFileId;
     const who = { userId, conversationId: row.conversationId };
-    const picture = frame ? this.picture(who, frame) : undefined;
-    if (frame && !picture) return end("video_frame_unavailable");
-    const body = this.bodyOf(row, picture);
-    if (picture && frame) {
-      const checked = await this.checkPicture(picture.original, body);
+    const loaded = frame ? this.picture(who, frame) : undefined;
+    if (frame && !loaded) return end("video_frame_unavailable");
+    const picture = loaded && (await this.asShown(loaded));
+    const body = loaded && !picture ? undefined : this.bodyOf(row, picture);
+    const checked = loaded && body && (await this.checkPicture(loaded.original, body));
+    if (loaded) {
       // Everything again: no `await` from here to the reservation.
       if (!allowed()) throw new VideoError("forbidden", 403);
       row = this.owned(id, userId);
       if (row.status !== "awaiting_approval" || row.version !== version)
         throw new VideoError(row.status === "expired" ? "video_job_expired" : "video_job_changed", 409, row);
+    }
+    if (!body) return end("video_frame_unavailable"); // it could not be turned upright
+    if (checked && frame) {
       if (checked.grew()) throw new VideoError("video_frame_recheck", 409, row);
       if (checked.answer === "found") return end("video_blocked");
-      if (checked.answer === "unchecked" || !this.stillUsable(who, frame, picture.sha256))
+      if (checked.answer === "unchecked" || !this.stillUsable(who, frame, loaded.sha256))
         return end("video_frame_unavailable");
     }
     if (plan.micros > row.estimateMicros || plan.audio !== (row.audio ?? null)) {

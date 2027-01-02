@@ -6,6 +6,7 @@ import { carriesSecret } from "../secrets/egress.js";
 import { MIN_KNOWN_LENGTH } from "../secrets/known.js";
 import { MAX_IMAGE_PIXELS } from "./cost.js";
 import { imageSize, stripImage, textRuns } from "./strip.js";
+import { orientationOf, type Upright } from "./upright.js";
 
 const REFERENCE_KINDS: ReadonlySet<FileKind> = new Set(["png", "jpg", "webp"]);
 
@@ -43,7 +44,10 @@ function readStored(store: FileStore, f: FileRow): Buffer | undefined {
 
 /** Why a picture may not be sent: not one of this conversation's usable pictures, or a known secret is in it. */
 export class PictureError extends Error {
-  constructor(readonly code: "media_reference_invalid" | "media_secret_blocked") {
+  constructor(
+    readonly code: "media_reference_invalid" | "media_secret_blocked",
+    readonly hint?: string,
+  ) {
     super(code);
   }
 }
@@ -55,6 +59,21 @@ export type ReferencePicture = {
   height: number;
   megapixels: number;
 };
+
+/** A picture as stored but for its metadata, and how the screen turns it (`orientation`; 1: as it is). */
+export type LoadedPicture = ReferencePicture & {
+  kind: "png" | "jpg" | "webp";
+  orientation: number;
+  original: Buffer;
+  sha256: string;
+};
+
+export const NOT_UPRIGHT =
+  "이 사진은 보이는 방향대로 세우지 못해 보내지 않았어요. 화면에 띄워 캡처한 그림으로 올려 주세요.";
+const TURNED_TOO_LARGE =
+  "사진을 세우니 그림을 모두 합쳐 20MB를 넘었어요. 그림 수를 줄이거나 더 작게 줄여 올려 주세요.";
+export const UNCHECKED =
+  "이 그림은 보내도 되는지 끝까지 확인하지 못해 쓸 수 없어요. 더 작게 줄이거나 다시 저장해 올려 주세요.";
 
 type Source = { store: FileStore };
 type Who = { userId: string; conversationId: string };
@@ -70,13 +89,21 @@ export function usablePicture(o: Source, who: Who, id: string, maxBytes: number)
   return o.store.isWebImage(f.id) ? undefined : f;
 }
 
+/** Whether a picture read before is still a usable one of this conversation, its stored file there too. */
+export function stillUsable(o: Source, who: Who, id: string, sha256: string, maxBytes: number): boolean {
+  const f = usablePicture(o, who, id, maxBytes);
+  const fd = f?.sha256 === sha256 ? o.store.open(f) : undefined;
+  if (fd !== undefined) fs.closeSync(fd);
+  return fd !== undefined;
+}
+
 /** A usable picture read, hash-checked and stripped (`strip.ts`) — not yet checked for secrets: the caller's. */
 export function loadPicture(
   o: Source,
   who: Who,
   id: string,
   maxBytes: number = MEDIA_TOOL_LIMITS.referenceBytes,
-): ReferencePicture & { original: Buffer; sha256: string } {
+): LoadedPicture {
   const f = usablePicture(o, who, id, maxBytes);
   const original = f && readStored(o.store, f);
   const kind = original ? imageKindOf(original) : undefined;
@@ -91,17 +118,46 @@ export function loadPicture(
     data: clean,
     ...size,
     megapixels: (size.width * size.height) / 1_000_000,
+    kind,
+    orientation: orientationOf(original, kind),
     original,
     sha256: f.sha256,
   };
 }
 
-/** The reference images of an image call (#238 stage 2): loaded, and what is left of each checked for known secrets. */
-export function readReferences(
-  o: Source & { secrets?: Readonly<Record<string, string>> | undefined },
+/**
+ * The picture as the screen shows it: itself, or turned upright; undefined: it could not be, the search for the tool
+ * included (never sent lying).
+ */
+export async function asShown(
+  p: LoadedPicture,
+  upright: (() => Upright | undefined) | undefined,
+  o: { maxBytes: number; signal?: AbortSignal | undefined },
+): Promise<ReferencePicture | undefined> {
+  if (p.orientation === 1) return p;
+  try {
+    const turned = await upright?.()?.(p, o);
+    return turned && { ...turned, megapixels: p.megapixels };
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The reference images of an image call (#238 stage 2): loaded, what is left of each checked for known secrets, then
+ * turned as the screen shows them (#743). `again`, only with one turned (that took a while): what was true when they
+ * were read still is, of the turned copies too (throws) — asked in the step that reserves, after the caller's check of
+ * the whole body.
+ */
+export async function readReferences(
+  o: Source & {
+    secrets?: Readonly<Record<string, string>> | undefined;
+    upright?: (() => Upright | undefined) | undefined;
+    signal?: AbortSignal | undefined;
+  },
   who: Who,
   ids: readonly string[],
-): ReferencePicture[] {
+): Promise<{ pictures: ReferencePicture[]; again?: () => void }> {
   const unique = [...new Set(ids)];
   // The whole request's processing is bounded before any file is read.
   if (unique.reduce((a, id) => a + (o.store.get(id)?.bytes ?? 0), 0) > MEDIA_TOOL_LIMITS.referenceTotalBytes)
@@ -110,11 +166,32 @@ export function readReferences(
   // The shortest secret the egress check knows (a configured `.env` value may be shorter than the registry's), in
   // UTF-16 units, as the registry measures (MIN_KNOWN_LENGTH) and as `textRuns` counts.
   const minRun = Math.max(4, Math.min(MIN_KNOWN_LENGTH, ...config.filter(Boolean).map((v) => v.length)));
-  return unique.map((id) => {
-    const p = loadPicture(o, who, id);
+  const check = (p: ReferencePicture) => {
     const runs = textRuns(p.data, minRun);
     if (!runs) throw bad();
     if (carriesSecret(runs, { config })) throw new PictureError("media_secret_blocked");
+  };
+  const loaded = unique.map((id) => {
+    const p = loadPicture(o, who, id);
+    check(p);
     return p;
   });
+  if (loaded.every((p) => p.orientation === 1)) return { pictures: loaded };
+  const maxBytes = MEDIA_TOOL_LIMITS.referenceBytes;
+  const pictures: ReferencePicture[] = [];
+  for (const p of loaded) {
+    const shown = await asShown(p, o.upright, { maxBytes, signal: o.signal });
+    if (!shown) throw new PictureError("media_reference_invalid", NOT_UPRIGHT);
+    pictures.push(shown);
+  }
+  // A turned copy may be larger than its file: what goes stays within the same total.
+  if (pictures.reduce((a, p) => a + p.data.length, 0) > MEDIA_TOOL_LIMITS.referenceTotalBytes)
+    throw new PictureError("media_reference_invalid", TURNED_TOO_LARGE);
+  const again = () =>
+    loaded.forEach((p, i) => {
+      if (!stillUsable(o, who, unique[i]!, p.sha256, maxBytes)) throw bad();
+      check(p);
+      if (pictures[i] !== p) check(pictures[i]!);
+    });
+  return { pictures, again };
 }
