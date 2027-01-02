@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { Conversation, Message } from "./chat.js";
 import { UploadedFile } from "./files.js";
-import { Artifact } from "./artifacts.js";
+import { Artifact, MyArtifactsQuery } from "./artifacts.js";
 import { Source } from "./sources.js";
 
 /**
@@ -80,6 +80,13 @@ export const Share = z.object({
 export type Share = z.infer<typeof Share>;
 export const SharesResponse = z.object({ items: z.array(Share) });
 export type SharesResponse = z.infer<typeof SharesResponse>;
+
+/** `GET /api/shared-by-me`: every share I made with its item's title, newest first, a page at a time (#738). */
+export const SharedByMeQuery = MyArtifactsQuery.pick({ cursor: true });
+export const SharedByMe = Share.extend({ title: z.string() });
+export type SharedByMe = z.infer<typeof SharedByMe>;
+export const SharedByMeResponse = z.object({ items: z.array(SharedByMe), nextCursor: z.string().nullable() });
+export type SharedByMeResponse = z.infer<typeof SharedByMeResponse>;
 
 /** A share as the person it is shared with sees it: who shared what, when (FR-14.6). */
 export const IncomingShare = z.object({

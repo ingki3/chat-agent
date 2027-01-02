@@ -21,6 +21,7 @@ import {
   auth,
   conversations,
   errorText,
+  MY_SHARES_KEY,
   notifications,
   NOTIFICATIONS_KEY,
   shares,
@@ -35,6 +36,7 @@ import { when } from "./shares/ShareDialog.js";
 import { unsubscribeOnSignOut } from "./push.js";
 import { usageLine } from "./usage-format.js";
 import { takeAfter } from "./chat/after-run.js";
+import { rereadQuery } from "./chat/reread.js";
 import { useOutbox } from "./chat/outbox.js";
 import { notRead, onceEach, RECENT_SHOWN, sidebarLists } from "./conversation-list.js";
 import { MoreButton, readOn } from "./ItemList.js";
@@ -312,7 +314,6 @@ export function ConvMenu({
   const qc = useQueryClient();
   const outbox = useOutbox();
   const navigate = useNavigate();
-  const refresh = () => qc.invalidateQueries({ queryKey: CONVERSATIONS_KEY });
   const act = useMutation({
     mutationFn: async (kind: "rename" | "pin" | "delete") => {
       if (kind === "rename") {
@@ -335,8 +336,9 @@ export function ConvMenu({
     },
     onSettled: async (_r, _e, kind) => {
       setOpen(false);
-      await refresh();
-      await qc.invalidateQueries({ queryKey: ["conversation", c.id] });
+      // Each anew: a first read still on its way has what was there before (#738).
+      const held = [CONVERSATIONS_KEY, ["conversation", c.id], ...(kind === "pin" ? [] : [MY_SHARES_KEY])];
+      await Promise.all(held.map((key) => rereadQuery(qc, key)));
       // Cards elsewhere may have lost their source (spec §10.3): read again (a gone one says so).
       if (kind === "delete") await qc.invalidateQueries({ queryKey: MEMORY_PROPOSALS_KEY });
     },

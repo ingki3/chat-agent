@@ -1,17 +1,29 @@
-import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { useDeferredValue, useEffect, useMemo, useState, type FormEvent } from "react";
 import { RecheckTick, useReadStarts } from "../rounds.js";
 import { Link, useNavigate } from "react-router";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { SHARE_FORK_NOTICE, type PublicPart, type SharedView } from "@agentlee/shared";
-import { ApiError, conversations, errorText, files, shares, SHARES_KEY } from "../api.js";
+import {
+  useInfiniteQuery,
+  useMutation,
+  useQuery,
+  useQueryClient,
+  type UseInfiniteQueryResult,
+} from "@tanstack/react-query";
+import { SHARE_FORK_NOTICE, type PublicPart, type SharedByMe, type SharedView } from "@agentlee/shared";
+import { ApiError, conversations, errorText, files, MY_SHARES_KEY, shares, SHARES_KEY } from "../api.js";
 import { MyPublicLinks } from "../public-links/PublicLinkDialog.js";
+import { rereadQuery } from "../chat/reread.js";
+import { isClosed, readOpen, retryUnlessClosed } from "../closed.js";
+import { notRead, onceEach } from "../conversation-list.js";
+import { MoreButton } from "../ItemList.js";
 import { CONVERSATIONS_KEY } from "../Sidebar.js";
+import { useAllConversations } from "./ConversationsPage.js";
 import {
   BoundaryPicker,
   MODE_LABEL,
   MyShare,
   TargetPicker,
   TargetsError,
+  sharesChanged,
   targetOf,
   when,
   type TargetDraft,
@@ -21,11 +33,45 @@ import { TopBar } from "../Shell.js";
 import { FileViewContext } from "../files/context.js";
 import { onStreamOpen } from "../build-version.js";
 
+/**
+ * What a list in pages says at any read of it — the first, the next, again (#738): that it is being read, why it was
+ * not, and `none` only once it was read.
+ */
+function ListState({ list, none }: { list: UseInfiniteQueryResult; none: string | false }) {
+  const why = notRead(list);
+  return (
+    <>
+      {why && (
+        <p className="notice warn small" role="alert">
+          {why}
+        </p>
+      )}
+      {/* The next page: its button says so. */}
+      {list.isFetching && !list.isFetchingNextPage && <p className="muted small">불러오는 중…</p>}
+      {none && list.isSuccess && list.fetchStatus === "idle" && <p className="muted small">{none}</p>}
+    </>
+  );
+}
+
 /** "가족에게 공유" for one of my conversations: live, or "이 메시지까지" (a frozen snapshot, decision #3). */
 function ShareForm() {
   const qc = useQueryClient();
-  const list = useQuery({ queryKey: ["conversations", "share-picker"], queryFn: () => conversations.list() });
+  const [q, setQ] = useState("");
+  const query = useDeferredValue(q.trim());
+  const list = useAllConversations(query, true);
+  const found = onceEach(list.data?.pages.flatMap((p) => p.items) ?? []);
+  // Only its id is kept: it stays picked whatever is found, under the name it has now, read on its own (#738).
   const [conversationId, setConversationId] = useState("");
+  const pickedKey = ["conversation", conversationId];
+  const picked = useQuery({
+    queryKey: pickedKey,
+    queryFn: () => readOpen(qc, pickedKey, conversationId, () => conversations.get(conversationId)),
+    retry: retryUnlessClosed,
+    staleTime: 0,
+    enabled: !!conversationId,
+  });
+  const listed = found.find((c) => c.id === conversationId);
+  const options = found.map((c) => (c === listed && picked.data ? picked.data : c));
   const [mode, setMode] = useState<"live" | "snapshot">("live");
   const [boundary, setBoundary] = useState("");
   // No one until chosen: "가족 전체" is a choice too, never a default.
@@ -38,8 +84,13 @@ function ShareForm() {
         mode,
         ...(mode === "snapshot" ? { boundaryMessageId: boundary } : {}),
       }),
-    onSuccess: () => qc.invalidateQueries({ queryKey: SHARES_KEY }),
+    onSuccess: () => sharesChanged(qc),
   });
+  const pick = (id: string) => {
+    setConversationId(id);
+    setBoundary("");
+  };
+  if (conversationId && isClosed(picked.error)) pick(""); // deleted
   const onSubmit = (e: FormEvent) => {
     e.preventDefault();
     create.mutate();
@@ -47,24 +98,41 @@ function ShareForm() {
   return (
     <form className="card-like" onSubmit={onSubmit} aria-label="가족에게 공유">
       <h2>가족에게 공유</h2>
+      <input
+        type="search"
+        placeholder="🔍 제목과 내용으로 찾기"
+        aria-label="대화 찾기"
+        value={q}
+        onChange={(e) => setQ(e.target.value)}
+        // Enter in a form sends it: a search never shares.
+        onKeyDown={(e) => {
+          if (e.key === "Enter") e.preventDefault();
+        }}
+      />
       <label>
         대화{" "}
-        <select
-          aria-label="공유할 대화"
-          value={conversationId}
-          onChange={(e) => {
-            setConversationId(e.target.value);
-            setBoundary("");
-          }}
-        >
+        <select aria-label="공유할 대화" value={conversationId} onChange={(e) => pick(e.target.value)}>
           <option value="">고르세요</option>
-          {(list.data?.items ?? []).map((c) => (
+          {conversationId && !listed && (
+            <option value={conversationId}>{picked.data?.title ?? "고른 대화"}</option>
+          )}
+          {options.map((c) => (
             <option key={c.id} value={c.id}>
               {c.title}
             </option>
           ))}
         </select>
       </label>
+      {(picked.isError || picked.isPaused) && (
+        <p className="notice warn small" role="alert">
+          고른 대화의 이름을 읽지 못했어요. {picked.isPaused ? "오프라인이에요." : errorText(picked.error)}
+        </p>
+      )}
+      <ListState
+        list={list}
+        none={!found.length && (query ? "찾는 대화가 없어요." : "아직 대화가 없어요.")}
+      />
+      <MoreButton {...list} />
       <div className="row wrap" role="radiogroup" aria-label="공유 범위">
         {(["live", "snapshot"] as const).map((m) => (
           <label key={m}>
@@ -94,32 +162,42 @@ function ShareForm() {
   );
 }
 
+/** Everything I shared, by its most recent share: each thing once, its shares read so far under it (#738). */
 function MyShares() {
-  const list = useQuery({ queryKey: ["conversations", "share-picker"], queryFn: () => conversations.list() });
-  const ids = (list.data?.items ?? []).map((c) => c.id);
-  const mine = useQuery({
-    queryKey: [...SHARES_KEY, "mine", ids],
-    queryFn: async () =>
-      (await Promise.all(ids.map(async (id) => ({ id, items: await shares.ofConversation(id) })))).filter(
-        (x) => x.items.length,
-      ),
-    enabled: ids.length > 0,
+  const list = useInfiniteQuery({
+    queryKey: MY_SHARES_KEY,
+    // Given up with the screen (its signal): the next visit would join it, and miss what changed since (#738).
+    queryFn: ({ pageParam, signal }) => shares.mine(pageParam, signal),
+    initialPageParam: undefined as string | undefined,
+    getNextPageParam: (last) => last.nextCursor ?? undefined,
+    refetchOnMount: "always",
   });
-  const titles = new Map((list.data?.items ?? []).map((c) => [c.id, c.title]));
+  const read = onceEach(list.data?.pages.flatMap((p) => p.items) ?? []);
+  const things = new Map<string, [SharedByMe, ...SharedByMe[]]>();
+  for (const s of read) {
+    const key = `${s.itemKind}:${s.itemId}`;
+    const its = things.get(key);
+    if (its) its.push(s);
+    else things.set(key, [s]);
+  }
   return (
     <section aria-label="내가 공유한 것">
       <h2>내가 공유한 것</h2>
-      {!mine.data?.length && <p className="muted small">아직 공유한 대화가 없어요.</p>}
-      {mine.data?.map((g) => (
-        <div key={g.id}>
-          <h3>{titles.get(g.id)}</h3>
+      <ListState list={list} none={!read.length && "아직 공유한 것이 없어요."} />
+      {[...things].map(([key, its]) => (
+        <div key={key}>
+          <h3>
+            {its[0].itemKind === "artifact" && "🧩 "}
+            {its[0].title || "(제목 없음)"}
+          </h3>
           <ul className="share-list">
-            {g.items.map((s) => (
+            {its.map((s) => (
               <MyShare key={s.id} s={s} />
             ))}
           </ul>
         </div>
       ))}
+      <MoreButton {...list} />
     </section>
   );
 }
@@ -194,7 +272,7 @@ function ForkBar({ id, d }: { id: string; d: SharedView }) {
   const fork = useMutation({
     mutationFn: () => shares.fork(id),
     onSuccess: async (c) => {
-      await qc.invalidateQueries({ queryKey: CONVERSATIONS_KEY });
+      await rereadQuery(qc, CONVERSATIONS_KEY);
       void navigate(`/c/${encodeURIComponent(c.id)}`);
     },
   });
