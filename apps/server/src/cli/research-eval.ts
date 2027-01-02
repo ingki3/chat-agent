@@ -169,8 +169,13 @@ export async function main(args: string[], seams: Seams = {}): Promise<number> {
     for (const s of signals) process.off(s, stop);
     guard.close();
     await egress.close();
-    if (folderAt(dir) === ours) fs.rmSync(dir, { recursive: true, force: true });
-    else say(`연결용 임시 폴더가 바뀌어 지우지 않았어요: ${dir}`);
+    try {
+      if (folderAt(dir) === ours) fs.rmSync(dir, { recursive: true, force: true });
+      else say(`연결용 임시 폴더가 바뀌어 지우지 않았어요: ${dir}`);
+    } catch {
+      // The run ended as it did: this is told beside it.
+      say(`연결용 임시 폴더를 지우지 못했으니 직접 지워 주세요: ${dir}`);
+    }
     process.chdir(cwd);
   }
 }

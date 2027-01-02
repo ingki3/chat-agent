@@ -641,6 +641,8 @@ describe("compare and check (C3, C6)", () => {
         (b) => report(b, "d"),
       ),
       report("사실이다[1]. — [1].", "d"),
+      // Nor is a number in brackets, as code or as a link's words, something said.
+      ...["`[1]`", "[[1]](https://a.example)[1]"].map((b) => report(`사실이다[1].\n\n${b}`, "d")),
       { ...ok[1]!, report: ok[1]!.report.replace("\n> 줄", "") },
       undefined,
     ]) {
@@ -697,18 +699,52 @@ describe("compare and check (C3, C6)", () => {
       const sources = r.numbering
         .map(({ to }) => `${to}. [x](<https://a.example>)\n   - \`값 7\``)
         .join("\n");
-      return readReport(`# t\n\n> 줄\n\n${r.body}\n\n## 출처\n\n${sources}\n\n## 한계\n`)?.body;
+      return {
+        ...report(""),
+        report: `# t\n\n> 줄\n\n${r.body}\n\n## 출처\n\n${sources}\n\n## 한계\n`,
+      };
     };
+    const both = (w: Written) =>
+      [table([c], [w], [report("사실이다[1].")]), table([c], [report("사실이다[1].")], [w])].map((t) =>
+        t.text.includes("견준 질문 1, 뺀 질문 0"),
+      );
     for (const body of [
       "## 요약\n\n늘었다[1]. 줄었다[1][2]. 근거 없는 말이다.",
       "늘었다.[1] 줄었다. [1] [2]\n\n근거 없는 말이다.",
       "## 시사점\n\n- 환승이 잦은 경우: 늘었다[1][2]\n- **비용:** 줄었다. [2]\n- 27%[1]\n- 근거 없는 말이다.",
       "1. **늘었다.** [1]\n2. “줄었다.”[2]\n\n> 늘었다[1].\n\n**배경**\n\n늘었다[1]!\n이어서 줄었다[2].",
-    ])
-      expect(kept(body), body).toContain("늘었다");
+      // Said as a character reference or as a link's words, and a comment within a line, which the screen shows.
+      "&#45720;었다[1].\n\n- [늘었다](https://a.example)[1]\n- 늘었다&nbsp;[2]",
+      "늘었다[1]. <!-- 메모 -->[2]",
+    ]) {
+      expect(readReport(kept(body).report!)?.body, body).toContain("었다");
+      expect(both(kept(body)), body).toEqual([true, true]);
+    }
     // The app takes out the sentence and keeps its marker.
     expect(cleanReport("늘었다.\n[1]\n줄었다[2].", cites).body).toBe("[1]\n줄었다[2].");
-    expect(kept("늘었다.\n[1]\n줄었다[2].")).toBeUndefined();
+    expect(both(kept("늘었다.\n[1]\n줄었다[2]."))).toEqual([false, false]);
+    // What is written but not shown says nothing: alone, in an item (one within another too), and within a line.
+    const unseen = [
+      "&nbsp;",
+      "&#xFEFF;",
+      "&#160;",
+      "[](https://a.example/7)",
+      "[&nbsp;](https://a.example/7)",
+    ];
+    for (const nothing of unseen)
+      for (const body of [
+        `${nothing}[1]`,
+        `줄었다[2].\n\n- ${nothing}[1]`,
+        `- 줄었다[2].\n    - ${nothing}[1]`,
+        `- 줄었다[2].\n\n    ${nothing}[1]`,
+        `줄었다[2]. ${nothing}[1]`,
+      ]) {
+        expect(cleanReport(body, cites).body, body).toContain(nothing);
+        expect(both(kept(body)), body).toEqual([false, false]);
+      }
+    // A comment that begins a line goes with its marker.
+    expect(cleanReport("<!-- 메모 7 -->[1]", cites).body).toBe("");
+    expect(both(kept("<!-- 메모 7 -->[1]"))).toEqual([false, false]);
   });
 
   it("a word is found whatever its spaces, commas and markers, and where a sentence begins", () => {
@@ -911,6 +947,44 @@ describe("the token and the outside (C8)", () => {
     expect(fs.readFileSync(`${made}/note`, "utf8")).toBe("mine");
     expect(r.out).toContain(`연결용 임시 폴더가 바뀌어 지우지 않았어요: ${made}`);
     expect(r.out).not.toContain(TOKEN);
+  });
+
+  it("the connection's folder that cannot be looked at or deleted: told where it is, and the run ends as it would", async () => {
+    const tmp = at("tmp3");
+    fs.mkdirSync(tmp);
+    vi.stubEnv("TMPDIR", tmp);
+    fs.mkdirSync(at("there"));
+    const cwd = process.cwd();
+    const { lstatSync, rmSync } = fs;
+    const limited = () => fake(() => [{ limit: "한도" }]);
+    for (const broken of ["rmSync", "lstatSync"] as const)
+      for (const [f, model, code, said] of [
+        ["left-done", fake(), 0, "결과 파일: "],
+        ["left-stopped", limited(), 3, "멈춤(usage_limit). 결과 파일: "],
+        ["there", fake(), 2, "결과 폴더를 새로 만들 수 없어요"],
+      ] as const) {
+        let failed = 0;
+        // Of the connection's folder, and only once the run is over (its first look is at the start).
+        const fail = (p: unknown, real: () => unknown) => {
+          if (!String(p).startsWith(`${tmp}/agentlee-run-`) || (broken === "lstatSync" && !failed++))
+            return real();
+          failed = 2;
+          throw Object.assign(new Error("EACCES: made up"), { code: "EACCES" });
+        };
+        const spy = vi.spyOn(fs, broken) as unknown as { mockImplementation(by: unknown): void };
+        spy.mockImplementation((p: string, o: never) =>
+          fail(p, () => (broken === "rmSync" ? rmSync(p, o) : lstatSync(p, o))),
+        );
+        const name = f === "there" ? f : `${f}-${broken}`;
+        const r = await run(["write", at(name)], { adapter: model.adapter, casesDir: ONE });
+        vi.restoreAllMocks();
+        const [left, ...others] = fs.readdirSync(tmp);
+        expect([r.code, failed, others, process.cwd()], name).toEqual([code, 2, [], cwd]);
+        expect(r.out).toContain(said);
+        expect(r.out).toContain(`연결용 임시 폴더를 지우지 못했으니 직접 지워 주세요: ${tmp}/${left}\n`);
+        expect(r.out).not.toContain("EACCES");
+        rmSync(path.join(tmp, left!), { recursive: true });
+      }
   });
 
   it("a model that writes the token out: it is hidden in the file, and in an error", async () => {

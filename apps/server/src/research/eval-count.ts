@@ -1,9 +1,11 @@
 import { sentenceSpans, unitSentences } from "@agentlee/shared";
 import type { EvalCase } from "./eval-run.js";
+import { plainText } from "./report.js";
 
 /**
  * What code can count of a report (#749), from the report as the app stores it. Its own rules on purpose: nothing of
- * the product's checks is used, so a version that changes them is not measured by itself.
+ * the product's checks is used, so a version that changes them is not measured by itself. But one: whether anything is
+ * said beside a marker is asked of the app's `plainText`, as only what is shown tells; it scores nothing, it leaves out.
  */
 const KOREAN = { 천: 1e3, 만: 1e4, 백만: 1e6, 천만: 1e7, 억: 1e8, 조: 1e12 };
 const ENGLISH = { thousand: 1e3, million: 1e6, billion: 1e9, trillion: 1e12 };
@@ -66,7 +68,8 @@ export function readReport(md: string): { body: string; passages: Map<number, st
   const known = markersOf(body).every((n) => passages.get(n)?.length);
   const cited = sentencesOf(body).filter((s) => markersOf(s).length);
   const marked = [...cited, ...body.split("\n").filter((l) => markersOf(l).length)];
-  const alone = marked.some((s) => !/[\p{L}\p{N}]/u.test(s.replace(/\[\d{1,3}\]/g, "")));
+  const shown = (s: string) => plainText(s).replace(/\[\d{1,3}\]/g, "");
+  const alone = marked.some((s) => !/[\p{L}\p{N}]/u.test(shown(s)));
   return known && cited.length && !alone ? { body, passages } : undefined;
 }
 
