@@ -13,6 +13,7 @@ const MAX_MS = 100 * 60_000;
 type Price = { input: string; output: string; cacheRead: string; cacheWrite: string; most: [number, number] };
 const PRICES: Record<string, Price> = {
   "claude-opus-5-6": { input: "4", output: "20", cacheRead: "0.2", cacheWrite: "8", most: [5e5, 15e5] },
+  "claude-sonnet-5-6": { input: "2", output: "10", cacheRead: "0.1", cacheWrite: "4", most: [2e5, 2e5] },
 };
 
 /** What can be counted with: as the app stores it (usage/store.ts). One that is not, and the usage is as good as none. */
