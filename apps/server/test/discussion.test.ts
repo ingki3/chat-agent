@@ -39,7 +39,9 @@ const [COST, TIME, SPACE, AGAINST] = DISCUSSION_FIXTURE.people.map((p) => p.name
   string,
 ];
 const NAMES = [COST, TIME, SPACE, AGAINST];
-const MARK = { 1: DISCUSSION_MARK.first, 2: DISCUSSION_MARK.argue, 3: DISCUSSION_MARK.revise } as const;
+const STAGES = ["first", "ask", "answer", "revise"] as const;
+type Stage = (typeof STAGES)[number];
+const MARK = DISCUSSION_MARK;
 
 /** Short enough to be a name, a word after it too. */
 const nameValue = () => `name-${crypto.randomBytes(6).toString("hex")}`;
@@ -112,8 +114,8 @@ async function start(
     act: (id: string, a: string, body: unknown = {}) => api(owner, "POST", `/api/research/${id}/${a}`, body),
     view: async (id: string, cookie = owner) =>
       DiscussionJob.parse((await api(cookie, "GET", `/api/research/${id}`)).json()),
-    /** The turns sent of one round, in order. */
-    sent: (round: 1 | 2 | 3) => counting.turns.filter((t) => t.startsWith(MARK[round])),
+    /** The turns sent of one stage, in order. */
+    sent: (stage: Stage) => counting.turns.filter((t) => t.startsWith(MARK[stage])),
   };
 }
 type T = Awaited<ReturnType<typeof start>>;
@@ -146,16 +148,26 @@ const textOf = (t: T, messageId: string) =>
   partsOf(t, messageId).flatMap((p) => (p.type === "text" ? [p.text] : []));
 const docsOf = (t: T, c: string) => t.app.artifacts!.list(c);
 const docText = (t: T, c: string) => t.app.artifacts!.version(docsOf(t, c)[0]!.id, 1)!.content;
-const turnOf = (turns: DiscussionTurn[], name: string, round: 1 | 2 | 3) =>
+const turnOf = (turns: DiscussionTurn[], name: string, round: 1 | 3) =>
   turns.find((x) => x.round === round && x.person === `p${NAMES.indexOf(name) + 1}`)!;
-const statuses = (turns: DiscussionTurn[], round: 1 | 2 | 3) =>
-  turns.filter((t) => t.round === round).map((t) => t.status);
-/** The scripted answer, but what `over` gives for a person's text of a round (or the closing). */
-const talk = (over: (who: string, round: 1 | 2 | 3 | "close") => FakeStep[] | undefined) =>
+type Said = Pick<DiscussionJob, "turns" | "asks" | "answers">;
+/** Everyone's text of a stage. */
+const textsOf = (job: Said, stage: Stage) =>
+  stage === "ask"
+    ? job.asks!
+    : stage === "answer"
+      ? job.answers!
+      : job.turns.filter((x) => x.round === (stage === "first" ? 1 : 3));
+const statuses = (job: Said, stage: Stage) => textsOf(job, stage).map((x) => x.status);
+const saidAll = (job: Said) => STAGES.every((s) => statuses(job, s).every((x) => x === "done"));
+/** The checkpoint as it is stored. */
+const stored = (t: T, id: string) => JSON.parse(t.app.research!.get(id)!.state) as Said;
+/** The scripted answer, but what `over` gives for a person's text of a stage (or the closing). */
+const talk = (over: (who: string, stage: Stage | "close", turn: string) => FakeStep[] | undefined) =>
   scripted((x) => {
-    if (x.startsWith(DISCUSSION_MARK.close)) return over("", "close");
-    const round = ([1, 2, 3] as const).find((n) => x.startsWith(MARK[n]));
-    return round && over(/^너의 이름: (.+)$/m.exec(x)![1]!, round);
+    if (x.startsWith(DISCUSSION_MARK.close)) return over("", "close", x);
+    const stage = STAGES.find((n) => x.startsWith(MARK[n]));
+    return stage && over(/^너의 이름: (.+)$/m.exec(x)![1]!, stage, x);
   });
 /** Nothing of a discussion that did not end as done: no document, and its message is the card alone. */
 const expectCardOnly = (t: T, c: string, messageId: string) => {
@@ -231,8 +243,10 @@ describe("토론: the plan (C2, C3)", () => {
       kind: "discussion",
       status: "awaiting_approval",
       clarify: { answer: "세 사람이요" },
-      plan: { title: DISCUSSION_FIXTURE.title, mode: "analyze", estimateMinutes: 5 },
+      plan: { title: DISCUSSION_FIXTURE.title, mode: "analyze", estimateMinutes: 2 },
       turns: [],
+      asks: null,
+      answers: null,
       deadlineAt: null,
       owned: true,
       open: true,
@@ -539,14 +553,14 @@ describe("토론: the plan (C2, C3)", () => {
       expect([r.statusCode, r.json()]).toEqual([400, { error: "invalid_request" }]);
       expect([await t.view(id), t.app.research!.get(id)]).toEqual(before);
     }
-    expect(t.sent(1)).toEqual([]);
+    expect(t.sent("first")).toEqual([]);
     expect(log).not.toContain(value);
     expect(log).not.toContain("research.approved");
     expect(
       (await t.act(id, "approve", { mode: "create", people: edited({ name: "다른 이름" }) })).statusCode,
     ).toBe(200);
     expect((await t.view(id)).plan!.people[0]!.name).toBe("다른 이름");
-    await until(() => t.sent(1).length === 3, "the first thoughts");
+    await until(() => t.sent("first").length === 3, "the first thoughts");
     expect(log).toContain("research.approved");
   });
 
@@ -593,6 +607,8 @@ describe("토론: the plan (C2, C3)", () => {
       { mode: "create", people: [P("하나"), P("하나 "), P("셋", true)] },
       { mode: "create", people: [P("하나\n둘"), P("하나 둘"), P("셋", true)] },
       { mode: "create", people: [P("하나  둘"), P("하나 둘"), P("셋", true)] },
+      { mode: "create", people: [P("하나 @둘"), P("둘"), P("셋", true)] },
+      { mode: "create", people: [P("하나: 둘"), P("둘"), P("셋", true)] },
       { mode: "create", people: [P("하나", true), P("둘"), P("셋", true)] },
       { mode: "create", people: [P("하나"), P("둘"), P("셋")] },
       {
@@ -616,9 +632,9 @@ describe("토론: the plan (C2, C3)", () => {
         { id: "p2", ...P("둘", true) },
         { id: "p3", ...P("셋") },
       ],
-      estimateMinutes: 4,
+      estimateMinutes: 2,
     });
-    expect(job.turns).toHaveLength(9);
+    expect([job.turns.length, job.asks!.length, job.answers!.length]).toEqual([6, 3, 3]);
     expect(job.deadlineAt! - job.approvedAt!).toBe(15 * MIN);
     expect(job.approvedAt).toBe(clock.now());
     expect((await t.act(id, "stop")).json().status).toBe("stopped");
@@ -670,8 +686,8 @@ describe("깊이 조사, beside 토론 (C19)", () => {
   });
 });
 
-describe("토론: the course (C5–C7, C11, C12, C14, C18, C19)", () => {
-  it("three rounds and a closing: who is given what, no tool, the message, the document, the usage, the notice", async () => {
+describe("토론: the course (C5–C7, C11, C12, C14, C18, C19, #721 C1, C7)", () => {
+  it("four stages and a closing: who is given what, no tool, the message, the document, the usage, the notice", async () => {
     const t = await start();
     t.app.memory!.save({ kind: "own", user: t.f.users.owner, doc: "user" } as never, "- 비밀스러운 취향", {
       actorId: t.f.users.owner.id,
@@ -679,29 +695,39 @@ describe("토론: the course (C5–C7, C11, C12, C14, C18, C19)", () => {
     const { c, id, messageId } = await approved(t);
     const row = await statusIs(t.app, id, "done");
     expect(row.result).toBeNull();
-    // Each person once per round, a round only after the one before it, the closing last.
+    // Each person once per stage, a stage only after the one before it, the closing last; nobody asked the last one.
     expect(t.counting.turns.map((x) => x.split("\n")[0])).toEqual([
       DISCUSSION_MARK.plan,
-      ...Array<string>(4).fill(MARK[1]),
-      ...Array<string>(4).fill(MARK[2]),
-      ...Array<string>(4).fill(MARK[3]),
+      ...Array<string>(4).fill(MARK.first),
+      ...Array<string>(4).fill(MARK.ask),
+      ...Array<string>(3).fill(MARK.answer),
+      ...Array<string>(4).fill(MARK.revise),
       DISCUSSION_MARK.close,
     ]);
     const holds = (x: string) =>
-      ([1, 2, 3] as const).flatMap((n) =>
-        NAMES.filter((who) => x.includes(fixtureText(who, n))).map((w) => `${w}${n}`),
-      );
-    for (const n of [1, 2, 3] as const)
+      STAGES.flatMap((n) => NAMES.filter((who) => x.includes(fixtureText(who, n))).map((w) => `${n} ${w}`));
+    const every = (n: Stage, who: string[] = NAMES) => who.map((w) => `${n} ${w}`);
+    const talked = [...every("ask", [COST, TIME, AGAINST]), ...every("answer", [COST, TIME, SPACE])];
+    const askers: Record<string, string[]> = { [COST]: [TIME, AGAINST], [TIME]: [COST], [SPACE]: [TIME] };
+    for (const n of STAGES)
       for (const [i, x] of t.sent(n).entries()) {
         const me = NAMES[i]!;
         expect(x).toContain(`너의 이름: ${me}\n`);
         expect(x.includes("반대를 맡았다")).toBe(me === AGAINST);
         expect(holds(x)).toEqual(
-          n === 1 ? [] : n === 2 ? NAMES.map((w) => `${w}1`) : [`${me}1`, ...NAMES.map((w) => `${w}2`)],
+          {
+            first: [],
+            ask: every("first"),
+            answer: [`first ${me}`, ...every("ask", askers[me] ?? [])],
+            revise: [`first ${me}`, ...talked],
+          }[n],
         );
-        if (n === 1) for (const other of NAMES) expect(x.includes(other)).toBe(other === me);
+        if (n === "first") for (const other of NAMES) expect(x.includes(other)).toBe(other === me);
       }
-    expect(holds(t.counting.turns.at(-1)!)).toHaveLength(12);
+    const last = t.counting.turns.at(-1)!;
+    expect(holds(last)).toEqual([...every("first"), ...talked, ...every("revise")]);
+    for (const w of NAMES)
+      expect(last).toContain(`처음: ${w}의 처음 한 줄\n지금: ${w}의 지금 한 줄\n달라진 점: `);
     // No tool at any step; the usual instructions without 자료 조사 모드's or the owner's own memory.
     for (const ctx of t.fake.contexts) {
       expect(ctx.tools).toEqual([]);
@@ -721,14 +747,34 @@ describe("토론: the course (C5–C7, C11, C12, C14, C18, C19)", () => {
     ]);
     const job = await t.view(id);
     expect(job).toMatchObject({ status: "done", closing: true, document: true, errorCode: null });
-    expect(job.turns.every((x) => x.status === "done")).toBe(true);
+    expect(saidAll(job)).toBe(true);
     expect(turnOf(job.turns, COST, 3)).toMatchObject({
       changed: "",
       objection: "",
-      line: `${COST}의 3번째 한 줄`,
+      line: `${COST}의 지금 한 줄`,
     });
+    expect(turnOf(job.turns, COST, 1).line).toBe(`${COST}의 처음 한 줄`);
+    const q = (to: string, who: string) => `@${to}: ${fixtureText(who, "ask")}`;
+    expect(job.asks!.map((a) => a.parts)).toEqual([
+      [{ to: ["p2"], text: q(TIME, COST) }],
+      [
+        { to: ["p1"], text: q(COST, TIME) },
+        { to: ["p3"], text: q(SPACE, TIME) },
+      ],
+      [{ to: [], text: "물을 것이 없어요." }],
+      [{ to: ["p1"], text: q(COST, AGAINST) }],
+    ]);
+    expect(job.answers!.map((a) => a.parts)).toEqual([
+      [
+        { q: "p2-1", text: `답 1: ${fixtureText(COST, "answer")}` },
+        { q: "p4-1", text: `답 2: ${fixtureText(COST, "answer")}` },
+      ],
+      [{ q: "p1-1", text: fixtureText(TIME, "answer") }],
+      [{ q: "p2-2", text: fixtureText(SPACE, "answer") }],
+      [],
+    ]);
     expect(turnOf(job.turns, AGAINST, 3).objection).toBe(`${AGAINST}은 선반을 사는 데 반대해요.`);
-    expect(turnOf(job.turns, TIME, 1).body).toBe(fixtureText(TIME, 1));
+    expect(turnOf(job.turns, TIME, 1).body).toBe(fixtureText(TIME, "first"));
     // The document: a plain markdown one by its name — not a 깊이 조사 report — with every text, read and downloaded.
     expect(doc!.title).toBe(`토론 기록 — ${DISCUSSION_FIXTURE.title}`);
     const detail = (await t.api(t.owner, "GET", `/api/artifacts/${doc!.id}`)).json();
@@ -737,11 +783,14 @@ describe("토론: the course (C5–C7, C11, C12, C14, C18, C19)", () => {
     const md = (await t.api(t.owner, "GET", `/a/${doc!.id}/v/1/download`)).body;
     const html = (await t.api(t.owner, "GET", `/a/${doc!.id}/v/1/download?format=html`)).body;
     expect(html).toContain("<!doctype html>");
-    for (const file of [md, html])
+    for (const file of [md, html]) {
       for (const x of job.turns) {
         expect(file).toContain(x.body);
         expect(file).toContain(x.objection);
       }
+      for (const x of [...job.asks!, ...job.answers!].flatMap((a): { text: string }[] => a.parts))
+        expect(file).toContain(x.text);
+    }
     expect(md.trimEnd().endsWith(readClosing(DISCUSSION_FIXTURE.closing)!)).toBe(true);
     // Its own usage, one run per step.
     const usage = t.db.$client
@@ -752,7 +801,9 @@ describe("토론: the course (C5–C7, C11, C12, C14, C18, C19)", () => {
       [
         `discussion:${id}:plan`,
         `discussion:${id}:close`,
-        ...[1, 2, 3].flatMap((n) => [1, 2, 3, 4].map((p) => `discussion:${id}:${n}:p${p}`)),
+        ...STAGES.flatMap((n) =>
+          (n === "answer" ? [1, 2, 3] : [1, 2, 3, 4]).map((p) => `discussion:${id}:${n}:p${p}`),
+        ),
       ].sort(),
     );
     const notices = t.app.notifications!.list(t.f.users.owner.id).items;
@@ -762,15 +813,15 @@ describe("토론: the course (C5–C7, C11, C12, C14, C18, C19)", () => {
   });
 
   it("at most three write at once, and a youth account's guideline goes to every step", async () => {
-    const t = await start({ script: talk((_, n) => (n === 1 ? [{ gate: "d-three" }] : undefined)) });
+    const t = await start({ script: talk((_, n) => (n === "first" ? [{ gate: "d-three" }] : undefined)) });
     t.app.users!.setYouth(t.f.users.owner.id, true);
     const { id } = await approved(t);
-    await until(() => t.sent(1).length === 3, "three first thoughts");
+    await until(() => t.sent("first").length === 3, "three first thoughts");
     await new Promise((r) => setTimeout(r, 30));
-    expect(t.sent(1)).toHaveLength(3);
-    expect(statuses((await t.view(id)).turns, 1)).toEqual(["running", "running", "running", "waiting"]);
+    expect(t.sent("first")).toHaveLength(3);
+    expect(statuses(await t.view(id), "first")).toEqual(["running", "running", "running", "waiting"]);
     releaseGate("d-three");
-    await until(() => t.sent(1).length === 4, "the fourth");
+    await until(() => t.sent("first").length === 4, "the fourth");
     releaseGate("d-three");
     // A gate alone writes nothing: nobody has a first thought.
     expect((await statusIs(t.app, id, "failed")).errorCode).toBe("no_findings");
@@ -811,7 +862,7 @@ describe("토론: the course (C5–C7, C11, C12, C14, C18, C19)", () => {
   it("a tool the model names is not run", async () => {
     const t = await start({
       script: talk((who, n) =>
-        who === COST && n === 1
+        who === COST && n === "first"
           ? [{ tool: "mcp__agentlee__web_search", ms: 1, input: { query: "q" } }, { text: "찾아봤어요. 끝." }]
           : undefined,
       ),
@@ -827,18 +878,11 @@ describe("토론: the course (C5–C7, C11, C12, C14, C18, C19)", () => {
   it("the card is told of a text only once it is saved; one that cannot be saved ends the job", async () => {
     const t = await start({
       script: talk((who, n) =>
-        n === 1 && who === AGAINST ? [{ gate: "d-save" }, { text: "끝." }] : undefined,
+        n === "first" && who === AGAINST ? [{ gate: "d-save" }, { text: "끝." }] : undefined,
       ),
     });
     const { c, id, messageId } = await approved(t);
-    await until(
-      () =>
-        statuses(
-          DiscussionJob.shape.turns.parse(JSON.parse(t.app.research!.get(id)!.state).turns),
-          1,
-        ).join() === "done,done,done,running",
-      "three saved",
-    );
+    await until(() => statuses(stored(t, id), "first").join() === "done,done,done,running", "three saved");
     const seen: string[] = [];
     const off = t.app.research!.subscribe(id, () => seen.push(t.app.research!.get(id)!.state));
     vi.spyOn(ResearchStore.prototype, "update").mockImplementationOnce(function (this: ResearchStore) {
@@ -850,8 +894,8 @@ describe("토론: the course (C5–C7, C11, C12, C14, C18, C19)", () => {
     expect(failed.errorCode).toBe("runtime_error");
     // Told of the end alone, the three texts as they were; the fourth never.
     expect(seen).toHaveLength(1);
-    expect(statuses((await t.view(id)).turns, 1)).toEqual(["done", "done", "done", "missing"]);
-    expect(t.sent(2)).toHaveLength(0);
+    expect(statuses(await t.view(id), "first")).toEqual(["done", "done", "done", "missing"]);
+    expect(t.sent("ask")).toHaveLength(0);
     expectCardOnly(t, c, messageId);
   });
 });
@@ -872,8 +916,8 @@ describe("토론: a text is not begun unless it is saved as begun (C12, C17)", (
     });
     await t.act(id, "approve");
     expect((await statusIs(t.app, id, "failed", "done")).errorCode).toBe("runtime_error");
-    expect([refused, t.sent(1).length]).toEqual([1, 0]);
-    expect(statuses((await t.view(id)).turns, 1)).toEqual(Array(4).fill("missing"));
+    expect([refused, t.sent("first").length]).toEqual([1, 0]);
+    expect(statuses(await t.view(id), "first")).toEqual(Array(4).fill("waiting"));
     expectCardOnly(t, c, messageId);
   });
 });
@@ -890,20 +934,20 @@ describe("토론: what was cut off is not written (C15)", () => {
     const clock = new ManualClock();
     const t = await start({
       clock,
-      script: talk((who, n) => (n === 1 && who !== COST ? cut(how) : undefined)),
+      script: talk((who, n) => (n === "first" && who !== COST ? cut(how) : undefined)),
     });
     const { c, id, messageId } = await approved(t);
     if (how === HOLD) {
-      await until(() => t.sent(1).length === 4, "all four");
+      await until(() => t.sent("first").length === 4, "all four");
       await new Promise((r) => setTimeout(r, 20));
       clock.advance(3 * MIN);
     }
     const row = await statusIs(t.app, id, "failed");
     expect(row.errorCode).toBe(code);
     const job = await t.view(id);
-    expect(statuses(job.turns, 1)).toEqual(["done", "missing", "missing", "missing"]);
+    expect(statuses(job, "first")).toEqual(["done", "missing", "missing", "missing"]);
     expect(JSON.stringify(job)).not.toContain("여기까지 쓰다가");
-    expect(t.sent(2)).toHaveLength(0);
+    expect(t.sent("ask")).toHaveLength(0);
     // What was written stays on the card; no document, no closing.
     expectCardOnly(t, c, messageId);
     const [n] = t.app.notifications!.list(t.f.users.owner.id).items;
@@ -913,21 +957,27 @@ describe("토론: what was cut off is not written (C15)", () => {
   it("two finished and the others cut off: it goes on without them, and says who", async () => {
     const t = await start({
       script: talk((who, n) =>
-        (n === 1 && (who === SPACE || who === AGAINST)) || (n === 2 && who === TIME) ? cut(ERROR) : undefined,
+        (n === "first" && (who === SPACE || who === AGAINST)) || (n === "ask" && who === TIME)
+          ? cut(ERROR)
+          : undefined,
       ),
     });
     const { c, id } = await approved(t);
     await statusIs(t.app, id, "done");
-    const { turns } = await t.view(id);
-    expect([1, 2, 3].map((n) => statuses(turns, n as 1))).toEqual([
+    const job = await t.view(id);
+    expect(STAGES.map((n) => statuses(job, n))).toEqual([
       ["done", "done", "missing", "missing"],
       ["done", "missing", "missing", "missing"],
       ["done", "done", "missing", "missing"],
+      ["done", "done", "missing", "missing"],
     ]);
-    expect([t.sent(2).length, t.sent(3).length]).toEqual([2, 2]);
+    expect(STAGES.map((n) => t.sent(n).length)).toEqual([4, 2, 1, 2]);
+    // Who is out is nobody to ask.
+    expect(t.sent("ask")[0]).toContain(`\n@${TIME}: `);
+    for (const gone of [SPACE, AGAINST]) expect(t.sent("ask")[0]).not.toContain(gone);
     const md = docText(t, c);
-    expect(md).toContain(`- \`${SPACE}\`: 첫 생각을 쓰지 못해 뒤에서 빠졌어요.`);
-    expect(md).toContain(`- \`${TIME}\`: ‘서로 따진 것’을 쓰지 못했어요.`);
+    expect(md).toContain(`- \`${SPACE}\`: 첫 의견을 쓰지 못해 뒤에서 빠졌어요.`);
+    expect(md).toContain(`- \`${TIME}\`: ‘묻기’를 쓰지 못했어요.`);
     expect(md).not.toContain("여기까지 쓰다가");
   });
 
@@ -946,7 +996,7 @@ describe("토론: what was cut off is not written (C15)", () => {
         url: "/c/x",
         discussion: true,
       }).body,
-    ).toBe("토론을 마치지 못했어요: 주제 — 첫 생각을 두 편 이상 쓰지 못했어요");
+    ).toBe("토론을 마치지 못했어요: 주제 — 첫 의견을 두 편 이상 쓰지 못했어요");
   });
 
   it("three minutes before the deadline what is being written stops, and it is summed up", async () => {
@@ -954,33 +1004,28 @@ describe("토론: what was cut off is not written (C15)", () => {
     const t = await start({
       clock,
       script: talk((who, n) =>
-        n === 3
+        n === "revise"
           ? cut(HOLD)
-          : n === 1 && who === COST
+          : n === "first" && who === COST
             ? [{ gate: "d-slow" }, { text: "늦게. 끝." }]
             : undefined,
       ),
     });
     const { id } = await approved(t);
-    await until(() => t.sent(1).length === 4, "all four");
-    await until(
-      () =>
-        statuses(JSON.parse(t.app.research!.get(id)!.state).turns, 1).filter((s) => s === "done").length ===
-        3,
-      "three",
-    );
+    await until(() => t.sent("first").length === 4, "all four");
+    await until(() => statuses(stored(t, id), "first").filter((s) => s === "done").length === 3, "three");
     // The server was away most of the time: 1 minute is left before the last three.
     clock.shiftWall(11 * MIN);
     releaseGate("d-slow");
-    await until(() => t.sent(3).length === 3, "three revising");
+    await until(() => t.sent("revise").length === 3, "three revising");
     await new Promise((r) => setTimeout(r, 20));
     clock.advance(MIN);
     const row = await statusIs(t.app, id, "done");
     expect(row.endedAt! - row.approvedAt!).toBeLessThanOrEqual(13 * MIN);
     const job = await t.view(id);
     // The fourth had no time to start.
-    expect(t.sent(3)).toHaveLength(3);
-    expect(statuses(job.turns, 3)).toEqual(Array(4).fill("missing"));
+    expect(t.sent("revise")).toHaveLength(3);
+    expect(statuses(job, "revise")).toEqual(Array(4).fill("missing"));
     expect([job.closing, job.document]).toEqual([true, true]);
   });
 
@@ -1047,7 +1092,7 @@ describe("토론: the end is all of it or none (C14)", () => {
     const row = await statusIs(t.app, id, "failed");
     expect(row.errorCode).toBe("runtime_error");
     expectCardOnly(t, c, messageId);
-    expect((await t.view(id)).turns.every((x) => x.status === "done")).toBe(true);
+    expect(saidAll(await t.view(id))).toBe(true);
   });
 
   it.each(["runtime_changed", "not_allowed", "no_connection"] as const)(
@@ -1055,11 +1100,11 @@ describe("토론: the end is all of it or none (C14)", () => {
     async (code) => {
       const t = await start({
         script: talk((who, n) =>
-          n === 3 && who === AGAINST ? [{ gate: `d-last-${code}` }, { text: "끝." }] : undefined,
+          n === "revise" && who === AGAINST ? [{ gate: `d-last-${code}` }, { text: "끝." }] : undefined,
         ),
       });
       const { c, id, messageId } = await approved(t);
-      await until(() => t.sent(3).length === 4, "the last text");
+      await until(() => t.sent("revise").length === 4, "the last text");
       if (code === "runtime_changed")
         t.app.conversations!.setSettings(c, {
           runtime: "codex",
@@ -1072,7 +1117,7 @@ describe("토론: the end is all of it or none (C14)", () => {
       const row = await statusIs(t.app, id, "failed", "done");
       expect([row.status, row.errorCode]).toEqual(["failed", code]);
       expect(t.counting.turns.filter((x) => x.startsWith(DISCUSSION_MARK.close))).toEqual([]);
-      expect((await t.view(id)).turns.every((x) => x.status === "done")).toBe(true);
+      expect(saidAll(await t.view(id))).toBe(true);
       expectCardOnly(t, c, messageId);
     },
   );
@@ -1088,7 +1133,7 @@ describe("토론: the end is all of it or none (C14)", () => {
     await t.app.research!.idle();
     const job = await t.view(id);
     expect([job.status, job.document]).toEqual(["stopped", false]);
-    expect(job.turns.every((x) => x.status === "done" && x.body)).toBe(true);
+    expect(saidAll(job) && job.turns.every((x) => x.body)).toBe(true);
     expectCardOnly(t, c, messageId);
     expect(t.app.notifications!.list(t.f.users.owner.id).items[0]!.body).toContain("중지했어요");
   });
@@ -1102,17 +1147,14 @@ describe("토론: a restart (C16)", () => {
       db,
       clock,
       script: talk((who, n) =>
-        n === 2 && who !== COST
+        n === "ask" && who !== COST
           ? [{ text: "쓰던 글" }, { usage: { inputTokens: 7, outputTokens: 1 } }, { gate: "d-restart" }]
           : undefined,
       ),
     });
     const { c, id } = await approved(t1);
-    await until(() => t1.sent(2).length === 4, "the second round");
-    await until(
-      () => statuses(JSON.parse(t1.app.research!.get(id)!.state).turns, 2)[0] === "done",
-      "one saved",
-    );
+    await until(() => t1.sent("ask").length === 4, "asking");
+    await until(() => statuses(stored(t1, id), "ask")[0] === "done", "one saved");
     await new Promise((r) => setTimeout(r, 30));
     await t1.app.close();
     const before = t1.app.research!.get(id)!;
@@ -1120,18 +1162,18 @@ describe("토론: a restart (C16)", () => {
     const clock2 = new ManualClock(clock.now() + 2 * MIN);
     const t2 = await start({ db, clock: clock2, family: t1.f });
     const after = await statusIs(t2.app, id, "done");
-    expect([t2.sent(1).length, t2.sent(2).length, t2.sent(3).length]).toEqual([0, 3, 4]);
+    expect(STAGES.map((n) => t2.sent(n).length)).toEqual([0, 3, 3, 4]);
     expect([after.deadlineAt, after.approvedAt]).toEqual([before.deadlineAt, before.approvedAt]);
-    const saved = (row: typeof before) =>
-      (JSON.parse(row.state).turns as DiscussionTurn[]).filter(
-        (x) => x.round === 1 || (x.round === 2 && x.person === "p1"),
-      );
+    const saved = (row: typeof before) => {
+      const s = JSON.parse(row.state) as Said;
+      return [textsOf(s, "first"), s.asks![0]];
+    };
     expect(saved(after)).toEqual(saved(before));
     expect(after.state).not.toContain("쓰던 글");
     expect(docsOf(t2, c)).toHaveLength(1);
     const runs = db.$client
       .prepare("select count(*) as n from usage_records where run_id like ?")
-      .get(`discussion:${id}:2:p2:%`) as { n: number };
+      .get(`discussion:${id}:ask:p2:%`) as { n: number };
     expect(runs.n).toBe(2);
   });
 
@@ -1145,11 +1187,11 @@ describe("토론: a restart (C16)", () => {
     await until(() => t1.counting.turns.at(-1)!.startsWith(DISCUSSION_MARK.close), "the closing");
     await t1.app.close();
     expect(docsOf(t1, c)).toHaveLength(0);
-    const before = JSON.parse(t1.app.research!.get(id)!.state).turns;
+    const before = stored(t1, id);
     const t2 = await start({ db, family: t1.f });
-    const after = await statusIs(t2.app, id, "done");
+    await statusIs(t2.app, id, "done");
     expect(t2.counting.turns.map((x) => x.split("\n")[0])).toEqual([DISCUSSION_MARK.close]);
-    expect(JSON.parse(after.state).turns).toEqual(before);
+    expect(stored(t2, id)).toEqual({ ...before, closing: true, document: true });
     expect(textOf(t2, messageId)).toEqual([readClosing(DISCUSSION_FIXTURE.closing)]);
     expect(docsOf(t2, c)).toHaveLength(1);
   });
@@ -1159,15 +1201,20 @@ describe("토론: a restart (C16)", () => {
     register(value);
     const part = value.slice(0, 16);
     const db = createTestDb();
-    const script = (hold: 2 | 3 | "close" | undefined) =>
-      talk((who, n) =>
+    const script = (hold: Stage | "close" | undefined) =>
+      talk((who, n, turn) =>
         n === hold
           ? [{ gate: `d-same-${n}` }]
           : n === "close"
             ? undefined
             : [
                 {
-                  text: `${who} 글 ${n}. ${part}\n${n === 3 ? `바꾼 것: ${part}\n남는 반대: 자리 ${part}\n` : ""}한 줄: 줄 ${part}`,
+                  text:
+                    n === "ask"
+                      ? `${/^(@.+: )$/m.exec(turn)![1]}${who}이 묻는다 ${part}`
+                      : n === "answer"
+                        ? `${who} 글 ${n}. ${part}`
+                        : `${who} 글 ${n}. ${part}\n${n === "revise" ? `달라진 점: ${part}\n남는 반대: 자리 ${part}\n` : ""}한 줄: 줄 ${part}`,
                 },
               ],
       );
@@ -1175,54 +1222,58 @@ describe("토론: a restart (C16)", () => {
       await until(() => t.counting.turns.filter((x) => x.startsWith(mark)).length >= count, mark);
       return t.counting.turns.filter((x) => x.startsWith(mark)).slice(0, count);
     };
-    let t = await start({ db, script: script(2) });
+    let t = await start({ db, script: script("ask") });
     const { id } = await begin(t, `부엌 ${part}`);
     await statusIs(t.app, id, "awaiting_approval");
     await t.act(id, "approve");
     for (const [mark, count, next] of [
-      [MARK[2], 3, 3],
-      [MARK[3], 3, "close"],
-      [DISCUSSION_MARK.close, 1, undefined],
+      ["ask", 3, "answer"],
+      ["answer", 2, "revise"],
+      ["revise", 3, "close"],
+      ["close", 1, undefined],
     ] as const) {
-      const before = await given(t, mark, count);
-      const saved = JSON.parse(t.app.research!.get(id)!.state).turns as DiscussionTurn[];
-      for (const x of saved.filter((y) => y.status === "done" && y.round === (mark === MARK[2] ? 1 : 2)))
+      const before = await given(t, MARK[mark], count);
+      const s = stored(t, id);
+      for (const x of mark === "ask" || mark === "close" ? s.turns.filter((y) => y.status === "done") : [])
         for (const turn of before) expect(turn).toContain(`\n${x.body}\n`);
+      for (const x of mark === "ask" || mark === "answer" ? [] : [...s.asks!, ...s.answers!])
+        for (const { text } of x.parts) for (const turn of before) expect(turn).toContain(`\n${text}\n`);
       for (const turn of before) expect(turn).not.toContain(part);
       await t.app.close();
       t = await start({ db, script: script(next), family: t.f });
-      expect(await given(t, mark, count)).toEqual(before);
+      expect(await given(t, MARK[mark], count)).toEqual(before);
     }
     await statusIs(t.app, id, "done");
   });
 
-  it("a value registered while a round is written is in nothing the next one is given", async () => {
+  it("a value registered while a stage is written is in nothing the next one is given", async () => {
     const late = `late-${crypto.randomBytes(12).toString("hex")}`;
     const t = await start({
       script: talk((who, n) =>
-        n === 1 && who === AGAINST ? [{ gate: "d-late" }, { text: "끝." }] : undefined,
+        n === "first" && who === AGAINST ? [{ gate: "d-late" }, { text: "끝." }] : undefined,
       ),
     });
     const { id } = await begin(t);
     await statusIs(t.app, id, "awaiting_approval");
     const people = DISCUSSION_FIXTURE.people.map((p) => ({ ...p, care: `${p.care} ${late} 뒤` }));
     await t.act(id, "approve", { mode: "analyze", people });
-    await until(() => t.sent(1).length === 4, "the last first thought");
+    await until(() => t.sent("first").length === 4, "the last first thought");
     register(late);
     releaseGate("d-late");
     await statusIs(t.app, id, "done");
-    expect(statuses((await t.view(id)).turns, 2)).toEqual(Array(4).fill("done"));
-    for (const turn of [...t.sent(2), ...t.sent(3)]) expect(turn).not.toContain(late);
+    expect(statuses(await t.view(id), "ask")).toEqual(Array(4).fill("done"));
+    for (const turn of [...t.sent("ask"), ...t.sent("answer"), ...t.sent("revise")])
+      expect(turn).not.toContain(late);
   });
 
   it("not even the failure could be saved: the next start goes on from what was", async () => {
     const db = createTestDb();
     const t1 = await start({
       db,
-      script: talk((_, n) => (n === 2 ? [{ gate: "d-db" }, { text: "글." }] : undefined)),
+      script: talk((_, n) => (n === "ask" ? [{ gate: "d-db" }, { text: "글." }] : undefined)),
     });
     const { id } = await approved(t1);
-    await until(() => t1.sent(2).length === 3, "the second round");
+    await until(() => t1.sent("ask").length === 3, "asking");
     const writes = failingWrites();
     writes.on = true;
     releaseGate("d-db");
@@ -1232,13 +1283,553 @@ describe("토론: a restart (C16)", () => {
     writes.on = false;
     const t2 = await start({ db, family: t1.f });
     await statusIs(t2.app, id, "done");
-    expect([t2.sent(1).length, t2.sent(2).length]).toEqual([0, 4]);
+    expect([t2.sent("first").length, t2.sent("ask").length]).toEqual([0, 4]);
+  });
+});
+
+describe("토론: asking and answering (#721)", () => {
+  const edited = (...names: string[]) => ({
+    mode: "analyze",
+    people: DISCUSSION_FIXTURE.people.map((p, i) => ({ ...p, name: names[i] ?? p.name })),
+  });
+  /** Approved with these names in place of the first ones. */
+  async function named(t: T, ...names: string[]) {
+    const d = await begin(t);
+    await statusIs(t.app, d.id, "awaiting_approval");
+    expect((await t.act(d.id, "approve", edited(...names))).statusCode).toBe(200);
+    return d;
+  }
+  /** What `who` was given to answer, of these turns: asked once, no more and no less. */
+  const answering = (sent: string[], who: string) => {
+    const its = sent.filter((x) => x.includes(`너의 이름: ${who}\n`));
+    expect(its, who).toHaveLength(1);
+    return its[0]!;
+  };
+
+  it("a question is given to who it names alone; what is sent to nobody is still everyone's to read (C1–C3, C5)", async () => {
+    const text = `먼저 한마디.\n@${TIME}: 첫 물음\n@${AGAINST}에게: 두 번째 물음\n이어서\n@없는 사람: 세 번째 물음\n@${COST}: 나에게`;
+    const t = await start({
+      script: talk((who, n) =>
+        n === "ask" ? [{ text: who === COST ? text : "물을 것이 없어요." }] : undefined,
+      ),
+    });
+    const { c, id } = await approved(t);
+    await statusIs(t.app, id, "done");
+    expect((await t.view(id)).asks![0]).toEqual({
+      person: "p1",
+      status: "done",
+      parts: [
+        { to: [], text: "먼저 한마디." },
+        { to: ["p2"], text: `@${TIME}: 첫 물음` },
+        { to: ["p4"], text: `@${AGAINST}에게: 두 번째 물음\n이어서` },
+        { to: [], text: "@없는 사람: 세 번째 물음" },
+        { to: [], text: `@${COST}: 나에게` },
+      ],
+    });
+    const SAID = ["먼저 한마디", "첫 물음", "두 번째 물음", "세 번째 물음", "나에게"];
+    const holds = (x: string) => SAID.filter((s) => x.includes(s));
+    expect(t.sent("answer").map(holds)).toEqual([["첫 물음"], ["두 번째 물음"]]);
+    expect(answering(t.sent("answer"), AGAINST)).toContain(
+      `질문 1 (${COST}): @${AGAINST}에게: 두 번째 물음\n이어서`,
+    );
+    for (const x of [...t.sent("revise"), t.counting.turns.at(-1)!, docText(t, c)])
+      expect(holds(x)).toEqual(SAID);
+  });
+
+  it.each(["①", "·", "1)", "가.", "**", "- ", "> ", "저는 ", "＠"])(
+    "a line with an `@` after %j: who was asked above it is not given it, nor what follows (C2, C3)",
+    async (before) => {
+      const line = `${before}@${AGAINST}: 두 번째 물음`;
+      const t = await start({
+        script: talk((who, n) =>
+          n === "ask"
+            ? [{ text: who === COST ? `@${TIME}: 첫 물음\n${line}\n세 번째 줄` : "물을 것이 없어요." }]
+            : undefined,
+        ),
+      });
+      const { c, id } = await approved(t);
+      await statusIs(t.app, id, "done");
+      expect(t.sent("answer")).toHaveLength(1);
+      const given = answering(t.sent("answer"), TIME);
+      expect(given).toContain("첫 물음");
+      for (const s of ["두 번째 물음", "세 번째 줄"]) expect(given).not.toContain(s);
+      // … and it stands as it was written, for everyone.
+      expect((await t.view(id)).asks![0]!.parts[1]).toEqual({ to: [], text: `${line}\n세 번째 줄` });
+      expect(docText(t, c)).toContain(`${line}\n세 번째 줄`);
+    },
+  );
+
+  it("nobody asks: nobody answers, and it goes on (C3, C4)", async () => {
+    const t = await start({
+      script: talk((_, n) => (n === "ask" ? [{ text: "물을 것이 없어요." }] : undefined)),
+    });
+    const { c, id } = await approved(t);
+    await statusIs(t.app, id, "done");
+    expect(STAGES.map((n) => t.sent(n).length)).toEqual([4, 4, 0, 4]);
+    const job = await t.view(id);
+    expect(job.answers).toEqual(job.answers!.map((a) => ({ ...a, status: "done", parts: [] })));
+    expect(docText(t, c).match(/아무에게도 묻지 않았어요/g)).toHaveLength(4);
+  });
+
+  it("the first line is the one saved with the first opinion, whatever is written after it (C6)", async () => {
+    const t = await start({ script: talk((_, n) => (n === "ask" ? [{ gate: "d-line" }] : undefined)) });
+    const { id } = await approved(t);
+    await until(() => t.sent("ask").length === 3, "asking");
+    const firsts = textsOf(stored(t, id), "first");
+    releaseGate("d-line");
+    await until(() => t.sent("ask").length === 4, "the fourth");
+    releaseGate("d-line");
+    await statusIs(t.app, id, "done");
+    expect(textsOf(stored(t, id), "first")).toEqual(firsts);
+  });
+
+  it("two names that have become one while it is asked: sent to neither (C3)", async () => {
+    const [a, b] = [nameValue(), nameValue()];
+    const t = await start({
+      script: talk((who, n) =>
+        n === "ask" && who === AGAINST ? [{ gate: "d-names" }, { text: `@${a}: 누구에게` }] : undefined,
+      ),
+    });
+    const { id } = await named(t, a, b);
+    await until(() => t.sent("ask").length === 4, "asking");
+    register(a);
+    register(b);
+    releaseGate("d-names");
+    await statusIs(t.app, id, "done");
+    expect((await t.view(id)).asks![3]!.parts).toEqual([{ to: [], text: `@${KNOWN_PLACEHOLDER}: 누구에게` }]);
+    for (const x of t.sent("answer")) expect(x).not.toContain("누구에게");
+  });
+
+  it("the names in what is asked are masked as a first opinion is (C3, C10)", async () => {
+    const [name, value] = [nameValue(), `: 값 ${nameValue()}`];
+    const t = await start({
+      script: talk((who, n) =>
+        n !== "ask"
+          ? undefined
+          : who === SPACE
+            ? [{ text: `@가${value}: 첫 물음` }]
+            : who === AGAINST
+              ? [{ gate: "d-name" }, { text: `@${name}: 두 번째 물음` }]
+              : [{ text: "물을 것이 없어요." }],
+      ),
+    });
+    register(value);
+    const d = await begin(t);
+    await statusIs(t.app, d.id, "awaiting_approval");
+    const people = ["가", `가${KNOWN_PLACEHOLDER}`, SPACE, AGAINST, name];
+    const body = {
+      mode: "analyze",
+      people: people.map((n, i) => ({ name: n, care: `값 ${i}`, against: n === AGAINST })),
+    };
+    expect((await t.act(d.id, "approve", body)).statusCode).toBe(200);
+    await until(() => t.sent("ask").length === 5, "asking");
+    register(name);
+    releaseGate("d-name");
+    await statusIs(t.app, d.id, "done");
+    expect((await t.view(d.id)).asks!.slice(2, 4).map((a) => a.parts)).toEqual([
+      [{ to: [], text: `@가${KNOWN_PLACEHOLDER}: 첫 물음` }],
+      [{ to: [], text: `@${KNOWN_PLACEHOLDER}: 두 번째 물음` }],
+    ]);
+    expect(t.sent("answer")).toHaveLength(0);
+  });
+
+  it("who is given a question, and which one an answer is to, is as it was written, or nobody and none (C3, C4, C10)", async () => {
+    const [one, other] = ["가나다라마바사", "아자차카타파하"];
+    const t = await start({
+      script: talk((who, n) =>
+        n === "ask"
+          ? [
+              {
+                text:
+                  { [SPACE]: `@${one}님: 첫 물음`, [AGAINST]: `@${other}님: 두 번째 물음` }[who] ??
+                  "물을 것이 없어요.",
+              },
+            ]
+          : n === "answer"
+            ? [{ text: "답 1: 첫 답\n답 12345678: 남는 말" }]
+            : undefined,
+      ),
+    });
+    for (const v of [`${one}님`, `${other}님 뒤의 글자`, "1234567890123"]) register(v);
+    const d = await begin(t);
+    await statusIs(t.app, d.id, "awaiting_approval");
+    const people = [one, KNOWN_PLACEHOLDER, other, AGAINST, SPACE];
+    const body = {
+      mode: "analyze",
+      people: people.map((n, i) => ({ name: n, care: `값 ${i}`, against: n === AGAINST })),
+    };
+    expect((await t.act(d.id, "approve", body)).statusCode).toBe(200);
+    await statusIs(t.app, d.id, "done");
+    const job = await t.view(d.id);
+    expect(job.asks!.slice(3).map((a) => a.parts)).toEqual([
+      [{ to: ["p3"], text: `@${other}님: 두 번째 물음` }],
+      [{ to: [], text: `@${KNOWN_PLACEHOLDER}: 첫 물음` }],
+    ]);
+    expect(t.sent("answer")).toHaveLength(1);
+    expect(answering(t.sent("answer"), other)).toContain("두 번째 물음");
+    expect(t.sent("answer")[0]).not.toContain("첫 물음");
+    expect(job.answers![2]!.parts).toEqual([
+      { q: "p4-1", text: "답 1: 첫 답" },
+      { q: null, text: "답 12345678: 남는 말" },
+    ]);
+  });
+
+  it.each(["going on", "started again"])(
+    "… once it is asked, %s: it goes to who it was asked of (C4, C10)",
+    async (how) => {
+      const [a, b] = [nameValue(), nameValue()];
+      const db = createTestDb();
+      const gate = `d-asked-${how}`;
+      const script = talk((who, n) =>
+        n === "ask"
+          ? who === SPACE
+            ? [{ text: `@${b}: 두 번째에게 묻는다` }]
+            : who === AGAINST
+              ? [{ gate }, { text: "물을 것이 없어요." }]
+              : [{ text: "물을 것이 없어요." }]
+          : undefined,
+      );
+      let t = await start({ db, script });
+      const { id } = await named(t, a, b);
+      await until(() => statuses(stored(t, id), "ask").join() === "done,done,done,running", "asked");
+      const before = stored(t, id).asks;
+      register(a);
+      register(b);
+      await t.app.storedRescrub!.idle();
+      if (how === "started again") {
+        await t.app.close();
+        t = await start({ db, script, family: t.f });
+        await until(() => t.sent("ask").length === 1, "the last one again");
+      }
+      releaseGate(gate);
+      await statusIs(t.app, id, "done");
+      const job = await t.view(id);
+      expect(job.asks!.map((x) => x.parts.map((p) => p.to))).toEqual([[], [], ["p2"], []].map((to) => [to]));
+      expect(before!.slice(0, 3).map((x) => x.parts.map((p) => p.to))).toEqual([[[]], [[]], [["p2"]]]);
+      expect(t.sent("answer")).toHaveLength(1);
+      expect(t.sent("answer")[0]).toContain("네가 중요하게 보는 것: 하루에 드는 손이 적은 것");
+      expect(job.answers!.map((x) => x.parts.map((p) => p.q))).toEqual([[], ["p3-1"], [], []]);
+    },
+  );
+
+  it.each(["before it is answered", "after the end", "after the end, started again"])(
+    "whose a question is and what an answer is to stays as saved (%s), for the owner and who it is shared with (C4, C10)",
+    async (when) => {
+      const [x, y] = [nameValue(), nameValue()];
+      const values = [`@${AGAINST}: 값 ${x}`, `답 2: 값 ${y}`];
+      const db = createTestDb();
+      const gate = `d-part-${when}`;
+      const script = talk((who, n) =>
+        n === "ask"
+          ? [
+              ...(who === AGAINST ? [{ gate }] : []),
+              {
+                text:
+                  {
+                    [COST]: `@${TIME}: 첫 번째 물음\n${values[0]} 두 번째 물음`,
+                    [TIME]: `@${COST}: 하나`,
+                    [SPACE]: `@${COST}: 둘`,
+                  }[who] ?? "물을 것이 없어요.",
+              },
+            ]
+          : n === "answer" && who === COST
+            ? [{ text: `답 1: 첫 답\n${values[1]} 두 번째 답` }]
+            : undefined,
+      );
+      let t = await start({ db, script });
+      const { c, id } = await approved(t);
+      await until(() => statuses(stored(t, id), "ask").join() === "done,done,done,running", "asked");
+      const mask = async () => {
+        for (const v of values) register(v);
+        await t.app.storedRescrub!.idle();
+      };
+      if (when.startsWith("before")) await mask();
+      releaseGate(gate);
+      await statusIs(t.app, id, "done");
+      const before = await t.view(id);
+      if (!when.startsWith("before")) {
+        for (const [i, v] of values.entries()) {
+          expect(JSON.stringify([before.asks, before.answers][i])).toContain(v);
+          expect(docText(t, c)).toContain(v);
+        }
+        await mask();
+      }
+      // Asked before any restart, and after one nobody is asked again.
+      const sent = t.sent("answer");
+      if (when.endsWith("again")) {
+        await t.app.close();
+        t = await start({ db, family: t.f });
+        sent.push(...t.sent("answer"));
+      }
+      shareWithShared(t.f, c);
+      expect(sent).toHaveLength(3);
+      expect(answering(sent, TIME)).toContain("첫 번째 물음");
+      expect(answering(sent, TIME)).not.toContain("두 번째 물음");
+      expect(answering(sent, AGAINST)).toContain("두 번째 물음");
+      expect(answering(sent, AGAINST)).not.toContain("첫 번째 물음");
+      for (const who of ["owner", "shared"] as const) {
+        const job = await t.view(id, t.f.cookies[who]);
+        expect(job.asks!.slice(0, 3).map((a) => a.parts)).toEqual([
+          [
+            { to: ["p2"], text: `@${TIME}: 첫 번째 물음` },
+            { to: ["p4"], text: `${KNOWN_PLACEHOLDER} 두 번째 물음` },
+          ],
+          [{ to: ["p1"], text: `@${COST}: 하나` }],
+          [{ to: ["p1"], text: `@${COST}: 둘` }],
+        ]);
+        expect(job.answers![0]!.parts).toEqual(
+          when.startsWith("before")
+            ? [{ q: null, text: `답 1: 첫 답\n${KNOWN_PLACEHOLDER} 두 번째 답` }]
+            : [
+                { q: "p2-1", text: "답 1: 첫 답" },
+                { q: "p3-1", text: `${KNOWN_PLACEHOLDER} 두 번째 답` },
+              ],
+        );
+        // Nothing else of it is touched.
+        expect(job.turns).toEqual(before.turns);
+        expect([job.answers![1], job.answers![3]]).toEqual([before.answers![1], before.answers![3]]);
+      }
+      const md = docText(t, c);
+      for (const v of values) expect(md).not.toContain(v);
+      for (const s of ["첫 번째 물음", "두 번째 물음", "첫 답", "두 번째 답"]) expect(md).toContain(s);
+    },
+  );
+
+  it("what is asked and answered is masked as a first opinion is, and given on as it is kept (C10)", async () => {
+    const [x, y] = [`@${AGAINST}: 값 ${nameValue()}`, `답 2: 값 ${nameValue()}`];
+    for (const v of [x, y]) register(v);
+    const t = await start({
+      script: talk((who, n) =>
+        n === "ask"
+          ? [
+              {
+                text: {
+                  [COST]: `@${TIME}: 첫 번째 물음\n${x} 두 번째 물음`,
+                  [TIME]: `@${COST}: 하나`,
+                  [SPACE]: `@${COST}: 둘\n@${TIME}: 셋\n@${AGAINST}: 넷`,
+                  [AGAINST]: "물을 것이 없어요.",
+                }[who]!,
+              },
+            ]
+          : n === "answer" && who === COST
+            ? [{ text: `답 1: 첫 답\n${y} 두 번째 답` }]
+            : undefined,
+      ),
+    });
+    const { c, id } = await approved(t);
+    await statusIs(t.app, id, "done");
+    const sent = t.sent("answer");
+    expect(sent).toHaveLength(3);
+    const given = (who: string) =>
+      ["첫 번째 물음", "두 번째 물음", "하나", "둘", "셋", "넷"].filter((s) =>
+        answering(sent, who)
+          .split("\n")
+          .some((l) => l.endsWith(s)),
+      );
+    expect([COST, TIME, AGAINST].map(given)).toEqual([["하나", "둘"], ["셋"], ["넷"]]);
+    const job = await t.view(id);
+    expect(job.asks![0]!.parts).toEqual([
+      { to: [], text: `@${TIME}: 첫 번째 물음\n${KNOWN_PLACEHOLDER} 두 번째 물음` },
+    ]);
+    expect(job.answers![0]!.parts).toEqual([
+      { q: null, text: `답 1: 첫 답\n${KNOWN_PLACEHOLDER} 두 번째 답` },
+    ]);
+    // Nothing of it is lost, and every one of those after is given it as it is kept.
+    for (const s of [docText(t, c), ...t.sent("revise"), t.counting.turns.at(-1)!]) {
+      for (const said of ["첫 번째 물음", "두 번째 물음", "첫 답", "두 번째 답"]) expect(s).toContain(said);
+      for (const v of [x, y]) expect(s).not.toContain(v);
+    }
+  });
+
+  describe.each(["ask", "answer", "revise"] as const)("at %s (C10)", (stage) => {
+    const at = STAGES.indexOf(stage);
+    /** The stage's own texts wait; `who` of them wrote theirs. */
+    const held = (gate: string) =>
+      talk((who, n) => (n === stage && who !== COST ? [{ text: "쓰던 글" }, { gate }] : undefined));
+    const sizes = { ask: 4, answer: 3, revise: 4 };
+    const waits = async (t: T, id: string) => {
+      await until(() => t.sent(stage).length === sizes[stage], stage);
+      await until(() => statuses(stored(t, id), stage)[0] === "done", "the first one's");
+    };
+
+    it("a restart: what is saved stays and is not asked for again, what was cut off is written anew", async () => {
+      const db = createTestDb();
+      const t1 = await start({ db, script: held(`d-again-${stage}`) });
+      const { id } = await approved(t1);
+      await waits(t1, id);
+      await t1.app.close();
+      const before = stored(t1, id);
+      const given = t1.sent(stage);
+      const t2 = await start({ db, family: t1.f });
+      await statusIs(t2.app, id, "done");
+      expect(STAGES.map((n) => t2.sent(n).length)).toEqual(
+        [0, 1, 2, 3].map((i) => (i < at ? 0 : i === at ? sizes[stage] - 1 : [4, 4, 3, 4][i])),
+      );
+      // (Who writes beside whom may differ; what each is given does not.)
+      expect([...t2.sent(stage)].sort()).toEqual(given.slice(1).sort());
+      const after = stored(t2, id);
+      for (const n of STAGES.slice(0, at)) expect(textsOf(after, n)).toEqual(textsOf(before, n));
+      expect(textsOf(after, stage)[0]).toEqual(textsOf(before, stage)[0]);
+      expect(JSON.stringify(after)).not.toContain("쓰던 글");
+    });
+
+    it("중지: what was written stays, and nothing of what was not", async () => {
+      const t = await start({ script: held(`d-halt-${stage}`) });
+      const { c, id, messageId } = await approved(t);
+      await waits(t, id);
+      expect((await t.act(id, "stop")).json().status).toBe("stopped");
+      releaseGate(`d-halt-${stage}`);
+      await t.app.research!.idle();
+      const job = await t.view(id);
+      for (const n of STAGES.slice(0, at)) expect(statuses(job, n)).toEqual(Array(4).fill("done"));
+      expect(statuses(job, stage)[0]).toBe("done");
+      expect(statuses(job, stage).slice(1, 3)).toEqual(["missing", "missing"]);
+      // What was not begun is told as that: how far it came is seen in it (C8).
+      const begun = STAGES.map((n) => statuses(job, n).some((s) => s !== "waiting"));
+      expect(begun).toEqual(STAGES.map((_, i) => i <= at));
+      expect(JSON.stringify(job)).not.toContain("쓰던 글");
+      expectCardOnly(t, c, messageId);
+    });
+
+    it("a text that cannot be saved: failed, as it was", async () => {
+      const gate = `d-refused-${stage}`;
+      const t = await start({
+        script: talk((who, n) => (n === stage && who !== COST ? [{ gate }, { text: "끝." }] : undefined)),
+      });
+      const { c, id, messageId } = await approved(t);
+      await waits(t, id);
+      const before = stored(t, id);
+      const plain = ResearchStore.prototype.update;
+      vi.spyOn(ResearchStore.prototype, "update").mockImplementation(function (this: ResearchStore, ...a) {
+        if (JSON.stringify(a[1].state ?? "").includes('"끝."'))
+          throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" });
+        return plain.apply(this, a);
+      });
+      releaseGate(gate);
+      expect((await statusIs(t.app, id, "failed", "done")).errorCode).toBe("runtime_error");
+      expect(textsOf(stored(t, id), stage)[0]).toEqual(textsOf(before, stage)[0]);
+      expect(statuses(await t.view(id), stage).slice(1, 3)).toEqual(["missing", "missing"]);
+      expectCardOnly(t, c, messageId);
+    });
+
+    it("three minutes before the deadline: what is not written by then is not, and it is summed up", async () => {
+      const clock = new ManualClock();
+      const t = await start({ clock, script: held("d-none") });
+      const { id } = await approved(t);
+      await waits(t, id);
+      await new Promise((r) => setTimeout(r, 20));
+      clock.shiftWall(9 * MIN);
+      clock.advance(3 * MIN);
+      await statusIs(t.app, id, "done");
+      const job = await t.view(id);
+      expect(statuses(job, stage)[0]).toBe("done");
+      expect(statuses(job, stage).slice(1, 3)).toEqual(["missing", "missing"]);
+      for (const n of STAGES.slice(at + 1)) expect(t.sent(n)).toEqual([]);
+      if (stage !== "revise") expect(statuses(job, "revise")).toEqual(Array(4).fill("missing"));
+      expect(job.closing).toBe(true);
+    });
+  });
+});
+
+describe("토론: one from before people asked each other (#721 C10)", () => {
+  /** As it was stored then: three rounds of texts, and no word of asking. */
+  const before = (db: Db, id: string, over: { status?: string; rounds?: number } = {}) => {
+    const { state } = db.$client.prepare("select state from research_jobs where id = ?").get(id) as {
+      state: string;
+    };
+    const { turns, closing, document } = JSON.parse(state) as Said & { closing: boolean; document: boolean };
+    const firsts = turns.filter((t) => t.round === 1);
+    const old = [1, 2, 3].flatMap((round) =>
+      firsts.map((f) =>
+        round <= (over.rounds ?? 3)
+          ? {
+              ...f,
+              round,
+              status: "done",
+              body: `${f.person}의 ${round}번째 글`,
+              line: `${round}번째 줄`,
+              changed: round === 3 ? "없음" : "",
+            }
+          : { ...f, round, status: "running", line: "", body: "", changed: "", objection: "" },
+      ),
+    );
+    db.$client
+      .prepare("update research_jobs set state = ?, status = coalesce(?, status) where id = ?")
+      .run(JSON.stringify({ turns: old, closing, document }), over.status ?? null, id);
+    return old;
+  };
+
+  it("over: read as it was, by the owner and who it is shared with", async () => {
+    const t = await start();
+    const { c, id } = await approved(t);
+    await statusIs(t.app, id, "done");
+    const turns = before(t.db, id);
+    shareWithShared(t.f, c);
+    for (const who of ["owner", "shared"] as const)
+      expect(await t.view(id, t.f.cookies[who])).toMatchObject({
+        status: "done",
+        turns,
+        asks: null,
+        answers: null,
+      });
+  });
+
+  it.each([
+    ["researching", 1],
+    ["writing", 3],
+  ] as const)(
+    "still %s: failed at the next start with no model asked, its texts there",
+    async (status, rounds) => {
+      const db = createTestDb();
+      const t1 = await start({
+        db,
+        script: talk((_, n) =>
+          n === (status === "writing" ? "close" : "ask") ? [{ gate: `d-old-${status}` }] : undefined,
+        ),
+      });
+      const { c, id, messageId } = await approved(t1);
+      await until(() => t1.app.research!.get(id)!.status === status && t1.counting.turns.length > 7, status);
+      await t1.app.close();
+      const old = before(db, id, { status, rounds });
+      const t2 = await start({ db, family: t1.f });
+      expect((await statusIs(t2.app, id, "failed", "done")).errorCode).toBe("server_restart");
+      await t2.app.research!.idle();
+      expect(t2.counting.turns).toEqual([]);
+      const job = await t2.view(id);
+      expect(job.turns).toEqual(old.map((x) => ({ ...x, status: x.status === "done" ? "done" : "missing" })));
+      expect(job.asks).toBeNull();
+      expectCardOnly(t2, c, messageId);
+      const [n] = t2.app.notifications!.list(t2.f.users.owner.id).items;
+      expect([n!.kind, n!.body]).toEqual([
+        "research_failed",
+        `토론을 마치지 못했어요: ${DISCUSSION_FIXTURE.title} — 서버 재시작으로 중단됐어요`,
+      ]);
+    },
+  );
+
+  it("still waiting for the approval: goes on as any new one — a name that cannot be asked written again first", async () => {
+    const t = await start();
+    const { id } = await begin(t);
+    await statusIs(t.app, id, "awaiting_approval");
+    const row = t.app.research!.get(id)!;
+    const plan = JSON.parse(row.plan!) as { estimateMinutes: number; people: { name: string }[] };
+    plan.estimateMinutes = 5;
+    plan.people[0]!.name = "값: 비용";
+    t.db.$client.prepare("update research_jobs set plan = ? where id = ?").run(JSON.stringify(plan), id);
+    const refused = await t.act(id, "approve");
+    expect([refused.statusCode, refused.json()]).toEqual([400, { error: "invalid_request" }]);
+    expect((await t.view(id)).status).toBe("awaiting_approval");
+    expect(
+      (await t.act(id, "approve", { mode: "analyze", people: DISCUSSION_FIXTURE.people })).statusCode,
+    ).toBe(200);
+    await statusIs(t.app, id, "done");
+    expect(saidAll(await t.view(id))).toBe(true);
   });
 });
 
 describe("토론: who sees what (C17)", () => {
   const JOB = [
-    "approvedAt", "clarify", "closing", "conversationId", "createdAt", "deadlineAt", "document", "endedAt",
+    "answers", "approvedAt", "asks", "clarify", "closing", "conversationId", "createdAt", "deadlineAt", "document", "endedAt",
     "errorCode", "id", "kind", "messageId", "owned", "plan", "question", "status", "turns", "version",
   ]; // prettier-ignore
   const TURN = ["body", "changed", "line", "objection", "person", "round", "status"];
@@ -1252,7 +1843,8 @@ describe("토론: who sees what (C17)", () => {
     // A field of a later version, or one put there by mistake, goes to nobody.
     const state = JSON.parse(t.app.research!.get(id)!.state);
     state.extra = "x";
-    state.turns[0].model = "fake-large";
+    for (const x of [state.turns, state.asks, state.answers, state.asks[0].parts, state.answers[0].parts])
+      x[0].model = "fake-large";
     t.db.$client.prepare("update research_jobs set state = ? where id = ?").run(JSON.stringify(state), id);
     const address = await t.app.listen({ port: 0, host: "127.0.0.1" });
     const streamed = async (cookie: string) => {
@@ -1269,7 +1861,12 @@ describe("토론: who sees what (C17)", () => {
       expect(keys(job)).toEqual(who === "owner" ? [...JOB, "open"].sort() : JOB);
       expect(job.owned).toBe(who === "owner");
       for (const x of job.turns) expect(keys(x)).toEqual(TURN);
-      expect(job.turns[0].body).toBe(fixtureText(COST, 1));
+      for (const x of [...job.asks, ...job.answers]) expect(keys(x)).toEqual(["parts", "person", "status"]);
+      for (const p of job.asks.flatMap((a: { parts: object[] }) => a.parts))
+        expect(keys(p)).toEqual(["text", "to"]);
+      for (const p of job.answers.flatMap((a: { parts: object[] }) => a.parts))
+        expect(keys(p)).toEqual(["q", "text"]);
+      expect(job.turns[0].body).toBe(fixtureText(COST, "first"));
       expect(keys(job.plan)).toEqual(["estimateMinutes", "mode", "people", "title"]);
       for (const p of job.plan.people) expect(keys(p)).toEqual(["against", "care", "id", "name"]);
       expect((await t.api(t.f.cookies[who], "GET", `/api/artifacts/${doc.id}/versions/1`)).statusCode).toBe(
@@ -1319,10 +1916,10 @@ describe("토론: who sees what (C17)", () => {
     const note = (x: string) => `앞말 ${x} 뒷말`;
     const t = await start({
       script: talk((who, n) =>
-        who === COST && n === 3
+        who === COST && n === "revise"
           ? [
               {
-                text: `본문 ${note(late)} ${early}.\n바꾼 것: ${note(late)}\n남는 반대: ${note(late)}\n한 줄: ${note(late)}`,
+                text: `본문 ${note(late)} ${early}.\n달라진 점: ${note(late)}\n남는 반대: ${note(late)}\n한 줄: ${note(late)}`,
               },
             ]
           : n === "close"
@@ -1367,7 +1964,7 @@ describe("토론: a value registered after the end (C14, C17)", () => {
     const values = [`zq9$${rnd()}$&<x>`, `zq9 ${rnd()}\n  *${rnd()}*\n\n${rnd()} x`];
     const body = `앞말 ${values[0]} 사이 ${values[1]} 뒷말.`;
     const t = await start({
-      script: talk((who, n) => (who === COST && n === 1 ? [{ text: body }] : undefined)),
+      script: talk((who, n) => (who === COST && n === "first" ? [{ text: body }] : undefined)),
     });
     const { c, id } = await approved(t);
     await statusIs(t.app, id, "done");
@@ -1399,7 +1996,7 @@ describe("토론: a value registered after the end (C14, C17)", () => {
       expect(turnOf((await t.view(id, t.f.cookies[who])).turns, COST, 1).body).toBe(masked);
     for (const text of await read()) {
       expect(text).toContain(masked);
-      expect(text).toContain(fixtureText(TIME, 1).split("\n")[0]!);
+      expect(text).toContain(fixtureText(TIME, "first").split("\n")[0]!);
     }
   });
 });
@@ -1407,11 +2004,11 @@ describe("토론: a value registered after the end (C14, C17)", () => {
 describe("토론: turned off (C21)", () => {
   it("none starts, is answered or approved; what waits stays, what runs ends, what is done is read — and on again", async () => {
     const db = createTestDb();
-    const t1 = await start({ db, script: talk((_, n) => (n === 2 ? [{ gate: "d-off" }] : undefined)) });
+    const t1 = await start({ db, script: talk((_, n) => (n === "ask" ? [{ gate: "d-off" }] : undefined)) });
     const done = await approved(t1, "끝난 주제").then(async (d) => {
-      await until(() => t1.sent(2).length === 3, "round two");
+      await until(() => t1.sent("ask").length === 3, "asking");
       releaseGate("d-off");
-      await until(() => t1.sent(2).length === 4, "the fourth");
+      await until(() => t1.sent("ask").length === 4, "the fourth");
       releaseGate("d-off");
       await statusIs(t1.app, d.id, "done");
       return d;
@@ -1423,7 +2020,7 @@ describe("토론: turned off (C21)", () => {
     const other = await begin(t1);
     await statusIs(t1.app, other.id, "awaiting_approval");
     const running = await approved(t1, "도는 주제");
-    await until(() => t1.sent(2).length === 7, "its round two");
+    await until(() => t1.sent("ask").length === 7, "its questions");
     await t1.app.close();
 
     const t2 = await start({ db, on: false, family: t1.f });
@@ -1440,7 +2037,7 @@ describe("토론: turned off (C21)", () => {
     }
     expect((await t2.act(other.id, "cancel")).json().status).toBe("cancelled");
     const read = await t2.view(done.id);
-    expect([read.status, read.turns.length]).toEqual(["done", 12]);
+    expect([read.status, read.turns.length, read.asks?.length]).toEqual(["done", 8, 4]);
     expect(
       (await t2.api(t2.owner, "GET", `/api/artifacts/${docsOf(t2, done.c)[0]!.id}/versions/1`)).statusCode,
     ).toBe(200);

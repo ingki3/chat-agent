@@ -2,10 +2,10 @@ import { z } from "zod";
 import { ResearchErrorCode, ResearchStatus } from "./research.js";
 
 /**
- * 토론 (#665, docs/decisions/discussion.md): three to five people, each caring about something else, write a first
- * thought on their own (1), argue with each other's (2) and revise (3); a moderator then sums up where they met and
- * parted (4). The result is that course itself — not a better answer, and nothing in it is fact-checked. It is a job of
- * the 깊이 조사 engine (`research_jobs.kind`): the same routes, statuses, limits of one job at a time and restarts.
+ * 토론 (#665, #721, docs/decisions/discussion.md): three to five people, each caring about something else, write a first
+ * opinion on their own, ask each other (`@이름:`), answer, and revise, saying what changed; a moderator then sums up how
+ * the opinions moved. The result is that course itself — not a better answer, and nothing in it is fact-checked. It is a
+ * job of the 깊이 조사 engine (`research_jobs.kind`): the same routes, statuses, limits of one job at a time and restarts.
  */
 export const DISCUSSION_LIMITS = {
   /** From the approval (planning is not counted); time the server was down counts. */
@@ -18,8 +18,13 @@ export const DISCUSSION_LIMITS = {
   concurrency: 3,
   minPeople: 3,
   maxPeople: 5,
-  /** Fewer finished first thoughts than this, and there is no discussion. */
+  /** Fewer finished first opinions than this, and there is no discussion. */
   minFirst: 2,
+  /** What one may ask, and what one is given to answer. */
+  asks: 3,
+  answers: 6,
+  /** What one takes (a guess, shown before the approval). */
+  estimateMinutes: 2,
   nameChars: 20,
   careChars: 200,
   bodyChars: 1500,
@@ -37,7 +42,7 @@ export type DiscussionMode = z.infer<typeof DiscussionMode>;
  * What a name is told apart by: without the characters nobody sees, its letters put together (NFC) — in this order: one
  * between two parts of a letter keeps them apart — and its spaces as one. Only compared, never kept.
  */
-const nameKey = (s: string) =>
+export const nameKey = (s: string) =>
   s
     .replace(/[\p{Cf}\p{Default_Ignorable_Code_Point}]/gu, "")
     .normalize("NFC")
@@ -60,7 +65,8 @@ export const DiscussionPeople = z
   .array(
     z
       .object({
-        name: line(DISCUSSION_LIMITS.nameChars),
+        /** Without an `@` or a colon: between those two a question's names are read (#721). */
+        name: line(DISCUSSION_LIMITS.nameChars).refine((s) => !/[@＠:：]/.test(s), "no @ or colon"),
         /** What this person cares about. */
         care: line(DISCUSSION_LIMITS.careChars),
         /** The one who is asked to object. */
@@ -74,9 +80,6 @@ export const DiscussionPeople = z
   .refine((ps) => ps.filter((p) => p.against).length === 1, "exactly one objects");
 export type DiscussionPeople = z.infer<typeof DiscussionPeople>;
 
-/** Minutes a discussion of this many people takes (a guess, shown before the approval). */
-export const discussionMinutes = (people: number) => people + 1;
-
 /** The plan as stored and shown. Its texts are not measured again: a masked one may be longer than what was written. */
 export const DiscussionPlan = z.object({
   title: z.string().min(1),
@@ -89,11 +92,14 @@ export const DiscussionPlan = z.object({
 export type DiscussionPlan = z.infer<typeof DiscussionPlan>;
 export type DiscussionPerson = DiscussionPlan["people"][number];
 
-/** One person's text of one round (1 the first thought, 2 arguing, 3 revised). */
+/** One person's text of one round: 1 the first opinion, 3 the revised one (2, arguing: a discussion from before #721). */
 export const DiscussionTurn = z.object({
   person: z.string(),
   round: z.union([z.literal(1), z.literal(2), z.literal(3)]),
-  /** `missing`: not written — cut off, failed, empty, or its writer had no first thought. */
+  /**
+   * `missing`: not written — cut off, failed, empty, or its writer had no first opinion. Of one that has ended,
+   * `waiting` is a text that was not begun.
+   */
   status: z.enum(["waiting", "running", "done", "missing"]),
   /** The rest is empty until `done`. */
   line: z.string(),
@@ -103,6 +109,25 @@ export const DiscussionTurn = z.object({
   objection: z.string(),
 });
 export type DiscussionTurn = z.infer<typeof DiscussionTurn>;
+
+/**
+ * What one person asked, and what one answered (#721): the text as it was written, told apart once, as it is saved, and
+ * never read for it again. Put together with line breaks its parts are that text. `to`: who a part is asked of (empty: a
+ * word of the writer's own, sent to nobody); `q`: the question it answers (`received`), null: a word of one's own.
+ */
+export const DiscussionAsk = z.object({
+  person: z.string(),
+  status: DiscussionTurn.shape.status,
+  parts: z.array(z.object({ to: z.array(z.string()), text: z.string() })),
+});
+export type DiscussionAsk = z.infer<typeof DiscussionAsk>;
+export const DiscussionAnswer = z.object({
+  person: z.string(),
+  /** `done` without a part: nobody asked this one anything. */
+  status: DiscussionTurn.shape.status,
+  parts: z.array(z.object({ q: z.string().nullable(), text: z.string() })),
+});
+export type DiscussionAnswer = z.infer<typeof DiscussionAnswer>;
 
 /** A discussion as the API returns it, to its owner and to who its conversation is shared with. */
 export const DiscussionJob = z.object({
@@ -115,6 +140,9 @@ export const DiscussionJob = z.object({
   clarify: z.object({ question: z.string(), answer: z.string().nullable() }).nullable(),
   plan: DiscussionPlan.nullable(),
   turns: z.array(DiscussionTurn),
+  /** Null: one from before people asked each other (#721), or not approved yet. */
+  asks: z.array(DiscussionAsk).nullable(),
+  answers: z.array(DiscussionAnswer).nullable(),
   /** Once done: whether the closing was written (it is the message's text), and the record document made. */
   closing: z.boolean(),
   document: z.boolean(),
@@ -131,6 +159,65 @@ export const DiscussionJob = z.object({
 });
 export type DiscussionJob = z.infer<typeof DiscussionJob>;
 
+// ---- read by the server, the card and the record alike (#721). None of them looks into a text for whose it is. ----
+
+/** A question as the one it was asked of has it. `id`: who asked, and which part of what was written. */
+export type DiscussionQuestion = { id: string; from: string; text: string };
+
+/** What `person` was asked: `mine` to answer (everyone's first question before anyone's second), `over` too many. */
+export function received(asks: readonly DiscussionAsk[], person: string) {
+  const all = asks.flatMap((a, who) =>
+    a.parts
+      .map((p, i) => ({ to: p.to, q: { id: `${a.person}-${i + 1}`, from: a.person, text: p.text } }))
+      .filter((p) => p.to.includes(person))
+      .map(({ q }, nth) => ({ q, nth, who })),
+  );
+  const qs = all.sort((a, b) => a.nth - b.nth || a.who - b.who).map((x) => x.q);
+  return { mine: qs.slice(0, DISCUSSION_LIMITS.answers), over: qs.slice(DISCUSSION_LIMITS.answers) };
+}
+
+/** The questions `a` has no answer to, and what is said of each. */
+export function unanswered(a: DiscussionAnswer, { mine, over }: ReturnType<typeof received>) {
+  const why = a.status !== "done" ? "답을 쓰지 못했어요" : "따로 답하지 않았어요";
+  return [
+    ...mine.filter((q) => !a.parts.some((p) => p.q === q.id)).map((q) => ({ q, why })),
+    ...over.map((q) => ({ q, why: "질문이 많아 답하지 못했어요" })),
+  ];
+}
+
+/** How many of a stage's texts are shown: from the first, as far as they are over — so what is new comes last. */
+export function shownOf(list: readonly { status: DiscussionTurn["status"] }[]): number {
+  const i = list.findIndex((x) => x.status === "waiting" || x.status === "running");
+  return i < 0 ? list.length : i;
+}
+
+/** Whether what one wrote of what changed says that nothing did. */
+export const unchanged = (changed: string) => /^[\s*"'“‘]*없음/.test(changed);
+
+const COUNT = ["", "하나", "둘", "셋", "넷", "다섯"];
+/** How many say their opinion moved; nothing when nobody says so and not everyone says it stayed. */
+export function movedText(turns: readonly DiscussionTurn[]): string {
+  const all = turns.filter((t) => t.round === 3);
+  const says = all.filter((t) => t.status === "done" && t.changed);
+  const moved = says.filter((t) => !unchanged(t.changed)).length;
+  const [n, m] = [COUNT[all.length] ?? all.length, COUNT[moved] ?? moved];
+  if (moved === 0) return all.length && says.length === all.length ? `${n} 모두 그대로예요` : "";
+  return moved === all.length
+    ? `${n} 모두 달라졌어요`
+    : `${n} 가운데 ${m}${moved === 1 ? "가" : "이"} 달라졌어요`;
+}
+
+export type DiscussionStage = "first" | "argue" | "ask" | "answer" | "revise" | "close";
+/** What an approved one is at, or was last. */
+export function stageOf(job: Pick<DiscussionJob, "status" | "turns" | "asks" | "answers">): DiscussionStage {
+  if (job.status === "writing" || job.status === "done") return "close";
+  const at = (list: readonly { status: DiscussionTurn["status"] }[]) => shownOf(list) < list.length;
+  const round = (n: number) => job.turns.filter((t) => t.round === n);
+  if (at(round(1))) return "first";
+  if (at(round(2))) return "argue";
+  return at(job.asks ?? []) ? "ask" : at(job.answers ?? []) ? "answer" : "revise";
+}
+
 /** `POST /api/research/:id/approve` of a discussion: the plan as it is, or the kind and the people as edited. */
 export const ApproveDiscussionRequest = z.union([
   z.object({ mode: DiscussionMode, people: DiscussionPeople }).strict(),
@@ -145,7 +232,7 @@ export const DISCUSSION_FAILURE_TEXT: Record<ResearchErrorCode | "stopped", stri
   usage_limit: "사용 한도에 도달했어요",
   runtime_error: "토론 중 오류가 났어요",
   plan_failed: "계획을 세우지 못했어요",
-  no_findings: "첫 생각을 두 편 이상 쓰지 못했어요",
+  no_findings: "첫 의견을 두 편 이상 쓰지 못했어요",
   server_restart: "서버 재시작으로 중단됐어요",
   conversation_gone: "대화가 삭제됐어요",
   not_allowed: "이 계정은 지금 Claude를 쓸 수 없어요",

@@ -16,7 +16,8 @@
   color: var(--panel);
 }
 .discussion-people,
-.discussion-turns {
+.discussion-turns,
+.discussion-changes {
   list-style: none;
   margin: 8px 0;
   padding: 0;
@@ -45,50 +46,204 @@
   background: var(--warn-weak);
   color: var(--warn);
 }
+/* Of one height while it goes on and once it is over, with the button or not. */
+.discussion-now {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  min-height: 48px;
+}
+.discussion-now p {
+  margin: 0;
+  min-width: 0;
+}
+.discussion-now button {
+  flex: none;
+}
 .discussion-steps {
   display: flex;
   flex-wrap: wrap;
   gap: 2px;
-  margin: 4px 0 8px -6px;
+  margin: 0 0 8px -6px;
 }
 .discussion-steps button {
-  padding: 4px 6px;
+  padding: 4px 4px 4px 2px;
+}
+/* The mark keeps its place, and the step that is on is no wider: the lines under them stay where they are. */
+.discussion-steps span {
+  visibility: hidden;
 }
 .discussion-steps .past {
   color: var(--ok);
 }
-.discussion-steps [aria-current] {
-  font-weight: 700;
+.discussion-steps .past span {
+  visibility: visible;
 }
+.discussion-steps [aria-current] {
+  -webkit-text-stroke: 0.5px;
+}
+/* A stage's line, and its button. */
 .research-card h4 {
   margin: 12px 0 6px;
 }
-.discussion-turns li {
-  min-width: 0;
-  border-left: 2px solid var(--line);
-  padding-left: 10px;
-}
-/* The whole line opens and folds it; a long name takes the lines it needs. */
-.discussion-turns button {
+.discussion-sep {
   display: flex;
-  justify-content: space-between;
-  gap: 10px;
+  gap: 8px;
+  align-items: center;
   width: 100%;
-  padding: 2px 0;
-  text-align: left;
+  padding: 4px 0;
+  border: 0;
+  background: none;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 600;
   white-space: normal;
 }
+.discussion-sep:disabled {
+  opacity: 1;
+}
+.discussion-sep::before,
+.discussion-sep::after {
+  content: "";
+  flex: 1;
+  min-width: 12px;
+  height: 1px;
+  background: var(--line);
+}
 .discussion-fold {
+  margin-left: 8px;
+  color: var(--accent);
+  font-weight: 400;
+}
+/* The chat: a face, the name, and what was said. */
+.discussion-turns {
+  gap: 12px;
+}
+.discussion-turns li {
+  display: flex;
+  gap: 8px;
+  min-width: 0;
+}
+.discussion-face {
+  --h: 210;
   flex: none;
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  background: color-mix(in srgb, hsl(var(--h) 60% 50%) 26%, var(--panel));
+  color: color-mix(in srgb, hsl(var(--h) 60% 45%) 35%, var(--fg));
+  font-size: 12px;
+  font-weight: 700;
+}
+.discussion-face[data-c="1"] {
+  --h: 140;
+}
+.discussion-face[data-c="2"] {
+  --h: 35;
+}
+.discussion-face[data-c="3"] {
+  --h: 265;
+}
+.discussion-face[data-c="4"] {
+  --h: 0;
+}
+.discussion-face[data-c="5"] {
+  --h: 180;
+}
+.discussion-face[data-c="6"] {
+  --h: 320;
+}
+.discussion-face[data-c="7"] {
+  --h: 80;
+}
+.discussion-said {
+  flex: 1;
+  display: grid;
+  gap: 5px;
+  justify-items: start;
+  min-width: 0;
+}
+.discussion-said p,
+.discussion-turns p {
+  margin: 0;
+}
+.discussion-bubble {
+  max-width: 100%;
+  border: 1px solid var(--line);
+  border-radius: 4px 12px 12px 12px;
+  background: var(--bg);
+  padding: 7px 11px;
+}
+.discussion-at {
+  border-radius: 5px;
+  background: var(--accent-weak);
+  color: var(--accent);
+  font-weight: 700;
+  padding: 0 3px;
+}
+.discussion-quote {
+  margin-bottom: 5px;
+  border-left: 3px solid var(--line);
+  padding-left: 8px;
+  color: var(--muted);
+}
+/* What changed: of each person the first line and the one now, side by side. */
+.discussion-changes li {
+  position: relative;
+  min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 9px 11px;
+}
+.discussion-changes .discussion-face {
+  position: absolute;
+  width: 24px;
+  height: 24px;
+}
+.discussion-changes .discussion-said {
+  justify-items: stretch;
+}
+.discussion-changes .discussion-said > span {
+  min-height: 24px;
+  padding-left: 32px;
+}
+.chip.discussion-moved {
+  background: var(--accent-weak);
   color: var(--accent);
 }
-.discussion-turns p,
-.discussion-turns dl,
-.discussion-turns dd {
-  margin: 2px 0;
+.discussion-two,
+.discussion-why,
+.discussion-two dd,
+.discussion-why dd {
+  margin: 0;
 }
-.discussion-turns dt {
+.discussion-two {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+.discussion-two > div {
+  border-radius: 8px;
+  background: var(--bg);
+  padding: 6px 9px;
+}
+.discussion-two > .now {
+  background: var(--accent-weak);
+}
+.discussion-two dt,
+.discussion-why dt {
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+}
+.discussion-two .now dt {
+  color: var(--accent);
+}
+.discussion-why dt {
   margin-top: 6px;
+}
+.discussion-why .stays {
   color: var(--warn);
-  font-weight: 700;
 }
