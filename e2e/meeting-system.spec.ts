@@ -778,7 +778,94 @@ test("#724 C9: nothing before the card is changed while the messages are late, w
   await page.getByRole("button", { name: "이전 메시지 보기" }).click();
   await expect(page.getByTestId("user-message")).toHaveCount(2);
   await expect(edits).toHaveCount(1);
+  // The messages are there, the conversation is not (late, then failing): which of them stand before a card is not known.
+  way = "as is";
+  let known: "hold" | "fail" | "as is" = "hold";
+  await page.route(
+    (u) => u.pathname === `/api/conversations/${id}`,
+    async (route) => {
+      if (known === "hold") await new Promise<void>((r) => waiting.push(r));
+      if (known === "fail") return route.fulfill({ status: 500, json: { error: "internal_error" } });
+      return route.fallback();
+    },
+  );
+  await page.reload();
+  await expect(page.getByTestId("user-message")).toHaveCount(2);
+  await expect.poll(() => waiting.length).toBeGreaterThan(0);
+  await expect(edits).toHaveCount(0);
+  known = "fail";
+  waiting.splice(0).forEach((go) => go());
+  await page.waitForTimeout(1_500);
+  await expect(page.getByTestId("user-message")).toHaveCount(2);
+  await expect(edits).toHaveCount(0);
+  known = "as is";
+  await page.reload();
+  await expect(card(page)).toBeVisible();
+  await expect(edits).toHaveCount(1);
+  await expect(last.getByRole("button", { name: "수정" })).toBeVisible();
   // (A read of the page's own may be on its way through here as the test ends.)
+  await page.unrouteAll({ behavior: "ignoreErrors" });
+});
+
+test("#724 C2, C3, C9: settings changed before a meeting began, answered after it — the card stays, nothing before it to change, and each setting is as it was set", async ({
+  page,
+  browser,
+  baseURL,
+}) => {
+  const { id } = await atUsed(page, browser, baseURL!, "here-settings");
+  const edits = page.getByRole("button", { name: "수정" });
+  await expect(edits).toHaveCount(1);
+  const OF = `/api/conversations/${id}`;
+  const answers: (() => void)[] = [];
+  const reads: (() => void)[] = [];
+  let holdReads = false;
+  await page.route(
+    (u) => u.pathname === OF || u.pathname === `${OF}/settings`,
+    async (route) => {
+      if (route.request().method() === "GET") {
+        if (holdReads) await new Promise<void>((r) => reads.push(r));
+        return route.fallback();
+      }
+      const response = await route.fetch();
+      await new Promise<void>((r) => answers.push(r));
+      return route.fulfill({ response });
+    },
+  );
+  const chip = page.locator("#runtime-chip");
+  const research = page.getByTestId("research-toggle");
+  await expect(chip).toContainText("Claude Code");
+  await research.click();
+  await chip.click();
+  await page.getByRole("dialog", { name: "런타임·모델 선택" }).getByRole("radio", { name: "Codex" }).click();
+  await page.keyboard.press("Escape");
+  await expect.poll(() => answers.length).toBe(2);
+  await openHere(page);
+  await press(page);
+  await expect(card(page).getByTestId("meeting-status")).toHaveText("녹음 중");
+  await expect(edits).toHaveCount(0);
+  const asSet = async () => {
+    await expect(research).toHaveAttribute("aria-pressed", "true");
+    await expect(chip).toContainText("Codex");
+    await expect(card(page).getByTestId("meeting-status")).toHaveText("녹음 중");
+    await expect(edits).toHaveCount(0);
+  };
+  // While the conversation is read again, and once it is.
+  holdReads = true;
+  answers.splice(0).forEach((go) => go());
+  await expect.poll(() => reads.length).toBeGreaterThan(0);
+  await asSet();
+  const read = page.waitForResponse(
+    (r) => new URL(r.url()).pathname === OF && r.request().method() === "GET",
+  );
+  holdReads = false;
+  reads.splice(0).forEach((go) => go());
+  await read;
+  await asSet();
+  const stop = await page.request.post(`/api/meetings/${id}/stop`, {
+    data: { reason: "user" },
+    headers: csrf(baseURL!),
+  });
+  expect(stop.status()).toBe(200);
   await page.unrouteAll({ behavior: "ignoreErrors" });
 });
 
@@ -874,30 +961,59 @@ test("#724 C5: in a low window the bar and its end stay in view however far a lo
   expect(stop.status()).toBe(200);
 });
 
-test("#724 C1, C2: with translation, a start whose connection choice is not the one this page shows is refused; then begun with what it is", async ({
+test("#724 C1, C2: with translation, no start on a connection other than the one shown; the panel opened again, there is", async ({
   page,
   browser,
   baseURL,
 }) => {
   const { id } = await atUsed(page, browser, baseURL!, "here-choice");
+  const elsewhere = async (useShared: boolean) => {
+    const r = await page.request.put(`/api/conversations/${id}/settings`, {
+      data: { useShared },
+      headers: csrf(baseURL!),
+    });
+    expect(r.status()).toBe(200);
+  };
+  const begin = here(page).getByRole("button", { name: "녹음 시작" });
+  const lang = here(page).getByTestId("meeting-target-lang");
+  const says = here(page).getByTestId("meeting-start-notice");
+  const CHANGED = "이 대화의 연결 설정이 바뀌었어요. 회의 시작 창을 닫고 확인한 뒤 다시 열어 주세요.";
+  const asked: { targetLang: string | null; useShared: boolean | null }[] = [];
+  page.on("request", (r) => HERE(new URL(r.url())) && asked.push(r.postDataJSON()));
   await openHere(page);
-  await here(page).getByTestId("meeting-target-lang").selectOption("en");
-  const r = await page.request.put(`/api/conversations/${id}/settings`, {
-    data: { useShared: true },
-    headers: csrf(baseURL!),
-  });
-  expect(r.status()).toBe(200);
+  await lang.selectOption("en");
+  await expect(begin).toBeEnabled();
+  await elsewhere(true);
+  await expect(async () => {
+    await page.evaluate(() => window.dispatchEvent(new Event("visibilitychange")));
+    await expect(begin).toBeDisabled({ timeout: 300 });
+  }).toPass({ timeout: 15_000 });
+  await expect(says).toHaveText(CHANGED);
+  // Without translation: not stopped.
+  await lang.selectOption("");
+  await expect(begin).toBeEnabled();
+  await expect(says).toHaveCount(0);
+  await lang.selectOption("en");
+  await expect(begin).toBeDisabled();
+  await here(page).getByRole("button", { name: "취소" }).click();
+  await openHere(page);
+  await lang.selectOption("en");
+  await expect(begin).toBeEnabled();
+  expect(asked).toEqual([]);
+  await elsewhere(false);
   const before = await state(page, id);
   await press(page);
-  await expect(page.getByTestId("meeting-start-notice")).toHaveText(
-    "이 대화의 연결 설정이 바뀌었어요. 확인하고 다시 시작해 주세요.",
-  );
+  await expect(says).toHaveText(CHANGED);
+  expect(asked).toMatchObject([{ targetLang: "en", useShared: true }]);
   expect(await state(page, id)).toEqual(before);
-  await expect(here(page).getByTestId("meeting-target-lang")).toHaveValue("en");
-  const sent = page.waitForRequest((x) => HERE(new URL(x.url())));
+  await expect(lang).toHaveValue("en");
+  await expect(begin).toBeDisabled();
+  await here(page).getByRole("button", { name: "취소" }).click();
+  await openHere(page);
+  await lang.selectOption("en");
   await press(page);
-  expect((await sent).postDataJSON()).toMatchObject({ targetLang: "en", useShared: true });
   await expect(card(page).getByTestId("meeting-status")).toHaveText("녹음 중");
+  expect(asked).toMatchObject([{ useShared: true }, { targetLang: "en", useShared: false }]);
   const stop = await page.request.post(`/api/meetings/${id}/stop`, {
     data: { reason: "user" },
     headers: csrf(baseURL!),

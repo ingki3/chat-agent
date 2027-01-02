@@ -1,4 +1,5 @@
 import type { QueryClient, QueryKey } from "@tanstack/react-query";
+import type { Conversation } from "@agentlee/shared";
 
 /**
  * Reads a query again with a request sent from now on (#103). `invalidateQueries` alone joins a first read still on
@@ -15,4 +16,17 @@ export async function rereadQuery(qc: QueryClient, queryKey: QueryKey, exact = f
   const before = count();
   await qc.invalidateQueries({ queryKey, exact });
   return count() > before;
+}
+
+/**
+ * The one rule after something of a conversation is changed (#724) — its settings, 자료 조사, a meeting begun in it: of
+ * the answer `c` only what was `changed` is taken, and the conversation is read again. Answers of two changes may come
+ * in any order: taken whole, the later one would bring back what the other changed. Any read from before goes first.
+ */
+export async function conversationChanged(qc: QueryClient, c: Conversation, changed: (keyof Conversation)[]) {
+  const queryKey = ["conversation", c.id];
+  await qc.cancelQueries({ queryKey, exact: true });
+  const news = Object.fromEntries(changed.map((k) => [k, c[k]]));
+  qc.setQueryData<Conversation>(queryKey, (old) => (old ? { ...old, ...news } : c));
+  void qc.invalidateQueries({ queryKey, exact: true });
 }

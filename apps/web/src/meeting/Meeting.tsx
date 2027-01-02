@@ -44,7 +44,7 @@ import { ApiError, errorCode, errorText, meetingsApi } from "../api.js";
 import { CONVERSATIONS_KEY } from "../Sidebar.js";
 import { onStreamOpen } from "../build-version.js";
 import { firstOutcome, useOutbox } from "../chat/outbox.js";
-import { rereadQuery } from "../chat/reread.js";
+import { conversationChanged, rereadQuery } from "../chat/reread.js";
 import {
   recorder,
   Start,
@@ -200,6 +200,10 @@ const SOURCES: { mode: SourceMode; label: string; help: string }[] = [
   { mode: "system", label: "시스템 소리만", help: "이 Mac에서 나는 소리 전체를 녹음해요." },
 ];
 
+/** Whether two choices of the chip go to the same connection (#724): what translation is started on. */
+const sameConnection = (a: ChatSettings | null, b: ChatSettings | null) =>
+  a?.runtime === b?.runtime && a?.useShared === b?.useShared;
+
 /** The start whose answer was lost (#724): whether the meeting began is the conversation's to show. */
 export const START_LOST = "start_lost";
 const START_LOST_TEXT =
@@ -248,19 +252,22 @@ export function MeetingStart(props: {
   const navigate = useNavigate();
   const qc = useQueryClient();
   const state = useQuery({ queryKey: MEETINGS_KEY, queryFn: meetingsApi.state });
-  const sel = props.selection ?? null;
+  const { here } = props;
+  const now = props.selection ?? null;
+  // `here`: the choice shown as the panel was opened.
+  const [opened] = useState(now);
+  const sel = here ? opened : now;
   const access = useQuery({
     queryKey: translationAccessKey(sel),
     queryFn: () => meetingsApi.translationAccess(sel),
     enabled: !!state.data?.enabled && !props.checking && (!sel || sel.runtime === "claude-code"),
   });
-  const { here } = props;
   const conversationId = here?.id ?? null;
   const shown = useSyncExternalStore(recorder.subscribe, recorder.starting);
   const starting = !!shown && !shown.failed;
-  const notice = shown?.conversationId === conversationId ? shown.failed?.text : undefined;
+  const failed = shown?.conversationId === conversationId ? shown.failed : undefined;
   // Told here: not again by the bar once this screen is left. (`StartHere` does so for its own.)
-  const told = !!notice && !here;
+  const told = !!failed && !here;
   useEffect(() => (told ? recorder.forget : undefined), [told]);
   const [mode, setMode] = useState<SourceMode>("mic");
   // #287: the source language (fixed for the meeting) and the translation (off by default).
@@ -284,6 +291,13 @@ export function MeetingStart(props: {
           ? { available: false, reason: START_CHECKING }
           : (access.data ?? { available: false, reason: START_CHECK_FAILED });
   const noTranslation = startTranslationReason(props.runtime ?? sel?.runtime, choiceAccess);
+  // With translation, no start on a connection other than the one shown: the panel is opened again first.
+  const unseen =
+    !!here &&
+    !noTranslation &&
+    targetLang !== null &&
+    (!sameConnection(opened, now) || failed?.code === "meeting_connection_changed");
+  const notice = unseen ? MEETING_ERRORS.meeting_connection_changed : failed?.text;
   // Lock L3: standard features only; where they are missing the tab's or the system's choices are off and say why.
   const noTab = tabAudioSupport();
   const noSystem = systemAudioSupport();
@@ -308,16 +322,14 @@ export function MeetingStart(props: {
           checkAccount();
           const langs = { sourceLang, targetLang: noTranslation ? null : targetLang, place };
           if (!here) return meetingsApi.create(settings, langs, outbox.account);
-          // The connection choice this page showed at the press: the server starts translation with no other.
+          // The connection choice this page showed: the server starts translation with no other.
           const choice = { ...langs, useShared: sel?.useShared ?? null };
-          const m = await meetingsApi.startHere(here.id, choice, outbox.account);
-          // A read of it still on its way is from before: it must not come back over this answer.
-          await qc.cancelQueries({ queryKey: ["conversation", here.id], exact: true });
-          return m;
+          return meetingsApi.startHere(here.id, choice, outbox.account);
         },
         hand: (source, m) => {
           checkAccount();
-          qc.setQueryData(["conversation", m.conversation.id], m.conversation);
+          if (here) void conversationChanged(qc, m.conversation, ["kind", "meetingCardId", "meetingCardSeq"]);
+          else qc.setQueryData(["conversation", m.conversation.id], m.conversation);
           qc.setQueryData(meetingKey(m.conversation.id), m.meeting);
           recorder.begin(source, {
             conversationId: m.conversation.id,
@@ -514,7 +526,12 @@ export function MeetingStart(props: {
       )}
       {here && (
         <div className="meeting-here-actions">
-          <button type="button" className="primary" disabled={starting} onClick={() => void start()}>
+          <button
+            type="button"
+            className="primary"
+            disabled={starting || unseen}
+            onClick={() => void start()}
+          >
             {starting ? "시작하는 중…" : "녹음 시작"}
           </button>
           <button type="button" className="ghost" disabled={starting} onClick={here.onClose}>

@@ -65,7 +65,7 @@ import {
 import { CopyButton } from "../chat/CopyButton.js";
 import { handoverOf, SPEECH_NOTE, type Handover, type HandoverState } from "../chat/handover.js";
 import { useDropTarget } from "../chat/FileDrop.js";
-import { rereadQuery } from "../chat/reread.js";
+import { conversationChanged, rereadQuery } from "../chat/reread.js";
 import { listBusy, olderStep, type OlderAsk } from "../chat/older-pages.js";
 import {
   forgetReadsAfterEnd,
@@ -814,8 +814,9 @@ export function ChatPage() {
   /** …why it cannot be opened now, as the composer says (`useNoMeeting`): for the menu. */
   const [noMeeting, setNoMeeting] = useState<string | null>(null);
   const changeSettings = async (change: ChangeSettingsRequest) => {
-    const c = await conversations.changeSettings(id, change, outbox.account);
-    qc.setQueryData(["conversation", id], c);
+    await conversationChanged(qc, await conversations.changeSettings(id, change, outbox.account), [
+      "settings",
+    ]);
     setNotice(null);
   };
 
@@ -828,7 +829,8 @@ export function ChatPage() {
   // #724: its card among the messages, in its message's place; one without a card keeps its panel beside.
   const cardId = meeting ? conv.data?.meetingCardId : undefined;
   // (Its place is the conversation's word, not looked for in the list: that may be late, or not reach back to it.)
-  const cardSeq = conv.data?.meetingCardSeq ?? 0;
+  // Not known yet, or not read at all: nothing is offered to be changed. Once known, it stays so while read again.
+  const cardSeq = conv.data ? (conv.data.meetingCardSeq ?? 0) : Infinity;
   const chat = (
     <>
       <div className="thread" data-testid="thread" ref={scroller}>
@@ -1359,8 +1361,9 @@ export function NewChatPage() {
     const chip = asRequest(sent.chip);
     await stillHere(sent);
     if (!mine) {
-      made = await (chip ? conversations.changeSettings(id, chip, outbox.account) : conversations.get(id));
-      qc.setQueryData(["conversation", id], made);
+      const c = await (chip ? conversations.changeSettings(id, chip, outbox.account) : conversations.get(id));
+      await conversationChanged(qc, c, ["settings"]);
+      made = c;
       await stillHere(sent);
     }
     const said = chip ?? asRequest(chipNow.current.byDefault);

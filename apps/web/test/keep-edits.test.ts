@@ -812,13 +812,12 @@ describe("a sent message being changed (#570)", () => {
   /** The answer to a change: the message in the changed one's place, and its run (over already). */
   const taken = (id: string, seq: number, text: string) =>
     ({ run: { id: "R", endedAt: 1 }, message: sent(id, seq, text) }) as never;
-  async function open(items: object[] = [sent("M", 1, "보낸 말"), sent("N", 2, "다음 말")]) {
-    vi.spyOn(conversations, "get").mockResolvedValue({
-      id: "C",
-      owned: true,
-      title: "대화",
-      runtime: "claude-code",
-    } as never);
+  async function open(
+    items: object[] = [sent("M", 1, "보낸 말"), sent("N", 2, "다음 말")],
+    get: () => Promise<unknown> = () =>
+      Promise.resolve({ id: "C", owned: true, title: "대화", runtime: "claude-code" }),
+  ) {
+    vi.spyOn(conversations, "get").mockImplementation(get as never);
     const list = vi.spyOn(conversations, "messages").mockResolvedValue({
       items,
       nextBefore: null,
@@ -845,6 +844,31 @@ describe("a sent message being changed (#570)", () => {
     await t.type("고친 말", "메시지 수정");
     await t.away();
     expect(holds()).toBe(false);
+  });
+
+  it("nothing to change before the conversation is known (#724): late or failing; then, read again or not, it stays", async () => {
+    let way: () => Promise<unknown> = () => new Promise(() => {});
+    const c = { id: "C", owned: true, title: "대화", runtime: "claude-code" };
+    const { t } = await open([sent("N", 1, "앞 말"), sent("P", 3, "뒷말")], () => way());
+    const edits = () => [t.button("✎ 수정"), t.button("✎ 수정", 1)].filter(Boolean).length;
+    expect([t.text().includes("앞 말"), edits()]).toEqual([true, 0]);
+    way = () => Promise.reject(lost);
+    void t.qc.resetQueries({ queryKey: ["conversation", "C"] });
+    await t.tick();
+    expect([t.qc.getQueryState(["conversation", "C"])?.status, edits()]).toEqual(["error", 0]);
+    way = () => Promise.resolve(c);
+    await t.read(["conversation", "C"]);
+    expect(edits()).toBe(2);
+    for (const next of [() => new Promise(() => {}), () => Promise.reject(lost)]) {
+      way = next;
+      await t.qc.cancelQueries();
+      await t.read(["conversation", "C"]);
+      expect(edits()).toBe(2);
+    }
+    // A meeting's card stands between the two.
+    way = () => Promise.resolve({ ...c, kind: "meeting", meetingCardId: "K", meetingCardSeq: 2 });
+    await t.read(["conversation", "C"]);
+    expect(edits()).toBe(1);
   });
 
   it("locked until its answer — neither 취소 nor Esc; taken, it closes at once, the list read again or not", async () => {

@@ -3,8 +3,9 @@ import { createElement, type ReactElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { MemoryRouter } from "react-router";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import type { Conversation } from "@agentlee/shared";
+import type { ChatSettings, Conversation } from "@agentlee/shared";
 import type { Capture, Source, SourceMode } from "../src/meeting/capture.js";
+import { FakeElement, stage } from "./helpers/fake-page.js";
 
 /**
  * #724: a meeting started in a used conversation — whose the opened sound is (the recorder's, from the press on), and
@@ -213,6 +214,73 @@ it("🎙️ 회의 stands only where the switch is on and the account may use it
   const c = { id: "c1", kind: "normal" } as Conversation;
   const panel = createElement(StartHere, { c, selection: null, onClose: () => {} });
   for (const s of [state, off]) expect(drawn(s, panel)).toContain("취소");
+});
+
+it("with translation, no start on a connection other than the one shown until the panel is opened again; without it, there is", async () => {
+  const { MEETINGS_KEY, translationAccessKey, recorder } = await load();
+  const { StartHere } = await import("../src/meeting/MeetingCard.js");
+  const { Outbox, OutboxContext } = await import("../src/chat/outbox.js");
+  const own = { runtime: "claude-code", model: "m", effort: null, useShared: false } as ChatSettings;
+  const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } });
+  const can = { available: true, reason: null };
+  client.setQueryData(MEETINGS_KEY, {
+    ...{ enabled: true, open: null, pieceSeconds: 30, maxSeconds: 7200, translation: can },
+  });
+  const ALL = [own, { ...own, useShared: true }, { ...own, model: "n" }, { ...own, runtime: "codex" }];
+  for (const s of ALL as ChatSettings[]) client.setQueryData(translationAccessKey(s), can);
+  // (React DOM looks through a select's options as it mounts.)
+  Object.assign(FakeElement.prototype, { options: [], focus: () => {} });
+  let now = own;
+  let opened = 0;
+  const c = { id: "c1", kind: "normal" } as Conversation;
+  const outbox = new Outbox("me");
+  const page = stage(() => {
+    const panel = createElement(StartHere, { key: opened, c, selection: now, onClose: () => opened++ });
+    const inside = createElement(OutboxContext.Provider, { value: outbox }, panel);
+    return createElement(MemoryRouter, null, createElement(QueryClientProvider, { client }, inside));
+  });
+  const doc = page.win.document as unknown as { createTextNode: (s: string) => unknown };
+  doc.createTextNode = (s) =>
+    Object.assign(new FakeElement("span", page.win.document), { nodeType: 3, nodeValue: s });
+  type Props = { disabled?: boolean; children?: unknown; onClick(): void; onChange(e: object): void };
+  const all = (n: FakeElement): FakeElement[] => [n, ...n.kids.flatMap(all)];
+  const props = (is: (n: FakeElement) => boolean) => {
+    const n = all(page.box).find(is) as unknown as Record<string, Props> | undefined;
+    return n && n[Object.keys(n).find((k) => k.startsWith("__reactProps"))!]!;
+  };
+  const named = (id: string) => props((n) => n.attrs.get("data-testid") === id);
+  const button = (text: string) => props((n) => n.nodeName === "BUTTON" && n.textContent === text)!;
+  const said = () => (named("meeting-start-notice")?.children ?? null) as string | null;
+  const shows = async () => (await page.caughtUp(), [button("녹음 시작").disabled, said()]);
+  const to = async (lang: string) => {
+    named("meeting-target-lang")!.onChange({ target: { value: lang } });
+    return shows();
+  };
+  const again = async () => {
+    button("취소").onClick();
+    return shows();
+  };
+  const CAN = [false, null];
+  const NOT = [true, expect.stringContaining("다시 열어 주세요")];
+  await shows();
+  expect(await to("en")).toEqual(CAN);
+  // Another model of the same connection is no other choice.
+  now = ALL[2] as ChatSettings;
+  expect(await shows()).toEqual(CAN);
+  for (const other of [ALL[1], ALL[3]] as ChatSettings[]) {
+    now = other;
+    expect(await shows()).toEqual(NOT);
+    expect(await to("")).toEqual(CAN);
+    expect(await to("en")).toEqual(NOT);
+    now = own;
+    await again();
+    expect(await to("en")).toEqual(CAN);
+  }
+  recorder.end(recorder.press("me", "c1")!, { code: "meeting_connection_changed", text: "다시 열어 주세요" });
+  expect(await shows()).toEqual(NOT);
+  await again();
+  expect(await to("en")).toEqual(CAN);
+  page.unmount();
 });
 
 it("a start that failed: the server's word is said, whatever its status; only an answer that could not be read is lost", async () => {
