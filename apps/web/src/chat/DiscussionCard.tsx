@@ -9,6 +9,7 @@ import {
   headcount,
   movedText,
   nameKey,
+  personName,
   questionsOf,
   received,
   RESEARCH_ENDED,
@@ -330,9 +331,9 @@ function Talk({ job, whole }: { job: DiscussionJob; whole: boolean }) {
   /** How many of a section's texts, from its first, the reader has folded (0: opened). What comes later is open. */
   const [chosen, setChosen] = useState<ReadonlyMap<Section, number>>(new Map());
   const people = job.plan?.people ?? [];
-  const nameOf = (id: string) => people.find((p) => p.id === id)?.name ?? "사람";
+  const nameOf = (id: string) => personName(people.find((p) => p.id === id) ?? { name: "사람" });
   const groups = groupsOf(people);
-  const says = mentions([...people, ...groups].map((p) => p.name));
+  const says = mentions([...people, ...groups].map(personName));
   /** One letter of the name, and for one of several the place among them. */
   const faceOf = (id: string) => {
     const turn = groups.map((g) => g.of.findIndex((p) => p.id === id) + 1).find((n) => n > 0);

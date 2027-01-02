@@ -10,6 +10,7 @@ import {
   groupsOf,
   movedText,
   nameKey,
+  personName,
   questionsTo,
   received,
   RESEARCH_LIMITS,
@@ -87,7 +88,8 @@ export type Said = {
   asks: readonly DiscussionAsk[];
   answers: readonly DiscussionAnswer[];
 };
-const nameIn = (plan: DiscussionPlan) => (id: string) => plan.people.find((p) => p.id === id)?.name ?? id;
+const nameIn = (plan: DiscussionPlan) => (id: string) =>
+  personName(plan.people.find((p) => p.id === id) ?? { name: id });
 const written = (turns: readonly DiscussionTurn[], round: DiscussionTurn["round"]) =>
   turns.filter((t) => t.round === round && t.status === "done");
 
@@ -165,7 +167,7 @@ export function personTurn(input: Topic & Said, person: string, stage: keyof typ
     DISCUSSION_MARK[stage],
     ...topicLines(input),
     `종류: ${MODE_LABEL[input.plan.mode]}`,
-    `너의 이름: ${me.name}`,
+    `너의 이름: ${personName(me)}`,
     `네가 중요하게 보는 것: ${me.care}`,
     ...(me.against ? ["너는 반대를 맡았다."] : []),
     ...given[stage](),
@@ -233,22 +235,19 @@ export function parseDiscussionPlan(
 /**
  * A plan of these people, the model's and the approved one alike, each who is several as that many (`cast`): their ids
  * and the estimate are the server's. None when they break the rule (`DiscussionPeople`), or when a name, or what someone
- * cares about, would not be stored as it was written — as one and as the many they are alike: the people that were
+ * cares about, would not be stored as it was written — or a name not, with its number after it: the people that were
  * checked are the ones kept (C3).
  */
 export function planWith(title: string, mode: DiscussionMode, written: unknown): DiscussionPlan | undefined {
   const people = DiscussionPeople.safeParse(written);
   if (!people.success) return undefined;
-  const planOf = (ps: DiscussionPeople): DiscussionPlan => {
-    const all = cast(ps).map((p, i) => ({ id: `p${i + 1}`, ...p }));
-    return { title, mode, people: all, estimateMinutes: estimateMinutes(all.length) };
+  const all = cast(people.data).map((p, i) => ({ id: `p${i + 1}`, ...p }));
+  const plan: DiscussionPlan = { title, mode, people: all, estimateMinutes: estimateMinutes(all.length) };
+  const stays = (ps: typeof all) => {
+    const kept = storedJson({ ...plan, people: ps }, { column: "research_jobs.plan" });
+    return kept.ok && JSON.stringify(kept.value.people) === JSON.stringify(ps);
   };
-  const stays = (plan: DiscussionPlan) => {
-    const kept = storedJson(plan, { column: "research_jobs.plan" });
-    return kept.ok && JSON.stringify(kept.value.people) === JSON.stringify(plan.people);
-  };
-  const plan = planOf(people.data);
-  return stays(planOf(people.data.map((p) => ({ ...p, count: 1 })))) && stays(plan) ? plan : undefined;
+  return stays(all) && stays(all.map((p) => ({ ...p, name: personName(p) }))) ? plan : undefined;
 }
 
 /**
@@ -349,12 +348,12 @@ function partsBy<M>(text: string, head: (line: string) => M | null): { head: M |
 /** Whether nothing is written in a part after its head. */
 const empty = (rest: string, lines: string[]) => BARE.test([rest, ...lines.slice(1)].join("\n"));
 
-type Named = { id: string; name: string };
+type Named = Pick<DiscussionPlan["people"][number], "id" | "name" | "no">;
 /** The one person a written name can be, whatever of "에게", "께" and "님" is left at its end. Nobody when two can. */
 function named(raw: string, people: readonly Named[]): string | undefined {
   const written = nameKey(raw);
-  const hit = people.filter(({ name }) => {
-    const key = nameKey(name);
+  const hit = people.filter((p) => {
+    const key = nameKey(personName(p));
     return written.startsWith(key) && /^(?: ?(?:에게|께|님|,))*$/.test(written.slice(key.length));
   });
   return hit.length === 1 ? hit[0]!.id : undefined;

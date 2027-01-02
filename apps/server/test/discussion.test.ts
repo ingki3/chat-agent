@@ -7,6 +7,7 @@ import {
   CSRF_HEADER,
   DISCUSSION_FAILURE_TEXT,
   DiscussionJob,
+  personName,
   RuntimeOption,
   type DiscussionTurn,
   type MessagePart,
@@ -1778,16 +1779,16 @@ describe("토론: one person as several, ten in all (#721 C11–C13)", () => {
     await statusIs(t.app, id, "done");
     const job = await t.view(id);
     expect(saidAll(job)).toBe(true);
-    expect(job.plan!.people.map((p) => [p.id, p.name, p.against])).toEqual(
+    expect(job.plan!.people.map((p) => [p.id, personName(p), p.against])).toEqual(
       TEN.map((name, i) => [`p${i + 1}`, name, name.startsWith(AGAINST)]),
     );
-    // Stored as any plan is: a person each, and nothing of how many they were written as.
-    expect(JSON.parse(t.app.research!.get(id)!.plan!).people[0]).toEqual({
-      id: "p1",
-      name: TEN[0],
-      care: DISCUSSION_FIXTURE.people[0].care,
-      against: false,
-    });
+    // Stored a person each: the name as it was written, the number beside it — and none of who is one alone.
+    const { people } = JSON.parse(t.app.research!.get(id)!.plan!);
+    const [cost, , space] = DISCUSSION_FIXTURE.people;
+    expect([people[1], people[7]]).toEqual([
+      { id: "p2", ...cost, no: 2 },
+      { id: "p8", ...space },
+    ]);
     for (const n of ["first", "ask", "revise"] as const)
       expect(t.sent(n).map(whose).sort()).toEqual([...TEN].sort());
     // On their own: nobody else's words, nor name; told that there are more who care about the same.
@@ -1845,6 +1846,81 @@ describe("토론: one person as several, ten in all (#721 C11–C13)", () => {
     expect(saidAll(after)).toBe(true);
     expect(JSON.stringify(after)).not.toContain("쓰던 글");
   });
+
+  it.each<[string, (v: string) => string, (v: string) => string, boolean]>([
+    ["a part of it", (v) => v.slice(0, 12), (v) => v, false],
+    ["all of it", (v) => v, (v) => v, false],
+    ["with its number", (v) => v.slice(0, 7), (v) => `${v.slice(0, 7)} 2`, true],
+    ["a part, with its number", (v) => v.slice(0, 6), (v) => `${v.slice(0, 6)} 2${v}`, true],
+  ])(
+    "a name that changes while they talk: of several as of one, before a restart and after it: %s",
+    async (_, nameOf, valueOf, numbered) => {
+      const M = KNOWN_PLACEHOLDER;
+      /** One discussion whose first person is this; what is kept, given and shown of it since. */
+      const talked = async (count: number) => {
+        const v = nameValue();
+        // One alone has the number in the name.
+        const name = numbered && count === 1 ? `${nameOf(v)} 2` : nameOf(v);
+        const db = createTestDb();
+        const script = (gate: string | undefined) =>
+          talk((who, n, turn) =>
+            n === "first"
+              ? [...(who === AGAINST && gate ? [{ gate: `${gate}-1` }] : []), { text: "첫 글." }]
+              : n === "ask"
+                ? [
+                    ...(gate ? [{ gate: `${gate}-2` }] : []),
+                    // 시간 asks the last one of them, by the name as it is given.
+                    {
+                      text: `@${who === TIME ? [...turn.matchAll(/^@(.+): $/gm)][count - 1]![1] : SPACE}: 물음`,
+                    },
+                  ]
+                : undefined,
+          );
+        const gate = `d-since-${v}`;
+        const t = await start({ db, script: script(gate) });
+        const { c, id } = await begin(t);
+        await statusIs(t.app, id, "awaiting_approval");
+        const people = DISCUSSION_FIXTURE.people.map((p, i) => (i ? p : { ...p, name, count }));
+        expect((await t.act(id, "approve", { mode: "analyze", people })).statusCode).toBe(200);
+        await until(() => t.sent("first").length === 3 + count, "the first opinions");
+        register(valueOf(v));
+        releaseGate(`${gate}-1`);
+        await until(() => t.sent("ask").length === 3, "asking");
+        const before = t.sent("ask");
+        await t.app.close();
+        const t2 = await start({ db, script: script(undefined), family: t.f });
+        await statusIs(t2.app, id, "done");
+        expect(t2.sent("ask").slice(0, 3)).toEqual(before);
+        const view = await t2.view(id);
+        const given = [...t2.counting.turns, docText(t2, c)];
+        for (const text of given) expect(text).not.toContain(numbered ? `${nameOf(v)} 2` : nameOf(v));
+        expect(JSON.stringify(view)).not.toContain(valueOf(v));
+        expect(saidAll(view)).toBe(true);
+        expect(view.asks![count]!.parts.map((p) => p.to)).toEqual([[`p${count}`]]);
+        // Every line with the name in it, its numbers aside.
+        const lines = given.map((x) => x.split("\n").filter((l) => l.includes(M)));
+        return {
+          kept: (
+            JSON.parse(t2.app.research!.get(id)!.plan!) as { people: { name: string; no?: number }[] }
+          ).people.slice(0, count),
+          card: view.plan!.people.slice(0, count).map((p) => personName(p).replace(nameOf(v), "이름")),
+          lines: [...new Set(lines.flat().map((l) => l.replace(/ ?\d+/g, "")))].sort(),
+          shown: lines.flat(),
+        };
+      };
+      const [one, two] = [await talked(1), await talked(2)];
+      // The card's too, and the number is never a part of what is kept as the name.
+      const bare = one.card[0]!.replace(/ 2$/, "");
+      expect(two.card).toEqual([numbered ? "이름 1" : `${bare} 1`, `${bare} 2`]);
+      expect(two.kept.map((p) => [/ \d+$/.test(p.name), p.no])).toEqual([
+        [false, 1],
+        [false, 2],
+      ]);
+      expect(one.lines.length).toBeGreaterThan(5);
+      expect(two.lines).toEqual(one.lines);
+      expect(two.shown).toContain(`### \`${M} 2\``);
+    },
+  );
 
   it("looked at as they will be: refused with nothing changed; without a count each is one, as ever", async () => {
     const t = await start({ script: talk(() => [{ gate: "d-count" }]) });

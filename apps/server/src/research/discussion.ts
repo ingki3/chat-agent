@@ -4,6 +4,7 @@ import {
   DiscussionAsk,
   DiscussionPlan,
   DiscussionTurn,
+  personName,
   received,
   RESEARCH_ENDED,
   type DiscussionJob,
@@ -72,6 +73,14 @@ export function discussionPlanOf(row: Pick<ResearchJobRow, "plan">): DiscussionP
   const p = DiscussionPlan.safeParse(json(row.plan));
   return p.success ? p.data : null;
 }
+/** The people as they may be named: masked as their names are, and as those are with a number after them. */
+const maskedPeople = (people: DiscussionPlan["people"], opts?: { tail: boolean }) =>
+  people.map((p) => {
+    const name = scrubKnown(p.name, opts);
+    const both = personName({ ...p, name });
+    const masked = scrubKnown(both, opts);
+    return { ...p, name: masked === both ? name : masked };
+  });
 export function discussionStateOf(row: Pick<ResearchJobRow, "state">): DiscussionState {
   const s = json(row.state) as Partial<DiscussionState> | null;
   const turns = DiscussionTurn.array().safeParse(s?.turns);
@@ -127,7 +136,7 @@ function material(row: ResearchJobRow | undefined) {
       row.clarifyQuestion && row.clarifyAnswer
         ? { question: row.clarifyQuestion, answer: row.clarifyAnswer }
         : null,
-    plan,
+    plan: { ...plan, people: maskedPeople(plan.people) },
     turns,
     asks: asks ?? [],
     answers: answers ?? [],
@@ -269,8 +278,7 @@ export class Discussion {
     const asked = await run("ask", asks, (text, t) => {
       // The names as the writer was given them: the plan as it is saved by now.
       const now = discussionPlanOf(this.h.store.get(row.id) ?? row) ?? plan;
-      const people = now.people.map((p) => ({ id: p.id, name: scrubKnown(p.name) }));
-      const parts = readAsk(text, t.person, people, out);
+      const parts = readAsk(text, t.person, maskedPeople(now.people), out);
       return parts && { parts };
     });
     if (!asked) return;
@@ -400,7 +408,8 @@ export function toDiscussionJob(row: ResearchJobRow, opts: { owned: boolean; ope
     status: row.status,
     question: row.question,
     clarify: row.clarifyQuestion ? { question: row.clarifyQuestion, answer: row.clarifyAnswer } : null,
-    plan,
+    // Masked as what is stored is.
+    plan: plan && { ...plan, people: maskedPeople(plan.people, { tail: false }) },
     turns: shown(state.turns),
     asks: state.asks && shown(state.asks),
     answers: state.answers && shown(state.answers),

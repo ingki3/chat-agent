@@ -415,38 +415,80 @@ describe("the card", () => {
     );
     expect(html).toContain("discussion-approve");
   });
-  it("ten talk as fewer do: how many, each told apart, a question of several one (#721 C11, C13)", () => {
-    const people = [
-      ...[1, 2, 3, 4, 5, 6, 7].map((n) => ({ id: `p${n}`, name: `값 ${n}`, care: "값", against: false })),
-      ...["나루", "다온"].map((name, i) => ({ id: `p${i + 8}`, name, care: name, against: false })),
-      { id: "p10", name: "라온", care: "자리", against: true },
-    ];
-    const ten = job({
-      plan: { title: "작은 부엌", mode: "analyze", people, estimateMinutes: 4 },
-      turns: ([1, 3] as const).flatMap((r) => people.map((p) => turn(p.id, r, { changed: "옮겼다" }))),
-      asks: people.map(({ id }) => ({
-        person: id,
-        status: "done",
-        parts: [
-          id === "p8"
-            ? { to: people.slice(0, 7).map((p) => p.id), text: "@값: 모두에게" }
-            : { to: [], text: "없어요" },
-        ],
-      })),
-      answers: people.map(({ id }, i) => ({
-        person: id,
-        status: "done",
-        parts: i < 7 ? [{ q: "p8-1", text: "답" }] : [],
-      })),
-    });
-    expect(words(render(ten))).toContain("열 사람 · 질문 1개 · 답 7개");
-    expect(words(render(ten))).toContain("달라진 점 · 열 모두 달라졌어요");
-    const open = render({ ...ten, status: "writing" });
-    expect(open).toContain('<span class="discussion-at">@값</span>: 모두에게');
-    // One letter for several: the number with it.
-    const faces = [...open.matchAll(/class="discussion-face" data-c="(\d+)"[^>]*>(.+?)</g)].slice(0, 10);
-    expect(faces.map((m) => m[2])).toEqual([...[1, 2, 3, 4, 5, 6, 7].map((n) => `값${n}`), "나", "다", "라"]);
-    expect(new Set(faces.map((m) => m[1])).size).toBe(10);
+  it.each<[string, (n: number) => { name: string; no?: number }]>([
+    ["a name and its number", (no) => ({ name: "값", no })],
+    ["names that end with one", (n) => ({ name: `값 ${n}` })],
+  ])(
+    "ten talk as fewer do: how many, each told apart, a question of several one (#721 C11, C13): %s",
+    (_, of) => {
+      const people = [
+        ...[1, 2, 3, 4, 5, 6, 7].map((n) => ({ id: `p${n}`, ...of(n), care: "값", against: false })),
+        ...["나루", "다온"].map((name, i) => ({ id: `p${i + 8}`, name, care: name, against: false })),
+        { id: "p10", name: "라온", care: "자리", against: true },
+      ];
+      const ten = job({
+        plan: { title: "작은 부엌", mode: "analyze", people, estimateMinutes: 4 },
+        turns: ([1, 3] as const).flatMap((r) => people.map((p) => turn(p.id, r, { changed: "옮겼다" }))),
+        asks: people.map(({ id }) => ({
+          person: id,
+          status: "done",
+          parts: [
+            id === "p8"
+              ? { to: people.slice(0, 7).map((p) => p.id), text: "@값: 모두에게" }
+              : { to: [], text: id === "p9" ? "@값 2의 말" : "없어요" },
+          ],
+        })),
+        answers: people.map(({ id }, i) => ({
+          person: id,
+          status: "done",
+          parts: i < 7 ? [{ q: "p8-1", text: "답" }] : [],
+        })),
+      });
+      expect(words(render(ten))).toContain("열 사람 · 질문 1개 · 답 7개");
+      expect(words(render(ten))).toContain("달라진 점 · 열 모두 달라졌어요");
+      const open = render({ ...ten, status: "writing" });
+      for (let n = 1; n <= 7; n++) expect(open).toContain(`<strong>값 ${n}</strong>`);
+      expect(open).toContain('<span class="discussion-at">@값</span>: 모두에게');
+      expect(open).toContain('<span class="discussion-at">@값 2</span>의 말');
+      // One letter for several: the number with it.
+      const faces = [...open.matchAll(/class="discussion-face" data-c="(\d+)"[^>]*>(.+?)</g)].slice(0, 10);
+      expect(faces.map((m) => m[2])).toEqual([
+        ...[1, 2, 3, 4, 5, 6, 7].map((n) => `값${n}`),
+        "나",
+        "다",
+        "라",
+      ]);
+      expect(new Set(faces.map((m) => m[1])).size).toBe(10);
+    },
+  );
+  it("two who are several, their names one by now: each still by the number, a question of either one (#721 C13)", () => {
+    const people = [1, 2, 3, 4, 5].map((n) => ({
+      id: `p${n}`,
+      ...(n < 5 ? { name: "[숨김]", no: n > 2 ? n - 2 : n } : { name: "라온" }),
+      care: "값",
+      against: n === 5,
+    }));
+    const html = render(
+      job({
+        plan: { title: "작은 부엌", mode: "analyze", people, estimateMinutes: 2 },
+        turns: ([1, 3] as const).flatMap((r) => people.map((p) => turn(p.id, r))),
+        asks: people.map(({ id }) => ({
+          person: id,
+          status: "done",
+          parts: [{ to: id === "p5" ? ["p1", "p2"] : [], text: "글" }],
+        })),
+        answers: people.map(({ id }) => ({ person: id, status: "done", parts: [] })),
+      }),
+    );
+    expect(words(html)).toContain("다섯 사람 · 질문 1개");
+    const shown = [...html.matchAll(/class="discussion-face"[^>]*>(.*?)<.*?<strong>(.*?)<\/strong>/gs)];
+    expect(shown.slice(0, 5).map((m) => [m[1], m[2]])).toEqual([
+      ["[1", "[숨김] 1"],
+      ["[2", "[숨김] 2"],
+      ["[1", "[숨김] 1"],
+      ["[2", "[숨김] 2"],
+      ["라", "라온"],
+    ]);
   });
   it("the number on a face is one's place among several, whatever the name ends with (#721 C12)", () => {
     const facesOf = (...names: string[]) => {

@@ -89,12 +89,16 @@ export const DiscussionPeople = z
 export type DiscussionPeople = z.infer<typeof DiscussionPeople>;
 
 export const headcount = (ps: DiscussionPeople) => ps.reduce((n, p) => n + (p.count ?? 1), 0);
-/** Everyone who will talk: of one who is several, each by a number after the name (#721 C12). Never more than may. */
-export function cast(ps: DiscussionPeople): Omit<DiscussionPeople[number], "count">[] {
+/** `no`: which one of several this is (#721 C12) — kept beside the name, which stays as it was written. */
+type Named = { name: string; no?: number | undefined };
+/** The one name shown, compared and told to the model: made of the two (masked) parts here, and never kept. */
+export const personName = (p: Named) => (p.no ? `${p.name} ${p.no}` : p.name);
+/** Everyone who will talk: of one who is several, each by a number. Never more than may. */
+export function cast(ps: DiscussionPeople): (Omit<DiscussionPeople[number], "count"> & Named)[] {
   const all: ReturnType<typeof cast> = [];
   for (const { name, care, against, count = 1 } of ps)
-    for (let i = 1; i <= count && all.length < DISCUSSION_LIMITS.maxPeople; i++)
-      all.push({ name: count > 1 ? `${name} ${i}` : name, care, against });
+    for (let no = 1; no <= count && all.length < DISCUSSION_LIMITS.maxPeople; no++)
+      all.push({ name, care, against, ...(count > 1 ? { no } : {}) });
   return all;
 }
 /** A name's own part, of one that ends with a number. */
@@ -113,7 +117,7 @@ function refusal(ps: DiscussionPeople): string | undefined {
     if (count > 1 && Array.from(name).length > room)
       return `"${name}": 뒤에 번호가 붙으니 이름을 ${room}자까지로 줄여 주세요.`;
   }
-  const names = cast(ps).map((p) => p.name);
+  const names = cast(ps).map(personName);
   const at = (key: string | undefined) => names.findIndex((x) => nameKey(x) === key);
   for (const [i, name] of names.entries()) {
     const [same, bare] = [at(nameKey(name)), at(unnumbered(name))];
@@ -125,15 +129,20 @@ function refusal(ps: DiscussionPeople): string | undefined {
   return undefined;
 }
 
-/** Who is asked by one name together (#721 C13): two or more told apart by a number alone, by the name before it. */
-export function groupsOf<P extends { name: string }>(people: readonly P[]): { name: string; of: P[] }[] {
-  const keys = people.map((p) => nameKey(p.name));
-  const bare = keys.map(unnumbered);
-  return [...new Set(bare)].flatMap((name) => {
-    const of = people.filter((_, i) => bare[i] === name);
+/**
+ * Who is asked by one name together (#721 C13), of everyone in their order: the several of one — told by the numbers
+ * kept, which run on from that one's first (`cast`), whatever their names have become — and, of names written with a
+ * number, two or more that differ by it alone.
+ */
+export function groupsOf<P extends Named>(people: readonly P[]): { name: string; of: P[] }[] {
+  const keys = people.map((p) => nameKey(personName(p)));
+  const by = people.map((p, i) => (p.no ? i - p.no : unnumbered(keys[i]!)));
+  return [...new Set(by)].flatMap((one) => {
+    const of = people.filter((_, i) => by[i] === one);
+    if (typeof one === "number") return [{ name: of[0]!.name, of }];
     // (Names can become one later, or that of another: then it is nobody's.)
     const apart = new Set(of.map((p) => nameKey(p.name))).size === of.length;
-    return name !== undefined && of.length > 1 && apart && !keys.includes(name) ? [{ name, of }] : [];
+    return one !== undefined && of.length > 1 && apart && !keys.includes(one) ? [{ name: one, of }] : [];
   });
 }
 
@@ -146,7 +155,14 @@ export const DiscussionPlan = z.object({
   title: z.string().min(1),
   mode: DiscussionMode,
   people: z.array(
-    z.object({ id: z.string().min(1).max(16), name: z.string(), care: z.string(), against: z.boolean() }),
+    z.object({
+      id: z.string().min(1).max(16),
+      name: z.string(),
+      care: z.string(),
+      against: z.boolean(),
+      /** Of one who is several alone (`personName`). */
+      no: Count.optional(),
+    }),
   ),
   estimateMinutes: z.number().int().min(1),
 });
@@ -233,7 +249,7 @@ export type DiscussionQuestion = { id: string; from: string; text: string };
 export function questionsTo(
   to: readonly string[],
   from: string,
-  people: readonly { id: string; name: string }[],
+  people: readonly ({ id: string } & Named)[],
   out: ReadonlySet<string>,
 ): string[][] {
   const whole = groupsOf(people)
@@ -244,7 +260,7 @@ export function questionsTo(
 /** How many questions `a` asks. */
 export const questionsOf = (
   a: DiscussionAsk,
-  ...by: [people: readonly { id: string; name: string }[], out: ReadonlySet<string>]
+  ...by: [people: readonly ({ id: string } & Named)[], out: ReadonlySet<string>]
 ) => a.parts.reduce((n, p) => n + questionsTo(p.to, a.person, ...by).length, 0);
 
 /**

@@ -5,7 +5,9 @@ import {
   DISCUSSION_LIMITS,
   DiscussionPeople,
   estimateMinutes,
+  groupsOf,
   movedText,
+  personName,
   questionsOf,
   received,
   shownOf,
@@ -435,7 +437,7 @@ const joined = (parts: readonly { text: string }[]) => parts.map((p) => p.text).
 const asked = (
   text: string,
   person = "p1",
-  people: { id: string; name: string }[] = FIVE,
+  people: { id: string; name: string; no?: number | undefined }[] = FIVE,
   out = new Set<string>(),
 ): DiscussionAsk => {
   const parts = splitAsk(text, person, people, out);
@@ -644,17 +646,25 @@ describe("one person as several (#721 C11–C13)", () => {
       against: i === 2,
       ...over[i],
     }));
-  const names = (ps: unknown) => planWith("t", "create", ps)?.people.map((p) => p.name);
+  const names = (ps: unknown) => planWith("t", "create", ps)?.people.map(personName);
 
-  it("each by a number after the name, all caring about the same, and no count is one", () => {
+  it("each by a number beside the name as written, all caring about the same, and no count is one", () => {
     const plan = planWith("t", "create", P3({ count: 2 }, {}, { count: 3 }))!;
     expect(plan.people).toEqual([
-      { id: "p1", name: "비용을 보는 사람 1", care: "0", against: false },
-      { id: "p2", name: "비용을 보는 사람 2", care: "0", against: false },
+      { id: "p1", name: "비용을 보는 사람", care: "0", against: false, no: 1 },
+      { id: "p2", name: "비용을 보는 사람", care: "0", against: false, no: 2 },
       { id: "p3", name: "쉼을 보는 사람", care: "1", against: false },
-      { id: "p4", name: "반대하는 사람 1", care: "2", against: true },
-      { id: "p5", name: "반대하는 사람 2", care: "2", against: true },
-      { id: "p6", name: "반대하는 사람 3", care: "2", against: true },
+      { id: "p4", name: "반대하는 사람", care: "2", against: true, no: 1 },
+      { id: "p5", name: "반대하는 사람", care: "2", against: true, no: 2 },
+      { id: "p6", name: "반대하는 사람", care: "2", against: true, no: 3 },
+    ]);
+    expect(plan.people.map(personName)).toEqual([
+      "비용을 보는 사람 1",
+      "비용을 보는 사람 2",
+      "쉼을 보는 사람",
+      "반대하는 사람 1",
+      "반대하는 사람 2",
+      "반대하는 사람 3",
     ]);
     const one = P3({ count: 1 }, { count: 1 }, { count: 1 });
     expect(planWith("t", "create", one)).toEqual(planWith("t", "create", P3()));
@@ -829,6 +839,53 @@ describe("one person as several (#721 C11–C13)", () => {
     const asks = all.map((p) => asked(p.id === "p3" ? "" : "@값 3: 1\n@값 3: 2", p.id, all));
     expect(received(asks, "p3").over).toHaveLength(2);
     expect(asks.map((a) => questionsOf(a, all, new Set()))).toEqual([2, 2, 0, 2, 2]);
+  });
+  it("with the number beside the name: asked, counted and called as by names that end with one", () => {
+    const { people } = planWith("t", "create", P3({ count: 3 }, {}, { count: 2 }))!;
+    const byHand = people.map((p) => ({ id: p.id, name: personName(p) }));
+    const ids = (ps: typeof byHand) => groupsOf(ps).map((g) => [g.name, g.of.map((p) => p.id)]);
+    expect(ids(people)).toEqual([
+      ["비용을 보는 사람", ["p1", "p2", "p3"]],
+      ["반대하는 사람", ["p5", "p6"]],
+    ]);
+    expect(ids(people)).toEqual(ids(byHand));
+    for (const names of [
+      "@비용을 보는 사람",
+      "@비용을  보는 사람에게",
+      "@비용을 보는 사람 2",
+      "@비용을 보는 사람 4",
+      "@비용을 보는 사람 1 @비용을 보는 사람 2 @비용을 보는 사람 3",
+      "@비용을 보는 사람 1 @비용을 보는 사람 3",
+      "@반대하는 사람 @비용을 보는 사람",
+      "@쉼을 보는 사람 @반대하는 사람 1",
+    ])
+      for (const from of ["p2", "p4", "p6"])
+        for (const out of [new Set<string>(), new Set(["p3"])]) {
+          const text = [1, 2, 3, 4].map((k) => `${names}: ${k}`).join("\n");
+          const a = asked(text, from, people, out);
+          expect(a, `${names}, ${from}`).toEqual(asked(text, from, byHand, out));
+          expect(questionsOf(a, people, out)).toBe(questionsOf(a, byHand, out));
+        }
+  });
+  it("who are several of one is not read from their names: two whose names become one later stay two", () => {
+    const { people } = planWith("t", "create", P3({ count: 2 }, { count: 2 }))!;
+    const since = people.map((p) => (p.no ? { ...p, name: KNOWN_PLACEHOLDER } : p));
+    expect(groupsOf(since).map((g) => g.of.map((p) => p.id))).toEqual([
+      ["p1", "p2"],
+      ["p3", "p4"],
+    ]);
+    const count = (...to: string[]) =>
+      questionsOf({ person: "p5", status: "done", parts: [{ to, text: "q" }] }, since, new Set());
+    expect([count("p1", "p2"), count("p3", "p4"), count("p1", "p4"), count("p1", "p2", "p3")]).toEqual([
+      1, 1, 2, 2,
+    ]);
+    // Which of the two it calls cannot be told: nobody.
+    for (const name of [KNOWN_PLACEHOLDER, `${KNOWN_PLACEHOLDER} 1`])
+      expect(sentTo(`@${name}: q`, "p5", since)).toEqual([]);
+    // … nor is one whose name was written with a number one of them.
+    const beside = planWith("t", "create", P3({ name: "가", count: 2 }, { name: "가 5" }))!.people;
+    expect(sentTo("@가: q", "p4", beside)).toEqual(["p1:q", "p2:q"]);
+    expect(sentTo("@가 5: q", "p4", beside)).toEqual(["p3:q"]);
   });
   it("the first opinion: told there are more of them, nobody's words; asking: the name of them all", () => {
     const plan = planWith("t", "create", P3({ count: 3 }))!;
@@ -1009,7 +1066,7 @@ describe("a part of what is stored changes later: whose question and answer it i
     ]));
 });
 
-describe("which questions one answers: six, everyone's first before anyone's second (#721 C4)", () => {
+describe("which questions one answers: as many as the people make it, everyone's first before anyone's second (#721 C4, C13)", () => {
   const EIGHT = P(..."abcdefgh");
   /** Everyone's, as they are saved: the first `asking` ask the last one `k` each, the others nothing. */
   const many = (people: typeof EIGHT, asking: number, k: number) =>
