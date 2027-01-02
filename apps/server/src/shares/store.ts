@@ -59,6 +59,18 @@ export class ShareStore {
     ).map(toRow);
   }
 
+  /** The shares `ownerId` made, newest first (revoked ones too, as `ofItem`), from `after` on: this order never changes. */
+  madeBy(ownerId: string, limit: number, after?: { createdAt: number; id: string }): ShareRow[] {
+    return (
+      this.sql
+        .prepare(
+          `select * from shares where owner_id = ? and (created_at, id) < (?, ?)
+             order by created_at desc, id desc limit ?`,
+        )
+        .all(ownerId, after?.createdAt ?? Number.MAX_SAFE_INTEGER, after?.id ?? "", limit) as SqlRow[]
+    ).map(toRow);
+  }
+
   /** Every share that is on, of the conversation and of artifacts in it. */
   activeInConversation(conversationId: string): ShareRow[] {
     return (

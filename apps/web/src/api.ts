@@ -74,6 +74,7 @@ import {
   type SchedulePreviewRequest,
   StartRunResponse,
   Share,
+  SharedByMeResponse,
   SharesResponse,
   SharedView,
   ForkResponse,
@@ -1649,6 +1650,8 @@ export const publicLinks = {
 };
 
 export const SHARES_KEY = ["shares"] as const;
+/** `shares.mine`, its pages. */
+export const MY_SHARES_KEY = [...SHARES_KEY, "mine"] as const;
 /**
  * Family sharing (#29): share, change who it is for, revoke, and read what is shared with me — always through the
  * server's projection. Targets are account ids from `targets()`, never an email (FR-14.7).
@@ -1686,6 +1689,17 @@ export const shares = {
         accountHeader(pageAccount),
       ),
     ).items,
+  /** A page of the shares I made, newest first (#738). Says the page's account too. */
+  mine: async (cursor?: string) =>
+    read(
+      SharedByMeResponse,
+      await ask(
+        "GET",
+        `/api/shared-by-me${cursor ? `?cursor=${enc(cursor)}` : ""}`,
+        undefined,
+        accountHeader(pageAccount),
+      ),
+    ),
   view: async (id: string) => read(SharedView, await ask("GET", `/api/shares/${enc(id)}/view`)),
   /** SSE that stays open while the share reaches me; a `revoked` event (or a refused reconnect) means it is gone. */
   eventsUrl: (id: string) => `/api/shares/${enc(id)}/events`,

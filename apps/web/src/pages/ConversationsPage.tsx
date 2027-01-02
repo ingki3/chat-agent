@@ -27,18 +27,23 @@ const item = (c: Conversation, onShare: OpenShare): ListItem => ({
   menu: <ConvMenu c={c} onShare={onShare} />,
 });
 
+/** Every conversation of mine that `query` finds, in pages: here, and where one is picked to share (#738). */
+export const useAllConversations = (query: string, options?: { refetchOnMount: "always" }) =>
+  useInfiniteQuery({
+    // A key of its own: the pages unfolded here are not read again every minute with the sidebar's list.
+    queryKey: [...CONVERSATIONS_KEY, "all", query],
+    queryFn: ({ pageParam }) => conversations.list(query, pageParam),
+    initialPageParam: undefined as string | undefined,
+    getNextPageParam: (last) => last.nextCursor ?? undefined,
+    ...options,
+  });
+
 /** `/conversations` (#712): every conversation of mine, by date, with its own search and the sidebar's ⋯ menu. */
 export function ConversationsPage() {
   const [view, viewPick] = useListView("conversations", "list");
   const [q, setQ] = useState("");
   const query = useDeferredValue(q.trim());
-  // A key of its own: the pages unfolded here are not read again every minute with the sidebar's list.
-  const list = useInfiniteQuery({
-    queryKey: [...CONVERSATIONS_KEY, "all", query],
-    queryFn: ({ pageParam }) => conversations.list(query, pageParam),
-    initialPageParam: undefined as string | undefined,
-    getNextPageParam: (last) => last.nextCursor ?? undefined,
-  });
+  const list = useAllConversations(query);
   const [openShare, shareWindow] = useShareWindow();
   const items = list.data && onceEach(list.data.pages.flatMap((p) => p.items)).map((c) => item(c, openShare));
   const why = notRead(list);

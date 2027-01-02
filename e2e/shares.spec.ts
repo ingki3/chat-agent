@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import { expect, test, type APIRequestContext, type Browser, type Page } from "@playwright/test";
-import { csrf, newConversation, newMember, signIn } from "./helpers.js";
+import { csrf, newConversation, newMember, ownAccount, signIn } from "./helpers.js";
 
 /**
  * Family sharing (#29, PRD FR-14, 수용 기준 6): the owner shares a conversation with one family account from the
@@ -242,4 +242,304 @@ test("one of several shares turned off: the open artifact drops the version it n
   await expect(vpage.getByTestId("artifact-revoked")).toHaveCount(0);
   expect((await vpage.request.get(`/a/${id}/v/2/raw`)).status()).toBe(403);
   await ctx.close();
+});
+
+/** The two lists of `/shared`, to their ends (#738): where a conversation is picked, and everything I shared. */
+test.describe("the lists of /shared, to their ends (#738)", () => {
+  const LIST = /\/api\/conversations(\?|$)/;
+  const MINE = /\/api\/shared-by-me(\?|$)/;
+  const PICK = "고르세요";
+  const NONE = "아직 공유한 것이 없어요.";
+  const NO_CONV = "아직 대화가 없어요.";
+  const READING = "불러오는 중…";
+  const UNREACHED = /못했어요/;
+  const form = (page: Page) => page.locator('form[aria-label="가족에게 공유"]');
+  const mine = (page: Page) => page.locator('section[aria-label="내가 공유한 것"]');
+  const picker = (page: Page) => form(page).getByLabel("공유할 대화");
+  const options = (page: Page) => picker(page).locator("option");
+  const more = (at: ReturnType<typeof form>) => at.locator("button.more");
+  const things = (page: Page) => mine(page).locator("h3");
+
+  /** With one account of its own: a share with the whole family would be in every other test's sidebar. */
+  const share = async (page: Page, baseURL: string, to: { id: string }, of: string) => {
+    const r = await page.request.post(`/api/${of}/shares`, {
+      data: { target: { audience: "users", userIds: [to.id] }, mode: "live" },
+      headers: csrf(baseURL),
+    });
+    expect(r.status()).toBe(201);
+    return ((await r.json()) as { id: string }).id;
+  };
+  const sharesOf = async (page: Page, id: string) =>
+    ((await (await page.request.get(`/api/conversations/${id}/shares`)).json()) as { items: unknown[] })
+      .items;
+  /** Holds the GETs of `url`: the answer is taken from the server at once and comes when let go (or is lost). */
+  const hold = async (page: Page, url: RegExp, only = () => true) => {
+    let end!: (lost: boolean) => void;
+    const ended = new Promise<boolean>((r) => (end = r));
+    let held = 0;
+    await page.route(url, async (route) => {
+      if (route.request().method() !== "GET" || !only()) return route.fallback();
+      held++;
+      const response = await route.fetch();
+      if (await ended) return route.abort("connectionreset");
+      await route.fulfill({ response });
+    });
+    return { go: () => end(false), lose: () => end(true), held: () => held };
+  };
+  /** In the sidebar's ⋯ menu of a conversation; on a narrow screen the sidebar is opened for it, and closed. */
+  const act = async (
+    page: Page,
+    isMobile: boolean,
+    title: string,
+    item: "이름 변경" | "삭제",
+    answer = "",
+  ) => {
+    if (isMobile) await page.getByRole("button", { name: "메뉴 열기" }).click();
+    const side = page.getByTestId("sidebar");
+    await side.getByRole("button", { name: `${title} 메뉴`, exact: true }).click();
+    page.once("dialog", (d) => void d.accept(answer));
+    await side.getByRole("menuitem", { name: item, exact: true }).click();
+    await expect(side.getByRole("button", { name: `${title} 메뉴`, exact: true })).toHaveCount(0);
+    if (isMobile) await page.keyboard.press("Escape");
+  };
+  /** Away to another screen of the app, and back — nothing is loaded anew. */
+  const away = (page: Page) =>
+    page.evaluate(
+      () => (history.pushState({}, "", "/settings"), dispatchEvent(new PopStateEvent("popstate"))),
+    );
+  const back = (page: Page) => page.goBack();
+
+  test("a conversation is picked from all of them, found by its title or its text, and stays picked (C1–C3)", async ({
+    page,
+    browser,
+    baseURL,
+  }) => {
+    const family = await newMember(browser, baseURL!, "pick-family");
+    await ownAccount(page, baseURL!, "pick");
+    const old = await newConversation(page.request, baseURL!, "맨 처음 이야기");
+    await sayAndWait(page.request, baseURL!, old.id, "바나나는 노랗다");
+    await Promise.all(
+      Array.from({ length: 52 }, (_, i) => newConversation(page.request, baseURL!, `대화 ${i}`)),
+    );
+    await page.goto("/shared");
+    await expect(options(page)).toHaveCount(51);
+    await expect(options(page).filter({ hasText: old.title })).toHaveCount(0);
+    // The next page does not come: what was read stays, and it says why.
+    const lost = await hold(page, LIST);
+    await more(form(page)).click();
+    await expect(more(form(page))).toHaveText(READING);
+    lost.lose();
+    await expect(form(page).getByRole("alert")).toHaveText(UNREACHED);
+    await expect(options(page)).toHaveCount(51);
+    await page.unrouteAll({ behavior: "ignoreErrors" });
+    await more(form(page)).click();
+    await expect(options(page)).toHaveCount(54);
+    await expect(more(form(page))).toHaveCount(0);
+    await expect(form(page).getByRole("alert")).toHaveCount(0);
+
+    // Found by a title, more than a page of them; then by what was said in it.
+    const search = form(page).getByLabel("대화 찾기");
+    await search.fill("대화");
+    await expect(options(page)).toHaveCount(51);
+    await more(form(page)).click();
+    await expect(options(page)).toHaveCount(53);
+    await search.fill("바나나");
+    await expect(options(page)).toHaveText([PICK, old.title]);
+    await picker(page).selectOption({ label: old.title });
+    // Something else is searched for: it stays picked, under its name.
+    await search.fill("대화 51");
+    await expect(options(page)).toHaveText([PICK, old.title, "대화 51"]);
+    await search.fill("없는 글");
+    await expect(form(page)).toContainText("찾는 대화가 없어요.");
+    await expect(options(page)).toHaveText([PICK, old.title]);
+    await expect(picker(page)).toHaveValue(old.id);
+
+    // Enter in the search never shares, with everything ready to be.
+    await form(page).getByTestId("share-targets").getByLabel(family.name).check();
+    const send = form(page).getByRole("button", { name: "공유하기" });
+    await expect(send).toBeEnabled();
+    await search.press("Enter");
+    await page.waitForTimeout(500);
+    expect(await sharesOf(page, old.id)).toHaveLength(0);
+    await send.click();
+    await expect(form(page)).toContainText("공유했어요.");
+    expect(await sharesOf(page, old.id)).toHaveLength(1);
+    await expect(things(page)).toHaveText([old.title]);
+  });
+
+  test("everything I shared, newest first, each thing once — artifacts and what was turned off too (C4, C5)", async ({
+    page,
+    browser,
+    baseURL,
+  }) => {
+    const to = await newMember(browser, baseURL!, "mine-to");
+    await ownAccount(page, baseURL!, "mine");
+    const a = await newConversation(page.request, baseURL!, "같은 이름");
+    const b = await newConversation(page.request, baseURL!, "같은 이름");
+    const many = await newConversation(page.request, baseURL!, "많이 나눈 대화");
+    await sayAndWait(page.request, baseURL!, many.id, "/artifact html 표\n<p>내용</p>");
+    const made = (await (await page.request.get(`/api/conversations/${many.id}/artifacts`)).json()) as {
+      items: { id: string }[];
+    };
+    await share(page, baseURL!, to, `conversations/${a.id}`);
+    await share(page, baseURL!, to, `conversations/${b.id}`);
+    await share(page, baseURL!, to, `artifacts/${made.items[0]!.id}`);
+    const off = await share(page, baseURL!, to, `conversations/${many.id}`);
+    await Promise.all(
+      Array.from({ length: 47 }, () => share(page, baseURL!, to, `conversations/${many.id}`)),
+    );
+    await share(page, baseURL!, to, `conversations/${a.id}`);
+    expect((await page.request.delete(`/api/shares/${off}`, { headers: csrf(baseURL!) })).status()).toBe(200);
+
+    await page.goto("/shared");
+    const all = mine(page).getByTestId("my-share");
+    await expect(all).toHaveCount(50);
+    await expect(things(page)).toHaveText(["같은 이름", "많이 나눈 대화", "🧩 표"]);
+    await expect(mine(page).getByTestId("share-revoked-notice")).toHaveCount(1);
+    const lost = await hold(page, MINE);
+    await more(mine(page)).click();
+    lost.lose();
+    await expect(mine(page).getByRole("alert")).toHaveText(UNREACHED);
+    await expect(all).toHaveCount(50);
+    await page.unrouteAll({ behavior: "ignoreErrors" });
+    await more(mine(page)).click();
+    await expect(all).toHaveCount(52);
+    await expect(more(mine(page))).toHaveCount(0);
+    await expect(mine(page).getByRole("alert")).toHaveCount(0);
+    // The first one's share of the next page is under it; the other of that name stays on its own.
+    await expect(things(page)).toHaveText(["같은 이름", "많이 나눈 대화", "🧩 표", "같은 이름"]);
+    await expect(
+      mine(page)
+        .locator("div", { has: page.locator("h3") })
+        .first()
+        .getByTestId("my-share"),
+    ).toHaveCount(2);
+  });
+
+  test("being read, or not read, is never 'none'; each visit reads again (C7)", async ({
+    page,
+    browser,
+    baseURL,
+  }) => {
+    const to = await newMember(browser, baseURL!, "states-to");
+    await ownAccount(page, baseURL!, "states");
+    const both = [
+      { at: form(page), none: NO_CONV },
+      { at: mine(page), none: NONE },
+    ];
+    const says = async (what: "reading" | "lost" | "none") => {
+      for (const { at, none } of both) {
+        if (what === "lost") await expect(at.getByRole("alert")).toHaveText(UNREACHED);
+        else await expect(at.getByRole("alert")).toHaveCount(0);
+        if (what === "reading") await expect(at.getByText(READING)).toBeVisible();
+        else await expect(at.getByText(READING)).toHaveCount(0);
+        await expect(at.getByText(none)).toHaveCount(what === "none" ? 1 : 0);
+      }
+    };
+    const held = async () => [await hold(page, LIST), await hold(page, MINE)];
+    // The first read.
+    let reads = await held();
+    await page.goto("/shared");
+    await says("reading");
+    for (const r of reads) r.lose();
+    await says("lost");
+    await page.unrouteAll({ behavior: "ignoreErrors" });
+    await page.reload();
+    await says("none");
+    // Away and back at once: read again, with nothing in the lists before.
+    await away(page);
+    await expect(page.getByTestId("shares-page")).toHaveCount(0);
+    reads = await held();
+    await back(page);
+    await says("reading");
+    for (const r of reads) r.lose();
+    await says("lost");
+    await page.unrouteAll({ behavior: "ignoreErrors" });
+    // What was made meanwhile is there.
+    await away(page);
+    await expect(page.getByTestId("shares-page")).toHaveCount(0);
+    const c = await newConversation(page.request, baseURL!, "그사이 만든 대화");
+    await share(page, baseURL!, to, `conversations/${c.id}`);
+    await back(page);
+    await expect(things(page)).toHaveText([c.title]);
+    await expect(options(page)).toHaveText([PICK, c.title]);
+  });
+
+  test("renamed or deleted in the sidebar: both lists follow, and the one picked, searched away or not (C3, C10)", async ({
+    page,
+    browser,
+    baseURL,
+    isMobile,
+  }) => {
+    const to = await newMember(browser, baseURL!, "follow-to");
+    await ownAccount(page, baseURL!, "follow");
+    const c = await newConversation(page.request, baseURL!, "첫 이름");
+    const other = await newConversation(page.request, baseURL!, "다른 대화");
+    await share(page, baseURL!, to, `conversations/${c.id}`);
+    await share(page, baseURL!, to, `conversations/${other.id}`);
+    await page.goto("/shared");
+    await picker(page).selectOption({ label: "첫 이름" });
+    await act(page, isMobile, "첫 이름", "이름 변경", "다음 이름");
+    await expect(things(page)).toHaveText(["다른 대화", "다음 이름"]);
+    await expect(picker(page).locator("option:checked")).toHaveText("다음 이름");
+    // Not among what is found now.
+    await form(page).getByLabel("대화 찾기").fill("다른");
+    await expect(options(page)).toHaveText([PICK, "다음 이름", "다른 대화"]);
+    await act(page, isMobile, "다음 이름", "이름 변경", "바뀐 이름");
+    await expect(options(page)).toHaveText([PICK, "바뀐 이름", "다른 대화"]);
+    await expect(picker(page)).toHaveValue(c.id);
+    // It cannot be read for another reason: it stays picked, and it says why.
+    await page.route(new RegExp(`/api/conversations/${c.id}$`), (route) =>
+      route.request().method() === "GET" ? route.abort("connectionreset") : route.fallback(),
+    );
+    await act(page, isMobile, "바뀐 이름", "이름 변경", "끝 이름");
+    await expect(form(page).getByRole("alert")).toContainText("고른 대화의 이름을 읽지 못했어요.");
+    await expect(picker(page)).toHaveValue(c.id);
+    await page.unrouteAll({ behavior: "ignoreErrors" });
+    await act(page, isMobile, "끝 이름", "삭제");
+    await expect(options(page)).toHaveText([PICK, "다른 대화"]);
+    await expect(picker(page)).toHaveValue("");
+    await expect(things(page)).toHaveText(["다른 대화"]);
+  });
+
+  test("renamed or deleted while the first read of the one picked, or of the list, is on its way (C3, C10)", async ({
+    page,
+    browser,
+    baseURL,
+    isMobile,
+  }) => {
+    const to = await newMember(browser, baseURL!, "late-to");
+    await ownAccount(page, baseURL!, "late");
+    const c = await newConversation(page.request, baseURL!, "첫 이름");
+    const gone = await newConversation(page.request, baseURL!, "지울 대화");
+    await share(page, baseURL!, to, `conversations/${c.id}`);
+    // Only the first answer of each is held: it has the old name.
+    const first = async (url: RegExp) => {
+      let n = 0;
+      return hold(page, url, () => n++ === 0);
+    };
+    const list = await first(MINE);
+    const one = await first(new RegExp(`/api/conversations/${c.id}$`));
+    await page.goto("/shared");
+    await picker(page).selectOption({ label: "첫 이름" });
+    await expect.poll(() => [list.held(), one.held()]).toEqual([1, 1]);
+    await form(page).getByLabel("대화 찾기").fill("지울");
+    await act(page, isMobile, "첫 이름", "이름 변경", "새 이름");
+    await expect(options(page)).toHaveText([PICK, "새 이름", "지울 대화"]);
+    await expect(things(page)).toHaveText(["새 이름"]);
+    list.go();
+    one.go();
+    await page.waitForTimeout(300);
+    await expect(options(page)).toHaveText([PICK, "새 이름", "지울 대화"]);
+    await expect(things(page)).toHaveText(["새 이름"]);
+
+    const last = await first(new RegExp(`/api/conversations/${gone.id}$`));
+    await picker(page).selectOption({ label: "지울 대화" });
+    await expect.poll(last.held).toBe(1);
+    await act(page, isMobile, "지울 대화", "삭제");
+    await expect(picker(page)).toHaveValue("");
+    last.go();
+    await page.waitForTimeout(300);
+    await expect(options(page)).toHaveText([PICK]);
+  });
 });
