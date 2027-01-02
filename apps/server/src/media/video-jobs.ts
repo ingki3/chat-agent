@@ -13,7 +13,7 @@ import {
   VIDEO_ACTIVE,
   VIDEO_LIMITS,
   type MediaToolCode,
-  type VideoJob,
+  VideoJob,
   type VideoJobCode,
   type VideoJobStatus,
 } from "@agentlee/shared";
@@ -26,6 +26,7 @@ import { logEvent, type EventLogger } from "../logging.js";
 import type { PublishInput } from "../notifications/compose.js";
 import { carriesSecret, fileIsClean, longTextsCarrySecret } from "../secrets/egress.js";
 import { scrubKnown, scrubKnownDeep } from "../secrets/known.js";
+import { jsonHolds } from "../secrets/serialized.js";
 import { mediaRunKey, type UsageStore } from "../usage/store.js";
 import type { MediaBudget } from "./budget.js";
 import type { OpenRouterKeys } from "./keys.js";
@@ -342,10 +343,13 @@ export class VideoJobs {
     return this.o.db.select().from(videoJobs).where(eq(videoJobs.id, id)).get();
   }
 
-  /** The card as the API sends it (the stored video's name and size with it). */
+  /**
+   * The card as the API sends it (the stored video's name and size with it). What was asked for and the lengths to
+   * choose from (#772) are left out when they cannot go as they are: a page can read the card without them.
+   */
   view(row: VideoJobRow): VideoJob {
     const f = row.fileId ? this.o.files()?.get(row.fileId) : undefined;
-    return scrubKnownDeep(
+    const card = scrubKnownDeep<VideoJob>(
       {
         id: row.id,
         conversationId: row.conversationId,
@@ -378,6 +382,13 @@ export class VideoJobs {
       },
       { tail: false },
     );
+    const { askedSec, lengths } = VideoJob.shape;
+    const out = {
+      ...card,
+      askedSec: askedSec.catch(null).parse(card.askedSec),
+      lengths: lengths.catch([]).parse(card.lengths),
+    };
+    return jsonHolds(JSON.stringify(out)) ? { ...out, askedSec: null, lengths: [] } : out;
   }
 
   /** Called with the job's id after every change of it (the card's live progress). */
@@ -412,7 +423,7 @@ export class VideoJobs {
 
   /**
    * The lengths a card offers, as they are stored (#772): the one on the card with the card's own bound (`now`), and
-   * none at all when one of the numbers may not be stored — the card can still be approved as it is.
+   * none at all when they may not be stored — the card can still be approved as it is.
    */
   private lengths(
     record: VideoRecord,
@@ -420,11 +431,15 @@ export class VideoJobs {
     now: { durationSec: number; micros: number },
   ) {
     const all = lengthsOf(record, c).map((l) => (l.durationSec === now.durationSec ? now : l));
-    return all.some((l) => this.secretLength(l)) ? [] : all;
+    return this.secretNumbers(...all.flatMap((l) => [l.durationSec, l.micros])) ||
+      jsonHolds(JSON.stringify(all))
+      ? []
+      : all;
   }
 
-  private secretLength(l: { durationSec: number; micros: number }): boolean {
-    return this.secret([String(l.durationSec), String(l.micros)]);
+  /** Whether a length or an amount about to be stored may not be (#772). */
+  private secretNumbers(...numbers: number[]): boolean {
+    return this.secret(numbers.map(String));
   }
 
   private takeCall(runId: string, limit: number): boolean {
@@ -559,7 +574,7 @@ export class VideoJobs {
       throw new ToolError("media_changed");
     const asked =
       input.durationSec === undefined || input.durationSec === plan.durationSec ? null : input.durationSec;
-    if (this.secret([...this.sent(model, input.prompt, plan), String(asked ?? "")]))
+    if (this.secret(this.sent(model, input.prompt, plan)) || this.secretNumbers(asked ?? 0, plan.micros))
       throw new ToolError("media_secret_blocked");
     if (!this.takeCall(scope.runId, settings.perRunLimits.video)) throw new ToolError("media_quota");
     if (!alive()) throw new ToolError("media_cancelled");
@@ -792,7 +807,7 @@ export class VideoJobs {
     if (stale) throw new VideoError("video_job_expired", 409, this.expire(row, stale));
     const to = row.lengths?.find((l) => l.durationSec === durationSec);
     if (!to) throw new VideoError("invalid_request", 400);
-    if (this.secretLength(to)) throw new VideoError("video_length_blocked", 409, row);
+    if (this.secretNumbers(durationSec, to.micros)) throw new VideoError("video_length_blocked", 409, row);
     const r = this.write(
       id,
       ["awaiting_approval"],
@@ -884,11 +899,13 @@ export class VideoJobs {
       if (checked.answer === "unchecked" || !this.stillUsable(who, frame, loaded.sha256))
         return end("video_frame_unavailable");
     }
+    // The amount stored next, on the card asked again or as its reservation (#772; no `await` from here to either).
+    const micros = Math.max(plan.micros, row.estimateMicros);
+    if (this.secretNumbers(micros)) throw new VideoError("video_length_blocked", 409, row);
     if (plan.micros > row.estimateMicros || plan.audio !== (row.audio ?? null)) {
       // Dearer now, or the model's default for sound changed (review r1): the card shows the new bound and sound
       // (version + 1) and is approved again — nothing is sent. Its lengths are those of now (#772); a card made
       // without them (null) stays so.
-      const micros = Math.max(plan.micros, row.estimateMicros);
       const r = this.write(
         id,
         ["awaiting_approval"],

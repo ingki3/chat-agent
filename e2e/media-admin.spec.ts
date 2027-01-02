@@ -542,7 +542,7 @@ test("stage 3: a video card's length is chosen on a phone — its bound with it,
     "12초 · 최대 $0.7201",
   ]);
   await expect(card.getByTestId("video-card-asked")).toHaveText(
-    "5초를 부탁했지만 이 모델은 5초로 만들 수 없어 6초로 잡았어요.",
+    "5초를 부탁했지만 카드를 만들 때 이 모델로 만들 수 없는 길이여서 6초로 맞췄어요.",
   );
   await expect(cost).toHaveText("최대 $0.3601");
   expect(await card.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);

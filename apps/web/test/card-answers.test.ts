@@ -619,6 +619,15 @@ describe("…each card's own (#725)", () => {
     }
   });
 
+  it("영상: asked again with a list that has the length asked for by now: what it says is of when the card was made", async () => {
+    const again = video({ ...LENGTHS, lengths: [4, 5].map((n) => ({ durationSec: n, estimateUsd: n })) });
+    const t = await opened({ ...PRESSES["영상 승인"]!, was: "5초 · 최대 $5.00", before: again });
+    expect(t.text()).toContain("4초 · 최대 $4.00");
+    expect(t.text()).toContain(
+      "4초를 부탁했지만 카드를 만들 때 이 모델로 만들 수 없는 길이여서 5초로 맞췄어요.",
+    );
+  });
+
   it("영상 with a picture: 승인 waits until the picture is on show, and says why; 닫기 does not wait", async () => {
     const before = video({ firstFrameFileId: "F" });
     const p = { ...PRESSES["영상 승인"]!, before };

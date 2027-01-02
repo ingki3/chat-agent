@@ -17,10 +17,10 @@ describe("video card (#238 stage 3)", () => {
 
   it("#772: says what was asked and what the card has when they differ; nothing when they do not", () => {
     expect(lengthText({ askedSec: 5, durationSec: 6 })).toBe(
-      "5초를 부탁했지만 이 모델은 5초로 만들 수 없어 6초로 잡았어요.",
+      "5초를 부탁했지만 카드를 만들 때 이 모델로 만들 수 없는 길이여서 6초로 맞췄어요.",
     );
     expect(lengthText({ askedSec: 60, durationSec: 8 })).toBe(
-      "60초를 부탁했지만 이 모델이 한 번에 만드는 가장 긴 길이는 8초예요.",
+      "60초를 부탁했지만 카드를 만들 때 이 모델로 만들 수 없는 길이여서 8초로 맞췄어요.",
     );
     expect(lengthText({ askedSec: null, durationSec: 8 })).toBeNull();
   });
