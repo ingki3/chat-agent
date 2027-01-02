@@ -11,6 +11,7 @@ import {
   type MeetingTranscript,
   type MeetingView,
 } from "@agentlee/shared";
+import { meetingNote } from "../../src/meetings/live.js";
 import { buildApp } from "../../src/app.js";
 import type { AudioEnv, AudioState } from "../../src/audio/packages.js";
 import { workFolders, type AudioRunner, type Segment } from "../../src/audio/runner.js";
@@ -278,6 +279,15 @@ export async function signInAgain(app: Awaited<ReturnType<typeof buildApp>>, f: 
   }
   return { app, users: f.users, cookies };
 }
+
+/**
+ * The note as the minutes' run gets it (made again too), of the meeting as it is read now: the one with lines in it once
+ * names can be there — a question after the end gets the state alone (#724 C13).
+ */
+export const minutesNote = (app: Awaited<ReturnType<typeof buildApp>>, id: string) => {
+  const { view, transcript } = app.meetings!.snapshot(id, { original: true })!;
+  return meetingNote({ ...view, status: "finalizing" }, transcript);
+};
 
 export async function start(o: Opts = {}) {
   const dataDir = o.dataDir ?? path.join(tmp(), "data");

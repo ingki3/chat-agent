@@ -8,7 +8,7 @@ import {
 } from "@agentlee/shared";
 import { defaultScript, FakeRuntime, type FakeStep } from "../src/runtime/fake.js";
 import { knownSecrets } from "../src/secrets/known.js";
-import { closers, piece, start } from "./helpers/meeting-app.js";
+import { closers, minutesNote, piece, start } from "./helpers/meeting-app.js";
 
 vi.setConfig({ testTimeout: 60_000 });
 afterEach(async () => {
@@ -92,7 +92,7 @@ async function meeting(attempts: Attempt[], o: { question?: Attempt; texts?: Rec
         .map(meetingLineText)
         .join("\n"),
     tool: () => JSON.stringify(t.app.meetings!.readTool(reader, {})),
-    note: () => t.app.meetings!.turnNote(reader)!,
+    note: () => minutesNote(t.app, id),
     minutes: () =>
       t.db.$client.prepare("select content from artifact_versions order by rowid").pluck().all() as string[],
     put: async (speaker: number, name: string) =>

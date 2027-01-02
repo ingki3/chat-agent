@@ -38,6 +38,7 @@ import { takeAfter } from "./chat/after-run.js";
 import { useOutbox } from "./chat/outbox.js";
 import { notRead, onceEach, RECENT_SHOWN, sidebarLists } from "./conversation-list.js";
 import { MoreButton, readOn } from "./ItemList.js";
+import { recorder } from "./meeting/recorder.js";
 
 export const CONVERSATIONS_KEY = ["conversations"] as const;
 
@@ -259,6 +260,9 @@ function SharedItem({ s }: { s: IncomingShare }) {
 function ConvItem({ c, onShare }: { c: Conversation; onShare: OpenShare }) {
   const active = useMatch(`/c/${c.id}`);
   const runtime = c.lastRuntime ? RUNTIME_LABEL[c.lastRuntime] : undefined;
+  // This page's own recorder (#724 C14): another screen's recording is not marked here.
+  const rec = useSyncExternalStore(recorder.subscribe, recorder.snapshot);
+  const recording = rec?.phase === "recording" && rec.conversationId === c.id;
   return (
     <div className={`conv${active ? " on" : ""}`}>
       <Link to={`/c/${c.id}`} className="conv-link" data-testid="conv">
@@ -268,6 +272,15 @@ function ConvItem({ c, onShare }: { c: Conversation; onShare: OpenShare }) {
           aria-label={runtime ? `마지막 응답 ${runtime}` : undefined}
         />
         <span className="t">{c.title}</span>
+        {recording && (
+          <span
+            className="dot rec"
+            role="img"
+            aria-label="회의 녹음 중"
+            title="회의 녹음 중"
+            data-testid="conv-recording"
+          />
+        )}
         {/* A schedule's result not opened yet (#56, FR-8.3). */}
         {c.newResult && (
           <span className="badge new-result" data-testid="new-result" aria-label="새 결과">

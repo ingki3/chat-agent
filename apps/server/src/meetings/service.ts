@@ -270,7 +270,10 @@ const DEFAULT_LIMITS: MeetingLimits = {
 export type MeetingServiceOptions = {
   db: Db;
   dataDir: string;
-  conversations: Pick<ConversationStore, "create" | "get" | "onDeleted" | "append" | "becomeMeeting">;
+  conversations: Pick<
+    ConversationStore,
+    "create" | "get" | "message" | "onDeleted" | "append" | "becomeMeeting"
+  >;
   /** Stage ④: the run manager — the minutes are a standard run (`begin`), followed by its row. */
   runs?: Pick<RunManager, "begin" | "get" | "active" | "interrupt">;
   /** Stage ④: the notifications (bound late, as every publishing point's). */
@@ -2840,8 +2843,9 @@ export class MeetingService {
   }
 
   /**
-   * The owner told once per attempt (review R11): the switch they set (`wants`), fixed words only, the conversation's
-   * link. A publish that fails is logged, never tried again.
+   * The owner told once per attempt (review R11): the switch they set (`wants`), fixed words only, the link of the
+   * minutes' reply (#724 C14) — the conversation's when that is not in its history any more, or none were made. A
+   * publish that fails is logged, never tried again.
    */
   private notifyEnd(m: MeetingRow, status: "done" | "failed", code: MeetingCode | null): void {
     try {
@@ -2849,7 +2853,9 @@ export class MeetingService {
       if (!n) return;
       const kind = status === "done" ? "meeting_done" : "meeting_failed";
       if (!(n.wants?.(m.ownerId, kind) ?? true)) return;
-      const url = `/c/${m.conversationId}`;
+      const run = status === "done" && m.minutesRunId ? this.o.runs?.get(m.minutesRunId) : undefined;
+      const reply = run && this.o.conversations.message(m.conversationId, run.assistantMessageId);
+      const url = `/c/${m.conversationId}${reply?.active ? `#m-${reply.id}` : ""}`;
       const ref = { kind: "conversation", id: m.conversationId };
       n.publish(
         m.ownerId,

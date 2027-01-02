@@ -1020,3 +1020,78 @@ test("#724 C1, C2: with translation, no start on a connection other than the one
   });
   expect(stop.status()).toBe(200);
 });
+
+test(
+  "#724 C14: a red dot by the conversation this page records, in the sidebar alone; the minutes' notification opens at their reply",
+  { tag: "@slow" },
+  async ({ page, browser, baseURL }) => {
+    test.setTimeout(120_000);
+    const { id, other, go } = await atUsed(page, browser, baseURL!, "here-dot");
+    const side = (p: Page) => p.getByTestId("sidebar");
+    const dot = (p: Page) => side(p).getByRole("img", { name: "회의 녹음 중" });
+    const mine = side(page).getByTestId("conv").filter({ hasText: "바자회 준비" });
+    await expect(mine).toBeVisible();
+    await expect(dot(page)).toHaveCount(0);
+    await openHere(page);
+    await press(page);
+    await expect(card(page).getByTestId("meeting-status")).toHaveText("녹음 중");
+    await expect(mine.getByRole("img", { name: "회의 녹음 중" })).toBeVisible();
+    await expect(dot(page)).toHaveCount(1);
+    // Another window of the same account reads the same meeting, and does not record it.
+    const second = await page.context().newPage();
+    await second.goto(`/c/${id}`);
+    await expect(card(second).getByTestId("meeting-status")).toHaveText("녹음 중");
+    await expect(side(second).getByTestId("conv").filter({ hasText: "바자회 준비" })).toBeVisible();
+    await expect(dot(second)).toHaveCount(0);
+    await second.close();
+    await go("다른 이야기");
+    await expect(page).toHaveURL(new RegExp(`/c/${other}$`));
+    await expect(mine.getByRole("img", { name: "회의 녹음 중" })).toBeVisible();
+    await side(page).getByRole("link", { name: "모든 대화 보기" }).click();
+    await expect(page.getByTestId("all-conv").filter({ hasText: "바자회 준비" })).toBeVisible();
+    await expect(page.getByRole("img", { name: "회의 녹음 중" })).toHaveCount(1);
+    await expect(dot(page)).toHaveCount(1);
+    await page.getByTestId("recording-bar-finish").click();
+    await expect(dot(page)).toHaveCount(0, { timeout: 15_000 });
+
+    // The end's two gates let go (FAKE_MEETING_HOLD) until this meeting is through each: one that an earlier test ended
+    // may wait there first.
+    const send = async (to: string, text: string) => {
+      const r = await page.request.post(`/api/conversations/${to}/messages`, {
+        data: { text },
+        headers: csrf(baseURL!),
+      });
+      expect(r.status()).toBe(201);
+    };
+    const meeting = async () =>
+      (await (await page.request.get(`/api/meetings/${id}`)).json()) as {
+        status: string;
+        minutes: { runId: string | null };
+      };
+    const through = async (gate: string, passed: (m: Awaited<ReturnType<typeof meeting>>) => boolean) => {
+      await expect(async () => {
+        if (passed(await meeting())) return;
+        await send((await newConversation(page.request, baseURL!, "놓기")).id, `/release ${gate}`);
+        await expect.poll(async () => passed(await meeting()), { timeout: 3_000 }).toBe(true);
+      }).toPass({ timeout: 45_000 });
+    };
+    await through("meeting-final", (m) => m.minutes.runId !== null);
+    await through("meeting-minutes", (m) => m.status === "done");
+    // A long answer after the minutes: they are far above the end.
+    const reply = (await state(page, id)).messages.at(-1)!;
+    await send(id, "/long 400");
+    await page.goto(`/c/${id}`);
+    const last = page.getByTestId("assistant").last();
+    await expect(last).toHaveAttribute("data-status", "complete", { timeout: 30_000 });
+    await page.reload();
+    await expect(page.locator(`#m-${reply}`)).toBeAttached();
+    await expect(page.locator(`#m-${reply}`)).not.toBeInViewport();
+    await side(page)
+      .getByRole("link", { name: /^알림함/ })
+      .click();
+    await page.getByTestId("notification").filter({ hasText: "회의록이 완성됐어요" }).click();
+    await expect(page).toHaveURL(new RegExp(`/c/${id}#m-${reply}$`));
+    await expect(page.locator(`#m-${reply}`)).toBeInViewport();
+    await expect(page.locator(`#m-${reply}`)).toContainText("회의록");
+  },
+);

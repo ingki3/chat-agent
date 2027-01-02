@@ -348,9 +348,10 @@ describe("the minutes run (locks L4–L6, reviews R1, R2, R9, R13)", () => {
     const input = t.runtime.turnLog.at(-1)!.input;
     expect(input.startsWith(MEETING_MINUTES_PROMPT)).toBe(true);
     expect(input).toContain("<meeting_status>");
-    // One notification, fixed words, the conversation's link.
+    // One notification, fixed words, the link of the minutes' own reply (#724 C14).
+    const reply = t.app.runs!.get(end!.minutesRunId!)!.assistantMessageId;
     expect(notes(t, "meeting_done").map((n) => [n.title, n.body, n.url])).toEqual([
-      ["회의록", "회의록이 완성됐어요. 눌러서 대화에서 보세요.", `/c/${id}`],
+      ["회의록", "회의록이 완성됐어요. 눌러서 대화에서 보세요.", `/c/${id}#m-${reply}`],
     ]);
     await t.idle();
     expect(notes(t)).toHaveLength(1);
@@ -483,6 +484,29 @@ describe("the minutes run (locks L4–L6, reviews R1, R2, R9, R13)", () => {
       expect(notes(t, c.status === "done" ? "meeting_done" : "meeting_failed")).toHaveLength(1);
       while (closers.length) await closers.pop()!();
     }
+  });
+
+  it("#724 C14: the minutes' reply out of the history before the end is written, or none made — the conversation's link", async () => {
+    const t = await start();
+    const m = await recorded(t, [1]);
+    const id = m.conversation.id;
+    await t.idle();
+    const run = t.app.runs!.get(row(t, id).minutesRunId!)!;
+    await runEnded(t, run.id);
+    expect(row(t, id).status).toBe("finalizing");
+    const again = await t.api(
+      t.f.cookies.owner,
+      "POST",
+      `/api/conversations/${id}/messages/${run.assistantMessageId}/regenerate`,
+      {},
+    );
+    expect(again.statusCode, again.body).toBe(200);
+    expect((await t.settle(id))?.status).toBe("done");
+    expect(notes(t).map((n) => [n.kind, n.url])).toEqual([["meeting_done", `/c/${id}`]]);
+    const u = await start({ runtime: runtimeWith(() => [{ fail: "boom" }]) });
+    const f = await recorded(u, [1]);
+    expect((await u.settle(f.conversation.id))?.status).toBe("failed");
+    expect(notes(u).map((n) => [n.kind, n.url])).toEqual([["meeting_failed", `/c/${f.conversation.id}`]]);
   });
 
   it("the run failing or stopped → failed (meeting_minutes_failed): the transcript kept, notified once, the reason fixed", async () => {
