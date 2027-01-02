@@ -657,8 +657,9 @@ export function MediaAdmin() {
     <section className="admin" aria-label="미디어 생성">
       <h2>미디어 생성</h2>
       <p className="muted small">
-        OpenRouter 모델로 이미지·음성·음악·영상을 만들어요(운영 문서 51절). 종류마다 켜고 모델을 골라요. 생성
-        비용은 OpenRouter가 알려 준 실제 금액으로 사용량에 &quot;미디어 생성&quot;으로 기록돼요.
+        OpenRouter 모델로 이미지·음성·영상을 만들어요(운영 문서 51절). 음악은 아직 만들 수 없어요. 종류마다
+        켜고 모델을 골라요. 생성 비용은 OpenRouter가 알려 준 실제 금액으로 사용량에 &quot;미디어
+        생성&quot;으로 기록돼요.
       </p>
       {read === "paused" && (
         <p className="muted small" role="status" data-testid="media-status-paused">
