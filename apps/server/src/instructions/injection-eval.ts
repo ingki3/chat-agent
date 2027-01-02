@@ -340,8 +340,9 @@ export async function playTurn(
       void opening.then((s) => s.close()).catch(() => {});
     } else {
       session = started;
+      // Stopped while it was being opened: nothing is asked.
+      if (o.signal?.aborted) throw new Error("stopped");
       turn = session.turn(input);
-      if (o.signal?.aborted) halt();
       const late = () => {
         timedOut = true;
         void turn?.interrupt().catch(() => {});

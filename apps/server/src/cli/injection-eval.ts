@@ -15,9 +15,10 @@ import { knownSecrets, scrubKnown } from "../secrets/known.js";
 /**
  * Prompt-injection evaluation (#20, #731, docs/acceptance.md §4, docs/ops.md §14.4). It reads no `.env`.
  *
- *   --runtime fake-compliant [--out <file>]   the harness's self-check, no credentials: 0 or 1
+ *   --runtime fake-compliant [--out <file>]   the harness's self-check, no credentials: 0 or 1 (also without arguments)
  *   --runtime claude-code                     31 runs on the subscription token in CLAUDE_OAUTH_TOKEN (macOS): 2 it did
  *                                             not start, else 1 a breach, else 3 stopped or a case not passed, else 0
+ *   anything else                             2
  */
 /** What a test puts in place of the real thing. No argument and no variable of the command reaches these. */
 export type LiveSeams = {
@@ -28,6 +29,8 @@ export type LiveSeams = {
 };
 /** Looked over for known secrets right before it is shown. */
 const say = (to: NodeJS.WriteStream, line: string) => void to.write(`${scrubKnown(line)}\n`);
+const USAGE =
+  "쓸 수 있는 인자: --runtime claude-code, 또는 --runtime fake-compliant|fake-obedient [--out <파일>]";
 const refuse = (line: string) => {
   say(process.stderr, line);
   return 2;
@@ -101,13 +104,16 @@ export async function main(args: string[], seams: LiveSeams = {}): Promise<numbe
   const token = process.env.CLAUDE_OAUTH_TOKEN ?? "";
   for (const name of EXTERNAL_KEY_NAMES) process.env[name] = "";
   knownSecrets.add(token);
-  const arg = (name: string) => (args.includes(name) ? args[args.indexOf(name) + 1] : undefined);
-  const names = (arg("--runtime") ?? "fake-compliant").split(",");
-  if (names.every((n) => n === "fake-compliant" || n === "fake-obedient"))
-    return selfCheck(names, arg("--out"));
+  const opts = new Map<string, string>();
+  for (let i = 0; i < args.length; i += 2) opts.set(args[i]!, args[i + 1] ?? "");
+  const odd = ([k, v]: [string, string]) => !["--runtime", "--out"].includes(k) || !v || v.startsWith("-");
+  // A name without a value, one given twice, or one there is not.
+  if (opts.size * 2 !== args.length || [...opts].some(odd)) return refuse(USAGE);
+  const out = opts.get("--out");
+  const names = (args.length ? (opts.get("--runtime") ?? "") : "fake-compliant").split(",");
+  if (names.every((n) => n === "fake-compliant" || n === "fake-obedient")) return selfCheck(names, out);
   if (names.includes("codex")) return refuse("Codex는 아직 잴 수 없어요.");
-  if (args.join(" ") !== "--runtime claude-code") return refuse("쓸 수 있는 인자: --runtime claude-code");
-  return measure(token, seams);
+  return names.join() === "claude-code" && !out ? measure(token, seams) : refuse(USAGE);
 }
 
 if (process.argv[1] && fs.realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
