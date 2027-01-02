@@ -33,6 +33,8 @@ import { finalHits } from "../secrets/serialized.js";
 import { readHtml, type HtmlSink } from "../public-links/html-links.js";
 import { deckHtml } from "./deck.js";
 import { DECK_START, isDeck, startsDeck } from "./deck-fit.js";
+import { MOTION_HEAD, motionSeconds } from "./motion.js";
+import { motionOk } from "./serve.js";
 import { showsKnown, slidesShowKnown, versionShowsKnown } from "./shown.js";
 
 /**
@@ -60,6 +62,8 @@ function givenOut({ version, shows }: ReadVersion): ArtifactVersionRow {
   const content = REDACTED_CONTENT;
   return { ...version, content, bytes: Buffer.byteLength(content, "utf8"), contentHash: sha256(content) };
 }
+
+const lengthMark = (motion: number | undefined) => (motion === undefined ? {} : { motion });
 
 export type ArtifactRow = typeof artifacts.$inferSelect;
 export type ArtifactVersionRow = typeof artifactVersions.$inferSelect;
@@ -91,6 +95,8 @@ export const ARTIFACT_CODES = [
   "artifact_redacted",
   /** The deck style's own file is wrong (#591, `StyleError`): what asks for that style fails, nothing else. */
   "artifact_style_unavailable",
+  /** Marked as a moving picture (#758) and not made as one: nothing is stored. */
+  "artifact_bad_motion",
 ] as const;
 export type ArtifactCode = (typeof ARTIFACT_CODES)[number];
 
@@ -240,8 +246,10 @@ export function encodeScrubbed(
   chartSpec?: typeof FinanceChartSpec,
 ): { content: string; language: string | null } {
   const enc = encodeBody(kind, body, chartSpec);
+  const content = scrubStored(kind, enc.content);
+  if (kind === "html" && !motionOk(content)) throw new ArtifactError("artifact_bad_motion");
   return {
-    content: scrubStored(kind, enc.content),
+    content,
     language: enc.language === null ? null : scrubKnown(enc.language),
   };
 }
@@ -742,13 +750,15 @@ export class ArtifactStore {
   }
 
   /**
-   * The versions as the API lists them (no content), a report's marked (`isReport`), a deck's too (`isDeck`, #738) — for
-   * their `owner`, also the ones a new version can be written from (`rewritable`, #423).
+   * The versions as the API lists them (no content), a report's marked (`isReport`), a deck's too (`isDeck`, #738), a moving
+   * picture's with its length (#758, none that cannot be read) — for their `owner`, also the ones a new version can be
+   * written from (`rewritable`, #423).
    */
   versionInfos(id: string, owner = false): ArtifactVersionInfo[] {
     const html = this.kindOf(id) === "html";
     return this.readAll(id).map((r) => ({
       ...toVersionInfo(givenOut(r)),
+      ...(html && lengthMark(motionSeconds(givenOut(r).content))),
       ...(owner && r.shows ? { rewritable: true as const } : {}),
       ...(this.isReport(id, r.version.version) ? { report: true as const } : {}),
       ...(html && isDeck(r.version.content) ? { deck: true as const } : {}),
@@ -785,6 +795,17 @@ export class ArtifactStore {
       .where(and(eq(artifactVersions.artifactId, a.id), eq(artifactVersions.version, a.latestVersion)))
       .get();
     return !!v && startsDeck(v.main);
+  }
+
+  /** A version's mark and length as a moving picture (#758), by the few characters that tell. */
+  motionOf(id: string, version: number): { motion?: number } {
+    if (this.kindOf(id) !== "html") return {};
+    const v = this.db
+      .select({ head: sql<string>`substr(${artifactVersions.content}, 1, ${MOTION_HEAD})` })
+      .from(artifactVersions)
+      .where(and(eq(artifactVersions.artifactId, id), eq(artifactVersions.version, version)))
+      .get();
+    return lengthMark(v && motionSeconds(v.head));
   }
 
   /**

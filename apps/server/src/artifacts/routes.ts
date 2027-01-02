@@ -144,6 +144,7 @@ export function registerArtifactRoutes(
           conversationTitle: a.conversationTitle,
           ...(store.isReport(a.id, a.latestVersion) ? { report: true as const } : {}),
           ...(store.newestIsDeck(a) ? { deck: true as const } : {}),
+          ...store.motionOf(a.id, a.latestVersion),
         })),
         nextCursor: page.next ? `${page.next.updatedAt}:${page.next.id}` : null,
       } satisfies MyArtifactsResponse);

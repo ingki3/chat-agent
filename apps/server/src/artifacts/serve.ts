@@ -20,6 +20,7 @@ import {
 import { scrubKnown } from "../secrets/known.js";
 import { MARKDOWN_STYLE, markdownHtml, REPORT_STYLE } from "./markdown.js";
 import { hasDiagram } from "./diagrams.js";
+import { MOTION_DRAW, motionPlayer, motionSeconds, motionStill } from "./motion.js";
 import { STAT_ROWS_STYLE, VISUAL_STYLE } from "./visual.js";
 
 /**
@@ -123,6 +124,35 @@ export function findScripts(html: string): ScriptTag[] {
     re.lastIndex = c ? c.index + 8 : html.length;
   }
   return out;
+}
+
+/**
+ * The `<meta name="motion">` tags that begin in a page's first `before` characters (#758), a comment's too: every tag is
+ * read by `parseAttrs`, so what only stands in another attribute's value, or in a script's or a style's text, is none.
+ */
+function motionMarks(html: string, before: number): number {
+  let marks = 0;
+  const re = /<!--|<([a-z][^\t\n\f\r />]*)/gi;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(html)) && m.index < before) {
+    if (m[0] === "<!--") {
+      const end = html.indexOf("-->", m.index + 4);
+      const inside = html.slice(m.index + 4, end === -1 ? undefined : end);
+      marks += motionMarks(inside, before - m.index - 4);
+      if (end === -1) break;
+      re.lastIndex = end + 3;
+      continue;
+    }
+    const attrs = new Map<string, string>();
+    re.lastIndex = parseAttrs(html, m.index + m[0].length, attrs);
+    const name = m[1]!.toLowerCase();
+    if (name === "meta" && attrs.get("name")?.trim().toLowerCase() === "motion") marks++;
+    if (!/^(script|style|title|textarea)$/.test(name)) continue;
+    const close = new RegExp(`</${name}[\\t\\n\\f\\r />]`, "gi");
+    close.lastIndex = re.lastIndex;
+    re.lastIndex = close.exec(html)?.index ?? html.length;
+  }
+  return marks;
 }
 
 const normalise = (s: string) => s.replace(/\r\n?/g, "\n").replace(/\0/g, "�");
@@ -918,6 +948,21 @@ const CHART_READY_SCRIPT = `if(window.parent!==window)window.parent.postMessage(
 export const CHART_READY_BRIDGE = `<script>${CHART_READY_SCRIPT}</script>`;
 export const CHART_READY_HASH = hashOf(CHART_READY_SCRIPT);
 
+/**
+ * Whether an HTML page written now may be stored (#758): any page with no mark of a moving picture in its first 1,000
+ * characters; one with it, when that is the only one, as its first line, one line starts the drawing, and the app's own
+ * scripts (its bar, the Escape bridge) can run in it.
+ */
+export function motionOk(content: string): boolean {
+  const marks = motionMarks(content, 1000);
+  if (!marks) return true;
+  const seconds = motionSeconds(content);
+  if (marks > 1 || seconds === undefined || content.match(MOTION_DRAW)?.length !== 1) return false;
+  const own = motionPlayer(seconds) + HTML_ESCAPE_BRIDGE;
+  const allowed = prepareHtml(content + own).csp[0]!;
+  return findScripts(own).every((s) => allowed.includes(hashOf(s.text!)));
+}
+
 const PRE_STYLE =
   "pre{white-space:pre-wrap;word-break:break-word;font:12px/1.5 ui-monospace,Menlo,monospace}";
 
@@ -941,7 +986,10 @@ export function serveVersion(
   switch (kind) {
     case "html": {
       // Appended at the end: parsed into the body, never before a doctype (no quirks mode).
-      const { body, csp } = prepareHtml(opts.escapeBridge ? content + HTML_ESCAPE_BRIDGE : content);
+      const seconds = motionSeconds(content);
+      // `diagrams`: the exporter's document — a moving picture (#758) at rest there, with its bar everywhere else.
+      const motion = seconds === undefined ? "" : (opts.diagrams ? motionStill : motionPlayer)(seconds);
+      const { body, csp } = prepareHtml(content + motion + (opts.escapeBridge ? HTML_ESCAPE_BRIDGE : ""));
       return { type: "text/html; charset=utf-8", body, csp };
     }
     case "svg":

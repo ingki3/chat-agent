@@ -581,6 +581,7 @@ describe("per-user skills (FR-1.6, #21)", () => {
       "artifact_update",
       "artifact_read",
       "deck_style",
+      "motion_guide",
       "schedule_create",
       // 대화 중 기억해줘 (#145): everyone's, in their own conversations.
       "memory_list",
