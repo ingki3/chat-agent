@@ -740,6 +740,148 @@ test("a combo's units are whole on a phone however long the names: a line for ea
   await expect.poll(() => crossings(svg)).toEqual([]);
 });
 
+test("a combo of one unit: bars and the goal on one scale with 0 in it, a Pareto chart too — an answer, a family share, a public link, the table and the files (#765)", async ({
+  page,
+  browser,
+  baseURL,
+  isMobile,
+}) => {
+  const goal = {
+    type: "combo",
+    title: "모은 책과 목표",
+    labels: ["1월", "2월", "3월", "4월"],
+    series: [
+      { name: "모은 책", values: [12, 21, 33, 52], mark: "bar" },
+      { name: "목표", values: [20, 40, 40, 40], mark: "line" },
+    ],
+    unit: "권",
+  };
+  const pareto = {
+    type: "combo",
+    title: "늦은 까닭",
+    labels: ["늦잠", "버스", "준비물", "기타"],
+    series: [
+      { name: "비율", values: [50, 25, 15, 10], mark: "bar" },
+      { name: "누적 비율", values: [50, 75, 90, 100], mark: "line" },
+    ],
+    unit: "%",
+  };
+  const md = [goal, pareto].map((c) => fence("chart", c)).join("\n\n");
+  const problems = watchPage(page);
+  const { reply, conv } = await answered(page, baseURL!, md);
+  /** How far each of a line's dots is from the tick of its value (null: no such tick), and the ticks' sides. */
+  const scale = (svg: Locator, values: number[]) =>
+    svg.evaluate((el, values) => {
+      const texts = [...el.querySelectorAll("text")];
+      const tick = (v: number) =>
+        texts.find((t) => t.getAttribute("text-anchor") === "end" && t.textContent === `${v}`);
+      const dots = [...el.querySelectorAll("circle")].slice(-values.length);
+      return {
+        zero: !!tick(0),
+        axes: texts.filter((t) => t.textContent!.includes("축")).length,
+        off: values.map((v, i) =>
+          tick(v)
+            ? Math.round(
+                Math.abs(Number(tick(v)!.getAttribute("y")) - 4 - Number(dots[i]!.getAttribute("cy"))),
+              )
+            : null,
+        ),
+      };
+    }, values);
+  const charts = reply.locator("[data-chart=combo]");
+  await expect(charts).toHaveCount(2);
+  for (const width of [320, 390, 1280]) {
+    await page.setViewportSize({ width, height: 800 });
+    for (const i of [0, 1])
+      await expect
+        .poll(() => crossings(charts.nth(i).getByTestId("chart-svg")), { message: `${width} ${i}` })
+        .toEqual([]);
+    const at = await scale(charts.first().getByTestId("chart-svg"), goal.series[1]!.values);
+    expect(at, `${width}`).toEqual({ zero: true, axes: 0, off: [0, 0, 0, 0] });
+    const shares = await scale(charts.nth(1).getByTestId("chart-svg"), pareto.series[1]!.values);
+    expect(shares, `${width}`).toMatchObject({ zero: true, axes: 0 });
+    // 100% has a tick at every width, the others where the ticks are close enough.
+    expect(shares.off.at(-1), `${width}`).toBe(0);
+    expect(
+      shares.off.filter((v) => v),
+      `${width}`,
+    ).toEqual([]);
+  }
+
+  const chart = charts.first();
+  const hit = chart.getByTestId("chart-hit").nth(1);
+  if (isMobile) await hit.tap();
+  else await hit.hover();
+  await expect(chart.getByTestId("chart-tooltip")).toHaveText("2월모은 책21권목표40권");
+  await chart.getByTestId("chart-table-toggle").click();
+  await expect(chart.locator("tbody tr")).toHaveText(["1월1220", "2월2140", "3월3340", "4월5240"]);
+  await chart.getByTestId("chart-table-toggle").click();
+  expect((await saved(page, chart, "csv")).bytes.toString("utf8")).toBe(
+    "\uFEFF항목,모은 책 (권),목표 (권)\r\n1월,12,20\r\n2월,21,40\r\n3월,33,40\r\n4월,52,40\r\n",
+  );
+  const svg = (await saved(page, chart, "svg")).bytes.toString("utf8");
+  for (const t of [">모은 책</text>", ">목표</text>"]) expect(svg).toContain(t);
+  // Both the first bar and the line's first dot are in the picture, each in its colour at its place (light: blue and
+  // orange) — in the drawing they come after the key's.
+  await page.emulateMedia({ colorScheme: "light" });
+  const png = await saved(page, chart, "png");
+  const marks = await chart.getByTestId("chart-svg").evaluate((el) => {
+    const box = el.getBoundingClientRect();
+    return ["path", "circle"].map((of) => {
+      const b = el.querySelectorAll(of)[1]!.getBoundingClientRect();
+      return { x: b.x + b.width / 2 - box.x, y: b.y + b.height / 2 - box.y, width: box.width };
+    });
+  });
+  const { width: wide } = await pngPixel(browser, png.bytes, 1, 1);
+  for (const [i, colour] of [THEME.light.s0, "#e0682e"].entries()) {
+    const [x, y] = [marks[i]!.x, marks[i]!.y].map((v) => Math.round((v * wide) / marks[i]!.width));
+    expect((await pngPixel(browser, png.bytes, x!, y!)).rgb, i ? "line" : "bar").toBe(rgb(colour));
+  }
+  expect(problems).toEqual([]);
+
+  const viewer = await newMember(browser, baseURL!, "vz-combo");
+  const share = await page.request.post(`/api/conversations/${conv.id}/shares`, {
+    data: { target: { audience: "users", userIds: [viewer.id] }, mode: "live" },
+    headers: csrf(baseURL!),
+  });
+  expect(share.status()).toBe(201);
+  const { id } = (await share.json()) as { id: string };
+  const vctx = await browser.newContext({ baseURL: baseURL! });
+  const vpage = await vctx.newPage();
+  await signIn(vpage, baseURL!, viewer);
+  await vpage.goto(`/shared/${id}`);
+  const seen = vpage.getByTestId("shared-message").nth(1).locator("[data-chart=combo]");
+  await expect(seen).toHaveCount(2);
+  expect(await scale(seen.first().getByTestId("chart-svg"), goal.series[1]!.values)).toEqual({
+    zero: true,
+    axes: 0,
+    off: [0, 0, 0, 0],
+  });
+
+  // A public link, to a visitor with no account.
+  await runAndWait(page.request, baseURL!, conv.id, `/artifact markdown 책 ${conv.id}\n${md}`);
+  const list = (await (await page.request.get(`/api/conversations/${conv.id}/artifacts`)).json()) as {
+    items: { id: string }[];
+  };
+  const made = await page.request.post(`/api/artifacts/${list.items[0]!.id}/public-links`, {
+    data: { version: 1, expiresInDays: 7 },
+    headers: csrf(baseURL!),
+  });
+  expect(made.status()).toBe(201);
+  await vctx.clearCookies();
+  await vpage.goto(((await made.json()) as { path: string }).path);
+  const drawn = vpage.frameLocator("[data-testid=public-frame]").locator("figure[data-chart=combo]");
+  await expect(drawn).toHaveCount(2);
+  const shown = drawn.first().locator("svg").filter({ visible: true });
+  await expect(shown).toHaveCount(1);
+  expect(await scale(shown, goal.series[1]!.values)).toEqual({
+    zero: true,
+    axes: 0,
+    off: [0, 0, 0, 0],
+  });
+  await vctx.close();
+});
+
 test("heatmap: no letter on another at the narrowest; a number in every cell or in none; an empty cell; the table and the files", async ({
   page,
   browser,

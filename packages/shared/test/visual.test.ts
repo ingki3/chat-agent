@@ -261,7 +261,8 @@ describe("visual blocks: schemas and limits (#265, R9)", () => {
         ],
       }),
     ).toBe("점은 모두 합쳐 500개까지예요 (지금 501개)");
-    // Combo: both marks and both axes really used; a bar chart has no marks or axes.
+    // Combo: both marks, and its second unit only with a right axis (#765, visual-combo.test.ts); a bar chart has no
+    // marks or axes.
     const combo = SPECS.combo as { series: object[] };
     expect(
       reason("chart", {
@@ -280,7 +281,7 @@ describe("visual blocks: schemas and limits (#265, R9)", () => {
           { name: "b", values: [1, 2], mark: "line" },
         ],
       }),
-    ).toMatch(/^콤보 차트는 왼쪽\(axis: "left"\) 축과 오른쪽/);
+    ).toBe('unit2와 y2Label은 오른쪽(axis: "right") 축을 쓰는 계열이 있을 때만 쓸 수 있어요');
     expect(reason("chart", { ...combo, series: [{ name: "a", values: [1, 2], mark: "bar" }] })).toBe(
       "series: 2개 이상 있어야 해요",
     );

@@ -956,9 +956,9 @@ describe("the turn's note, the instructions and the memory rule (review R2, R3, 
       String(t.db.$client.prepare("select instructions from runs where id = ?").pluck().get(run.id)),
     ).not.toContain("meeting");
     const base = { user: { youth: false }, mode: "normal" as const, now: new Date() };
-    expect(assembleInstructions({ ...base, tools: ["web_search"] }).versions).toEqual(["common@24"]);
+    expect(assembleInstructions({ ...base, tools: ["web_search"] }).versions).toEqual(["common@25"]);
     expect(assembleInstructions({ ...base, tools: ["meeting_transcript"] }).versions).toEqual([
-      "common@24",
+      "common@25",
       "meeting@5",
     ]);
     expect(t.app.memoryProposals!.externalInHistory(c.id)).toBe(false);
