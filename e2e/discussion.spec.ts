@@ -779,12 +779,16 @@ test("with files (#721 C19, C20): refused, both stay in the composer; started, t
   await expect(chips).toHaveCount(0);
   await expect(page.getByTestId("user-message").last()).toContainText("수납 메모.txt");
   const files = card.getByTestId("discussion-files");
-  const said = [
-    "붙인 파일 2개 · 모두가 같은 글을 봐요.",
-    /2만 자까지만 봐요\. 2번째 파일은 끝까지 보지 못했어요\.$/,
-  ];
+  // A production-mode server takes the text out in the macOS sandbox alone (as in file-citations.spec.ts). Elsewhere no
+  // file can be read: that is said, and they talk without them.
+  const reads = process.platform === "darwin";
+  const said = reads
+    ? ["붙인 파일 2개 · 모두가 같은 글을 봐요.", /2만 자까지만 봐요\. 2번째 파일은 끝까지 보지 못했어요\.$/]
+    : ["붙인 파일 2개를 읽지 못해서 파일 없이 이야기해요."];
   await expect(files.locator("p")).toHaveText(said);
-  await expect(card).toContainText("주제에 적은 글과 붙인 파일, 모은 자료, 모델이 아는 것으로 써요.");
+  await expect(card).toContainText(
+    `주제에 적은 글과 ${reads ? "붙인 파일, " : ""}모은 자료, 모델이 아는 것으로 써요.`,
+  );
   expect(await sideways(page)).toEqual([]);
   await card.getByRole("button", { name: "주어진 것만으로" }).click();
   await pressAtEnd(page, card.getByTestId("discussion-approve"));
