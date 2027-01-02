@@ -522,37 +522,39 @@ describe("a question goes to who it names, or to nobody (#721 C2, C3)", () => {
       expect(sentTo(`@가${end}나: q`, "p1", ABC)).toEqual([]);
     },
   );
-  it("one long line is read at once, whatever it is made of", () => {
-    // (The short one first: read as it once was, that takes seconds already, and the long one would never end.)
-    for (const n of [30, 50_000])
-      for (const c of [
-        "*",
-        "_",
-        "* ",
-        "- ",
-        "1",
-        "1) ",
-        " ",
-        "@",
-        "@ ",
-        "@가",
-        ":",
-        "@:",
-        "\u2028",
-        "답 ",
-        "답 1",
-        "님",
-        "님 ",
-      ])
-        for (const end of ["", " 글", "@", "@쉼을 보는 사람: 왜요?"]) {
+  it.each(["", " 글", "@", "@쉼을 보는 사람: 왜요?"])(
+    "one long line is read at once, whatever it is made of, with %j at its end",
+    (end) => {
+      // (The short one first: read as it once was, that takes seconds already, and the long one would never end.)
+      for (const n of [30, 50_000])
+        for (const c of [
+          "*",
+          "_",
+          "* ",
+          "- ",
+          "1",
+          "1) ",
+          " ",
+          "@",
+          "@ ",
+          "@가",
+          ":",
+          "@:",
+          "\u2028",
+          "답 ",
+          "답 1",
+          "님",
+          "님 ",
+        ]) {
           const line = c.repeat(n / c.length) + end;
           const from = performance.now();
           readAsk(`@쉼을 보는 사람: 하나\n${line}`, "p1", FIVE, new Set());
           readAsk(`@${line}`, "p1", FIVE, new Set());
           readAnswer(`답 1: 하나\n${line}`, ["q1"]);
-          expect(performance.now() - from, JSON.stringify([n, c, end])).toBeLessThan(2_000);
+          expect(performance.now() - from, JSON.stringify([n, c])).toBeLessThan(2_000);
         }
-  });
+    },
+  );
   it("letters put together another way are the same name", () =>
     expect(sentTo("@쉼을 보는 사람: 왜요?".normalize("NFD"))[0]?.normalize("NFC")).toBe("p2:왜요?"));
   it("who has no first opinion is not asked", () =>
