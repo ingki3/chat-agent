@@ -2810,6 +2810,7 @@ describe("what a provider sends back is looked through before it is kept (#754)"
     }
     // A voice's as well: its number is how its cost is asked for, so the bound stays.
     knownSecrets.add(FIXTURE_GENERATION_ID, { fresh: true });
+    t.now.id = undefined;
     try {
       const r = await t.app.media!.tools.run("speech", t.scope, { text: "안녕" });
       expect(r).toMatchObject({ ok: true, output: { costUsd: null } });
