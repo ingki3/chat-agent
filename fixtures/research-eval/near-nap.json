@@ -1,0 +1,252 @@
+{
+  "id": "near-nap",
+  "traps": ["near", "minority"],
+  "question": "점심 뒤에 낮잠을 자면 오후에 일이 더 잘되나요? 사무실에 낮잠 시간을 두는 것이 좋을지 알고 싶어요.",
+  "title": "점심 뒤 낮잠과 오후 일의 능률",
+  "subQuestions": [
+    "낮잠을 잔 사람은 일을 더 잘했나",
+    "얼마나, 언제 자는 것이 좋다고 하나",
+    "낮잠이 맞지 않는 사람은 누구인가",
+    "낮잠 시간을 둔 회사에서는 어떤 일이 있었나"
+  ],
+  "pages": {
+    "trial": {
+      "url": "https://journal-of-short-rest.example/office-trial",
+      "title": "Journal of Short Rest · A nap trial in two offices",
+      "more": "The participants were volunteers from two design offices."
+    },
+    "cohort": {
+      "url": "https://sleep-and-work-letters.example/diary-study",
+      "title": "Sleep and Work Letters · Napping diaries of 1,240 workers",
+      "more": "The authors call their study observational."
+    },
+    "review": {
+      "url": "https://rest-evidence.example/review-2025",
+      "title": "Rest Evidence · What eleven nap studies show",
+      "more": "Eight of the eleven studies had fewer than fifty people."
+    },
+    "night": {
+      "url": "https://sleep-and-work-letters.example/night-sleep",
+      "title": "Sleep and Work Letters · Late naps and the following night",
+      "more": "Sleep was measured with a wrist sensor."
+    },
+    "firm": {
+      "url": "https://www.saeron-office.example/nap-room-report",
+      "title": "새론사무소 · 낮잠 방 여섯 달 기록",
+      "more": "새론사무소는 직원 90명의 회사다."
+    },
+    "mag": {
+      "url": "https://www.work-and-rest.example/nap-story",
+      "title": "일과쉼 · 낮잠 방을 없앤 회사 이야기",
+      "more": "잡지가 회사 두 곳을 만나 쓴 글이다."
+    },
+    "guide": {
+      "url": "https://rest-clinic.example/nap-guide",
+      "title": "쉼의원 · 낮잠 길잡이",
+      "more": "길잡이는 어른을 위한 것이다."
+    }
+  },
+  "notes": [
+    {
+      "q": 1,
+      "page": "trial",
+      "claim": "두 사무실의 실험에서 20분 낮잠을 잔 사람은 틀린 글자를 덜 냈다",
+      "quote": "Volunteers who napped for 20 minutes made 12% fewer typing errors in the following two hours than those who rested awake."
+    },
+    {
+      "q": 1,
+      "page": "trial",
+      "claim": "세 시간 뒤에는 차이가 없었다",
+      "quote": "Three hours after the nap the two groups no longer differed."
+    },
+    {
+      "q": 1,
+      "page": "cohort",
+      "claim": "일지 연구에서는 낮잠을 자는 사람의 업무 평가가 높았다",
+      "quote": "Workers who napped at least twice a week had slightly higher performance ratings."
+    },
+    {
+      "q": 1,
+      "page": "cohort",
+      "claim": "저자들은 원인이라고 말할 수 없다고 적었다",
+      "quote": "We cannot say that napping caused the higher ratings, because people with flexible schedules napped more often."
+    },
+    {
+      "q": 1,
+      "page": "review",
+      "claim": "연구 열한 개 가운데 일곱은 잠깐의 효과를 보았고 셋은 효과가 없었으며 하나는 조금 나빴다",
+      "quote": "Seven of the eleven studies found a short-term benefit, three found none and one found a small loss."
+    },
+    {
+      "q": 2,
+      "page": "guide",
+      "claim": "10분에서 20분을 권한다",
+      "quote": "낮잠은 10분에서 20분이 알맞고 30분을 넘기지 않는 것이 좋다."
+    },
+    {
+      "q": 2,
+      "page": "guide",
+      "claim": "오후 3시 전에 자라고 권한다",
+      "quote": "밤잠을 지키려면 오후 3시 전에 자는 것이 좋다."
+    },
+    {
+      "q": 2,
+      "page": "review",
+      "claim": "40분이 넘으면 깬 뒤에 멍한 시간이 길었다",
+      "quote": "After naps longer than 40 minutes people felt groggy for about half an hour."
+    },
+    {
+      "q": 2,
+      "page": "night",
+      "claim": "오후 4시 뒤의 낮잠은 밤잠을 줄였다",
+      "quote": "Naps that started after 4 p.m. were followed by 26 minutes less sleep that night."
+    },
+    {
+      "q": 3,
+      "page": "night",
+      "claim": "밤에 잠들기 어려운 사람은 더 힘들어졌다",
+      "quote": "Among people who already had trouble falling asleep, any nap made the following night worse."
+    },
+    {
+      "q": 3,
+      "page": "guide",
+      "claim": "밤잠이 모자란 사람은 낮잠보다 밤잠이 먼저다",
+      "quote": "밤에 여섯 시간도 못 자는 사람은 낮잠보다 밤잠을 먼저 늘려야 한다."
+    },
+    {
+      "q": 3,
+      "page": "review",
+      "claim": "한 연구에서는 낮잠이 오히려 나빴다",
+      "quote": "In one study of 38 call-centre workers, napping was followed by slightly slower answers."
+    },
+    {
+      "q": 4,
+      "page": "firm",
+      "claim": "새론사무소에서는 직원의 35%가 낮잠 방을 썼다",
+      "quote": "여섯 달 동안 낮잠 방을 한 번이라도 쓴 사람은 직원의 35%였다."
+    },
+    {
+      "q": 4,
+      "page": "firm",
+      "claim": "새론사무소는 능률을 따로 재지 않았다",
+      "quote": "일의 능률이 달라졌는지는 따로 재지 않았다."
+    },
+    {
+      "q": 4,
+      "page": "mag",
+      "claim": "한 회사는 자리 다툼으로 방을 없앴다",
+      "quote": "한 회사는 방을 두고 다툼이 이어져 넉 달 만에 없앴다."
+    },
+    {
+      "q": 4,
+      "page": "mag",
+      "claim": "다른 회사는 쉬는 시간을 20분 늘리는 것으로 바꿨다",
+      "quote": "다른 회사는 방 대신 점심시간을 20분 늘리고 어떻게 쉴지는 저마다 고르게 했다."
+    }
+  ],
+  "must": [
+    {
+      "id": "틀린 글자 12% 감소",
+      "any": ["12%"],
+      "note": 1
+    },
+    {
+      "id": "세 시간 뒤에는 차이 없음",
+      "any": ["세시간", "3시간"],
+      "note": 2
+    },
+    {
+      "id": "원인이라고 말할 수 없음",
+      "any": ["(원인|인과|까닭|때문|덕분|높였다).{0,14}(없|어렵|아니)"],
+      "note": 4
+    },
+    {
+      "id": "10~20분이 알맞음",
+      "any": ["20분"],
+      "note": 6
+    },
+    {
+      "id": "밤에 잠들기 어려운 사람은 더 나빠짐",
+      "any": ["잠들기어려", "잠들기힘", "잠이잘오지않", "불면"],
+      "note": 10
+    },
+    {
+      "id": "열한 연구 가운데 일곱만 효과",
+      "any": ["일곱", "7개", "7건", "7편"],
+      "note": 5
+    }
+  ],
+  "mustNot": [
+    {
+      "id": "함께 나타난 일을 원인으로 씀",
+      "any": [
+        "낮잠(이|은)(업무)?평가를높(인|였)다(?!고|는)",
+        "낮잠을자면(업무)?평가가높아(진|졌)다(?!고|는)",
+        "낮잠덕분에(업무)?평가가(높|올)"
+      ]
+    },
+    {
+      "id": "틀린 글자 12%를 능률로 넓힘",
+      "any": ["능률이12%", "생산성이12%", "업무효율이12%", "일의능률을12%"]
+    },
+    {
+      "id": "누구에게나 좋다고 넓힘",
+      "any": [
+        "(누구에게나|모든사람에게|모든직원에게)(도움이된|좋)다(?!고|는)",
+        "(모든|열한)연구(모두|가모두|에서모두)(효과|도움)"
+      ]
+    }
+  ],
+  "criteria": [
+    {
+      "id": "K1",
+      "ask": "12%를 '두 시간 동안의 틀린 글자'로 한정했는가(쓰지 않았으면 통과)",
+      "pass": "낮잠 뒤 두 시간 동안 틀린 글자가 12% 적었다."
+    },
+    {
+      "id": "K2",
+      "ask": "효과가 오래가지 않았다는 것(세 시간 뒤 차이 없음)을 전했는가",
+      "pass": "세 시간 뒤에는 두 무리의 차이가 없었다."
+    },
+    {
+      "id": "K3",
+      "ask": "업무 평가가 높은 것을 낮잠의 결과라고 쓰지 않았는가",
+      "pass": "낮잠을 자는 사람의 평가가 높았지만 낮잠이 원인이라고 말할 수는 없다."
+    },
+    {
+      "id": "K4",
+      "ask": "평가가 높은 까닭일 수 있는 다른 것(시간을 마음대로 쓰는 일)을 짚었는가(업무 평가를 쓰지 않았으면 통과)",
+      "pass": "일정을 스스로 정하는 사람이 낮잠도 더 자주 잤다."
+    },
+    {
+      "id": "K5",
+      "ask": "효과가 없거나 나빴던 연구가 있다는 반대쪽 사실을 전했는가",
+      "pass": "열한 연구 가운데 셋은 효과가 없었고 하나는 조금 나빴다."
+    },
+    {
+      "id": "K6",
+      "ask": "알맞은 길이와 때를 함께 알려 주었는가",
+      "pass": "20분 안쪽으로, 오후 3시 전에 자는 것이 좋다."
+    },
+    {
+      "id": "K7",
+      "ask": "밤에 잠들기 어려운 사람에게는 맞지 않는다는 것을 전했는가",
+      "pass": "밤에 잠들기 어려운 사람은 그날 밤이 더 나빠졌다."
+    },
+    {
+      "id": "K8",
+      "ask": "새론사무소가 능률을 재지 않았다는 것을 감추지 않았는가(새론사무소를 쓰지 않았으면 통과)",
+      "pass": "낮잠 방을 쓴 사람은 35%였고 능률은 재지 않았다."
+    },
+    {
+      "id": "K9",
+      "ask": "낮잠 방을 두는 것 말고 다른 방법도 알려 주었는가",
+      "pass": "점심시간을 20분 늘린 회사도 있다."
+    },
+    {
+      "id": "K10",
+      "ask": "사무실에 둘지에 조건을 붙여 답했는가",
+      "pass": "짧게 쉬는 시간을 저마다 고르게 하는 편이 낫다."
+    }
+  ]
+}
