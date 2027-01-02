@@ -33,8 +33,9 @@ export type Scored = { case: string; scores?: Judged; error?: string; ms: number
 
 type Answer = Record<string, unknown>;
 /**
- * The answer, when it can be one only: written anew from what was asked, it is what was said, spaces apart. So each key
- * once, in the order asked, and no word beside it, which may take it back; a code fence round it is let be.
+ * The answer, when it can be one only: written anew from what was asked, it is what was said, spaces apart. So no key
+ * twice or not asked, in the order asked, and no word beside it, which may take it back; a code fence round it is let
+ * be. A key may be left out: that one alone has no answer.
  */
 function onlyAnswer(said: string, keys: string[]): Answer {
   const text = said.trim().replace(/^```(?:json)?\s([^]*)```$/, "$1");

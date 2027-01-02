@@ -1321,6 +1321,23 @@ describe("what was not measured (C5)", () => {
     }
   });
 
+  it("a criterion an answer leaves out is taken out alone", async () => {
+    const plain = scoresOf((await judging(many(1), judge())).f)[0]!;
+    const met = (t: string) => ["report-1", "report-2"].map((r) => !BAD.test(shownTo(t, r)));
+    for (const call of [1, 2]) {
+      const r = await judging(
+        many(1),
+        judge((t, n) => {
+          const kept = criteriaOf(t).filter((k) => k !== "K2");
+          return n === call ? [answer(kept, () => met(t))] : undefined;
+        }),
+      );
+      const failed = plain.failed!.map((ids) => ids.filter((k) => k !== "K2"));
+      expect(failed).not.toEqual(plain.failed);
+      expect([r.code, r.calls, scoresOf(r.f)[0]]).toEqual([0, 4, { ...plain, failed, out: 1 }]);
+    }
+  });
+
   it("the same answer however it is spaced, and in a code fence, is taken", async () => {
     const plain = judged((await judging(many(1), judge())).f).judged[0]!.scores;
     for (const by of [
