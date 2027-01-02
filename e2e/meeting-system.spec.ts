@@ -1081,17 +1081,31 @@ test("#724 C14: the minutes' notification opens the conversation at their reply,
     });
     expect(r.status()).toBe(201);
   };
-  const meeting = async () =>
-    (await (await page.request.get(`/api/meetings/${id}`)).json()) as {
-      status: string;
-      minutes: { runId: string | null };
-    };
+  const meeting = async () => {
+    const r = await page.request.get(`/api/meetings/${id}`);
+    expect(r.status()).toBe(200);
+    return (await r.json()) as { status: string; minutes: { runId: string | null } };
+  };
+  const release = async (gate: string) => {
+    const r = await page.request.post("/api/conversations", {
+      data: { title: "놓기" },
+      headers: csrf(baseURL!),
+    });
+    expect(r.status()).toBe(201);
+    await send(((await r.json()) as { id: string }).id, `/release ${gate}`);
+  };
+  // Only the wait is repeated: a request that fails, or is answered with another status, fails the test there.
   const through = async (gate: string, passed: (m: Awaited<ReturnType<typeof meeting>>) => boolean) => {
-    await expect(async () => {
-      if (passed(await meeting())) return;
-      await send((await newConversation(page.request, baseURL!, "놓기")).id, `/release ${gate}`);
-      await expect.poll(async () => passed(await meeting()), { timeout: 1_500 }).toBe(true);
-    }).toPass({ timeout: 45_000 });
+    const end = Date.now() + 45_000;
+    let again = 0;
+    while (!passed(await meeting())) {
+      expect(Date.now(), `not through ${gate}`).toBeLessThan(end);
+      if (Date.now() >= again) {
+        await release(gate);
+        again = Date.now() + 1_500;
+      }
+      await page.waitForTimeout(250);
+    }
   };
   await through("meeting-final", (m) => m.minutes.runId !== null);
   await through("meeting-minutes", (m) => m.status === "done");

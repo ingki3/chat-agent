@@ -426,7 +426,7 @@ rm ~/.agentlee/probe-headers.txt
 | `connection_lost` | 런타임 이름 | #17 |
 | `daily_cost` (관리자) | 오늘 비용, 기준 — 연결됨(16.4절) | #32 |
 | `system_warning` (관리자) | 서버가 쓴 짧은 고정 문구 | #35 |
-| `meeting_done` / `meeting_failed` | 대화 주소 `/c/<id>`, `ref`(대화), 실패면 고정 코드표의 짧은 이유 — 회의록 시도마다 한 번(`meeting:<대화>:<시도>:end`), 설정 `meetingDone`·`meetingFailed`. 연결됨(§53.2) | #273 |
+| `meeting_done` / `meeting_failed` | 주소: `meeting_done`은 회의록 실행의 답 `/c/<id>#m-<메시지>`(보낼 때 그 답이 대화 기록에 없으면 `/c/<id>`), `meeting_failed`는 `/c/<id>`. `ref`(대화), 실패면 고정 코드표의 짧은 이유 — 회의록 시도마다 한 번(`meeting:<대화>:<시도>:end`), 설정 `meetingDone`·`meetingFailed`. 연결됨(§53.2) | #273 |
 
 ### 12.4 시험 방법
 

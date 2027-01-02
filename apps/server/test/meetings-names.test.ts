@@ -14,7 +14,7 @@ import { FileWriteLock } from "../src/backup/lock.js";
 import { restoreBackup } from "../src/backup/restore.js";
 import { defaultScript, FakeRuntime } from "../src/runtime/fake.js";
 import { knownSecrets } from "../src/secrets/known.js";
-import { closers, minutesNote, piece, start, tmp } from "./helpers/meeting-app.js";
+import { closers, noteWithLines, piece, start, tmp } from "./helpers/meeting-app.js";
 
 vi.setConfig({ testTimeout: 60_000 });
 afterEach(async () => {
@@ -56,10 +56,10 @@ const shown = async (t: App, id: string) =>
 const read = (t: App, id: string) => {
   const r = { userId: t.f.users.owner.id, conversationId: id };
   const a = t.app.meetings!.readTool(r, {}) as { ok: true; output: { lines?: string[] } };
-  return { tool: JSON.stringify(a.output), note: minutesNote(t.app, id) };
+  return { tool: JSON.stringify(a.output), note: noteWithLines(t.app, id) };
 };
 
-it("written, corrected, cleared: the panel, the tool and the note say the same; not before the end", async () => {
+it("written, corrected, cleared: the panel, the tool and a note with the lines say the same; not before the end", async () => {
   const t = await start({ script: { texts: TEXTS } });
   const m = await recorded(t);
   const id = m.conversation.id;

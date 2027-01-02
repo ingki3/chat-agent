@@ -281,10 +281,12 @@ export async function signInAgain(app: Awaited<ReturnType<typeof buildApp>>, f: 
 }
 
 /**
- * The note as the minutes' run gets it (made again too), of the meeting as it is read now: the one with lines in it once
- * names can be there — a question after the end gets the state alone (#724 C13).
+ * A note with the transcript's lines in it, to see how names are written there: made here, of the meeting as it is read
+ * now with its status set to `finalizing` (over, its note is the state alone, #724 C13). No run was given this text:
+ * what the minutes' run really got is in the fake runtime's `turnLog` ("the minutes failed: the state alone; made
+ * again…", meetings-in-conversation.test.ts).
  */
-export const minutesNote = (app: Awaited<ReturnType<typeof buildApp>>, id: string) => {
+export const noteWithLines = (app: Awaited<ReturnType<typeof buildApp>>, id: string) => {
   const { view, transcript } = app.meetings!.snapshot(id, { original: true })!;
   return meetingNote({ ...view, status: "finalizing" }, transcript);
 };
