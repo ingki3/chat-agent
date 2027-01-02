@@ -1,4 +1,4 @@
-import { unitSentences } from "@agentlee/shared";
+import { sentenceSpans, unitSentences } from "@agentlee/shared";
 import type { EvalCase } from "./eval-run.js";
 
 /**
@@ -34,19 +34,26 @@ export function amounts(text: string): Set<number> {
 
 const norm = (t: string) => t.normalize("NFKC");
 
-/** Whether a text has one of these words (patterns, `Words` of eval-run.ts); a number only whole: not `27%` in `127%`. */
+/**
+ * Whether a text has one of these words (patterns, `Words` of eval-run.ts). Where what is found begins or ends with a
+ * digit, that number only whole: not `27%` in `127%` or `0.27%`. So the space before a number stays when a number or a
+ * period is before it (`2025. 27%`); nothing else of where a sentence begins matters.
+ */
 export function hits(words: { any: string[] }, text: string): boolean {
-  const flat = norm(text.toLowerCase()).replace(/[\s,`*_]+/g, "");
-  return words.any.some((w) => new RegExp(`(?<![\\d.])(?:${w})`).test(flat));
+  const bare = norm(text.toLowerCase()).replace(/\[\d{1,3}\]|[,`*_]+/g, "");
+  const flat = bare.replace(/(?<![\d.])\s+|\s+(?!\d)/g, "");
+  return words.any.some((w) => new RegExp(`(?!(?<=\\d\\.?)\\d)(?:${w})(?!(?<=\\d)\\.?\\d)`).test(flat));
 }
 
 export type Counted = NonNullable<ReturnType<typeof countReport>>;
 
-/** The body and the passages of each numbered source; undefined when the report does not read as expected. */
+/**
+ * The body and the passages of each numbered source; undefined when the report does not read as expected, or has no
+ * sentence with a source: one with nothing to count is not one without errors.
+ */
 export function readReport(md: string): { body: string; passages: Map<number, string[]> } | undefined {
-  const at = md.lastIndexOf("\n## 출처\n");
-  const end = md.lastIndexOf("\n## 한계\n");
-  if (at < 0 || end < at) return undefined;
+  const [head, at, end] = [md.indexOf("\n> "), md.lastIndexOf("\n## 출처\n"), md.lastIndexOf("\n## 한계\n")];
+  if (head < 0 || at < head || end < at) return undefined;
   const passages = new Map<number, string[]>();
   let k = 0;
   for (const line of md.slice(at, end).split("\n")) {
@@ -54,13 +61,23 @@ export function readReport(md: string): { body: string; passages: Map<number, st
     if (head) passages.set((k = Number(head[1])), []);
     else if (/^\s+- /.test(line) && k) passages.get(k)!.push(line.replace(/^\s+- `+ ?| ?`+$/g, ""));
   }
-  const body = md.slice(md.indexOf("\n\n", md.indexOf("\n> ")), at).trim();
-  return markersOf(body).every((n) => passages.get(n)?.length) ? { body, passages } : undefined;
+  const body = md.slice(md.indexOf("\n\n", head), at).trim();
+  const known = markersOf(body).every((n) => passages.get(n)?.length);
+  return known && sentencesOf(body).some((s) => markersOf(s).length) ? { body, passages } : undefined;
 }
 
-/** A body's sentences (headings are none) and the sources one cites: what is counted is what is judged. */
+/**
+ * A body's sentences (headings are none) and the sources one cites: what is counted is what is judged. Cut as the app
+ * cuts them, a marker after the period with a space or a line break between being that sentence's.
+ */
 export const sentencesOf = (body: string) =>
-  body.split("\n").flatMap((l) => (l.startsWith("#") ? [] : unitSentences(l)));
+  body
+    .replace(/(?<=\S)[ \t]*\n[ \t]*(?=\[\d{1,3}\])/g, " ")
+    .split("\n")
+    .flatMap((l) => {
+      const line = l.startsWith("#") ? "" : unitSentences(l).join(" ");
+      return sentenceSpans(line, true).map((r) => line.slice(r.start, r.end));
+    });
 export const markersOf = (s: string) => [...s.matchAll(/\[(\d{1,3})\]/g)].map((m) => Number(m[1]));
 
 export function countReport(c: EvalCase, report: string) {

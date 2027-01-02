@@ -15,6 +15,9 @@ const PRICES: Record<string, Price> = {
   "claude-opus-5-6": { input: "4", output: "20", cacheRead: "0.2", cacheWrite: "8", most: [5e5, 15e5] },
 };
 
+/** What can be counted with: as the app stores it (usage/store.ts). One that is not, and the usage is as good as none. */
+const isCount = (v = 0) => Number.isSafeInteger(v) && v >= 0;
+
 /** `timeout`: stopped by its own step's limits; `cancelled`: with the whole command. */
 type End = "done" | "failed" | "timeout" | "cancelled" | "usage_limit" | RuntimeFailure["code"];
 /** After these nothing more is asked; after the others the command goes on while there is money left. */
@@ -83,7 +86,10 @@ export class Guard implements RuntimeAdapter {
     const watch = async function* (events: AsyncIterable<RuntimeEvent>) {
       try {
         for await (const ev of events) {
-          if (ev.type === "usage") used = usageReport(ev);
+          if (ev.type === "usage") {
+            const { costUsd, ...counts } = usageReport(ev);
+            used = Object.values(counts).every(isCount) ? { ...counts, costUsd } : {};
+          }
           if (ev.type === "limit") limited = true;
           yield ev;
         }

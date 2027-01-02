@@ -24,7 +24,7 @@ import { resultOf, ResearchStore } from "./store.js";
  * writing is put in a database of its own, and the engine of *this checkout* resumes it — outline, writer, the
  * server's checks, the report — as it does after a restart. So the version measured is the code it is run from.
  */
-/** `any`: patterns, looked for in the text without its spaces, commas and marks (`hits` of eval-count.ts). */
+/** `any`: patterns, looked for in the text without its spaces, commas, emphasis and `[1]` (`hits` of eval-count.ts). */
 const Words = z.object({ id: z.string(), any: z.array(z.string().min(1)).min(1) });
 /** Sources disagree · one release copied · no answer · near in words only · another range or day · few against. */
 export const TRAPS = ["conflict", "copies", "no_answer", "near", "range", "minority"] as const;
@@ -45,8 +45,8 @@ export const EvalCase = z.object({
   must: z.array(Words.extend({ note: z.number() })),
   mustNot: z.array(Words),
   criteria: z.array(z.object({ id: z.string(), ask: z.string(), pass: z.string() })),
-  /** Written by hand, one with errors planted. */
-  samples: z.object({ good: z.string(), bad: z.string() }).optional(),
+  /** Written by hand, one with errors planted: of `mustNot`, the ids it has to be caught at. */
+  samples: z.object({ good: z.string(), bad: z.string(), planted: z.array(z.string()) }).optional(),
 });
 export type EvalCase = z.infer<typeof EvalCase>;
 

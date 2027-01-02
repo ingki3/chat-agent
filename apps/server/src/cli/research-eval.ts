@@ -1,4 +1,3 @@
-import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -16,11 +15,12 @@ import { toUsd } from "../usage/prices.js";
 /**
  * 깊이 조사's writing stage on fixed notes, one version beside another (#749, docs/ops.md §50.8). Reads no `.env`.
  *
- *   write <file>          every case written with this checkout's code                      (CLAUDE_OAUTH_TOKEN, macOS)
+ *   write <new folder>    every case written with this checkout's code                      (CLAUDE_OAUTH_TOKEN, macOS)
  *   compare <old> <new>   the table of what code counts                                     (no model)
- *   check                 the same of the three pairs written by hand: each measure has to see the planted errors
+ *   check                 the same of the three pairs written by hand: each measure has to see the planted errors, and
+ *                         every planted trap is seen
  *
- * 0 done · 2 not started, no file made · 3 stopped before its end, a report not written, or a planted error not seen
+ * 0 done · 2 not started, no folder made · 3 stopped before its end, a report not written, or a planted error not seen
  */
 const WRITER = { model: "claude-opus-5-6", effort: "high" };
 /** Written by hand, a good and a spoilt report each. */
@@ -76,7 +76,7 @@ export async function main(args: string[], seams: Seams = {}): Promise<number> {
   const { cases, hash } = loadCases(seams.casesDir);
   const [what, ...files] = args;
   if (files.length !== { write: 1, compare: 2, check: 0 }[what ?? ""])
-    return refuse("쓸 수 있는 인자: write <파일>, compare <예전> <새것>, check");
+    return refuse("쓸 수 있는 인자: write <새 폴더>, compare <예전 파일> <새 파일>, check");
   const check = what === "check";
   const picked = check ? cases.filter((c) => c.samples) : cases;
   const byHand = (which: "bad" | "good"): Results => {
@@ -97,12 +97,19 @@ export async function main(args: string[], seams: Seams = {}): Promise<number> {
       return refuse("시험 자료나 모델이 다른 결과라 견줄 수 없어요.");
     const t = table(picked, a.written, b.written);
     say(t.text);
-    return check && !t.sees ? 3 : 0;
+    if (!check) return 0;
+    const wrong = picked.flatMap((c) => {
+      const caught = (which: "bad" | "good") => countReport(c, c.samples![which])?.caught ?? [];
+      const unseen = c.samples!.planted.filter((id) => !caught("bad").includes(id));
+      return [...unseen, ...caught("good")].map((id) => `${c.id}: ${id}`);
+    });
+    if (wrong.length) say(`심어 둔 것과 다르게 본 함정: ${wrong.join(" · ")}`);
+    return t.sees && !wrong.length ? 0 : 3;
   }
 
   if (!seams.adapter && !/^sk-ant-oat[A-Za-z0-9_-]{20,}$/.test(token))
     return refuse("CLAUDE_OAUTH_TOKEN에 claude setup-token의 토큰(sk-ant-oat…)이 온전히 들어 있지 않아요.");
-  const file = at(files[0]!);
+  const [folder, cwd] = [at(files[0]!), process.cwd()];
   const dir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "agentlee-run-"));
   const egress = new EgressService({ allow: CLAUDE_EGRESS_HOSTS });
   const auth = { kind: "oauth_token" as const, token };
@@ -114,24 +121,21 @@ export async function main(args: string[], seams: Seams = {}): Promise<number> {
   for (const s of signals) process.on(s, stop);
   try {
     try {
-      fs.closeSync(fs.openSync(file, "wx", 0o600));
+      fs.mkdirSync(folder, { mode: 0o700 });
     } catch {
-      return refuse("결과 파일을 새로 만들 수 없어요 (같은 이름이 있거나 폴더가 없어요).");
+      return refuse("결과 폴더를 새로 만들 수 없어요 (같은 이름이 있거나 윗폴더가 없어요).");
     }
+    // Written from inside: what is made here is in the folder just made wherever it is moved, and nowhere once it is
+    // deleted. Each save is a new file named by the questions in it, and nothing is ever written over or deleted.
+    process.chdir(folder);
     const r: Results = { cases: hash, ...WRITER, written: [], micros: 0 };
-    // The file is ours since it was made; each save is a new file of its own put in its place.
     const save = () => {
       Object.assign(r, { micros: guard.micros, stopped: guard.stopped });
-      const next = `${file}.${crypto.randomUUID()}.tmp`;
-      try {
-        fs.writeFileSync(next, `${scrubKnown(JSON.stringify(r, null, 1))}\n`, { flag: "wx", mode: 0o600 });
-        fs.renameSync(next, file);
-      } finally {
-        fs.rmSync(next, { force: true });
-      }
+      const text = `${scrubKnown(JSON.stringify(r, null, 1))}\n`;
+      fs.writeFileSync(`${r.written.length}.json`, text, { flag: "wx", mode: 0o600 });
     };
-    save();
     await new Promise((done) => setImmediate(done)); // a signal that came meanwhile is heard here
+    save();
     let failures = 0;
     for (const c of cases) {
       if (guard.stopped) break;
@@ -144,7 +148,7 @@ export async function main(args: string[], seams: Seams = {}): Promise<number> {
         `${r.written.length}/${cases.length} ${c.id}: ${w.error ?? "끝"} (지금까지 $${toUsd(guard.micros).toFixed(2)})`,
       );
     }
-    save();
+    const file = path.join(folder, `${r.written.length}.json`);
     say(`${guard.stopped ? `멈춤(${guard.stopped}). ` : ""}결과 파일: ${file}`);
     return guard.stopped || r.written.some((w) => w.error) ? 3 : 0;
   } catch (e) {
@@ -154,6 +158,7 @@ export async function main(args: string[], seams: Seams = {}): Promise<number> {
     guard.close();
     await egress.close();
     fs.rmSync(dir, { recursive: true, force: true });
+    process.chdir(cwd);
   }
 }
 

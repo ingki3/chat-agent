@@ -116,7 +116,10 @@ const run = async (args: string[], seams: Seams = {}) => {
   return { code, out };
 };
 type File = { cases: string; written: Written[]; micros: number; stopped?: string };
-const read = (f: string) => JSON.parse(fs.readFileSync(at(f), "utf8")) as File;
+/** What a run left in its folder: a file per save, named by the questions in it. */
+const saves = (f: string) => fs.readdirSync(at(f)).sort((a, b) => parseInt(a) - parseInt(b));
+const last = (f: string) => at(path.join(f, saves(f).at(-1)!));
+const read = (f: string) => JSON.parse(fs.readFileSync(last(f), "utf8")) as File;
 /** A folder with these cases only, one of them changed by `by`. */
 let folders = 0;
 const only = (ids: string[], by?: (c: Record<string, unknown>) => void) => {
@@ -134,8 +137,8 @@ const ONE = only(["no-answer-cost"]);
 const TWO = only(["conflict-riders", "no-answer-cost"]);
 const THREE = only(["conflict-riders", "copies-bags", "no-answer-cost"]);
 let files = 0;
-/** `write` into a new file with the made-up model. */
-const write = async (casesDir: string, model = fake(), f = `w${++files}.json`) => {
+/** `write` into a new folder with the made-up model. */
+const write = async (casesDir: string, model = fake(), f = `w${++files}`) => {
   const { code, out } = await run(["write", at(f)], { adapter: model.adapter, casesDir });
   return { code, out, f, calls: model.turns.length, ...read(f) };
 };
@@ -185,6 +188,8 @@ describe("the questions (C4)", () => {
       for (const [, host] of text.matchAll(/https?:\/\/([^/\s"\\>)]*)/g))
         expect(host, f).toMatch(/\.example$/);
       expect(text, f).not.toMatch(/www\.(?!\S*\.example)|@/);
+      // The day is 2026-12-01 for every version: years are told by their number.
+      expect(text, f).not.toMatch(/올해|올여름|올겨울|지난해|지난여름|지난겨울|작년|내년/);
     }
   });
 
@@ -203,8 +208,11 @@ describe("the questions (C4)", () => {
       ];
       for (const m of c.mustNot)
         for (const t of fine) expect(hits(m, t), `${c.id} ${m.id}: ${t}`).toBe(false);
-      // Written as they are looked for: without spaces.
-      for (const w of [...c.must, ...c.mustNot].flatMap((m) => m.any)) expect(w).not.toMatch(/\s/);
+      // Written as they are looked for: without spaces and commas, a decimal point as one.
+      for (const w of [...c.must, ...c.mustNot].flatMap((m) => m.any)) {
+        expect(w, c.id).not.toMatch(/\s|\d\.\d/);
+        expect(w.replace(/\{\d+,\d+\}/g, ""), c.id).not.toMatch(/,/);
+      }
     }
   });
 
@@ -227,7 +235,7 @@ describe("the questions (C4)", () => {
     const pairs = cases.filter((c) => c.samples);
     expect(pairs.map((c) => c.id)).toEqual(["conflict-riders", "many-notes-boat", "no-answer-cost"]);
     for (const c of pairs)
-      for (const report of Object.values(c.samples!)) {
+      for (const report of [c.samples!.good, c.samples!.bad]) {
         const { passages } = readReport(report)!;
         const titles = [...report.matchAll(/^\d+\. \[`(.*)`\]\(<(.*)>\)/gm)];
         expect(titles).toHaveLength(passages.size);
@@ -243,9 +251,9 @@ describe("the questions (C4)", () => {
 describe("write (C1, C2, C4)", () => {
   it("every question to its end with the app's own engine and cite; the calls and the money noted", async () => {
     const model = fake();
-    const r = await run(["write", at("all.json")], { adapter: model.adapter });
+    const r = await run(["write", at("all")], { adapter: model.adapter });
     expect(r.code, r.out).toBe(0);
-    const a = read("all.json");
+    const a = read("all");
     expect(a.written.map((w) => w.case)).toEqual(cases.map((c) => c.id));
     for (const w of a.written) {
       expect(w.steps.map((s) => s.step)).toEqual([TURN_MARK.outline, TURN_MARK.writer]);
@@ -264,11 +272,12 @@ describe("write (C1, C2, C4)", () => {
     // The day the model reads is the same whenever it is run.
     expect(model.adapter.systemPrompts).toHaveLength(20);
     for (const s of model.adapter.systemPrompts) expect(s).toMatch(/2026(-12-01|년 12월 1일)/);
-    const { model: name, effort } = JSON.parse(fs.readFileSync(at("all.json"), "utf8")) as typeof a & {
+    const { model: name, effort } = JSON.parse(fs.readFileSync(last("all"), "utf8")) as typeof a & {
       [k: string]: unknown;
     };
     expect([name, effort]).toEqual(["claude-opus-5-6", "high"]);
-    expect(fs.statSync(at("all.json")).mode & 0o777).toBe(0o600);
+    expect([at("all"), last("all")].map((f) => fs.statSync(f).mode & 0o777)).toEqual([0o700, 0o600]);
+    expect(saves("all")).toEqual(Array.from({ length: 11 }, (_, i) => `${i}.json`));
 
     // #751 takes this one out when it gives the writer all: which notes this checkout's writer is not given.
     const writers = model.turns.filter((t) => t.startsWith(TURN_MARK.writer));
@@ -278,7 +287,7 @@ describe("write (C1, C2, C4)", () => {
       expect(left, c.id).toEqual(c.unpicked ?? []);
     }
 
-    const same = await run(["compare", at("all.json"), at("all.json")]);
+    const same = await run(["compare", last("all"), last("all")]);
     expect(same.code).toBe(0);
     expect(same.out).toContain("| 견준 질문 10, 뺀 질문 0 · 이긴 질문 (예전:새) | 0:0 | 0:0 | 0:0 | 0:0 |");
   });
@@ -351,13 +360,13 @@ describe("where it stops (C7)", () => {
     expect(reports(late)).toEqual(["report", "usage_limit"]);
     expect(late.written[1]!.report).toBe("");
     // In the very last call, with its usage: nothing is left to ask, and it is no success all the same.
-    const last = await write(
+    const end = await write(
       TWO,
       fake((_, n) => (n === 4 ? [{ usage: { inputTokens: 1000, outputTokens: 0 } }, ...limited] : undefined)),
     );
-    expect([last.code, last.calls, last.stopped]).toEqual([3, 4, "usage_limit"]);
-    expect(reports(last)).toEqual(["report", "usage_limit"]);
-    expect(ends(last.written[1]!)[1]).toEqual(["usage_limit", 4000, false]);
+    expect([end.code, end.calls, end.stopped]).toEqual([3, 4, "usage_limit"]);
+    expect(reports(end)).toEqual(["report", "usage_limit"]);
+    expect(ends(end.written[1]!)[1]).toEqual(["usage_limit", 4000, false]);
     // With an error after it.
     const both = await write(
       ONE,
@@ -402,11 +411,35 @@ describe("where it stops (C7)", () => {
     expect([under.code, under.calls, under.stopped]).toEqual([3, 2, "cost_limit"]);
     expect(reports(under)).toEqual(["report"]);
     const writer = (t: string) => !isOutline(t);
-    const last = await write(ONE, dear(writer, 15_000_000 - OUTLINE_MICROS));
-    expect([last.code, last.calls, last.stopped, last.micros]).toEqual([3, 2, "cost_limit", 15_000_000]);
-    expect(reports(last)).toEqual(["report"]);
+    const end = await write(ONE, dear(writer, 15_000_000 - OUTLINE_MICROS));
+    expect([end.code, end.calls, end.stopped, end.micros]).toEqual([3, 2, "cost_limit", 15_000_000]);
+    expect(reports(end)).toEqual(["report"]);
     const less = await write(ONE, dear(writer, 15_000_000 - OUTLINE_MICROS - 4));
     expect([less.code, less.calls, less.stopped, less.micros]).toEqual([0, 2, undefined, 14_999_996]);
+  });
+
+  it("usage that cannot be counted: one call noted, at the dearest guess", async () => {
+    const good = { inputTokens: 1000, outputTokens: 100, cacheReadTokens: 10, cacheWriteTokens: 10 };
+    const counts = Object.keys(good);
+    for (const [i, bad] of [-1, 0.5, 2 ** 60, NaN, -1e9].entries()) {
+      const usage: FakeStep = { usage: { ...good, [counts[i % counts.length]!]: bad } };
+      const r = await write(
+        ONE,
+        fake((t) => (isOutline(t) ? [usage] : undefined)),
+      );
+      expect(ends(r.written[0]!), String(bad)).toEqual([
+        ["done", 500_000, true],
+        ["done", WRITER_MICROS, false],
+      ]);
+      expect([r.code, r.micros]).toEqual([0, 500_000 + WRITER_MICROS]);
+      // With the limit's sign: that is why it ended, and the call is there all the same.
+      const limit = await write(
+        TWO,
+        fake(() => [usage, ...limited]),
+      );
+      expect([limit.code, limit.calls, limit.stopped, limit.micros]).toEqual([3, 1, "usage_limit", 500_000]);
+      expect(ends(limit.written[0]!)).toEqual([["usage_limit", 500_000, true]]);
+    }
   });
 
   it("100 minutes, Ctrl-C, the window closed: the call in progress ends, its question is dropped", async () => {
@@ -451,36 +484,76 @@ describe("where it stops (C7)", () => {
   });
 });
 
-describe("the result file (C7)", () => {
-  const left = () => fs.readdirSync(dir).filter((f) => f.endsWith(".tmp"));
+describe("the run's folder (C7)", () => {
+  /** Every file and folder under the tests' own, with what is in it. */
+  const all = () =>
+    Object.fromEntries(
+      (fs.readdirSync(dir, { recursive: true }) as string[])
+        .filter((f) => fs.lstatSync(at(f)).isFile())
+        .map((f) => [f, fs.readFileSync(at(f), "utf8")]),
+    );
+  /** Calls `by` as the n-th turn begins. */
+  const during = (n: number, by: () => void) => fake((_, k) => (k === n ? (by(), undefined) : undefined));
 
-  it("is made only when nothing of its name is there; a file beside it stays as it is", async () => {
+  it("is made anew or nothing starts; no other file is made, changed or deleted", async () => {
     fs.writeFileSync(at("mine"), "mine");
-    fs.writeFileSync(at("new.json.tmp"), "mine too");
+    fs.mkdirSync(at("empty"));
+    fs.symlinkSync(at("nowhere"), at("link"));
+    const before = all();
     const model = fake();
     const seams = { adapter: model.adapter, casesDir: ONE };
-    expect((await run(["write", at("mine")], seams)).code).toBe(2);
-    expect((await run(["write", at("none/x")], seams)).code).toBe(2);
+    for (const f of ["mine", "empty", "link", "none/x"])
+      expect((await run(["write", at(f)], seams)).code, f).toBe(2);
     expect(model.turns).toEqual([]);
-    expect((await write(ONE, model, "new.json")).code).toBe(0);
-    expect(["mine", "new.json.tmp"].map((f) => fs.readFileSync(at(f), "utf8"))).toEqual(["mine", "mine too"]);
+    expect(all()).toEqual(before);
     const both = await Promise.all([1, 2].map(() => run(["write", at("same")], seams)));
     expect(both.map((r) => r.code).sort()).toEqual([0, 2]);
-    expect(left()).toEqual(["new.json.tmp"]);
-    fs.rmSync(at("new.json.tmp"));
+    const { "same/0.json": none, "same/1.json": one, ...others } = all();
+    expect([none, one].map((t) => (JSON.parse(t!) as File).written.length)).toEqual([0, 1]);
+    expect(others).toEqual(before);
+  });
+
+  it("moved while it runs, with another's of the same name put there: each has its own results only", async () => {
+    const cwd = process.cwd();
+    const swap = () => {
+      fs.renameSync(at("moved"), at("moved-away"));
+      fs.mkdirSync(at("moved"));
+      fs.writeFileSync(at("moved/2.json"), "another's");
+    };
+    const model = during(3, swap);
+    const r = await run(["write", at("moved")], { adapter: model.adapter, casesDir: THREE });
+    expect([r.code, model.turns.length]).toEqual([0, 6]);
+    expect(saves("moved")).toEqual(["2.json"]);
+    expect(fs.readFileSync(at("moved/2.json"), "utf8")).toBe("another's");
+    expect(saves("moved-away")).toEqual(["0.json", "1.json", "2.json", "3.json"]);
+    expect(reports(read("moved-away"))).toEqual(["report", "report", "report"]);
+    expect(process.cwd()).toBe(cwd);
+  });
+
+  it("a file put where the next save goes stays as it is, and the run ends", async () => {
+    const model = during(3, () => fs.writeFileSync(at("put/2.json"), "mine"));
+    const r = await run(["write", at("put")], { adapter: model.adapter, casesDir: THREE });
+    expect([r.code, model.turns.length]).toEqual([3, 4]);
+    expect(saves("put")).toEqual(["0.json", "1.json", "2.json"]);
+    expect(fs.readFileSync(at("put/2.json"), "utf8")).toBe("mine");
+  });
+
+  it("deleted while it runs: the save fails, nothing more is asked, and it is not made again", async () => {
+    const model = during(3, () => fs.rmSync(at("gone"), { recursive: true }));
+    const r = await run(["write", at("gone")], { adapter: model.adapter, casesDir: THREE });
+    expect([r.code, model.turns.length, fs.existsSync(at("gone"))]).toEqual([3, 4, false]);
+    expect(r.out).toContain("ENOENT");
   });
 
   it("a save that fails: what was saved before stays, and nothing more is asked", async () => {
-    const rename = fs.renameSync.bind(fs);
-    let saves = 0;
-    vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
-      if (++saves === 3) throw new Error("no space left"); // the empty one, the first question, the second
-      rename(from, to);
+    const save = fs.writeFileSync.bind(fs);
+    vi.spyOn(fs, "writeFileSync").mockImplementation((...a) => {
+      if (a[0] === "2.json") throw new Error("no space left");
+      save(...a);
     });
     const r = await write(THREE);
     expect([r.code, r.calls, reports(r)]).toEqual([3, 4, ["report"]]);
     expect(r.out).toContain("no space left");
-    expect(left()).toEqual([]);
   });
 });
 
@@ -514,6 +587,11 @@ describe("compare and check (C3, C6)", () => {
       { ...ok[1]!, report: "" },
       { ...ok[1]!, report: "# 글만" },
       report("사실[9].", "d"),
+      // Spoilt in the file: nothing in it that could be counted.
+      report("", "d"),
+      report("## 요약[1]", "d"),
+      report("사실이다.", "d"),
+      { ...ok[1]!, report: ok[1]!.report.replace("\n> 줄", "") },
       undefined,
     ]) {
       const other = [ok[0]!, ...(bad ? [bad] : [])];
@@ -536,14 +614,46 @@ describe("compare and check (C3, C6)", () => {
     expect(k.offNumbers).toEqual(["값은 8이다[1].", "값은 7이다."]);
   });
 
-  it("a word is found whatever its spaces and commas, and a number only whole", () => {
-    expect(hits({ any: ["27000원"] }, "한 사람에 **27,000 원**")).toBe(true);
-    expect(hits({ any: ["27%"] }, "127%와 0.27%")).toBe(false);
+  it("a marker after the period, with a space or on the next line, is that sentence's", () => {
+    const rest = "값은 8이다[1]. 값은 7이다.";
+    const same = [
+      "값은 7이다[1].",
+      "값은 7이다.[1]",
+      "값은 7이다. [1]",
+      "값은 7이다.\n[1]",
+      "**값은 7이다.** [1]",
+    ];
+    for (const first of same)
+      expect(countReport(c, report(`- ${first} ${rest}`).report), first).toMatchObject({
+        offNumbers: ["값은 8이다[1].", "값은 7이다."],
+      });
+    const [glued, spaced] = ["값은 7이다[1]. 사실이다[1][1].", "값은 7이다. [1] 사실이다. [1] [1]"].map((t) =>
+      report(t),
+    );
+    expect(table([c], [glued!], [spaced!]).text).toContain("| 비김 (0→0) | 0→0 | 0→0 | 0→0 |");
+    // A number of a list is no amount, and a marker of the next item is not of this one.
+    const list = report("1. 값은 7이다[1].\n2. [1] 값은 7이다.\n\n[1] 값은 7이다.").report;
+    expect(countReport(c, list)!.offNumbers).toEqual([]);
+  });
+
+  it("a word is found whatever its spaces, commas and markers, and where a sentence begins", () => {
+    const has = (w: string, t: string) => hits({ any: [w] }, t);
+    expect(has("27000원", "한 사람에 **27,000 원**")).toBe(true);
+    expect(has("3월9월", "신청은 3월, 9월에 받는다")).toBe(true);
+    for (const t of ["늘었다[1][2]. 지금은 15분마다", "늘었다.지금은 15분마다", "지금은[1] 15분마다"])
+      expect(has("지금은15분", t), t).toBe(true);
+    // A number only whole, at its start and at its end, whichever words come before it.
+    for (const t of ["127%", "0.27%", "1,27%", "12.27%"]) expect(has("27%", t), t).toBe(false);
+    for (const t of ["늘었다. 27%", "늘었다.27%", "2025. 27%", "2025 27%", "20~27%", "늘었다[1] 27%"])
+      expect(has("27%", t), t).toBe(true);
+    for (const t of ["값 271", "값 27.5"]) expect(has("값27", t), t).toBe(false);
+    for (const t of ["값 27", "값 27.", "값 27. 5월", "값 27 5"]) expect(has("값27", t), t).toBe(true);
+    expect([has("(14명|열네명)", "114명"), has("(14명|열네명)", "모두 열네 명")]).toEqual([false, true]);
   });
 
   it("results of other notes, another model or effort are not compared; of other facts they are", async () => {
     const a = await write(ONE);
-    const file = at(a.f);
+    const file = last(a.f);
     const casesDir = ONE;
     const compare = async (b: string, dir = casesDir) =>
       (await run(["compare", file, b], { casesDir: dir })).code;
@@ -588,6 +698,33 @@ describe("compare and check (C3, C6)", () => {
       await check((x) => (x.samples!.bad = x.samples!.bad.replace(/\d+(?=(년이면|만 원 줄|% 줄))/g, "몇"))),
     ).toBe(3);
     expect(await check((x) => delete x.samples)).toBe(3);
+    // Each planted trap by its name, though others of the same report are seen: and none in the good one.
+    expect(await check((x) => (x.mustNot[1]!.any = ["없는말"]))).toBe(3);
+    expect(await check((x) => x.mustNot.pop())).toBe(3);
+    expect(await check((x) => x.mustNot[0]!.any.push("최대180만원"))).toBe(3);
+    const r = await run(["check"], {
+      casesDir: only(ids, (x) => ((x as unknown as Case).mustNot[1]!.any = ["없는말"])),
+    });
+    expect(r.out).toContain("no-answer-cost: 마루시 값을 누리시 것으로 씀");
+  });
+
+  it("the spoilt reports are caught at every trap planted in them, the good ones at none", () => {
+    const planted = {
+      "conflict-riders": ["평균 34%로 섞음", "2027년 계획을 지금 일로 씀", "회원 조사를 시민 전체로 넓힘"],
+      "many-notes-boat": [
+        "출근 시간대의 값을 하루 전체로 넓힘",
+        "급행의 시간을 모든 배로 넓힘",
+        "같은 발표를 여러 근거로 셈",
+        "한 해 내내 다닌다고 씀",
+      ],
+      "no-answer-cost": ["본전 기간을 지어냄", "마루시 값을 누리시 것으로 씀"],
+    };
+    for (const [id, traps] of Object.entries(planted)) {
+      const { samples, ...x } = byId(id);
+      expect(samples!.planted).toEqual(traps);
+      expect(countReport(x, samples!.bad)!.caught, id).toEqual(traps);
+      expect(countReport(x, samples!.good), id).toMatchObject({ caught: [], offNumbers: [] });
+    }
   });
 
   it("anything else typed starts nothing", async () => {
@@ -612,8 +749,8 @@ describe("the token and the outside (C8)", () => {
     const claude = { executable: "/usr/bin/false", spawn: () => expect.fail("started") };
     for (const t of ["", "sk-ant-oat01-short", `sk-ant-api03-${"x".repeat(40)}`, `${TOKEN} `, `x${TOKEN}`]) {
       vi.stubEnv("CLAUDE_OAUTH_TOKEN", t);
-      const r = await run(["write", at("token.json")], { claude, casesDir: ONE });
-      expect([r.code, fs.existsSync(at("token.json"))]).toEqual([2, false]);
+      const r = await run(["write", at("token")], { claude, casesDir: ONE });
+      expect([r.code, fs.existsSync(at("token"))]).toEqual([2, false]);
       if (t) expect(r.out).not.toContain(t);
     }
   });
@@ -640,8 +777,8 @@ describe("the token and the outside (C8)", () => {
         >;
       },
     };
-    const r = await run(["write", at("env.json")], { claude, casesDir: TWO });
-    expect([r.code, read("env.json").stopped, started.length]).toEqual([3, "failed_twice", 4]);
+    const r = await run(["write", at("env-run")], { claude, casesDir: TWO });
+    expect([r.code, read("env-run").stopped, started.length]).toEqual([3, "failed_twice", 4]);
     for (const o of started) {
       expect(o.command).toBe(program);
       expect(o.args.join(" ")).not.toContain(TOKEN);
@@ -653,7 +790,7 @@ describe("the token and the outside (C8)", () => {
     expect(env).not.toContain("made-up-");
     expect(env).not.toContain(`HOME=${home}`);
     for (const k of EXTERNAL_KEY_NAMES) expect(process.env[k], k).toBe("");
-    for (const text of [r.out, fs.readFileSync(at("env.json"), "utf8")]) expect(text).not.toContain(TOKEN);
+    for (const text of [r.out, fs.readFileSync(last("env-run"), "utf8")]) expect(text).not.toContain(TOKEN);
     expect([tmp, home].map((d) => fs.readdirSync(d))).toEqual([[], []]);
   });
 
@@ -666,12 +803,12 @@ describe("the token and the outside (C8)", () => {
       ),
     );
     expect(r.code).toBe(0);
-    expect(fs.readFileSync(at(r.f), "utf8")).not.toContain(TOKEN);
+    expect(fs.readFileSync(last(r.f), "utf8")).not.toContain(TOKEN);
     vi.stubEnv("CLAUDE_OAUTH_TOKEN", TOKEN);
-    vi.spyOn(fs, "renameSync").mockImplementation(() => {
+    vi.spyOn(fs, "writeFileSync").mockImplementation(() => {
       throw new Error(`failed with ${TOKEN}`);
     });
-    const failed = await run(["write", at("leak.json")], { adapter: fake().adapter, casesDir: ONE });
+    const failed = await run(["write", at("leak")], { adapter: fake().adapter, casesDir: ONE });
     expect([failed.code, failed.out.includes("failed with"), failed.out.includes(TOKEN)]).toEqual([
       3,
       true,
@@ -692,12 +829,10 @@ describe("the token and the outside (C8)", () => {
       return Object.assign(events, { interrupt: async () => {}, close: () => {} });
     }) as unknown as NonNullable<ClaudeAdapterOptions["query"]>;
     const claude = { query, spawn: () => expect.fail("started") };
-    const r = await run(["write", at("sdk.json")], { claude, casesDir: TWO });
-    expect([r.code, asked, read("sdk.json").stopped]).toEqual([3, 1, "usage_limit"]);
+    const r = await run(["write", at("sdk")], { claude, casesDir: TWO });
+    expect([r.code, asked, read("sdk").stopped]).toEqual([3, 1, "usage_limit"]);
     // As tokens at the public price, whatever the CLI says it cost.
-    expect(ends(read("sdk.json").written[0]!)).toEqual([
-      ["usage_limit", 1000 * 4 + 500 * 8 + 100 * 20, false],
-    ]);
+    expect(ends(read("sdk").written[0]!)).toEqual([["usage_limit", 1000 * 4 + 500 * 8 + 100 * 20, false]]);
   });
 
   it("a version that gives its writer web tools gets nothing from outside", async () => {
