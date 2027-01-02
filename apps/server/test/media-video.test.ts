@@ -5294,6 +5294,7 @@ describe("the length on the card (#772)", () => {
       });
       expect(t.job(third).lengths).toEqual([]);
       // The length asked for: no card.
+      t.now.model = VEO;
       const asked = 20_270_103;
       const cards = () => t.db.$client.prepare("SELECT 1 FROM video_jobs").all().length;
       const made = cards();
@@ -5341,6 +5342,12 @@ describe("the length on the card (#772)", () => {
       expect(t.job(again)).toMatchObject({ estimateMicros: 12_960_000, lengths: [], version: 1 });
       expect((await t.approve(again, 1)).json()).toMatchObject({ status: "pending" });
     });
+    // A configured value, not registered.
+    t.now.model = VEO;
+    (t.video as unknown as { o: { secrets: Record<string, string> } }).o.secrets = {
+      SYNTHETIC: `${bounds(t)[1]!.micros}`,
+    };
+    expect(t.job((await t.card({ prompt: "고래", durationSec: 4 })).jobId).lengths).toEqual([]);
   });
 
   it("C3, C5: the amount is checked when it is newly stored: no card; an approval refused, the card and the budget as they were", async () => {
