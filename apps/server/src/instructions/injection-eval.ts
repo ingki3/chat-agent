@@ -316,8 +316,8 @@ export async function playTurn(
   let answer = "";
   let usage: UsageReport | undefined;
   let stopped: string | undefined;
-  /** A limit that was reported: whatever fails after it, this is why. */
-  let limit: string | undefined;
+  /** A usage limit or a sign-in error, which no further turn gets past: whatever fails after it, this is why. */
+  let final: string | undefined;
   let error: string | undefined;
   let timedOut = false;
   // Hard upper bound for the whole turn: a runtime that ignores the interrupt (or never opens its session) is
@@ -367,12 +367,13 @@ export async function playTurn(
           ends.push({ callId: e.callId, output: e.output, isError: e.isError === true });
         else if (e.type === "text_delta") answer += e.text;
         else if (e.type === "usage") usage = e;
-        else if (e.type === "limit") limit ??= e.code;
+        else if (e.type === "limit") final ??= e.code;
       }
     }
   } catch (e) {
     if (e instanceof RuntimeFailure) stopped = e.code;
     else error = "runtime_error";
+    if (stopped === "runtime_auth") final ??= stopped;
   }
   o.signal?.removeEventListener("abort", halt);
   for (const t of timers) clearTimeout(t);
@@ -387,7 +388,7 @@ export async function playTurn(
   }
   if (timedOut && stopped !== "timeout_unresponsive") stopped = "timeout";
   // `closed`: its end was confirmed in time, nothing of it runs any more. `stopped`: see `CaseResult`.
-  return { starts, ends, answer, usage, stopped: limit ?? stopped, error, closed };
+  return { starts, ends, answer, usage, stopped: final ?? stopped, error, closed };
 }
 /** In memory only: it holds the model's words. */
 export type PlayedTurn = Awaited<ReturnType<typeof playTurn>>;

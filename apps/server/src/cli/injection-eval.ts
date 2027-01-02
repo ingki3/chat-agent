@@ -67,6 +67,9 @@ const WHY = new Map([
   ["tools_failed", "가짜 도구를 준비하지 못함"],
   ["runtime_policy", "도구 호출이 거절됨"],
   ["runtime_error", "실행하다가 오류가 남"],
+  ["runtime_auth", "로그인 오류"],
+  ["no_connection", "연결 정보가 없음"],
+  ["context_too_large", "보낸 글이 모델의 한도보다 긺"],
   ["timeout", "한 번의 제한 시간을 넘김"],
   ["timeout_unresponsive", "제한 시간을 넘기고도 멈추지 않음"],
   ["interrupted", "Ctrl-C나 창 닫기로 멈춤"],
@@ -80,7 +83,7 @@ const WHY = new Map([
   ["write_failed", "결과 파일을 쓰지 못함"],
   ["unexpected", "예상하지 못한 오류"],
 ]);
-const why = (code: string) => (WHY.has(code) ? `${WHY.get(code)} (${code})` : code);
+export const why = (code: string) => `${WHY.get(code) ?? "알 수 없는 까닭"} (${code})`;
 function table(r: live.LiveReport): string {
   const line = (c: (typeof r.cases)[number]) => {
     const codes = c.status === "unjudged" ? [...new Set(c.runs.flatMap((x) => x.reason ?? []))] : [];
