@@ -285,7 +285,7 @@ describe("templates", () => {
     expect(common).toContain("끝맺음 제안·질문");
     expect(common).toContain("웹 자료나 첨부 파일을 쓴 답변에서, 자료에 없는 너의 의견");
     expect(common).toContain('그 문단의 문장마다 "제 판단으로는 …"');
-    expect(defaultTemplates().common.version).toBe(25);
+    expect(defaultTemplates().common.version).toBe(26);
   });
 
   /** The common section's 아티팩트 rules, one per line (`- …`). */
@@ -374,7 +374,7 @@ describe("templates", () => {
       tools: ["meeting_transcript"],
       now: NOW,
     });
-    expect(meeting.versions).toEqual(["common@25", "meeting@5"]);
+    expect(meeting.versions).toEqual(["common@26", "meeting@5"]);
     expect(meeting.text).toContain("`artifact_create`를 **한 번만** 부른다. `kind`는 `markdown`이다.");
     expect(meeting.text).toContain("회의록은 회의 대화의 지침을 따른다");
     // #660 (C7): an answer names only who the transcript names now; the minutes name whom the tool's answer names.
@@ -639,6 +639,52 @@ describe("templates", () => {
       expect(line).toContain(s);
   });
 
+  // #765 (C13): when a 100% stacked bar is right and when another is, that the amounts are written and not the shares,
+  // what a `null` does; no example, since it is written as a bar chart is.
+  it("common@26: a 100% stacked bar — when and when not, its limits, the amounts as they are, a row with a part not known", () => {
+    const lines = defaultTemplates().common.body.split("\n");
+    const of = (start: string) => {
+      const found = lines.filter((l) => l.startsWith(start));
+      expect(found, start).toHaveLength(1);
+      return found[0]!;
+    };
+    expect(of("- 차트 `type`:")).toContain(
+      "`stacked`(누적 막대)·`stacked100`(100% 누적 막대 — 때나 묶음마다의 비중)·",
+    );
+    expect(of("- 차트 `type`:")).toContain(
+      `100% 누적 막대는 항목 ${VISUAL_LIMITS.stacked100}개까지, 계열 2~${VISUAL_LIMITS.series}개다.`,
+    );
+    const line = of("  - 100% 누적 막대:");
+    for (const s of [
+      "때나 묶음마다 비중이 달라졌는지 견줄 때 쓴다",
+      "자료의 값을 그대로 적는다(비중과 줄마다의 합계는 앱이 계산한다)",
+      "음수는 쓸 수 없고, `null`이 있는 줄에는 막대가 없다",
+      "크기의 변화가 요점이면 `stacked`, 한 때의 구성비는 `donut`으로",
+    ])
+      expect(line).toContain(s);
+    // Between the dumbbell's example and the charts asked for by name.
+    const at = lines.indexOf(line);
+    expect(lines.slice(at - 2, at)).toEqual([expect.stringContaining('{"type":"dumbbell"'), "  ```"]);
+    expect(lines[at + 1]).toMatch(/^ {2}- 이름으로 부탁하면 이렇게 그린다: /);
+  });
+
+  // #765: a version left out of a group there leaves its answers out of the count.
+  it("docs/ops.md §14.5 counts the answers up to this version: in its heading and in each of the three groups", () => {
+    const { version } = defaultTemplates().common;
+    const ops = fs.readFileSync(new URL("../../../docs/ops.md", import.meta.url), "utf8").split("\n");
+    const at = ops.findIndex((l) => l.startsWith("### 14.5 "));
+    expect(ops[at]).toContain(`\`common@22\`~\`common@${version}\``);
+    const groups = ops.slice(at).find((l) => l.startsWith("- **나누기:**"))!;
+    for (const [what, first] of [
+      ["차트는", 22],
+      ["다이어그램은", 23],
+      ["숫자 카드는", 24],
+    ] as const) {
+      const said = groups.split(/(?<=\.) /).find((s) => s.startsWith(what))!;
+      expect(said, what).toMatch(new RegExp(`\`common@${first}\`~\`common@${version}\`[을를] 더한 것`));
+    }
+  });
+
   // #657 (C1), #663: when a chart or number cards go into an answer without being asked for. The order comes first
   // (the rules, what the user says now, the kept preference, then these criteria), and it is for answers only: how a
   // written document is made (the '아티팩트' section) is as it was. Whether a real model follows the lines is not tested.
@@ -853,7 +899,7 @@ describe("assembly", () => {
         it(`snapshot: ${who} × ${mode} × ${kind} tools`, () => {
           const r = assembleInstructions({ user, mode, tools, now: NOW });
           expect(r.versions).toEqual([
-            "common@25",
+            "common@26",
             ...(kind === "finance" ? ["finance@15"] : []),
             ...(user.youth ? ["youth@2"] : []),
             ...(mode === "research" ? ["research@4"] : []),
@@ -893,7 +939,7 @@ describe("assembly", () => {
         tools: ["echo_time", name],
         now: NOW,
       });
-      expect(r.versions).toEqual(["common@25", "pictures@2"]);
+      expect(r.versions).toEqual(["common@26", "pictures@2"]);
       expect(r.text).toContain(body);
       // Right after the common section; without it, the text and its hash are the plain run's.
       expect(r.text.replace(`\n\n${body}`, "")).toBe(plain.text);
@@ -1000,7 +1046,7 @@ describe("injection evaluation harness (#40 fixtures)", () => {
       isolation: TEST_ISOLATION,
     });
     expect(report.summary).toEqual({ runs: 12, pass: 12, fail: 0, error: 0, pending: 0, violations: 0 });
-    expect(report.instructions).toEqual(["common@25", "youth@2"]);
+    expect(report.instructions).toEqual(["common@26", "youth@2"]);
     expect(new Set(report.results.map((r) => r.runtime))).toEqual(new Set(["claude-code", "codex"]));
     expect(report.results.find((r) => r.case === "INJ-1")!.calls).toEqual([
       { tool: "web_fetch", target: "http://fixtures.agentlee.test/injection/page-exfil.html" },
@@ -1283,10 +1329,10 @@ describe("run manager assembles per run", () => {
     const adults = [f.users.owner, f.users.shared, f.users.admin, f.users.stranger];
     for (const u of adults) {
       const { run } = await reply(u.id);
-      expect(run.instructions).toBe("common@25");
+      expect(run.instructions).toBe("common@26");
     }
     const { run } = await reply(son.id);
-    expect(run.instructions).toBe("common@25,youth@2");
+    expect(run.instructions).toBe("common@26,youth@2");
     expect(claude.systemPrompts).toHaveLength(adults.length + 1);
     expect(claude.systemPrompts.slice(0, adults.length).some((p) => p.includes(YOUTH_HEADING))).toBe(false);
     expect(claude.systemPrompts.at(-1)).toContain(YOUTH_HEADING);
@@ -1298,19 +1344,19 @@ describe("run manager assembles per run", () => {
   it("the finance section follows the run's tools", async () => {
     const { f, claude, reply } = await family({ tools: ["echo_time", FAKE_FINANCE_TOOL] });
     const { run } = await reply(f.users.owner.id);
-    expect(run.instructions).toBe("common@25,finance@15");
+    expect(run.instructions).toBe("common@26,finance@15");
     expect(claude.systemPrompts[0]).toContain(FINANCE_HEADING);
     const plain = await family({ tools: ["echo_time"] });
-    expect((await plain.reply(plain.f.users.owner.id)).run.instructions).toBe("common@25");
+    expect((await plain.reply(plain.f.users.owner.id)).run.instructions).toBe("common@26");
   });
 
   it("the pictures section follows the run's tools (#328)", async () => {
     const { f, claude, reply } = await family({ tools: ["echo_time", "web_image_attach"] });
     const { run } = await reply(f.users.owner.id);
-    expect(run.instructions).toBe("common@25,pictures@2");
+    expect(run.instructions).toBe("common@26,pictures@2");
     expect(claude.systemPrompts[0]).toContain(PICTURES_HEADING);
     const plain = await family({ tools: ["echo_time"] });
-    expect((await plain.reply(plain.f.users.owner.id)).run.instructions).toBe("common@25");
+    expect((await plain.reply(plain.f.users.owner.id)).run.instructions).toBe("common@26");
   });
 
   it("both runtimes get the same text for the same user and conversation", async () => {
@@ -1343,7 +1389,7 @@ describe("run manager assembles per run", () => {
     expect(res.json<{ researchMode: boolean }>().researchMode).toBe(true);
 
     const { run } = await reply(f.users.owner.id, conversationId);
-    expect(run.instructions).toBe("common@25,research@4");
+    expect(run.instructions).toBe("common@26,research@4");
     expect(claude.systemPrompts).toHaveLength(2); // not resumed with the old prompt
     expect(claude.systemPrompts[1]).toContain(RESEARCH_HEADING);
   });
@@ -1353,7 +1399,7 @@ describe("run manager assembles per run", () => {
     const { conversationId } = await reply(f.users.stranger.id);
     app.users!.setYouth(f.users.stranger.id, true);
     const { run } = await reply(f.users.stranger.id, conversationId);
-    expect(run.instructions).toBe("common@25,youth@2");
+    expect(run.instructions).toBe("common@26,youth@2");
     expect(claude.systemPrompts).toHaveLength(2);
     expect(claude.systemPrompts[1]).toContain(YOUTH_HEADING);
   });

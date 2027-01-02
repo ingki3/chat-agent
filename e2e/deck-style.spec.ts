@@ -1053,6 +1053,7 @@ const ADVISED: Record<string, string> = {
   hbar: chart("hbar", 8),
   waterfall: chart("waterfall", 8),
   dumbbell: chart("dumbbell", 8, 2),
+  stacked100: chart("stacked100", 8, 4),
   heatmap: chart("heatmap", 7, 8),
   pie: chart("pie", 4),
   donut: chart("donut", 4),

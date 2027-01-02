@@ -11,9 +11,10 @@ import {
 } from "../src/index.js";
 
 /**
- * #412 C6: the chart types there were before the dumbbell are drawn as they were, to the letter — the layout with its
+ * #412 C6, #765 C12: the earlier chart types are drawn as they were, to the letter — the layout with its
  * hover texts, the SVG, the table and the CSV at three widths, pinned by SHA-256: the nine as made at dev `5dbac2e0`,
- * the waterfall at `51a8d15b`, the heatmap at `8f08fa08`. The horizontal bars' was updated for #575: of the twelve months,
+ * the waterfall at `51a8d15b`, the heatmap at `8f08fa08`,
+ * the dumbbell at `b64559d8`. The horizontal bars' was updated for #575: of the twelve months,
  * "10…", "11…" and "12…" became "10월", "11월" and "12월" at each width, and nothing else changed. A change to one of them on purpose updates its pin here.
  */
 const months = (n: number) => Array.from({ length: n }, (_, i) => `${i + 1}월`);
@@ -102,6 +103,17 @@ const SPECS: Record<string, object[]> = {
     },
     { labels: ["가", "나"], series: [{ name: "x", values: [4, 4] }] },
   ],
+  dumbbell: [
+    { labels: months(6), series: two(6), ...axes, ...words },
+    {
+      labels: long,
+      series: [
+        { name: "지난해 같은 달에 쓴 돈", values: [12.5, -3, 1000] },
+        { name: "이번 달", values: [12.6, null, 0.25] },
+      ],
+      note: `${"나".repeat(22)}12345678${"나".repeat(270)}`,
+    },
+  ],
 };
 
 const PINS: Record<string, string> = {
@@ -115,6 +127,7 @@ const PINS: Record<string, string> = {
   scatter: "48b816ebb595fd27d20277925d78ce58355c5b51281702c74e657f5683910b29",
   combo: "806582eca7fdbd316b91528110e7f25c5e96f69f5d974e94c2e3eb4f48114138",
   waterfall: "9a3a7fc3bb201cf3496bd4ce57e714b330fa7227ad45fdb46c7f966a941e4d7a",
+  dumbbell: "0ee8c46911b4b46ead51eeabd11d0d76e95f82e4646552545a5a520331cb8eb8",
   heatmap: "b9fd167dcf9c1dfe92117cd9d9c3e2da8caa72e243fc01f4176ffe71e54109b4",
 };
 
@@ -139,8 +152,8 @@ describe("the earlier chart types (#412 C6)", () => {
     expect(hash.digest("hex")).toBe(PINS[type]);
   });
 
-  // Not the heatmap's: it takes the lines they need (visual-heatmap.test.ts).
-  it.each(Object.entries(SPECS).filter(([type]) => type !== "heatmap"))(
+  // Not the heatmap's nor the dumbbell's: they take the lines they need (visual-heatmap.test.ts, visual-dumbbell.test.ts).
+  it.each(Object.entries(SPECS).filter(([type]) => type !== "heatmap" && type !== "dumbbell"))(
     "%s: a long source and note take three lines each, a line may end within a number, as before",
     (type, specs) => {
       const long = { source: "가".repeat(200), note: `${"나".repeat(22)}12345678${"나".repeat(270)}` };

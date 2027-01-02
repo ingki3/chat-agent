@@ -37,6 +37,7 @@ export const CHART_TYPES = [
   "waterfall",
   "heatmap",
   "dumbbell",
+  "stacked100",
 ] as const;
 export type ChartType = (typeof CHART_TYPES)[number];
 
@@ -54,6 +55,7 @@ export const CHART_TYPE_NAME: Record<ChartType, string> = {
   waterfall: "폭포",
   heatmap: "히트맵",
   dumbbell: "덤벨",
+  stacked100: "100% 누적 막대",
 };
 
 /** Limits of one block (characters are UTF-16 units, as `string.length`). */
@@ -72,6 +74,8 @@ export const VISUAL_LIMITS = {
   heatmapColumns: 31,
   /** Series of a dumbbell (#412): before and after. */
   dumbbellSeries: 2,
+  /** Rows of a 100% stacked bar (#765): each has up to eight shares written on it, which take room in a deck. */
+  stacked100: 30,
   /** Slices of a pie or donut. */
   slices: CHART_SERIES_MAX,
   /** Points of a scatter chart, all series together. */
@@ -210,6 +214,14 @@ const Dumbbell = z.strictObject({
   series: z.array(catSeries).length(L.dumbbellSeries),
 });
 
+/** Amounts, each drawn as its share of its row (#765); the shares and the totals are worked out here, never written. */
+const Stacked100 = z.strictObject({
+  type: z.literal("stacked100"),
+  ...categorical,
+  labels: z.array(text(L.label)).min(1).max(L.stacked100),
+  series: z.array(catSeries).min(2).max(L.series),
+});
+
 export type BarLikeChart = z.infer<typeof BarLike>;
 export type PieChart = z.infer<typeof Pie>;
 export type ScatterChart = z.infer<typeof Scatter>;
@@ -217,8 +229,16 @@ export type ComboChart = z.infer<typeof Combo>;
 export type WaterfallChart = z.infer<typeof Waterfall>;
 export type HeatmapChart = z.infer<typeof Heatmap>;
 export type DumbbellChart = z.infer<typeof Dumbbell>;
+export type Stacked100Chart = z.infer<typeof Stacked100>;
 export type InlineChart =
-  BarLikeChart | PieChart | ScatterChart | ComboChart | WaterfallChart | HeatmapChart | DumbbellChart;
+  | BarLikeChart
+  | PieChart
+  | ScatterChart
+  | ComboChart
+  | WaterfallChart
+  | HeatmapChart
+  | DumbbellChart
+  | Stacked100Chart;
 
 const Trend = z.enum(["up", "down", "flat"]);
 export const StatsBlock = z.strictObject({
@@ -425,6 +445,12 @@ export function dumbbellChanges({ series }: DumbbellChart): (bigint | null)[] {
   });
 }
 
+/** What a row of a 100% stacked bar adds up to (#765), in exact decimal units; null where a part is not known. */
+export function rowTotal({ series }: Stacked100Chart, i: number): bigint | null {
+  const row = series.map((s) => s.values[i] ?? null);
+  return row.includes(null) ? null : exactSum(row);
+}
+
 function chartShape(c: InlineChart): string | null {
   if (c.type === "scatter") {
     const total = c.series.reduce((n, s) => n + s.points.length, 0);
@@ -459,6 +485,15 @@ function chartShape(c: InlineChart): string | null {
     const neg = vs.findIndex((v) => v !== null && v < 0);
     if (neg !== -1) return `series[0].values[${neg}]: 원·도넛 차트에는 음수를 쓸 수 없어요`;
     if (vs.reduce<number>((a, v) => a + (v ?? 0), 0) <= 0) return "원·도넛 차트의 합계가 0이에요";
+  }
+  if (c.type === "stacked100") {
+    for (const [i, s] of c.series.entries()) {
+      const neg = s.values.findIndex((v) => v !== null && v < 0);
+      if (neg !== -1) return `series[${i}].values[${neg}]: 100% 누적 막대 차트에는 음수를 쓸 수 없어요`;
+    }
+    // A row with a part not known, or of 0 in all, has no shares; a chart needs one that has.
+    if (!c.labels.some((_, i) => rowTotal(c, i)))
+      return "비중을 낼 수 있는 항목이 없어요 (빈 값이 있거나 합계가 0이에요)";
   }
   if (
     c.type === "bar" ||
@@ -557,7 +592,9 @@ export function parseVisualBlock(lang: VisualLang, raw: string): VisualParse {
                 ? Heatmap
                 : type === "dumbbell"
                   ? Dumbbell
-                  : BarLike;
+                  : type === "stacked100"
+                    ? Stacked100
+                    : BarLike;
     const r = schema.safeParse(data, { reportInput: true });
     if (!r.success) return { ok: false, reason: issueText(r.error.issues[0]!) };
     const spec = r.data as InlineChart;
