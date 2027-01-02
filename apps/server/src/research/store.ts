@@ -158,6 +158,8 @@ export type DiscussionState = {
   answers: DiscussionAnswer[] | null;
   /** Of one approved to gather first (#721 C15). */
   material?: DiscussionMaterial | undefined;
+  /** Of one started with files (#721 C19): what became of them, as last given (`filesAs`). */
+  files?: number | undefined;
   closing: boolean;
   document: boolean;
 };

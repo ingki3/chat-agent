@@ -284,7 +284,7 @@ export const StartResearchRequest = z
     fileIds: z.array(z.string().min(1).max(64)).max(FILE_LIMITS.perConversation).optional(),
     /** Checked by the server: anything but an available backend is `backend_unavailable` (400). */
     backend: z.string().min(1).max(32).optional(),
-    /** A 토론 (#665) instead: no files, and refused while it is off. */
+    /** A 토론 (#665) instead: refused while it is off. */
     kind: ResearchKind.optional(),
   })
   .strict();
