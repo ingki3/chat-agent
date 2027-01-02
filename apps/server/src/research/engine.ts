@@ -47,6 +47,7 @@ import { ResearchBackends } from "./backend.js";
 import { realClock, type Clock } from "./clock.js";
 import { anySignal, pool } from "./concurrency.js";
 import { Discussion, discussionPlanOf, discussionStateOf, firstState } from "./discussion.js";
+import { readFiles } from "./discussion-files.js";
 import {
   loadDiscussionPrompts,
   noteLine,
@@ -298,6 +299,12 @@ export class ResearchEngine {
       stepCtx: (row) => this.stepCtx(row),
       step: (row, ctx, s) => this.step(row, ctx, { ...s, tools: [] }),
       gather: (row, ctx, s) => this.gather(row, ctx, s),
+      files: (row) =>
+        readFiles(
+          deps.fileTools,
+          { conversationId: row.conversationId, userId: row.ownerId, runId: `discussion:${row.id}` },
+          fileIdsOf(row),
+        ),
       save: (id, patch, from, live) => this.save(id, patch, from, live),
       fail: (id, code, live) => this.fail(id, code, live),
       current: (id, live) => this.live.get(id) === live && !live.abort.signal.aborted,
@@ -363,15 +370,12 @@ export class ResearchEngine {
     fileIds?: readonly string[] | undefined;
     /** Any text: what is not an available backend is `backend_unavailable` (400). */
     backend?: string | undefined;
-    /** A 토론 (#665): of its words alone — files are refused, and the conversation's earlier ones are no part of it. */
+    /** A 토론 (#665): of its words and the files sent with them — the conversation's earlier ones are no part of it. */
     kind?: ResearchKind | undefined;
   }): { row: ResearchJobRow; user: MessageRow; card: MessageRow } {
     if (this.stopping) throw new ResearchError("shutting_down", 503);
     const kind = input.kind ?? "research";
-    if (kind === "discussion") {
-      this.discussionOn();
-      if (input.fileIds?.length) throw new ResearchError("invalid_attachment", 400);
-    }
+    if (kind === "discussion") this.discussionOn();
     const { conversations, store, files } = this.deps;
     const user = this.deps.users.byId(input.userId);
     const known = ResearchBackendId.safeParse(input.backend ?? "claude");
@@ -416,7 +420,7 @@ export class ResearchEngine {
           ownerId: input.userId,
           messageId: card.id,
           question: input.text,
-          fileIds: kind === "discussion" ? [] : [...fileIds, ...earlier].slice(0, 20),
+          fileIds: kind === "discussion" ? fileIds : [...fileIds, ...earlier].slice(0, 20),
           backend: backend.id,
           kind,
         });
@@ -525,7 +529,7 @@ export class ResearchEngine {
       {
         status: "researching",
         plan: approved,
-        state: firstState(approved),
+        state: firstState(approved, discussionStateOf(row).files),
         approvedAt: now,
         deadlineAt: now + DISCUSSION_LIMITS.totalMs,
       },

@@ -737,12 +737,6 @@ test("what cannot be a topic, or not here: the button says why and nothing goes"
   await refused(page, "토론 주제는 2,000자까지 쓸 수 있어요.");
   await box(page).fill("짧은 주제");
   await expect(startButton(page)).toBeEnabled();
-  await page
-    .getByTestId("file-input")
-    .setInputFiles([{ name: "a.txt", mimeType: "text/plain", buffer: Buffer.from("시험 글") }]);
-  await expect(page.getByTestId("research-start")).toBeEnabled({ timeout: 15_000 });
-  await refused(page, "토론은 파일 없이 글로만 시작해요. 붙인 파일을 빼 주세요.");
-  await expect(page.locator(".chip.attach")).toHaveCount(1);
   expect(await messagesOf(page, c.id)).toHaveLength(0);
 
   const made = await page.request.post("/api/conversations", {
@@ -752,6 +746,52 @@ test("what cannot be a topic, or not here: the button says why and nothing goes"
   await page.goto(`/c/${((await made.json()) as { id: string }).id}`);
   await box(page).fill("주제");
   await refused(page, "토론은 Claude 대화에서만 쓸 수 있어요.");
+});
+
+test("with files (#721 C19, C20): refused, both stay in the composer; started, the card says how many, never which", async ({
+  page,
+  baseURL,
+}) => {
+  await open(page, baseURL!, "disc-files");
+  await page.getByTestId("file-input").setInputFiles([
+    { name: "수납 메모.txt", mimeType: "text/plain", buffer: Buffer.from("수납장은 두 칸이다") },
+    {
+      name: "긴 견적.txt",
+      mimeType: "text/plain",
+      buffer: Buffer.from(`${"견적은 업체마다 다르다. ".repeat(8)}\n`.repeat(200)),
+    },
+  ]);
+  const chips = page.locator(".chip.attach");
+  await expect(chips).toHaveCount(2);
+  await box(page).fill("작은 부엌을 넓게 쓰려면?");
+  await expect(startButton(page)).toBeEnabled({ timeout: 15_000 });
+  await page.route(/\/research$/, (r) => r.fulfill({ status: 409, json: { error: "research_busy" } }), {
+    times: 1,
+  });
+  await startButton(page).click();
+  await expect(page.locator(".composer [role=alert]")).toContainText("진행 중인 토론이나 깊이 조사가 있어요");
+  await expect(box(page)).toHaveValue("작은 부엌을 넓게 쓰려면?");
+  await expect(chips).toHaveCount(2);
+
+  await startButton(page).click();
+  const card = cardOf(page);
+  await at(card, "awaiting_approval");
+  await expect(chips).toHaveCount(0);
+  await expect(page.getByTestId("user-message").last()).toContainText("수납 메모.txt");
+  const files = card.getByTestId("discussion-files");
+  const said = [
+    "붙인 파일 2개 · 모두가 같은 글을 봐요.",
+    /2만 자까지만 봐요\. 2번째 파일은 끝까지 보지 못했어요\.$/,
+  ];
+  await expect(files.locator("p")).toHaveText(said);
+  await expect(card).toContainText("주제에 적은 글과 붙인 파일, 모은 자료, 모델이 아는 것으로 써요.");
+  expect(await sideways(page)).toEqual([]);
+  await card.getByRole("button", { name: "주어진 것만으로" }).click();
+  await pressAtEnd(page, card.getByTestId("discussion-approve"));
+  await at(card, "done", 30_000);
+  await expect(files.locator("p")).toHaveText(said);
+  await expect(card).not.toContainText(/메모\.txt|견적\.txt/);
+  expect(await sideways(page)).toEqual([]);
 });
 
 test("turned off, no Claude to use, or not known: the button stays off, in a new chat too (C21)", async ({

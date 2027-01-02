@@ -7,6 +7,8 @@ import {
   DiscussionJob,
   DiscussionPeople,
   estimateMinutes,
+  filesRead,
+  filesText,
   gatheredAt,
   gatherLines,
   groupsOf,
@@ -119,6 +121,13 @@ export function DiscussionCard({ jobId }: { jobId: string }) {
         </span>
       </div>
       {q.note}
+      {job.files && (
+        <div className="muted small" data-testid="discussion-files">
+          {filesText(job.files).map((l) => (
+            <p key={l}>{l}</p>
+          ))}
+        </div>
+      )}
       {job.status === "planning" ? (
         <>
           <p className="small">
@@ -160,6 +169,7 @@ function PlanReview({ job, off }: { job: DiscussionJob; off: string | undefined 
   const people: DiscussionPeople = draft?.people ?? plan.people;
   const { minPeople, maxPeople } = DISCUSSION_LIMITS;
   const all = headcount(people);
+  const withFiles = filesRead(job.files);
   /** What is being edited. Turned off, it is shown as it was left and nothing of it changes; on again, it goes on. */
   const editing = off ? null : draft;
   // What was refused before is not said of it once it is on again.
@@ -328,8 +338,10 @@ function PlanReview({ job, off }: { job: DiscussionJob; off: string | undefined 
         {COUNT[all]} 사람이 저마다 의견을 쓰고, 서로 묻고 답한 뒤 고쳐 쓰고, 처음과 무엇이 달라졌는지 말해요.
         더 나은 답 하나를 약속하지는 않아요.{" "}
         {gather
-          ? "주제에 적은 글과 모은 자료, 모델이 아는 것으로 써요. 모두가 같은 자료를 봐요."
-          : "주제에 적은 글과 모델이 아는 것만으로 쓰고, 웹이나 파일은 찾지 않아요."}{" "}
+          ? `주제에 적은 글과 ${withFiles ? "붙인 파일, " : ""}모은 자료, 모델이 아는 것으로 써요. 모두가 같은 자료를 봐요.`
+          : withFiles
+            ? "주제에 적은 글과 붙인 파일, 모델이 아는 것만으로 쓰고, 웹은 찾지 않아요."
+            : "주제에 적은 글과 모델이 아는 것만으로 쓰고, 웹이나 파일은 찾지 않아요."}{" "}
         승인하면 모델을 많아야 {all * 4 + 1 + Number(gather)}번 불러요. 화면을 닫아도 계속하고, 끝나면 알려
         드려요.
       </p>

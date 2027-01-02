@@ -2329,8 +2329,7 @@ function Composer(props: {
     }
   };
   /** Why `q` cannot be a 토론's topic, here or as it is (#665): its button says so, and a press. */
-  const noDiscussion = (q: Queued) =>
-    props.research?.noDiscussion ?? topicOff(q.text, attach.uploading || q.fileIds.length > 0);
+  const noDiscussion = (q: Queued) => props.research?.noDiscussion ?? topicOff(q.text);
   /** What `whyNot` (chat/can-send.ts) asks of a send, or a question, as drawn. */
   const factsOf = (kind: "send" | ResearchKind, q: Queued): SendFacts => ({
     recording: talking,
@@ -2530,7 +2529,7 @@ function Composer(props: {
     });
   }, [outbox, composerId, slotTarget, eligible, writable, sayable]);
   useEffect(() => () => outbox.setComposer(composerId, null), [outbox, composerId]);
-  /** Sends the composer's text and files as a 깊이 조사 question, or its text as a 토론's topic (never queued: a plan card comes first). */
+  /** Sends the composer's text and files as a 깊이 조사 question, or as a 토론's topic (never queued: a plan card comes first). */
   const startResearch = async (kind: ResearchKind) => {
     // (Asked at the press alone: what it waits for then — the target's check, the new chat made — goes on as it is.)
     if (stops(kind, { text, fileIds: attach.ready })) return;
