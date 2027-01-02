@@ -294,9 +294,13 @@ describe("a story made into a video (#238 4-2)", () => {
     const other = await t.upload("다른 그림.png", PNG);
     const next = await t.scopeOf([other]);
     const l = t.list(next);
-    // The list says neither the scene nor the story: the user's pictures are in it, before and after.
-    expect(l.output.items.map((x) => x.fileId)).toEqual([mine, ...made.map((m) => m.fileId), other]);
-    // A file's name, as the earlier reply gave it, leads to its id.
+    // The list says neither the scene nor the story: the user's pictures are in it with the ones made here
+    // (in no fixed order — files saved in the same millisecond are sorted by their random ids).
+    expect(l.output.items.map((x) => x.fileId).sort()).toEqual(
+      [mine, ...made.map((m) => m.fileId), other].sort(),
+    );
+    // Each made file is listed with its id and name together. A name leads to an id only when one file has it
+    // (pictures made in the same second can share a name) — the guidance says so.
     for (const m of made) expect(l.output.content).toContain(`${m.fileId} · ${m.name}`);
     const fifth = (await tools.run("image", next, {
       prompt: "장면 5",
