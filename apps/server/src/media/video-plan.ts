@@ -15,6 +15,8 @@ export type VideoRecord = {
   aspectRatios: string[] | null;
   /** `generate_audio`: the endpoint's default for sound (null: not stated). */
   audio: boolean | null;
+  /** Whether the model takes a first frame (`supported_frame_images`). */
+  firstFrame: boolean;
   skus: unknown;
 };
 
@@ -69,6 +71,7 @@ export function videoRecordOf(answer: unknown, model: string): VideoRecord | und
     resolutions,
     aspectRatios: ratios.length ? ratios : null,
     audio: typeof e.generate_audio === "boolean" ? e.generate_audio : null,
+    firstFrame: Array.isArray(e.supported_frame_images) && e.supported_frame_images.includes("first_frame"),
     skus: e.pricing_skus,
   };
 }
@@ -101,8 +104,8 @@ export type VideoPlanError =
  * - length: asked for — the shortest listed one at least that long, else the longest; not asked — the longest listed
  *   one at most the admin's default (8 s), else the shortest;
  * - resolution: asked for — it must be listed and ≤ 1080p; not asked — 720p if listed, else the lowest listed;
- * - aspect ratio: asked for — it must be listed (a model listing none takes none); not asked — 16:9 if listed, else
- *   the first listed, else none (the model's default).
+ * - aspect ratio: asked for — it must be listed (a model listing none takes none); not asked — with a first frame the
+ *   listed one closest to it, else 16:9 if listed, else the first listed; none listed — none (the model's default).
  * Then the bound for that length and resolution — none is `media_no_price`.
  */
 export function planVideo(
@@ -111,6 +114,8 @@ export function planVideo(
     durationSec?: number | undefined;
     resolution?: string | undefined;
     aspectRatio?: string | undefined;
+    /** The first frame's size: the model must take one, and it picks the shape when none was asked for. */
+    firstFrame?: { width: number; height: number } | undefined;
   },
   defaultSec: number,
 ): VideoChoice | VideoPlanError {
@@ -139,13 +144,23 @@ export function planVideo(
           : "이 모델은 화면비를 고를 수 없어요. aspectRatio를 빼고 다시 해 보세요.",
       };
     aspectRatio = ask.aspectRatio;
-  } else
+  } else if (ask.firstFrame && r.aspectRatios) aspectRatio = nearestRatio(r.aspectRatios, ask.firstFrame);
+  else
     aspectRatio = r.aspectRatios
       ? r.aspectRatios.includes(VIDEO_LIMITS.defaultAspectRatio)
         ? VIDEO_LIMITS.defaultAspectRatio
         : r.aspectRatios[0]!
       : null;
-  return boundOf(r, { durationSec, resolution, aspectRatio });
+  return boundOf(r, { durationSec, resolution, aspectRatio, firstFrame: !!ask.firstFrame });
+}
+
+/** The listed shape closest to the picture's (by ratio, either way round alike); the first of two equal ones. */
+function nearestRatio(ratios: readonly string[], p: { width: number; height: number }): string {
+  const off = (x: string) => {
+    const [w, h] = x.split(":").map(Number) as [number, number];
+    return w > 0 && h > 0 ? Math.abs(Math.log((w / h) * (p.height / p.width))) : Infinity;
+  };
+  return ratios.reduce((best, x) => (off(x) < off(best) - 1e-9 ? x : best));
 }
 
 /**
@@ -154,8 +169,9 @@ export function planVideo(
  */
 export function replanVideo(
   r: VideoRecord,
-  c: { durationSec: number; resolution: string; aspectRatio: string | null },
+  c: { durationSec: number; resolution: string; aspectRatio: string | null; firstFrame?: boolean },
 ): VideoChoice | VideoPlanError | null {
+  if (c.firstFrame && !r.firstFrame) return null;
   if (!r.durations.includes(c.durationSec) || !r.resolutions.includes(c.resolution)) return null;
   if (c.aspectRatio === null ? r.aspectRatios !== null : !r.aspectRatios?.includes(c.aspectRatio))
     return null;
@@ -164,11 +180,12 @@ export function replanVideo(
 
 function boundOf(
   r: VideoRecord,
-  c: { durationSec: number; resolution: string; aspectRatio: string | null },
+  c: { durationSec: number; resolution: string; aspectRatio: string | null; firstFrame?: boolean },
 ): VideoChoice | VideoPlanError {
-  const usd = videoCostBound(r.skus, { resolution: c.resolution, durationSec: c.durationSec });
+  const usd = videoCostBound(r.skus, c);
   if (usd === null) return { code: "media_no_price" };
-  return { ...c, audio: r.audio, micros: boundMicros(usd) };
+  const { durationSec, resolution, aspectRatio } = c;
+  return { durationSec, resolution, aspectRatio, audio: r.audio, micros: boundMicros(usd) };
 }
 
 export const isPlanError = (p: VideoChoice | VideoPlanError): p is VideoPlanError => "code" in p;

@@ -1932,6 +1932,8 @@ export const videoJobs = sqliteTable(
     aspectRatio: text("aspect_ratio"),
     /** The model's `generate_audio` default when the card was made (null: not stated). */
     audio: integer("audio", { mode: "boolean" }),
+    /** The picture the video starts from (read and checked again at approval). No FK: a lost one must not read as none. */
+    firstFrameFileId: text("first_frame_file_id"),
     /** The bound shown on the card and reserved at approval (integer micro-USD). */
     estimateMicros: integer("estimate_micros").notNull(),
     /** OpenRouter's reported cost (micro-USD), once settled. */

@@ -1,5 +1,6 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
-import { VIDEO_ENDED, VideoJobActionRequest } from "@agentlee/shared";
+import type { z } from "zod";
+import { VIDEO_ENDED, VideoJobActionRequest, VideoJobApproveRequest } from "@agentlee/shared";
 import { deny, passwordChangePending } from "../auth/plugin.js";
 import { can } from "../authz/policy.js";
 import { watchAccess } from "../authz/resources.js";
@@ -28,7 +29,11 @@ export function registerVideoRoutes(
   });
   const read = { config: { resource: { kind: KIND, action: "read" as const } } };
   const write = { config: { resource: { kind: KIND, action: "write" as const } } };
-  const refused = (reply: FastifyReply, e: unknown) => {
+  const gone = (reply: FastifyReply) =>
+    reply.code(403).header("Cache-Control", "no-store").send({ error: "forbidden" });
+  /** A refusal, whatever it says, only for a caller still allowed to see the card now (`allowed`). */
+  const refused = (reply: FastifyReply, e: unknown, allowed?: () => boolean) => {
+    if (e instanceof VideoError && allowed && !allowed()) return gone(reply);
     if (e instanceof VideoError)
       return reply
         .code(e.status)
@@ -44,13 +49,11 @@ export function registerVideoRoutes(
     const ref = app.resources.load(KIND, (req.params as IdParams).id);
     return !!ref && can(u, "write", ref);
   };
-  const body = (req: FastifyRequest, reply: FastifyReply) => {
-    const r = VideoJobActionRequest.safeParse(req.body ?? {});
-    if (!r.success) {
-      void deny(reply, 400, "invalid_request");
-      return undefined;
-    }
-    return r.data;
+  const parse = <T>(schema: z.ZodType<T>, req: FastifyRequest, reply: FastifyReply): T | undefined => {
+    const r = schema.safeParse(req.body ?? {});
+    if (r.success) return r.data;
+    void deny(reply, 400, "invalid_request");
+    return undefined;
   };
 
   app.get<{ Params: IdParams }>("/api/video-jobs/:id", read, async (req, reply) =>
@@ -82,23 +85,23 @@ export function registerVideoRoutes(
   });
 
   app.post<{ Params: IdParams }>("/api/video-jobs/:id/approve", write, async (req, reply) => {
-    const b = body(req, reply);
+    const b = parse(VideoJobApproveRequest, req, reply);
     if (!b) return reply;
+    const allowed = stillAllowed(req);
     try {
-      const allowed = stillAllowed(req);
-      const row = await jobs.approve(req.params.id, req.ctx.user!.id, b.version, allowed);
+      const row = await jobs.approve(req.params.id, req.ctx.user!.id, b, allowed);
       // Review r2: the provider's answer took a while — the card goes back only to a caller still allowed to see it
       // (the job itself goes on either way).
-      if (!allowed()) return reply.code(403).header("Cache-Control", "no-store").send({ error: "forbidden" });
+      if (!allowed()) return gone(reply);
       if (!row) return reply.code(404).header("Cache-Control", "no-store").send({ error: "not_found" });
       return reply.header("Cache-Control", "no-store").send(jobs.view(row));
     } catch (e) {
-      return refused(reply, e);
+      return refused(reply, e, allowed);
     }
   });
 
   app.post<{ Params: IdParams }>("/api/video-jobs/:id/dismiss", write, async (req, reply) => {
-    const b = body(req, reply);
+    const b = parse(VideoJobActionRequest, req, reply);
     if (!b) return reply;
     try {
       return reply

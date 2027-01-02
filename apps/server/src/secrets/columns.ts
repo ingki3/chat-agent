@@ -531,6 +531,7 @@ export const TEXT_COLUMNS: Record<string, ColumnRule> = {
   "video_jobs.aspect_ratio": { exempt: "an aspect ratio from the model's record (`w:h`)" },
   "video_jobs.settings_revision": { exempt: "a random token the server made (media.settings_revision)" },
   "video_jobs.key_mark": { exempt: "`env` or `admin:<random token>` — never the key or derived from it" },
+  "video_jobs.first_frame_file_id": ID,
   "video_jobs.usage_key": ID,
   "video_jobs.remote_id": { exempt: "OpenRouter's job id (validated `gen-vid-…`)" },
   "video_jobs.file_id": ID,

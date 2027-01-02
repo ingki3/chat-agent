@@ -2383,6 +2383,29 @@ a.btnlink:focus-visible,
   white-space: pre-wrap;
   word-break: break-word;
 }
+.video-frame {
+  display: flex;
+  gap: 12px;
+  align-items: flex-start;
+}
+.video-frame > div {
+  min-width: 0;
+  flex: 1;
+  display: grid;
+  gap: 6px;
+}
+.video-frame p {
+  margin: 0;
+}
+.video-frame button {
+  justify-self: start;
+}
+.video-frame img {
+  max-width: 112px;
+  max-height: 112px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+}
 .video-player {
   display: grid;
   gap: 6px;

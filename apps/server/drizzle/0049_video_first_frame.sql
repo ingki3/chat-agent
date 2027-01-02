@@ -1,0 +1,1 @@
+ALTER TABLE `video_jobs` ADD `first_frame_file_id` text;
