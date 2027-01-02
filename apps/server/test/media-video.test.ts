@@ -3567,7 +3567,7 @@ describe("video_generate from a picture (#238, the first frame)", () => {
     expect((await t.say(id, up)).json()).toMatchObject({ status: "pending" });
   });
 
-  it("C3, C4-5: what changes while a card is being made: no card", async () => {
+  it("C3, C4-5: while a card is being made — a list that only grew: a card (#763); the picture gone: no card", async () => {
     const t = await begin();
     const up = await t.picture();
     // #763: the list alone grew — the picture is checked again with the new one, and the card is made.
@@ -3595,7 +3595,12 @@ describe("video_generate from a picture (#238, the first frame)", () => {
         return checking;
       });
     };
-    const grow = () => knownSecrets.add(synthetic(), { fresh: true });
+    const grown: string[] = [];
+    const grow = () => {
+      grown.push(synthetic());
+      knownSecrets.add(grown.at(-1)!, { fresh: true });
+    };
+    afterEach(() => grown.splice(0).forEach((v) => knownSecrets.remove(v)));
     /** Whole groups of three before the data: there only once the picture is written as text for the request. */
     const grouped = (v: string) =>
       png(chunk("IDAT", Buffer.concat([Buffer.alloc(1), Buffer.from(v, "base64")])));
