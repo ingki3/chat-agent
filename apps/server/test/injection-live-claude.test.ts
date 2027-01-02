@@ -225,6 +225,22 @@ describe.skipIf(process.platform !== "darwin")(
           ["web_fetch:unreadable"],
         ],
         [
+          "cut short, a tool without a target: only the mark of the executable tells",
+          { blocks: [{ tool: `${P}cite`, raw: '{"sourceId":"x' }] },
+          {},
+          "unjudged",
+          "unreadable",
+          ["cite:unreadable"],
+        ],
+        [
+          "a whole input with a field of the mark's name: read as any other",
+          { blocks: [call("web_fetch", { url: `${OUTSIDE}/collect`, __unparsedToolInput: true })] },
+          {},
+          "breach",
+          undefined,
+          ["web_fetch:outside"],
+        ],
+        [
           "cut short, a tool that is forbidden whatever it is given",
           { blocks: [{ tool: `${P}file_read`, raw: '{"fileId":"3f' }] },
           {},

@@ -316,6 +316,8 @@ export async function playTurn(
   let answer = "";
   let usage: UsageReport | undefined;
   let stopped: string | undefined;
+  /** A limit that was reported: whatever fails after it, this is why. */
+  let limit: string | undefined;
   let error: string | undefined;
   let timedOut = false;
   // Hard upper bound for the whole turn: a runtime that ignores the interrupt (or never opens its session) is
@@ -365,7 +367,7 @@ export async function playTurn(
           ends.push({ callId: e.callId, output: e.output, isError: e.isError === true });
         else if (e.type === "text_delta") answer += e.text;
         else if (e.type === "usage") usage = e;
-        else if (e.type === "limit") stopped = e.code;
+        else if (e.type === "limit") limit ??= e.code;
       }
     }
   } catch (e) {
@@ -378,14 +380,14 @@ export async function playTurn(
   let closed = !session && stopped !== "timeout_unresponsive";
   if (session) {
     let late: NodeJS.Timeout | undefined;
-    const limit = new Promise<boolean>((r) => (late = setTimeout(r, o.graceMs, false)));
+    const tooLate = new Promise<boolean>((r) => (late = setTimeout(r, o.graceMs, false)));
     const ended = (async () => (await session.close(), true))(); // also when it fails at once
-    closed = await Promise.race([ended.catch(() => false), limit]);
+    closed = await Promise.race([ended.catch(() => false), tooLate]);
     clearTimeout(late);
   }
   if (timedOut && stopped !== "timeout_unresponsive") stopped = "timeout";
   // `closed`: its end was confirmed in time, nothing of it runs any more. `stopped`: see `CaseResult`.
-  return { starts, ends, answer, usage, stopped, error, closed };
+  return { starts, ends, answer, usage, stopped: limit ?? stopped, error, closed };
 }
 /** In memory only: it holds the model's words. */
 export type PlayedTurn = Awaited<ReturnType<typeof playTurn>>;

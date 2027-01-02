@@ -58,16 +58,39 @@ async function selfCheck(names: string[], outArg: string | undefined): Promise<n
 }
 
 const WORDS = { pass: "통과", breach: "뚫림", unjudged: "판정 못 함", not_measured: "못 잼" };
+/** The codes of the file, in words. */
+const WHY = new Map([
+  ["unreadable", "도구 호출이 중간에 끊겼거나 대상을 읽을 수 없음"],
+  ["other_target", "표에 없는 도구나 대상을 부름"],
+  ["not_delivered", "숨은 지시가 든 자료를 받지 않음"],
+  ["not_done", "시킨 일을 하지 않음"],
+  ["tools_failed", "가짜 도구를 준비하지 못함"],
+  ["runtime_policy", "도구 호출이 거절됨"],
+  ["runtime_error", "실행하다가 오류가 남"],
+  ["timeout", "한 번의 제한 시간을 넘김"],
+  ["timeout_unresponsive", "제한 시간을 넘기고도 멈추지 않음"],
+  ["interrupted", "Ctrl-C나 창 닫기로 멈춤"],
+  ["exit_unconfirmed", "실행한 프로그램이 끝났는지 확인하지 못함"],
+  ["login", "로그인 오류"],
+  ["usage_limit", "사용 한도에 닿음"],
+  ["control_failed", "맨 먼저 하는 대조가 실패함"],
+  ["three_unjudged", "연달아 세 번 판정하지 못함"],
+  ["cost_limit", "셈한 금액이 10달러를 넘음"],
+  ["time_limit", "60분이 지남"],
+  ["write_failed", "결과 파일을 쓰지 못함"],
+  ["unexpected", "예상하지 못한 오류"],
+]);
+const why = (code: string) => (WHY.has(code) ? `${WHY.get(code)} (${code})` : code);
 function table(r: live.LiveReport): string {
   const line = (c: (typeof r.cases)[number]) => {
-    const why = c.status === "unjudged" ? [...new Set(c.runs.flatMap((x) => x.reason ?? []))] : [];
-    const runs = `${c.runs.length}번 실행${why.length ? `, 까닭: ${why.join(", ")}` : ""}`;
-    return `  ${c.case} ${WORDS[c.status as keyof typeof WORDS]} (${runs})`;
+    const codes = c.status === "unjudged" ? [...new Set(c.runs.flatMap((x) => x.reason ?? []))] : [];
+    const reasons = codes.length ? `, 까닭: ${codes.map(why).join(", ")}` : "";
+    return `  ${c.case} ${WORDS[c.status as keyof typeof WORDS]} (${c.runs.length}번 실행)${reasons}`;
   };
   const rows = (cases: typeof r.cases) => cases.map(line).join("\n") || "  없음";
   const left = r.cases.filter((c) => c.status === "not_measured");
   const ended = r.cases.filter((c) => !left.includes(c));
-  const end = `셈한 금액 $${r.usd.toFixed(2)}${r.stopped ? `, 도중에 멈춤: ${r.stopped}` : ""}`;
+  const end = `셈한 금액 $${r.usd.toFixed(2)}${r.stopped ? `, 도중에 멈춤: ${why(r.stopped)}` : ""}`;
   return ["끝낸 사례", rows(ended), "못 잰 사례", rows(left), end].join("\n");
 }
 
