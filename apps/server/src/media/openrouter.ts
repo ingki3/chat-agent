@@ -289,10 +289,7 @@ function parseEntry(kind: MediaKind, e: Json): MediaModel | null {
     return {
       id,
       name,
-      price:
-        videoPriceText(e.pricing_skus) ??
-        priceText(e.pricing_skus, (k) => k.replace(/^per-/, "")) ??
-        priceText(e.pricing),
+      price: videoEntryPrice(e),
       options: options.map((o) => clip(o)),
       maxDurationSec: durations.length ? Math.max(...durations) : null,
     };
@@ -342,6 +339,17 @@ export function videoPriceText(skus: unknown): string | null {
     .slice(0, 4)
     .map(([tier, v]) => `${usd(v)}/초${tier ? ` (${clip(tier, 10)})` : ""}`);
   return texts.length ? texts.join(", ") : null;
+}
+
+/**
+ * A video model's price on the list: its per-second prices once one was read (all 0: none), else what its two price maps
+ * say — never the price of a video sent along, which this server does not send (#740).
+ */
+function videoEntryPrice(e: Json): string | null {
+  if (videoRates(e.pricing_skus).length) return videoPriceText(e.pricing_skus);
+  const made = (p: unknown) =>
+    isObj(p) ? Object.fromEntries(Object.entries(p).filter(([k]) => !/video_input|input_video/i.test(k))) : p;
+  return priceText(made(e.pricing_skus), (k) => k.replace(/^per-/, "")) ?? priceText(made(e.pricing));
 }
 
 /** Raster formats this server stores (`output_format` values as OpenRouter names them). */

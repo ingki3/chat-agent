@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import { expect, test, type Browser, type FrameLocator, type Page } from "@playwright/test";
 import type { DeckStyle } from "../packages/shared/src/index.js";
 import { deckHtml } from "../apps/server/src/artifacts/deck.js";
-import { MOM, csrf, newConversation, useAccount } from "./helpers.js";
+import { MOM, csrf, newConversation, newMember, signIn, useAccount } from "./helpers.js";
 
 /**
  * A slide deck on its artifact page (#478 C4) and on a public page (C8): the page the server makes of a deck's slides,
@@ -40,7 +40,7 @@ async function deck(page: Page, baseURL: string, style?: DeckStyle) {
       return (id = ((await list.json()) as { items: { id: string }[] }).items[0]?.id ?? "");
     })
     .not.toBe("");
-  return { id, errors };
+  return { id, title, chat: `/c/${conv.id}`, errors };
 }
 
 /** Which slide shows: what the deck says, and the one that fills its window. */
@@ -217,3 +217,73 @@ test("pages on a public page too, for a visitor without an account", async ({ pa
 for (const style of ["conclusion", "evidence", "bigword"] as const)
   test(`so does one of the style ${style} on a public page (#591 C5)`, async ({ page, baseURL, browser }) =>
     pagesInPublic(page, baseURL!, browser, style));
+
+test("is called 발표 자료 on its card, its page and in the list; a version that is a page of one's own, HTML (#738 C8, C9)", async ({
+  page,
+  baseURL,
+}) => {
+  const { id, title, chat } = await deck(page, baseURL!);
+  await page.goto(chat);
+  await expect(page.getByTestId("artifact-card")).toContainText("발표 자료 · v1 만듦");
+  await page.goto(`/a/${id}`);
+  const kind = page.getByTestId("artifact-kind");
+  await expect(kind).toHaveText("발표 자료");
+  const item = page.getByTestId("artifact-item").filter({ hasText: title });
+  const views = page.getByRole("group", { name: "보기 방식" });
+  await page.goto("/artifacts");
+  for (const view of ["카드", "목록"]) {
+    await views.getByRole("button", { name: view, exact: true }).click();
+    await expect(item).toContainText("발표 자료 · v1");
+  }
+
+  const r = await page.request.post(`/api${chat.replace("/c/", "/conversations/")}/messages`, {
+    data: { text: `/artifact-update ${id} content\n<main><p>직접 쓴 쪽</p></main>` },
+    headers: csrf(baseURL!),
+  });
+  expect(r.status()).toBe(201);
+  await page.goto(`/a/${id}`);
+  await expect(page.getByTestId("artifact-version")).toHaveValue("2");
+  await expect(kind).toHaveText("HTML");
+  await page.getByTestId("artifact-version").selectOption("1");
+  await expect(kind).toHaveText("발표 자료");
+  await page.goto("/artifacts");
+  await expect(item).toContainText("HTML · v2");
+  await page.goto(chat);
+  const cards = page.getByTestId("artifact-card");
+  await expect(cards.nth(0)).toContainText("발표 자료 · v1 만듦");
+  await expect(cards.nth(1)).toContainText("HTML 아티팩트 · v2 새 버전");
+});
+
+test("a shared conversation left open: its card follows the reply's second version, by that version's name (#738 C8, C9)", async ({
+  page,
+  baseURL,
+  browser,
+}) => {
+  test.setTimeout(60_000);
+  await useAccount(page, MOM);
+  const viewer = await newMember(browser, baseURL!, "deck-viewer");
+  const title = `두 번 ${crypto.randomUUID().slice(0, 8)}`;
+  const conv = await newConversation(page.request, baseURL!, title);
+  const shared = await page.request.post(`/api/conversations/${conv.id}/shares`, {
+    data: { target: { audience: "users", userIds: [viewer.id] }, mode: "live" },
+    headers: csrf(baseURL!),
+  });
+  expect(shared.status()).toBe(201);
+  const ctx = await browser.newContext({ baseURL: baseURL! });
+  const vpage = await ctx.newPage();
+  await signIn(vpage, baseURL!, viewer);
+
+  // v1 a page of one's own; the same reply makes it a deck 14 s later.
+  const r = await page.request.post(`/api/conversations/${conv.id}/messages`, {
+    data: {
+      text: `/artifact-twice-slow html ${title}\n<main><p>직접 쓴 쪽</p></main>\n===\n${deckHtml(title, SLIDES)}`,
+    },
+    headers: csrf(baseURL!),
+  });
+  expect(r.status()).toBe(201);
+  await vpage.goto(`/shared/${((await shared.json()) as { id: string }).id}`);
+  const card = vpage.getByTestId("shared-view").getByTestId("artifact-card");
+  await expect(card).toContainText("HTML 아티팩트 · v1 만듦", { timeout: 10_000 });
+  await expect(card).toContainText("발표 자료 · v2 새 버전", { timeout: 25_000 });
+  await ctx.close();
+});

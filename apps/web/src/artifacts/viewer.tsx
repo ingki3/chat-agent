@@ -12,6 +12,7 @@ import {
   type ArtifactDetail,
   type ArtifactExportFormat,
   type ArtifactKind,
+  type ArtifactVersionInfo,
   SHARE_REVOKE_NOTICE,
 } from "@agentlee/shared";
 import { ApiError, artifacts, errorText, files, ResponseReadError, servedName } from "../api.js";
@@ -44,9 +45,13 @@ export const KIND_LABEL: Record<ArtifactDetail["kind"], string> = {
   document: "문서",
 };
 
-/** What a version is called: a 깊이 조사 report by its own name (#386), anything else by its kind. */
-export const kindLabel = (kind: ArtifactDetail["kind"], report: boolean | undefined) =>
-  report ? "깊이 조사 보고서" : KIND_LABEL[kind];
+type Named = Pick<ArtifactVersionInfo, "report" | "deck">;
+/** A version with a name of its own: a 깊이 조사 report (#386), a deck (#738). */
+export const ownName = (v: Named | undefined) =>
+  v?.report ? "깊이 조사 보고서" : v?.deck ? "발표 자료" : undefined;
+/** What a version is called: its own name, or its kind's. */
+export const kindLabel = (kind: ArtifactDetail["kind"], v: Named | undefined) =>
+  ownName(v) ?? KIND_LABEL[kind];
 
 export const KIND_ICON: Record<ArtifactDetail["kind"], string> = {
   html: "🌐",
@@ -620,9 +625,11 @@ function TextBody({
 const isRedactedVersion = (v: Pick<ArtifactViewer, "data" | "version">) =>
   !!v.data?.versions.find((x) => x.version === v.version)?.redacted;
 
-/** Whether the version on screen is a 깊이 조사 report (#386: its name and frame). */
-export const isReportVersion = (v: Pick<ArtifactViewer, "data" | "version">) =>
-  !!v.data?.versions.find((x) => x.version === v.version)?.report;
+/** The version on screen, as the list of versions has it. */
+export const versionOnScreen = (v: Pick<ArtifactViewer, "data" | "version">) =>
+  v.data?.versions.find((x) => x.version === v.version);
+/** Whether it is a 깊이 조사 report (#386: its frame). */
+export const isReportVersion = (v: Pick<ArtifactViewer, "data" | "version">) => !!versionOnScreen(v)?.report;
 
 /**
  * The chosen version: markdown and code rendered by the app, the sandboxed frame for the rest, or the document's

@@ -209,6 +209,18 @@ export function speechPricing(
  * an earlier job): left out of a bound.
  */
 const VIDEO_UNSENT = /_with_video_input|video_continuation/;
+/**
+ * #740: names read only when the **whole** name is one of the two shapes below, and judged before `VIDEO_UNSENT` —
+ * anything else that starts like them or carries `_hdr` is unknown, so the model has no bound.
+ */
+const VIDEO_STRICT = /^(?:input_video|video_input|video_output)_seconds|_hdr/;
+/**
+ * Per second of a video sent along (its suffix is the made video's resolution): left out of a bound because this server
+ * sends no video. Should it ever send one, this price must be added.
+ */
+const VIDEO_SENT_SECONDS = /^(?:input_video|video_input)_seconds(?:_(?:\d{3,4}p|\dk))?$/;
+/** Per second of the made video (USD). HDR is a dearer variant of its resolution: it counts for it, never left out. */
+const VIDEO_MADE_SECONDS = /^(?:video_output|duration)_seconds(?:_(\d{3,4}p|\dk)(?:_hdr)?)?$/;
 /** SKUs that bill a picture sent along, per picture: counted once when the job has a first frame, else left out. */
 const VIDEO_PER_IMAGE = /^(cents_per_image_input|reference_images|reference_input_images)$/;
 /** A per-second SKU (USD per second; the `cents_*` ones in cents) and what follows its name. */
@@ -236,6 +248,16 @@ function videoSku(
   value: unknown,
 ): { usdPerSec: number; tier: string | null } | "ignored" | "unknown" | "min" | "image" {
   const k = key.toLowerCase();
+  const perSecond = (tier: string | null, cents: boolean) => {
+    const v = price(value);
+    if (v === undefined || v < 0) return "unknown";
+    return { usdPerSec: cents ? v / 100 : v, tier };
+  };
+  if (VIDEO_STRICT.test(k)) {
+    if (VIDEO_SENT_SECONDS.test(k)) return "ignored";
+    const made = VIDEO_MADE_SECONDS.exec(k);
+    return made ? perSecond(made[1] ?? null, false) : "unknown";
+  }
   if (VIDEO_UNSENT.test(k)) return "ignored";
   if (VIDEO_PER_IMAGE.test(k)) return "image";
   if (k === "minimum_cents_per_generation") return "min";
@@ -245,10 +267,7 @@ function videoSku(
     // Sound variants (with or without — the server never sends `generate_audio`, so both count), then the tier.
     const rest = m[1]!.replace(/_(?:with|without|no)_audio|_audio/g, "");
     const tier = rest === "" ? null : (VIDEO_TIER.exec(rest)?.[1] ?? undefined);
-    if (tier === undefined) return "unknown";
-    const v = price(value);
-    if (v === undefined || v < 0) return "unknown";
-    return { usdPerSec: cents ? v / 100 : v, tier };
+    return tier === undefined ? "unknown" : perSecond(tier, cents);
   }
   return "unknown";
 }

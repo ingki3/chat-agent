@@ -32,6 +32,7 @@ import {
 import { finalHits } from "../secrets/serialized.js";
 import { readHtml, type HtmlSink } from "../public-links/html-links.js";
 import { deckHtml } from "./deck.js";
+import { DECK_START, isDeck, startsDeck } from "./deck-fit.js";
 import { showsKnown, slidesShowKnown, versionShowsKnown } from "./shown.js";
 
 /**
@@ -741,14 +742,16 @@ export class ArtifactStore {
   }
 
   /**
-   * The versions as the API lists them (no content), a report's marked (`isReport`) — for their `owner`, also the ones
-   * a new version can be written from (`rewritable`, #423).
+   * The versions as the API lists them (no content), a report's marked (`isReport`), a deck's too (`isDeck`, #738) — for
+   * their `owner`, also the ones a new version can be written from (`rewritable`, #423).
    */
   versionInfos(id: string, owner = false): ArtifactVersionInfo[] {
+    const html = this.kindOf(id) === "html";
     return this.readAll(id).map((r) => ({
       ...toVersionInfo(givenOut(r)),
       ...(owner && r.shows ? { rewritable: true as const } : {}),
       ...(this.isReport(id, r.version.version) ? { report: true as const } : {}),
+      ...(html && isDeck(r.version.content) ? { deck: true as const } : {}),
     }));
   }
 
@@ -767,6 +770,21 @@ export class ArtifactStore {
     if (!v) return false;
     if (v.runId !== null) return /^research:[^:]+$/.test(v.runId);
     return v.revertedFrom !== null && this.isReport(id, v.revertedFrom);
+  }
+
+  /**
+   * Whether its newest version is a deck (#738), for a list: of each page only the few characters that tell leave the
+   * database. By its text, so a restored deck and a fork's copy are ones too. For its name only, like `isReport`.
+   */
+  newestIsDeck(a: Pick<ArtifactRow, "id" | "kind" | "latestVersion">): boolean {
+    if (a.kind !== "html") return false;
+    const { content } = artifactVersions;
+    const v = this.db
+      .select({ main: sql<string>`substr(${content}, instr(${content}, '<main'), ${DECK_START})` })
+      .from(artifactVersions)
+      .where(and(eq(artifactVersions.artifactId, a.id), eq(artifactVersions.version, a.latestVersion)))
+      .get();
+    return !!v && startsDeck(v.main);
   }
 
   /**

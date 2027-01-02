@@ -3,9 +3,9 @@ import { carriesSecret } from "../secrets/egress.js";
 /**
  * The request policy of every media generation (#238), for the stage 2–3 tools to build their bodies with:
  *
- * - every body carries `provider: { data_collection: "deny" }` (providers that store or train on prompts are not
- *   used — OpenRouter routes around them). A caller's own `provider` options stay, but this one cannot be turned
- *   off;
+ * - every body carries `provider: { data_collection: "deny" }` (providers that train on prompts are not used —
+ *   OpenRouter routes around them; one that only keeps prompts for a time may be: its video guide says so, and no
+ *   video provider offers zero retention). A caller's own `provider` options stay, but this one cannot be turned off;
  * - every text that goes out (prompt, instructions, voice, the URL) passes the one egress predicate first: a
  *   request that carries a secret this server knows is never sent (`media_secret_in_prompt`);
  * - youth accounts see the tools (user decision 2026-11-24) but ask for the provider's strictest moderation where

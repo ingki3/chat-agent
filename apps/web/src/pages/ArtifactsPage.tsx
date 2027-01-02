@@ -20,7 +20,7 @@ const item = (a: MyArtifact): ListItem => ({
   icon: KIND_ICON[a.kind],
   title: a.title,
   updatedAt: a.updatedAt,
-  meta: `${kindLabel(a.kind, a.report)} · v${a.latestVersion}`,
+  meta: `${kindLabel(a.kind, a)} · v${a.latestVersion}`,
   from: { to: `/c/${encodeURIComponent(a.conversationId)}`, title: a.conversationTitle },
 });
 

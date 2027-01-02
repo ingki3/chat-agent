@@ -3,7 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { Link, useLocation, useNavigate } from "react-router";
 import { artifactPath, type PublicPart } from "@agentlee/shared";
 import { artifacts } from "../api.js";
-import { KIND_ICON, kindLabel, artifactErrorText, artifactKey } from "./viewer.js";
+import { KIND_ICON, kindLabel, ownName, artifactErrorText, artifactKey } from "./viewer.js";
 import { autoShowRef } from "../chat/finance-chart.js";
 
 /**
@@ -129,7 +129,7 @@ const plainClick = (e: React.MouseEvent) =>
  * goes to the same place, and nothing is intercepted or deferred.
  */
 export function ArtifactCard({ id, version }: { id: string; version: number | undefined }) {
-  const { data, error } = useQuery({
+  const { data, error, isFetching, refetch } = useQuery({
     queryKey: artifactKey(id),
     queryFn: () => artifacts.get(id),
     retry: false,
@@ -137,6 +137,15 @@ export function ArtifactCard({ id, version }: { id: string; version: number | un
   const { pathname } = useLocation();
   const shown = version ?? data?.latestVersion;
   const info = data?.versions.find((x) => x.version === shown);
+  // The reply stored this version after that read (a card on screen moves on to it, #738): read once more — one read
+  // for a version, whatever it says: one that is not there or not theirs to see is not asked for again.
+  const asked = useRef<number>(undefined);
+  const missing = !!data && !info && !isFetching;
+  useEffect(() => {
+    if (!missing || asked.current === version) return;
+    asked.current = version;
+    void refetch({ cancelRefetch: false });
+  }, [missing, version, refetch]);
   const link = useRef<HTMLAnchorElement>(null);
   // Back from the artifact page this card opened: the focus is where the user left it.
   useEffect(() => {
@@ -169,7 +178,7 @@ export function ArtifactCard({ id, version }: { id: string; version: number | un
       <span className="grow">
         <b>{info?.title ?? data?.title ?? "아티팩트"}</b>
         <span className="small muted">
-          {data ? `${kindLabel(data.kind, info?.report)}${info?.report ? "" : " 아티팩트"} · ` : ""}
+          {data ? `${kindLabel(data.kind, info)}${ownName(info) ? "" : " 아티팩트"} · ` : ""}
           {shown ? `v${shown} ${shown === 1 ? "만듦" : info?.revertedFrom ? "복원" : "새 버전"}` : ""}
         </span>
       </span>
