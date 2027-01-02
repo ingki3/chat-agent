@@ -94,3 +94,60 @@ export function evidenceProblem(e: Evidence, code: string | undefined): string |
     return `${where}: \`${e.outer}\` 안에서 \`${e.name}\`을(를) 쓰지 않는다. 지금 쓰는 자리의 바깥 이름으로 고친다.`;
   return undefined;
 }
+
+const RUNNERS = ["it", "test", "describe"];
+
+/** Which of `RUNNERS` the file imports, under their own names, from vitest or Playwright. */
+const importedRunners = (source: ts.SourceFile): string[] =>
+  source.statements.flatMap((s) => {
+    if (!ts.isImportDeclaration(s) || !ts.isStringLiteral(s.moduleSpecifier)) return [];
+    const names = s.importClause?.namedBindings;
+    if (!["vitest", "@playwright/test"].includes(s.moduleSpecifier.text)) return [];
+    if (!names || !ts.isNamedImports(names)) return [];
+    return names.elements.filter((e) => !e.propertyName).map((e) => e.name.text);
+  });
+
+/** A test or a group, of one shape: `it("name", () => { … })` or `it.each(table)("name", () => { … })`, a time limit last. */
+function runIn(s: ts.Statement) {
+  if (!ts.isExpressionStatement(s) || !ts.isCallExpression(s.expression)) return undefined;
+  const callee = s.expression.expression;
+  const table = ts.isCallExpression(callee) ? callee : undefined;
+  const one = table?.arguments.length === 1 && !ts.isSpreadElement(table.arguments[0]!);
+  const runner = table ? one && /^(\w+)\.each$/.exec(table.expression.getText())?.[1] : callee.getText();
+  const [name, run, limit, ...more] = s.expression.arguments;
+  if (!runner || !name || !run || (limit && !ts.isNumericLiteral(limit)) || more.length > 0) return undefined;
+  if (!ts.isStringLiteralLike(name) && !ts.isTemplateExpression(name)) return undefined;
+  if (!(ts.isArrowFunction(run) || ts.isFunctionExpression(run)) || !ts.isBlock(run.body)) return undefined;
+  const text = ts.isTemplateExpression(name) ? name.getText().slice(1, -1) : name.text;
+  return { runner, name: text, statements: run.body.statements };
+}
+
+/**
+ * #725: the whole names of the tests `code` has, as written there (`%s` and `${…}` too). Only the shapes agreed on
+ * (docs/decisions/answer-components.md '카드') are tests: `it` or `test`, imported from vitest or Playwright, called by
+ * its name or with a table (`it.each(…)`) as a statement of the file or of a `describe` called the same two ways, with
+ * a name, a function that has statements and at most a time limit. Any other shape is no test here. A file that gives
+ * one of the names to something else as well is refused, whosever a call is.
+ */
+export function testNames(file: string, code: string): string[] {
+  const source = parse(file, code);
+  const own = find(
+    source,
+    (n) =>
+      ts.isIdentifier(n) &&
+      RUNNERS.includes(n.text) &&
+      (introduces(n.parent, n) || (ts.isFunctionExpression(n.parent) && n.parent.name === n)),
+  )[0];
+  if (own)
+    throw new Error(
+      `${file}: \`${own.getText()}\`을(를) 이 파일에서 다시 선언해 시험을 가려낼 수 없다. 다른 이름을 쓴다.`,
+    );
+  const runners = RUNNERS.filter((name) => importedRunners(source).includes(name));
+  const testsIn = (statements: readonly ts.Statement[]): string[] =>
+    statements.flatMap((s) => {
+      const found = runIn(s);
+      if (!found || !runners.includes(found.runner) || found.statements.length === 0) return [];
+      return found.runner === "describe" ? testsIn(found.statements) : [found.name];
+    });
+  return testsIn(source.statements);
+}
