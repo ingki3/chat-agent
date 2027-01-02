@@ -17,9 +17,10 @@ import { buildApp } from "../src/app.js";
 import { loadConfig } from "../src/config.js";
 import { createTestDb, openDb, runMigrations } from "../src/db/client.js";
 import { compose } from "../src/notifications/compose.js";
-import { videoCostBound, videoPricing } from "../src/media/cost.js";
+import { boundMicros, videoCostBound, videoPricing } from "../src/media/cost.js";
 import { FIXTURE_OPENROUTER_KEY_PREFIX, fixtureMp4, fixtureOpenRouterFetch } from "../src/media/fixture.js";
 import {
+  fetchCatalog,
   MEDIA_CATALOG_URLS,
   OPENROUTER_IMAGES_URL,
   OPENROUTER_VIDEOS_URL,
@@ -49,6 +50,7 @@ import {
 import { knownSecrets } from "../src/secrets/known.js";
 import { RuntimeRegistry } from "../src/runtime/adapter.js";
 import { FakeRuntime } from "../src/runtime/fake.js";
+import { NEW_VIDEO_MODELS, VIDEO_MODELS_BEFORE } from "./fixtures/video-models.js";
 import { createFamily } from "./helpers/permission-matrix.js";
 import crypto from "node:crypto";
 import { SettingsStore } from "../src/db/settings-store.js";
@@ -3820,5 +3822,224 @@ describe("video_generate from a picture (#238, the first frame)", () => {
     await t.drive(pictured, 1);
     expect(polls.length).toBeGreaterThan(0);
     expect(polls.every((ms) => ms <= 30_000)).toBe(true);
+  });
+});
+
+describe("new video models: their price names (#740)", () => {
+  const WAN = NEW_VIDEO_MODELS[0]!;
+  const MUSE = NEW_VIDEO_MODELS.at(-1)!;
+  /** Worked out by hand: the made video's dollars per second × the length × 1.2, in micro-USD — [8 s, the longest]. */
+  const BY_HAND: Record<string, Record<string, [number, number]>> = {
+    "alibaba/wan-3.0": {
+      "480p": [480_000, 1_800_000],
+      "720p": [960_000, 3_600_000],
+      "1080p": [1_920_000, 7_200_000],
+    },
+    "alibaba/wan-3.0-prime": {
+      "480p": [652_800, 2_448_000],
+      "720p": [1_344_000, 5_040_000],
+      "1080p": [2_688_000, 10_080_000],
+    },
+    "alibaba/happywan": {
+      "480p": [480_000, 2_700_000],
+      "720p": [960_000, 5_400_000],
+      "1080p": [1_920_000, 10_800_000],
+    },
+    "alibaba/happywan-prime": {
+      "480p": [652_800, 3_672_000],
+      "720p": [1_344_000, 7_560_000],
+      "1080p": [2_688_000, 15_120_000],
+    },
+    "meta/muse-video-2": { "720p": [768_000, 2_880_000] },
+  };
+  /** The price texts of the admin's list, read to the end from a fake answer. */
+  const listed = async (models: Record<string, unknown>[]) => {
+    const fetchImpl = (async () => Response.json({ data: models })) as typeof fetch;
+    const { models: out } = await fetchCatalog("video", { apiKey: KEY, fetchImpl });
+    return Object.fromEntries(out.map((m) => [m.id, m.price]));
+  };
+  const saver = (t: Awaited<ReturnType<typeof start>>) => (model: string) =>
+    t.app.media!.admin.saveSettings(
+      { ...videoOn(), kinds: { ...videoOn().kinds, video: { enabled: true, model } } },
+      t.app.media!.settings.revision(),
+      () => true,
+    );
+
+  it("C2: the bound is the made video's price × the length × 1.2, for every resolution and the longest length", () => {
+    for (const m of NEW_VIDEO_MODELS) {
+      const r = videoRecordOf({ data: [m] }, m.id)!;
+      expect(videoModelVerdict(r), m.id).toEqual({ ok: true });
+      expect(r.resolutions, m.id).toEqual(Object.keys(BY_HAND[m.id]!));
+      for (const [resolution, [eight, longest]] of Object.entries(BY_HAND[m.id]!)) {
+        const at = (durationSec: number) => planVideo(r, { resolution, durationSec }, 8);
+        expect(at(8), `${m.id} ${resolution}`).toMatchObject({ durationSec: 8, micros: eight });
+        const most = at(600) as { micros: number };
+        // Never below; the sum in floating point may round up by one micro-dollar.
+        expect([longest, longest + 1], `${m.id} ${resolution}`).toContain(most.micros);
+      }
+      // A first frame has no price of its own here; Muse takes none.
+      expect(r.firstFrame, m.id).toBe(m !== MUSE);
+      const c = { durationSec: 8, resolution: "720p", aspectRatio: "16:9", firstFrame: true };
+      const withPicture = replanVideo(r, c);
+      if (m === MUSE) expect(withPicture).toBeNull();
+      else expect(withPicture, m.id).toMatchObject({ micros: BY_HAND[m.id]!["720p"]![0] });
+    }
+  });
+
+  it("C2: HDR counts for its resolution, never left out; one resolution's price is no other's", () => {
+    const prime = NEW_VIDEO_MODELS[3]!.pricing_skus;
+    expect(videoCostBound(prime, { resolution: "4K", durationSec: 1 })).toBeCloseTo(0.59 * 1.2);
+    const hdr = { duration_seconds_1080p: "0.2", duration_seconds_1080p_hdr: "0.3" };
+    expect(videoCostBound(hdr, { resolution: "1080p", durationSec: 1 })).toBeCloseTo(0.3 * 1.2);
+    const out = { video_output_seconds: "0.1", video_output_seconds_1080p_hdr: "0.4" };
+    expect(videoCostBound(out, { resolution: "1080p", durationSec: 1 })).toBeCloseTo(0.4 * 1.2);
+    expect(videoCostBound(out, { resolution: "720p", durationSec: 1 })).toBeCloseTo(0.1 * 1.2);
+    expect(videoCostBound(MUSE.pricing_skus, { resolution: "1080p", durationSec: 1 })).toBeNull();
+  });
+
+  it("C2: the admin's list shows the made video's price only, in dollars — never a sent video's", async () => {
+    const wan = "$0.05/초 (480p), $0.1/초 (720p), $0.2/초 (1080p)";
+    const prime = "$0.068/초 (480p), $0.14/초 (720p), $0.28/초 (1080p)";
+    expect(await listed(NEW_VIDEO_MODELS)).toEqual({
+      "alibaba/wan-3.0": wan,
+      "alibaba/wan-3.0-prime": prime,
+      "alibaba/happywan": wan,
+      "alibaba/happywan-prime": `$0.59/초 (4k), ${prime}`,
+      "meta/muse-video-2": "$0.08/초 (720p)",
+    });
+    const sent = { video_input_seconds: "0.08", input_video_seconds_720p: "0.07" };
+    const of = async (pricing_skus: unknown, pricing?: unknown) =>
+      (await listed([{ ...MUSE, pricing_skus, pricing }]))[MUSE.id];
+    // The made video's price is 0, missing or unreadable: no price, not the sent video's instead.
+    expect(await of({ ...sent, video_output_seconds_720p: "0" }, { request: "0.5" })).toBeNull();
+    expect(await of(sent)).toBeNull();
+    expect(await of({ ...sent, video_output_seconds_720p: "?" })).toBeNull();
+    expect(await of({ video_input_seconds_720p_new: "0.08", cents_per_input_video_second: "8" })).toBeNull();
+    expect(await of(undefined, sent)).toBeNull();
+    // What else the list falls back on stays, without the sent video's prices.
+    expect(await of({ video_tokens_with_video_input: "0.000004", video_tokens: "0.000007" })).toBe(
+      "$0.000007/video_tokens",
+    );
+    expect(await of(sent, { ...sent, request: "0.5" })).toBe("$0.5/request");
+  });
+
+  it("C3: a sent video's price is not added, whatever it is", () => {
+    for (const m of NEW_VIDEO_MODELS)
+      for (const v of ["0", "9", "?"]) {
+        const skus = Object.fromEntries(
+          Object.entries(m.pricing_skus).map(([k, was]) => [k, /input/.test(k) ? v : was]),
+        );
+        expect(boundMicros(videoCostBound(skus, { resolution: "720p", durationSec: 8 })!), m.id).toBe(
+          BY_HAND[m.id]!["720p"]![0],
+        );
+      }
+  });
+
+  it("C4: one name that is only like a known one — no bound at any resolution", () => {
+    const unknown = [
+      "input_video_seconds_720p_with_video_input",
+      "video_input_seconds_720p_with_video_input",
+      "input_video_seconds_video_continuation",
+      "video_output_seconds_video_continuation",
+      "video_output_seconds_720p_with_video_input",
+      "input_video_seconds_720p_1080p",
+      "input_video_seconds_4k_hdr",
+      "video_input_seconds_with_audio",
+      "video_input_seconds_per_request",
+      "video_output_seconds_with_audio",
+      "video_output_seconds_720p_low",
+      "video_output_secondsx",
+      "duration_seconds_hdr",
+      "duration_seconds_hdr_4k",
+      "duration_seconds_4k_hdr_hdr",
+      "duration_seconds_4k_hdr10",
+      "duration_seconds_720p_hdr_with_video_input",
+      "duration_seconds_with_video_input_4k_hdr",
+      "duration_seconds_with_audio_4k_hdr",
+      "long_duration_seconds_4k_hdr",
+      "cents_per_video_output_second_4k_hdr",
+      "INPUT_VIDEO_SECONDS_720P_WITH_VIDEO_INPUT",
+    ];
+    for (const m of NEW_VIDEO_MODELS)
+      for (const name of unknown) {
+        const skus = { ...m.pricing_skus, [name]: "0.01" };
+        expect(videoPricing(skus, [...m.supported_resolutions, "4K"]), name).toEqual({
+          ok: false,
+          reason: "no_price",
+        });
+      }
+    // The made video's price missing or unreadable.
+    const at = { resolution: "720p", durationSec: 8 };
+    for (const skus of [
+      { video_input_seconds: "0.08" },
+      { video_input_seconds: "0.08", video_output_seconds_720p: "?" },
+      { video_input_seconds: "0.08", video_output_seconds_720p: "-1" },
+      { ...WAN.pricing_skus, duration_seconds_4k_hdr: "?" },
+    ])
+      expect(videoCostBound(skus, at), JSON.stringify(skus)).toBeNull();
+  });
+
+  it("C5: the 17 models usable before: the same verdict, price text and bounds", async () => {
+    expect(VIDEO_MODELS_BEFORE).toHaveLength(17);
+    for (const m of VIDEO_MODELS_BEFORE) {
+      expect(videoPricing(m.skus, Object.keys(m.micros)), m.id).toEqual({ ok: true });
+      for (const [resolution, was] of Object.entries(m.micros)) {
+        const at = (durationSec: number, firstFrame = false) =>
+          boundMicros(videoCostBound(m.skus, { resolution, durationSec, firstFrame })!);
+        const [usual, longest] = m.seconds;
+        expect([at(usual), at(longest), at(longest, true)], `${m.id} ${resolution}`).toEqual(was);
+      }
+    }
+    expect(await listed(VIDEO_MODELS_BEFORE.map((m) => ({ id: m.id, pricing_skus: m.skus })))).toEqual(
+      Object.fromEntries(VIDEO_MODELS_BEFORE.map((m) => [m.id, m.price])),
+    );
+  });
+
+  it("C1, C2, C3: each of the five is saved, its card shows the bound, and approved the usual request goes", async () => {
+    const t = await start({ server: fakeServer({ catalog: () => NEW_VIDEO_MODELS }) });
+    for (const [i, m] of NEW_VIDEO_MODELS.entries()) {
+      await expect(saver(t)(m.id)).resolves.toMatchObject({
+        settings: { kinds: { video: { model: m.id } } },
+      });
+      const { jobId, output } = await t.card();
+      const micros = BY_HAND[m.id]!["720p"]![0];
+      expect(output).toMatchObject({ model: m.id, durationSec: 8, estimateUsd: micros / 1e6 });
+      expect((await t.approve(jobId, 0)).json()).toMatchObject({ status: "pending" });
+      expect(t.server.posts()).toHaveLength(i + 1);
+      expect(t.server.posts()[i]!.body).toEqual({
+        model: m.id,
+        prompt: "노을 진 바다 위 작은 배",
+        duration: 8,
+        resolution: "720p",
+        aspect_ratio: "16:9",
+        provider: { data_collection: "deny" },
+      });
+      expect(t.usage().at(-1)!.e).toBe(micros);
+      // Two jobs at once per user: this one ends before the next.
+      expect(await t.drive(jobId)).toMatchObject({ status: "done" });
+    }
+  });
+
+  it("C4: an unknown name appears: the waiting card is never sent, no new card is made, the model is not saved", async () => {
+    let skus: Record<string, string> = WAN.pricing_skus;
+    const server = fakeServer({ catalog: () => [{ ...WAN, pricing_skus: skus }] });
+    const t = await start({ server });
+    await saver(t)(WAN.id);
+    const { jobId } = await t.card();
+    skus = { ...skus, duration_seconds_720p_hdr_with_video_input: "0.01" };
+    expect((await t.approve(jobId, 0)).json()).toMatchObject({
+      error: "video_job_expired",
+      job: { status: "expired", errorCode: "video_options_changed" },
+    });
+    expect(await t.app.media!.tools.run("video", await t.scopeOf(), { prompt: "산" })).toMatchObject({
+      ok: false,
+      code: "media_no_price",
+    });
+    await expect(saver(t)(WAN.id)).rejects.toMatchObject({
+      code: "media_model_video_no_price",
+      kind: "video",
+    });
+    expect(t.server.posts()).toHaveLength(0);
+    expect(t.usage()).toHaveLength(0);
   });
 });

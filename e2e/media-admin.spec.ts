@@ -538,6 +538,8 @@ test("stage 3: a video from a picture — approved only with the picture on show
   const src = await made.locator('img[src*="/api/files/"]').first().getAttribute("src");
   const fileId = /\/api\/files\/([^/]+)\//.exec(src!)![1]!;
   await sendMessage(page, `/video-frame ${fileId} 배가 천천히 다가온다`);
+  // The second answer is there before its end is waited for: the last one was the picture's until then.
+  await expect(page.getByTestId("assistant")).toHaveCount(2);
   await expect(page.getByTestId("assistant").last()).toHaveAttribute("data-status", "complete");
 
   // The picture cannot be read: why, and no approval — 닫기 stays.
