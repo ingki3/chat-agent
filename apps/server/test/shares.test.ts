@@ -34,6 +34,7 @@ import { CitationStore } from "../src/citations/store.js";
 import { projectEvent, projectPart } from "../src/shares/projection.js";
 import { notifyResultSubscribers } from "../src/shares/notify.js";
 import { remapParts } from "../src/shares/fork.js";
+import { ShareStore } from "../src/shares/store.js";
 import { snippetKey } from "../src/citations/store.js";
 import { citationNote } from "../src/citations/checker.js";
 import { knownSecrets } from "../src/secrets/known.js";
@@ -2385,16 +2386,24 @@ describe("내가 공유한 것 — every share I made, in pages (#738)", () => {
       title: "표",
       content: "<p>1</p>",
     });
-    const made: string[] = [];
-    for (let i = 0; i < 120; i++) {
-      const of = i % 10 ? `conversations/${c.id}` : `artifacts/${artifact.id}`;
-      const r = await w.owner.send("POST", `/api/${of}/shares`, family);
-      expect(r.statusCode).toBe(201);
-      made.push(r.json<Share>().id);
-    }
-    // Made in the same millisecond, seven by seven: the ends of both pages are among them.
-    const at = w.db.$client.prepare("update shares set created_at = ? where id = ?");
-    made.forEach((id, i) => at.run(1_000 + Math.floor(i / 7), id));
+    // Eight by eight in the same millisecond: the ends of both pages are among them. Written at once, not by requests.
+    let now = 0;
+    const store = new ShareStore(w.db, () => now);
+    const made = store.atomically(() =>
+      Array.from({ length: 120 }, (_, i) => {
+        now = 1_000 + Math.floor(i / 8);
+        return store.create({
+          ownerId: w.f.users.owner.id,
+          itemKind: i % 10 ? "conversation" : "artifact",
+          itemId: i % 10 ? c.id : artifact.id,
+          conversationId: c.id,
+          target: { audience: "family" },
+          mode: "live",
+          boundaryMessageId: null,
+          snapshot: [],
+        }).id;
+      }),
+    );
     expect((await w.owner.send("DELETE", `/api/shares/${made[119]}`)).statusCode).toBe(200);
 
     const one = await page(w.owner);
