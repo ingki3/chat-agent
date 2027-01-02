@@ -1356,6 +1356,61 @@ a.chip.fileref:hover {
 .art-icon {
   font-size: 20px;
 }
+/* A moving picture in the chat (#758): 16:9 over its bar, at rest, playing or being made alike. */
+.motion-stage {
+  position: relative;
+  padding-top: calc(56.25% + 44px);
+  margin-top: 8px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  overflow: hidden;
+  background: var(--panel);
+}
+.motion-stage > * {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  border: 0;
+  display: grid;
+  place-content: center;
+  background: none;
+}
+.motion-stage > iframe {
+  min-height: 0;
+  border: 0;
+  border-radius: 0;
+  background: #fff;
+}
+/* On its own page (16:9 too), never taller than what is left of the window. */
+.artifact-view > .motion-stage {
+  flex: none;
+  box-sizing: border-box;
+  width: 100%;
+  max-width: calc((100dvh - 240px) * 16 / 9);
+  margin: 0 auto;
+}
+.motion-stage > button {
+  grid-auto-flow: column;
+  gap: 8px;
+  align-items: center;
+  border-radius: 0;
+}
+.motion-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.motion-row .art-card {
+  flex: 1;
+  min-width: 0;
+}
+.mp4-error {
+  flex: 0 0 100%;
+  margin: 0;
+}
 .page.wide {
   max-width: 1000px;
   container-type: inline-size;

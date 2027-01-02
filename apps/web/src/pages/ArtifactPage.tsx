@@ -2,7 +2,7 @@ import { useEffect, useEffectEvent, useRef } from "react";
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router";
 import { ARTIFACT_ESCAPE_MESSAGE } from "@agentlee/shared";
 import { TopBar } from "../Shell.js";
-import { KIND_ICON, kindLabel, versionOnScreen, ViewerBody, useArtifactViewer } from "../artifacts/viewer.js";
+import { kindIcon, kindLabel, versionOnScreen, ViewerBody, useArtifactViewer } from "../artifacts/viewer.js";
 import {
   CARD_VERSION_PARAM,
   VERSION_PARAM,
@@ -143,7 +143,7 @@ export function ArtifactPage({ id }: { id: string }) {
       <TopBar
         title={
           <span data-testid="artifact-title">
-            {data && !v.revoked ? `${KIND_ICON[data.kind]} ${v.title}` : "🧩 아티팩트"}
+            {data && !v.revoked ? `${kindIcon(data.kind, versionOnScreen(v))} ${v.title}` : "🧩 아티팩트"}
           </span>
         }
       >

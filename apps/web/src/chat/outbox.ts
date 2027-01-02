@@ -199,6 +199,8 @@ export class Outbox {
   readonly #started = new Map<string, { runId: string; at: number }>();
   /** Runs whose end this tab has seen: a late send answer never follows one again. */
   readonly ended = new Set<string>();
+  /** The run a send started, by the send's key, once its answer named it (#758). */
+  readonly runOf = new Map<string, string>();
   #closed = false;
   readonly #now: () => number;
   readonly #signedIn: () => boolean;
@@ -602,6 +604,7 @@ export class Outbox {
     for (const fn of this.#unlocked.splice(0)) fn();
     this.#started.clear();
     this.ended.clear();
+    this.runOf.clear();
     this.#tags.clear();
     this.#posting.clear();
     this.#deleted.clear();

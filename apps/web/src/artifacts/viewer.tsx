@@ -45,15 +45,15 @@ export const KIND_LABEL: Record<ArtifactDetail["kind"], string> = {
   document: "문서",
 };
 
-type Named = Pick<ArtifactVersionInfo, "report" | "deck">;
-/** A version with a name of its own: a 깊이 조사 report (#386), a deck (#738). */
+type Named = Pick<ArtifactVersionInfo, "report" | "deck" | "motion">;
+/** A version with a name of its own: a 깊이 조사 report (#386), a deck (#738), a moving picture (#758). */
 export const ownName = (v: Named | undefined) =>
-  v?.report ? "깊이 조사 보고서" : v?.deck ? "발표 자료" : undefined;
+  v?.report ? "깊이 조사 보고서" : v?.deck ? "발표 자료" : v?.motion ? "움직이는 그림" : undefined;
 /** What a version is called: its own name, or its kind's. */
 export const kindLabel = (kind: ArtifactDetail["kind"], v: Named | undefined) =>
   ownName(v) ?? KIND_LABEL[kind];
 
-export const KIND_ICON: Record<ArtifactDetail["kind"], string> = {
+const KIND_ICON: Record<ArtifactDetail["kind"], string> = {
   html: "🌐",
   svg: "🖼",
   markdown: "📝",
@@ -62,6 +62,8 @@ export const KIND_ICON: Record<ArtifactDetail["kind"], string> = {
   table: "📋",
   document: "📄",
 };
+export const kindIcon = (kind: ArtifactDetail["kind"], v: Named | undefined) =>
+  v?.motion ? "🎬" : KIND_ICON[kind];
 
 export const artifactKey = (id: string) => ["artifact", id] as const;
 /** "내가 만든 것" (#28). */
@@ -662,7 +664,7 @@ export function ArtifactBody({ v, generation }: { v: ArtifactViewer; generation:
         report={isReportVersion(v)}
       />
     );
-  return (
+  const frame = (
     <OriginalFrame
       id={data.id}
       version={version}
@@ -671,6 +673,7 @@ export function ArtifactBody({ v, generation }: { v: ArtifactViewer; generation:
       confirmed={v.confirmed}
     />
   );
+  return versionOnScreen(v)?.motion ? <div className="motion-stage">{frame}</div> : frame;
 }
 
 /**

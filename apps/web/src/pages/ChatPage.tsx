@@ -83,6 +83,7 @@ import { DividerView, FileRef, Parts, RUNTIME_LABEL, textOf } from "../chat/Part
 import { RuntimeChip } from "../chat/RuntimeChip.js";
 import { appendSaid, Dictation, DICTATION_KEY } from "../chat/dictation.js";
 import { GoingButton, VoiceInput, useDictationAccess, useSendPresses } from "../chat/VoiceInput.js";
+import { askedHere, hasCard, MotionPlay, playingAfter, type Playing } from "../chat/motion-play.js";
 import { NextSteps } from "../chat/NextSteps.js";
 import { NextSteps as NextStepsState } from "../chat/next-steps.js";
 import { TalkPanel } from "../chat/TalkPanel.js";
@@ -311,6 +312,12 @@ export function ChatPage() {
   useEffect(() => {
     if (going && !outbox.ended.has(going)) nextSteps.saw(going);
   }, [going, outbox, nextSteps]);
+  // Moving pictures (#758): the one whose frame is up, and the answers asked for here, whose last one may play by itself.
+  const [playing, setPlaying] = useState<Playing | null>(null);
+  const [askedFor] = useState(() => {
+    const h = handoverOf(navState);
+    return askedHere(outbox, id, !!h && !h.ask);
+  });
   // No run in progress, yet the latest reply reads as unfinished: opened as its run ended (the messages read before
   // the end, the run after it), or a reply sent from another tab — settled like any end (#103 review).
   const lastAssistant = list?.findLast((m) => m.role === "assistant");
@@ -338,6 +345,15 @@ export function ChatPage() {
   /** Settled: the newest page was read after the end (`settleEnd`), drawn yet or not. */
   const answerEnded = useEffectEvent((e: Ending) => {
     const newest = qc.getQueryData<typeof messages.data>(["messages", id])?.pages[0]?.items;
+    setPlaying(
+      playingAfter({
+        asked: askedFor,
+        runId: e.runId,
+        message: newest?.find((m) => m.id === e.messageId),
+        open: playing,
+        still: document.hidden || !!window.matchMedia?.("(prefers-reduced-motion: reduce)").matches,
+      }),
+    );
     if (e.runId !== null)
       nextSteps.ended(
         e.runId,
@@ -382,6 +398,13 @@ export function ChatPage() {
   useEffect(() => () => forgetReadsAfterEnd(qc, id), [qc, id]);
   // A new artifact of a run started here is shown on its page by itself (#28, FR-6.1, #172).
   useAutoShow(live, id);
+  // A moving picture's frame is up no more: a newer version came and the answer under way is over, or its card went with
+  // its answer (changed, made again).
+  const underWay = active.data?.endedAt === null || ending !== null;
+  const gone = (p: Playing) =>
+    !!list && !list.some((m) => hasCard(p, m.parts)) && !(live && hasCard(p, live.parts));
+  if (playing && ((playing.over && !underWay) || gone(playing))) setPlaying(null);
+  const pictures = useMemo(() => ({ playing, play: setPlaying }), [playing]);
   // Gave up on the stream: keep looking at the run now and then — once it has ended, the saved reply shows.
   const lost = !!live?.lost;
   // #308: the owner's sends show at once, as "보내는 중", until the list has them (chat/outbox.ts). One on its way (not
@@ -436,6 +459,7 @@ export function ChatPage() {
       try {
         const r = await call();
         markStartedHere(r.run.id);
+        askedFor.started(r.run.id);
         outbox.markStarted(id, r.run.id);
         // An `active-run` read still in flight would answer from before this run: cancelled first.
         await qc.cancelQueries({ queryKey: ["active-run", id] });
@@ -448,7 +472,7 @@ export function ChatPage() {
         setStarting(false);
       }
     },
-    [id, qc, toBottom, outbox],
+    [id, qc, toBottom, outbox, askedFor],
   );
   // The new chat moved here as soon as this conversation was made (#308): what its composer held comes along, once —
   // taken out of the history entry at once (going back or reloading never brings it again).
@@ -515,9 +539,10 @@ export function ChatPage() {
     (key: string) => {
       toBottom();
       setActionError(null);
+      askedFor.sent(key);
       return sendEntry(qc, outbox, key);
     },
-    [outbox, qc, toBottom],
+    [outbox, qc, toBottom, askedFor],
   );
   // Held before the owner was known (#308, kept in the account's outbox — it outlives a composer the read's failure
   // took away): sent once the owner is known; a reader of a shared conversation cannot send (refused, given back).
@@ -1043,7 +1068,9 @@ export function ChatPage() {
         {/* The conversation's own re-read (every 60 s and on focus): its finance charts and tables are checked again
             with it (#306 replan RX1 — the same update contract as the answer's other parts). */}
         <RecheckTick.Provider value={recheckTick}>
-          <div className="chat-main">{chat}</div>
+          <MotionPlay.Provider value={owner === false ? null : pictures}>
+            <div className="chat-main">{chat}</div>
+          </MotionPlay.Provider>
         </RecheckTick.Provider>
         {meeting && !cardId && (
           <aside className="meeting-side" aria-label="회의" data-testid="meeting-side">

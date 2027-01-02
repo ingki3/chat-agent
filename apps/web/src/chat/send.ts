@@ -135,6 +135,7 @@ export function sendEntry(qc: QueryClient, o: Outbox, key: string) {
     follow: async (r, ref: SendRef) => {
       const id = ref.target;
       markStartedHere(r.run.id);
+      o.runOf.set(ref.key, r.run.id);
       markFilesSent(qc, id, ref.fileIds, r.message.id);
       const shown = !o.get(ref.key);
       if (!shown && followsAnswer(qc.getQueryData<Run | null>(["active-run", id]), r.run, o.ended)) {
