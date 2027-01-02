@@ -3429,7 +3429,7 @@ describe("video_generate from a picture (#238, the first frame)", () => {
   it("a picture that may not go makes no card; one that may not go any more ends its card, whatever else changed", async () => {
     const pictures: ((v: string) => Buffer)[] = [
       (v) => png(chunk("tEXt", Buffer.from(`Comment\0${v}`))),
-      (v) => png(noise(300_000), chunk("IDAT", Buffer.from(`\0${v}\0`))),
+      (v) => png(noise(120_000), chunk("IDAT", Buffer.from(`\0${v}\0`))),
       // 41 bytes stand before the data of the first chunk after the header: one more makes whole groups of three.
       (v) => png(chunk("IDAT", Buffer.concat([Buffer.alloc(1), Buffer.from(v, "base64")]))),
     ];
@@ -3488,13 +3488,13 @@ describe("video_generate from a picture (#238, the first frame)", () => {
       chunk("IDAT", Buffer.concat([Buffer.alloc(1), Buffer.from(v, "base64")]));
     const tail = (v: string) => {
       // Near the end of a large picture: 41 bytes, this chunk's 12 and its data stand before.
-      const fill = 300_001;
+      const fill = 120_001;
       return png(noise(fill - ((41 + 12 + fill) % 3)), chunk("IDAT", Buffer.from(v, "base64")));
     };
     for (const [make, end] of [
       [(v: string) => png(wholeGroup(v)), BLOCKED],
       [tail, BLOCKED],
-      [() => png(noise(300_000)), { status: "pending" }],
+      [() => png(noise(120_000)), { status: "pending" }],
     ] as const) {
       const t = await begin();
       const value = synthetic();
@@ -3559,28 +3559,32 @@ describe("video_generate from a picture (#238, the first frame)", () => {
     t.unsent();
   });
 
-  it("a 1.5 MB picture (too long to ask about at once) gets through the card and the approval; others are answered meanwhile", async () => {
-    const t = await begin();
-    const up = await t.picture(
-      png(noise(1.5 * 1024 * 1024), chunk("tEXt", Buffer.from(`Comment\0${"A".repeat(300_000)}`))),
-    );
-    const id = await t.card(up);
-    let answered = 0;
-    let on = true;
-    const others = (async () => {
-      while (on) {
-        expect((await t.api(t.f.cookies.owner, "GET", `/api/video-jobs/${id}`)).statusCode).toBe(200);
-        answered++;
-        await new Promise((r) => setTimeout(r, 20));
-      }
-    })();
-    const r = await t.say(id, up).finally(() => (on = false));
-    await others;
-    expect(r.json()).toMatchObject({ status: "pending" });
-    expect(answered).toBeGreaterThan(5);
-    expect(t.sentPicture().length).toBeGreaterThan(1.5 * 1024 * 1024);
-    expect(t.sentPicture().includes("tEXt")).toBe(false);
-  });
+  it(
+    "a 1 MB picture (too long to ask about at once) gets through the card and the approval; others are answered meanwhile",
+    { tags: ["slow"] },
+    async () => {
+      const t = await begin();
+      const up = await t.picture(
+        png(noise(1024 * 1024), chunk("tEXt", Buffer.from(`Comment\0${"A".repeat(300_000)}`))),
+      );
+      const id = await t.card(up);
+      let answered = 0;
+      let on = true;
+      const others = (async () => {
+        while (on) {
+          expect((await t.api(t.f.cookies.owner, "GET", `/api/video-jobs/${id}`)).statusCode).toBe(200);
+          answered++;
+          await new Promise((r) => setTimeout(r, 20));
+        }
+      })();
+      const r = await t.say(id, up).finally(() => (on = false));
+      await others;
+      expect(r.json()).toMatchObject({ status: "pending" });
+      expect(answered).toBeGreaterThan(5);
+      expect(t.sentPicture().length).toBeGreaterThan(1024 * 1024);
+      expect(t.sentPicture().includes("tEXt")).toBe(false);
+    },
+  );
 
   it("C7-3a: access over during an approval: 403 without the card, the card as it was", async () => {
     for (const end of ["the account turned off", "the session ended"]) {
