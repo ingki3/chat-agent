@@ -1,3 +1,4 @@
+import type { ANSWER_CARDS } from "./answer-cards.js";
 import { PLACE_LIMITS } from "./places.js";
 import { VISUAL_LANGS } from "./visual/spec.js";
 import { WEB_IMAGE_LIMITS } from "./web-images.js";
@@ -9,8 +10,9 @@ import { WEB_IMAGE_LIMITS } from "./web-images.js";
  * checked by apps/server/test/answer-components.test.ts. The first entry is the map (#362), the second the finance
  * chart (#306, #402), the third the visual blocks (#265, #412), then the answer's pictures and the diagrams (#608).
  * Kept small on purpose: what the code can check, not the whole document. A message part, or a field of one that may be
- * left out, is a component's here or is in `NOT_COMPONENTS` with why (answer-catalog.test.ts); a card, a mark of the
- * text or a block goes into its place by a name that is here or in `CARDS_AND_MARKS` (`catalogued`).
+ * left out, or a field of the message itself that may be, is a component's here, a card's (`ANSWER_CARDS`,
+ * answer-cards.ts, #725) or is in `NOT_COMPONENTS` with why (answer-catalog.test.ts); a card, a mark of the text or a
+ * block goes into its place by a name that is here, in `ANSWER_CARDS` or in `TEXT_MARKS` (`catalogued`).
  */
 export const ANSWER_COMPONENT_CONVENTION = "v1";
 
@@ -430,14 +432,14 @@ export const ANSWER_COMPONENTS = [
 
 /**
  * The other message parts and the fields of one that may be left out — `part.field`, however deep, each by its own name —
- * with why they are no component (#608). answer-catalog.test.ts compares both lists with the message schema: a new part
- * or field is listed in one of them first.
+ * with why they are no component (#608), and the message's own fields that may be left out (`message.field`, #725).
+ * answer-catalog.test.ts compares the lists with the message schema: a new part or field is listed in one of them first.
  */
 export const NOT_COMPONENTS: Readonly<Record<string, string>> = {
   text: "글",
   "text.plain": "쓴 그대로 보이라는 표시",
   tool_call: "도구 사용 줄",
-  tool_result: "도구 사용 줄에 함께 보인다. 결과로 그리는 카드의 규약은 #267에서 정한다",
+  tool_result: "도구 사용 줄에 함께 보인다. 결과로 그리는 카드는 ANSWER_CARDS에 있다",
   "tool_result.isError": "실패 표시",
   citation_ref: "출처 표시",
   "citation_ref.label": "출처의 이름",
@@ -483,17 +485,14 @@ export const NOT_COMPONENTS: Readonly<Record<string, string>> = {
   "citation_note.citations.locator.charRange": "글자의 범위",
   "citation_note.unbacked": "출처 없는 번호라는 표시",
   "citation_note.units": "문단을 센 방법의 판",
-  research: "깊이 조사 카드. 규약은 #267에서 정한다",
-  "research.kind": "작업 카드가 깊이 조사인지 토론인지. 답변 구성 요소가 아님",
+  "research.kind": "깊이 조사 카드인지 토론 카드인지",
   reasoning: "밖으로 나가지 않는 파트",
+  "message.sendTag": "보내기 하나의 표시. 보낸 글이 목록에 두 번 보이지 않게 한다",
+  "message.replacedSendTags": "고친 글이 대신한 앞 판들의 보내기 표시",
 };
 
-/** The cards drawn from a tool's result and the marks of the text that are no component, with why (#608). */
-export const CARDS_AND_MARKS = {
-  "card.schedule": "예약 확인 카드. 규약은 #267에서 정한다",
-  "card.memory": "기억 확인 카드. 규약은 #267에서 정한다",
-  "card.video": "영상 만들기 카드. 규약은 #267에서 정한다",
-  "card.compose": "영상 합치기 카드. 규약은 #267에서 정한다",
+/** The marks of the text, which are no component, with why (#608). */
+export const TEXT_MARKS = {
   "md.positions": "보이는 것 없음(글의 위치)",
   "md.base": "글의 기본 모양(문단, 목록, 표, 링크, 코드)",
   "md.html": "글에 든 HTML을 글자로 보인다. 표 칸의 줄바꿈 포함",
@@ -505,12 +504,12 @@ export const CARDS_AND_MARKS = {
 
 /** What to do with a name that is in no list (#608), written here alone: what `catalogued` and answer-catalog.test.ts say. */
 export const listIt = <Others extends string>(others: Others) =>
-  `답변에 그림, 차트, 지도, 카드처럼 보이는 요소이면 규약(docs/decisions/answer-components.md)대로 ANSWER_COMPONENTS에 먼저 올리고, 요소가 아니면 packages/shared/src/answer-components.ts의 ${others}에 까닭을 한 줄 적는다.` as const;
+  `답변에 그림, 차트, 지도, 카드처럼 보이는 요소이면 규약(docs/decisions/answer-components.md)대로 ANSWER_COMPONENTS(상태가 바뀌거나 누르는 카드는 ANSWER_CARDS)에 먼저 올리고, 요소가 아니면 packages/shared/src/answer-components.ts의 ${others}에 까닭을 한 줄 적는다.` as const;
 
 /** The names a card, a mark or a block of an answer goes in by. */
-export type CatalogId = (typeof ANSWER_COMPONENTS)[number]["id"] | keyof typeof CARDS_AND_MARKS;
-type ListFirst<Name extends string> =
-  `목록에 없는 것: ${Name} — ${ReturnType<typeof listIt<"CARDS_AND_MARKS">>}`;
+export type CatalogId =
+  (typeof ANSWER_COMPONENTS)[number]["id"] | (typeof ANSWER_CARDS)[number]["id"] | keyof typeof TEXT_MARKS;
+type ListFirst<Name extends string> = `목록에 없는 것: ${Name} — ${ReturnType<typeof listIt<"TEXT_MARKS">>}`;
 declare const inCatalogue: unique symbol;
 /** A thing an answer draws that went through `catalogued`: nothing else makes one. */
 export type Catalogued<T> = { readonly item: T; readonly [inCatalogue]: true };

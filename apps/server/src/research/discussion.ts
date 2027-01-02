@@ -1,7 +1,10 @@
 import {
   DISCUSSION_LIMITS,
+  DiscussionAnswer,
+  DiscussionAsk,
   DiscussionPlan,
   DiscussionTurn,
+  received,
   RESEARCH_ENDED,
   type DiscussionJob,
   type MessagePart,
@@ -12,6 +15,7 @@ import { ArtifactError, type ArtifactStore } from "../artifacts/store.js";
 import type { ConversationStore } from "../conversations/store.js";
 import type { Db } from "../db/client.js";
 import { seoulDate } from "../instructions/assemble.js";
+import { scrubKnown } from "../secrets/known.js";
 import { SecretBlocked, storedJson } from "../secrets/serialized.js";
 import type { Clock } from "./clock.js";
 import { anySignal, pool } from "./concurrency.js";
@@ -21,10 +25,11 @@ import {
   discussionPlanTurn,
   parseDiscussionPlan,
   personTurn,
+  readAnswer,
+  readAsk,
   readClosing,
   readTurn,
   renderDiscussion,
-  ROUND_PROMPT,
   type DiscussionPromptId,
 } from "./discussion-text.js";
 import type { Live, RunCtx } from "./engine.js";
@@ -33,9 +38,9 @@ import type { DiscussionState, JobPatch, ResearchJobRow, ResearchStore } from ".
 
 /**
  * 토론 (#665, docs/decisions/discussion.md): the stages of a job of `kind: "discussion"`, run by the 깊이 조사 engine (its
- * deadline, its stop, its restart, its saves). `planning`: the plan, or one question back. `researching`: three rounds,
- * each person once per round, a round only once the one before it is over. `writing`: the closing, then the record
- * document, the card's message and `done` in one transaction. No step has a tool. Only a text whose step ended by itself
+ * deadline, its stop, its restart, its saves). `planning`: the plan, or one question back. `researching`: the first
+ * opinions, asking, answering and revising (#721), each person once per stage, a stage only once the one before it is
+ * over. `writing`: the closing, then the record document, the card's message and `done` in one transaction. No step has a tool. Only a text whose step ended by itself
  * is one: what a limit, an error or a stop cut off is not written (`missing`). A page is told of nothing that is not
  * saved.
  */
@@ -70,8 +75,13 @@ export function discussionPlanOf(row: Pick<ResearchJobRow, "plan">): DiscussionP
 export function discussionStateOf(row: Pick<ResearchJobRow, "state">): DiscussionState {
   const s = json(row.state) as Partial<DiscussionState> | null;
   const turns = DiscussionTurn.array().safeParse(s?.turns);
+  const asks = DiscussionAsk.array().safeParse(s?.asks);
+  const answers = DiscussionAnswer.array().safeParse(s?.answers);
+  const talked = asks.success && answers.success;
   return {
     turns: turns.success ? turns.data : [],
+    asks: talked ? asks.data : null,
+    answers: talked ? answers.data : null,
     closing: s?.closing === true,
     document: s?.document === true,
   };
@@ -84,9 +94,9 @@ const json = (text: string | null): unknown => {
   }
 };
 
-/** Everyone's three texts, in the order they are read, none written yet. */
+/** Everyone's texts, in the order they are read, none written yet. */
 export const firstState = (plan: DiscussionPlan): DiscussionState => ({
-  turns: ([1, 2, 3] as const).flatMap((round) =>
+  turns: ([1, 3] as const).flatMap((round) =>
     plan.people.map((p): DiscussionTurn => ({
       person: p.id,
       round,
@@ -97,6 +107,8 @@ export const firstState = (plan: DiscussionPlan): DiscussionState => ({
       objection: "",
     })),
   ),
+  asks: plan.people.map((p) => ({ person: p.id, status: "waiting", parts: [] })),
+  answers: plan.people.map((p) => ({ person: p.id, status: "waiting", parts: [] })),
   closing: false,
   document: false,
 });
@@ -108,6 +120,7 @@ export const firstState = (plan: DiscussionPlan): DiscussionState => ({
 function material(row: ResearchJobRow | undefined) {
   const plan = row && discussionPlanOf(row);
   if (!plan) throw new Error("the discussion is gone");
+  const { turns, asks, answers } = discussionStateOf(row);
   const masked = storedJson({
     question: row.question,
     clarify:
@@ -115,7 +128,9 @@ function material(row: ResearchJobRow | undefined) {
         ? { question: row.clarifyQuestion, answer: row.clarifyAnswer }
         : null,
     plan,
-    turns: discussionStateOf(row).turns,
+    turns,
+    asks: asks ?? [],
+    answers: answers ?? [],
   });
   if (!masked.ok) throw new SecretBlocked();
   return masked.value;
@@ -171,14 +186,17 @@ export class Discussion {
     this.h.fail(row.id, "plan_failed", live);
   }
 
-  /** The three rounds. */
+  /** The four stages before the closing. */
   async talk(row: ResearchJobRow, live: Live): Promise<void> {
     const { clock } = this.h;
     const plan = discussionPlanOf(row);
     if (!plan || row.deadlineAt === null) return this.h.fail(row.id, "runtime_error", live);
     const state = discussionStateOf(row);
+    const { turns, asks, answers } = state;
+    // Approved before people asked each other (#721): it cannot go on as it was begun. What was written stays.
+    if (!asks || !answers) return this.h.fail(row.id, "server_restart", live);
     // A restart: what was being written is written again from its start; what is saved stays as it is.
-    for (const t of state.turns) if (t.status === "running") t.status = "waiting";
+    for (const t of [...turns, ...asks, ...answers]) if (t.status === "running") t.status = "waiting";
     const end = row.deadlineAt - DISCUSSION_LIMITS.closingMs;
     const halt = new AbortController();
     const signal = anySignal(live.abort.signal, halt.signal, live.cap!.signal);
@@ -190,7 +208,14 @@ export class Discussion {
       halt.abort();
     };
     let firstError: ResearchErrorCode | undefined;
-    const write = async (t: DiscussionTurn): Promise<void> => {
+    type Text = { person: string; status: DiscussionTurn["status"] };
+    type Stage = "first" | "ask" | "answer" | "revise";
+    /** `read`: what is kept of a finished answer, all of it at once; undefined: nothing was written. */
+    const write = async <T extends Text>(
+      stage: Stage,
+      t: T,
+      read: (text: string) => Partial<T> | undefined,
+    ): Promise<void> => {
       if (live.abort.signal.aborted || broken) return;
       let r: StepResult | undefined;
       const left = end - clock.now();
@@ -203,34 +228,64 @@ export class Discussion {
         if (!save()) return stop("runtime_error");
         r = await this.h.step(row, ctx, {
           // Its start in the name: written again after a restart, it is another run — its usage is added, not replaced.
-          name: `${t.round}:${t.person}:${clock.now()}`,
-          prompt: ROUND_PROMPT[t.round],
-          text: () => personTurn(material(this.h.store.get(row.id)), t.person, t.round),
+          name: `${stage}:${t.person}:${clock.now()}`,
+          prompt: stage,
+          text: () => personTurn(material(this.h.store.get(row.id)), t.person, stage),
           ms: Math.min(DISCUSSION_LIMITS.turnMs, left),
           signal,
         });
         // Stopped, or the server is going: nothing is kept of it.
         if (live.abort.signal.aborted || (broken && r.ended !== "done")) return;
       }
-      const kept = r?.ended === "done" ? readTurn(r.text, t.round) : undefined;
+      const kept = r?.ended === "done" ? read(r.text) : undefined;
       Object.assign(t, kept ?? {}, { status: kept ? "done" : "missing" });
-      if (t.round === 1) firstError ??= r?.error;
+      if (stage === "first") firstError ??= r?.error;
       if (!save()) stop("runtime_error");
     };
-    for (const round of [1, 2, 3] as const) {
-      const waiting = state.turns.filter((t) => t.round === round && t.status === "waiting");
-      await pool(waiting, DISCUSSION_LIMITS.concurrency, write);
-      if (live.abort.signal.aborted) return;
-      if (broken) return this.h.fail(row.id, broken, live);
-      if (round !== 1) continue;
-      const has = new Set(
-        state.turns.filter((t) => t.round === 1 && t.status === "done").map((t) => t.person),
+    /** Everyone's text of a stage; whether the job goes on after it. */
+    const run = async <T extends Text>(
+      stage: Stage,
+      list: T[],
+      read: (text: string, t: T) => Partial<T> | undefined,
+    ): Promise<boolean> => {
+      const waiting = list.filter((t) => t.status === "waiting");
+      await pool(waiting, DISCUSSION_LIMITS.concurrency, (t) => write(stage, t, (text) => read(text, t)));
+      if (!live.abort.signal.aborted && broken) this.h.fail(row.id, broken, live);
+      return !live.abort.signal.aborted && !broken;
+    };
+    const round = (n: 1 | 3) => turns.filter((t) => t.round === n);
+    if (!(await run("first", round(1), (text) => readTurn(text, 1)))) return;
+    const has = new Set(
+      round(1)
+        .filter((t) => t.status === "done")
+        .map((t) => t.person),
+    );
+    if (has.size < DISCUSSION_LIMITS.minFirst) return this.h.fail(row.id, firstError ?? "no_findings", live);
+    // Who has no first opinion writes nothing later either, and is asked nothing.
+    for (const t of [...asks, ...answers, ...round(3)]) if (!has.has(t.person)) t.status = "missing";
+    const out = new Set(plan.people.map((p) => p.id).filter((id) => !has.has(id)));
+
+    // What is asked and answered is told apart here, once, and saved so: what is stored is never read for it again.
+    const asked = await run("ask", asks, (text, t) => {
+      // The names as the writer was given them: the plan as it is saved by now.
+      const now = discussionPlanOf(this.h.store.get(row.id) ?? row) ?? plan;
+      const people = now.people.map((p) => ({ id: p.id, name: scrubKnown(p.name) }));
+      const parts = readAsk(text, t.person, people, out);
+      return parts && { parts };
+    });
+    if (!asked) return;
+    // Nobody asked them anything: nothing to write.
+    for (const t of answers)
+      if (t.status === "waiting" && !received(asks, t.person).mine.length) t.status = "done";
+    const answered = await run("answer", answers, (text, t) => {
+      const parts = readAnswer(
+        text,
+        received(asks, t.person).mine.map((q) => q.id),
       );
-      if (has.size < DISCUSSION_LIMITS.minFirst)
-        return this.h.fail(row.id, firstError ?? "no_findings", live);
-      // Who has no first thought writes nothing later either.
-      for (const t of state.turns) if (!has.has(t.person)) t.status = "missing";
-    }
+      return parts && { parts };
+    });
+    if (!answered) return;
+    if (!(await run("revise", round(3), (text) => readTurn(text, 3)))) return;
     this.h.save(row.id, { status: "writing", state }, ["researching"], live);
   }
 
@@ -242,6 +297,8 @@ export class Discussion {
     const plan = discussionPlanOf(row);
     if (!plan || row.deadlineAt === null) return this.h.fail(row.id, "runtime_error", live);
     const state = discussionStateOf(row);
+    // As `talk`: approved before #721.
+    if (!state.asks) return this.h.fail(row.id, "server_restart", live);
     const now = this.h.clock.now();
     const left = row.deadlineAt - DISCUSSION_LIMITS.wrapUpMs - now;
     let closing: string | undefined;
@@ -326,12 +383,15 @@ export class Discussion {
 
 /**
  * A 토론 as the API shows it — reading it, its live stream and every action's answer alike. Only what is named here
- * goes out; a text still being written when the job ended is one that was not written.
+ * goes out; a text still being written when the job ended is one that was not written, and one that was not begun is
+ * told as that: how far it came is seen in it.
  */
 export function toDiscussionJob(row: ResearchJobRow, opts: { owned: boolean; open: boolean }): DiscussionJob {
   const plan = discussionPlanOf(row);
   const state = discussionStateOf(row);
   const ended = RESEARCH_ENDED.has(row.status);
+  const shown = <T extends { status: DiscussionTurn["status"] }>(list: T[]) =>
+    list.map((t) => ({ ...t, status: ended && t.status === "running" ? ("missing" as const) : t.status }));
   return {
     kind: "discussion",
     id: row.id,
@@ -341,10 +401,9 @@ export function toDiscussionJob(row: ResearchJobRow, opts: { owned: boolean; ope
     question: row.question,
     clarify: row.clarifyQuestion ? { question: row.clarifyQuestion, answer: row.clarifyAnswer } : null,
     plan,
-    turns: state.turns.map((t) => ({
-      ...t,
-      status: ended && t.status !== "done" ? "missing" : t.status,
-    })),
+    turns: shown(state.turns),
+    asks: state.asks && shown(state.asks),
+    answers: state.answers && shown(state.answers),
     closing: state.closing,
     document: state.document,
     errorCode: (row.errorCode as ResearchErrorCode | null) ?? null,

@@ -3591,9 +3591,9 @@ Enter(또는 보내기)를 누르면 입력창이 **바로** 비고, 메시지�
 - **앱이 하지 않는 것:** 모델이 자료에서 숫자를 잘못 옮겼는지, 자료의 끝 값과 합계가 같은지는 대조하지 않는다. 새 종류가 생기기 전에 열어 둔 탭은 코드와 "지원하지 않는 차트 종류"를 보이고, 새로 고치면 그린다.
 - **확인:** `pnpm vitest run packages/shared/test/visual-waterfall.test.ts packages/shared/test/visual-heatmap.test.ts packages/shared/test/visual-dumbbell.test.ts packages/shared/test/visual-golden.test.ts packages/shared/test/visual-unit.test.ts apps/server/test/visual-blocks-runs.test.ts apps/server/test/artifact-deck.test.ts`, `pnpm e2e e2e/visual.spec.ts --project desktop --project mobile`(두 프로젝트를 적지 않으면 다른 시험까지 함께 돈다). 앞의 아홉 종류나 폭포, 히트맵을 일부러 바꾸면 `visual-golden.test.ts`의 고정값도 함께 고친다.
 
-## 61. 토론 (#665)
+## 61. 토론 (#665, #721)
 
-주제를 글로 적으면 네 사람(3~5명)이 따로 쓰고, 서로 따지고, 고쳐 쓴 뒤 진행자가 정리한다(PRD FR-18, 설계 `docs/decisions/discussion.md`). 깊이 조사(§50)와 같은 엔진, 권한, 알림을 쓴다. **처음에는 꺼져 있다.**
+주제를 글로 적으면 네 사람(3~5명)이 첫 의견을 따로 쓰고, 서로 묻고 답하고, 고쳐 쓴 뒤 진행자가 정리한다(PRD FR-18, 설계 `docs/decisions/discussion.md`). 깊이 조사(§50)와 같은 엔진, 권한, 알림을 쓴다. **처음에는 꺼져 있다.**
 
 ### 61.1 켜기와 끄기
 
@@ -3613,9 +3613,11 @@ Enter(또는 보내기)를 누르면 입력창이 **바로** 비고, 메시지�
 
 **토론을 쓴 뒤에는 토론이 없던 버전으로 되돌리지 않는다.** 문제가 생기면 위의 방법으로 토론만 끈다.
 
+**묻고 답하는 토론(#721)을 쓴 뒤에는 첫 판(#665)으로도 되돌리지 않는다.** 이때도 토론만 끈다. #721을 설치하기 전에 도는 토론이 없는지 본다(카드가 "토론하는 중이에요"나 "정리하는 중이에요"가 아닌지). 첫 판에서 승인해 돌던 토론은 설치 뒤 "서버 재시작으로 중단됐어요"로 끝나고, 쓴 글은 카드에 남는다. 승인을 기다리던 카드는 그대로 이어진다.
+
 ### 61.2 한도와 재시작
 
-- 승인부터 15분, 글 하나 3분, 동시에 셋까지. 한 사람에게 깊이 조사와 합쳐 하나만 돈다. 네 사람이면 계획을 빼고 모델을 13번 부른다.
+- 승인부터 15분, 글 하나 3분, 동시에 셋까지. 한 사람에게 깊이 조사와 합쳐 하나만 돈다. 계획을 빼고 모델을 많아야 사람 수×4+1번 부른다(네 사람이면 17번). 도는 중에 서버가 다시 시작하면 쓰던 글을 다시 쓰므로 그만큼 더 부른다. 질문을 받지 않은 사람은 답하기에서 부르지 않는다. 질문은 한 사람이 세 개, 답은 한 사람이 여섯 개까지다.
 - 서버가 다시 시작하면 저장된 글은 그대로 두고 쓰던 글부터 다시 쓴다. 꺼져 있던 시간도 15분에 든다.
 - 사용량은 관리자 → 사용량에 `토론`으로 따로 쌓인다. 알림은 설정 → 알림 → 깊이 조사 알림의 두 줄이 함께 정한다.
 - 확인: `pnpm vitest run apps/web/test/discussion-card.test.ts apps/server/test/discussion.test.ts`, `pnpm e2e e2e/discussion.spec.ts --project desktop --project mobile`(시험 서버는 켜고 띄운다. 모델은 가짜).

@@ -449,10 +449,12 @@ const SEGMENT = accepts(
 
 /**
  * A research checkpoint's body text (`JobState`): questions, notes' claims, quotes, titles and places, the outline. A
- * 토론's (`DiscussionState`, #665): each text's four fields.
+ * 토론's (`DiscussionState`, #665): each text's four fields, and the words alone of what was asked and answered (#721).
  */
 const STATE_FREE: Free = {
   turns: [{ line: "text", body: "text", changed: "text", objection: "text" }],
+  asks: [{ parts: [{ text: "text" }] }],
+  answers: [{ parts: [{ text: "text" }] }],
   questions: [
     {
       question: "text",

@@ -4,8 +4,8 @@ import type { FakeStep } from "./fake.js";
 /**
  * 토론 (#665) as the FakeRuntime answers it — the server tests and the e2e run (FAKE_RUNTIME=1). Each step is told by
  * its turn's first line (`DISCUSSION_MARK`). Of the topic's words: "모호" asks one question back first; "느린 토론" makes
- * each text take a second; "정리 없이" leaves the closing out; a person whose text a page shows cut off or unlabelled —
- * "비용을 보는 사람" writes neither `바꾼 것` nor `남는 반대`.
+ * each text take a second; "정리 없이" leaves the closing out. Who does what a page is to show: "비용을 보는 사람" writes
+ * neither `달라진 점` nor `남는 반대`, "시간을 보는 사람" asks two, "자리를 보는 사람" nobody, "반대하는 사람" stays.
  */
 export const DISCUSSION_FIXTURE = {
   title: "작은 부엌을 넓게 쓰기",
@@ -16,12 +16,13 @@ export const DISCUSSION_FIXTURE = {
     { name: "반대하는 사람", care: "지금 그대로 두는 것의 좋은 점", against: true },
   ],
   closing:
-    "## 모인 곳\n\n- 조리대를 비우는 것부터 한다.\n\n## 갈린 곳\n\n- 새 선반을 살지 말지.\n\n## 고를 때 볼 것\n\n- 얼마나 오래 살 집인가.\n\n## 아직 모르는 것\n\n- 벽이 선반을 버티는지.",
+    "## 의견이 어떻게 움직였나\n\n- 시간을 보는 사람은 순서를 바꿨다.\n\n## 모인 곳\n\n- 조리대를 비우는 것부터 한다.\n\n## 남은 갈림\n\n- 새 선반을 살지 말지.\n\n## 고를 때 볼 것\n\n- 얼마나 오래 살 집인가.",
 } as const;
 
+const SAYS = { first: "첫 의견이에요", ask: "질문이에요", answer: "답이에요", revise: "고쳐 쓴 의견이에요" };
 /** One text of a fixture person, as its tests look for it. */
-export const fixtureText = (name: string, round: 1 | 2 | 3) =>
-  `${name}의 ${["", "첫 생각이에요", "따지는 글이에요", "고쳐 쓴 생각이에요"][round]}. 조리대를 먼저 비워요.`;
+export const fixtureText = (name: string, stage: keyof typeof SAYS) =>
+  `${name}의 ${SAYS[stage]}. 조리대를 먼저 비워요.`;
 
 export function discussionSteps(t: string): FakeStep[] | undefined {
   const usage: FakeStep = { usage: { inputTokens: 100, outputTokens: 30, costUsd: 0.0002 } };
@@ -34,18 +35,35 @@ export function discussionSteps(t: string): FakeStep[] | undefined {
   const slow: FakeStep[] = /느린 토론/.test(t) ? [{ delayMs: 1000 }] : [];
   if (t.startsWith(DISCUSSION_MARK.close))
     return /정리 없이/.test(t) ? [...slow, usage] : [...slow, { text: DISCUSSION_FIXTURE.closing }, usage];
-  const round = ([1, 2, 3] as const).find((n) =>
-    t.startsWith(DISCUSSION_MARK[({ 1: "first", 2: "argue", 3: "revise" } as const)[n]]),
-  );
-  if (!round) return undefined;
+  const stage = (["first", "ask", "answer", "revise"] as const).find((s) => t.startsWith(DISCUSSION_MARK[s]));
+  if (!stage) return undefined;
   const name = /^너의 이름: (.+)$/m.exec(t)?.[1] ?? "";
-  const notes =
-    round === 3 && name !== DISCUSSION_FIXTURE.people[0].name
-      ? [`바꾼 것: ${name}이 순서를 바꿨어요.`, `남는 반대: ${name}은 선반을 사는 데 반대해요.`]
-      : [];
-  return [
-    ...slow,
-    { text: [fixtureText(name, round), "", ...notes, `한 줄: ${name}의 ${round}번째 한 줄`].join("\n") },
-    usage,
-  ];
+  const [cost, time, space, against] = DISCUSSION_FIXTURE.people.map((p) => p.name);
+  const says = fixtureText(name, stage);
+  const write = {
+    first: () => [says, "", `한 줄: ${name}의 처음 한 줄`],
+    ask: () =>
+      name === space
+        ? ["물을 것이 없어요."]
+        : // The names it is given to ask, as they are to be written.
+          [...t.matchAll(/^(@.+: )$/gm)].slice(0, name === time ? 2 : 1).map((m) => m[1] + says),
+    answer: () => {
+      const asked = [...t.matchAll(/^질문 (\d+) \(/gm)].map((m) => m[1]);
+      return asked.length > 1 ? asked.map((n) => `답 ${n}: ${says}`) : [says];
+    },
+    revise: () => [
+      says,
+      "",
+      ...(name === cost
+        ? []
+        : [
+            name === against
+              ? "달라진 점: 없음. 바꿀 말은 없었어요."
+              : `달라진 점: @${cost}의 말에 순서를 바꿨어요.`,
+            `남는 반대: ${name}은 선반을 사는 데 반대해요.`,
+          ]),
+      `한 줄: ${name}의 지금 한 줄`,
+    ],
+  };
+  return [...slow, { text: write[stage]().join("\n") }, usage];
 }

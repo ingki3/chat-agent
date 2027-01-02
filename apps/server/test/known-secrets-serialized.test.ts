@@ -415,7 +415,7 @@ describe("hand-serialized JSON columns, held to their structure (C1, C6, P1-1)",
     expect(state.questions[0]!.found[0]!.claim).toContain("뒷말");
   });
 
-  it("a 토론's plan and checkpoint (#665): the names, what they care about and each text's four fields masked, by a write and by the clean-up alike", async () => {
+  it("a 토론's plan and checkpoint (#665): the names, what they care about, each text's four fields and each part asked and answered (#721) masked, by a write and by the clean-up alike", async () => {
     const texts = {
       line: `줄 ${RAWS}`,
       body: `글 ${RAWS}`,
@@ -440,7 +440,36 @@ describe("hand-serialized JSON columns, held to their structure (C1, C6, P1-1)",
       changed: "",
       objection: "",
     };
-    const state: DiscussionState = { turns: [turn, other], closing: true, document: true };
+    const asks = (masked: string): DiscussionState["asks"] => [
+      {
+        person: "p1",
+        status: "done",
+        parts: [
+          { to: [], text: "그대로인 글" },
+          { to: ["p2"], text: masked },
+        ],
+      },
+      { person: "p2", status: "missing", parts: [] },
+    ];
+    const answers = (masked: string): DiscussionState["answers"] => [
+      { person: "p1", status: "done", parts: [] },
+      {
+        person: "p2",
+        status: "done",
+        parts: [
+          { q: "p1-2", text: masked },
+          { q: null, text: "그대로인 글" },
+        ],
+      },
+    ];
+    const words = `@둘: ${RAWS} 뒷말`;
+    const state: DiscussionState = {
+      turns: [turn, other],
+      asks: asks(words),
+      answers: answers(words),
+      closing: true,
+      document: true,
+    };
     const { app, store, id, read } = await job();
     const masked = () => {
       const row = read();
@@ -460,6 +489,10 @@ describe("hand-serialized JSON columns, held to their structure (C1, C6, P1-1)",
         expect(s.turns[0]![k]).toContain(KNOWN_PLACEHOLDER);
         expect(s.turns[0]![k].slice(0, 2)).toBe(texts[k].slice(0, 2));
       }
+      // The words alone: whose they are and what they answer is to the letter as it was.
+      const text = s.asks![0]!.parts[1]!.text;
+      expect(text).toMatch(/^@둘: .*\[숨김\].* 뒷말$/s);
+      expect([s.asks, s.answers]).toEqual([asks(text), answers(text)]);
     };
     // Stored before the values are known, then masked where it is.
     store.update(id, { plan, state });
