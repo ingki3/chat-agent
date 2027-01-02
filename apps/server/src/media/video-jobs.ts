@@ -132,6 +132,11 @@ export type VideoNotify = {
 const FRAME_HINT =
   "첫 장면은 이 대화의 png·jpg·webp 그림(4MB 이하) 하나만 쓸 수 있어요. 웹에서 가져온 그림은 쓸 수 없어요. file_list의 fileId를 쓰세요.";
 
+/** #763: how often the first frame is checked, at most, while its card is made. */
+const FRAME_CHECKS = 3;
+const STILL_GROWING =
+  "그림을 확인하는 동안 확인할 목록이 계속 늘어 영상 카드를 만들지 못했어요. 비용은 나가지 않았어요. 잠시 뒤 다시 부탁해 주세요.";
+
 type Limits = {
   cardTtlMs: number;
   deadlineMs: number;
@@ -495,15 +500,16 @@ export class VideoJobs {
     if (loaded && !picture) throw new ToolError("media_reference_invalid", NOT_UPRIGHT);
     const plan = planVideo(record, { ...input, firstFrame: picture }, settings.videoDefaultSec);
     if (isPlanError(plan)) throw new ToolError(plan.code, "hint" in plan ? plan.hint : undefined);
-    const checked =
-      loaded &&
-      (await this.checkPicture(
-        loaded.original,
-        this.bodyOf({ model, prompt: input.prompt, ...plan }, picture),
-      ));
-    if (checked?.grew()) throw new ToolError("media_changed");
-    if (checked?.answer === "found") throw new ToolError("media_secret_blocked");
-    if (checked?.answer === "unchecked") throw new ToolError("media_reference_invalid", UNCHECKED);
+    const body = loaded && this.bodyOf({ model, prompt: input.prompt, ...plan }, picture);
+    // #763: what passed is checked again, with the new list, only when the list grew meanwhile (another answer began).
+    for (let n = 1; loaded && body; n++) {
+      const { answer, grew } = await this.checkPicture(loaded.original, body);
+      if (answer === "found") throw new ToolError("media_secret_blocked");
+      if (answer === "unchecked") throw new ToolError("media_reference_invalid", UNCHECKED);
+      if (!grew()) break; // no `await` from here to the card
+      if (!alive()) throw new ToolError("media_cancelled");
+      if (n === FRAME_CHECKS) throw new ToolError("media_changed", STILL_GROWING);
+    }
     if (frame && loaded && !this.stillUsable(scope, frame, loaded.sha256))
       throw new ToolError("media_reference_invalid", FRAME_HINT);
     // The admin may have changed something meanwhile.

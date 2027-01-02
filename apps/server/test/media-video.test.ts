@@ -3570,14 +3570,197 @@ describe("video_generate from a picture (#238, the first frame)", () => {
   it("C3, C4-5: what changes while a card is being made: no card", async () => {
     const t = await begin();
     const up = await t.picture();
+    // #763: the list alone grew — the picture is checked again with the new one, and the card is made.
     whileChecking(() => knownSecrets.add(synthetic(), { fresh: true }));
-    expect(await t.propose(up)).toMatchObject({ ok: false, code: "media_changed" });
+    expect(await t.propose(up)).toMatchObject({ ok: true });
+    expect(t.cards()).toBe(1);
+    t.db.$client.prepare("DELETE FROM video_jobs").run();
     whileChecking(() => void t.hide(up));
     expect(await t.propose(up)).toMatchObject({ ok: false, code: "media_reference_invalid" });
     const lost = await t.picture();
     whileChecking(() => t.lose(lost));
     expect(await t.propose(lost)).toMatchObject({ ok: false, code: "media_reference_invalid" });
     expect(t.cards()).toBe(0);
+  });
+
+  describe("#763: the list grows while a card is being made — checked again with the new one", () => {
+    /** Runs `act` during every check of a picture, with its number (1 is the first); the spy counts them. */
+    const eachCheck = (act: (n: number) => void) => {
+      const proto = VideoJobs.prototype as unknown as { checkPicture: (...a: unknown[]) => Promise<unknown> };
+      const real = proto.checkPicture;
+      let n = 0;
+      return vi.spyOn(proto, "checkPicture").mockImplementation(function (this: unknown, ...a) {
+        const checking = real.apply(this, a); // its list is taken here
+        act(++n);
+        return checking;
+      });
+    };
+    const grow = () => knownSecrets.add(synthetic(), { fresh: true });
+    /** Whole groups of three before the data: there only once the picture is written as text for the request. */
+    const grouped = (v: string) =>
+      png(chunk("IDAT", Buffer.concat([Buffer.alloc(1), Buffer.from(v, "base64")])));
+    const BUSY = {
+      ok: false,
+      code: "media_changed",
+      hint: expect.stringContaining("잠시 뒤 다시 부탁해 주세요"),
+    };
+    const SECRET = { ok: false, code: "media_secret_blocked" };
+
+    it("C1: grown in the first check, or in the first two: a card, after one check more than that", async () => {
+      const t = await begin();
+      const up = await t.picture();
+      for (const times of [0, 1, 2]) {
+        const checks = eachCheck((n) => n <= times && grow());
+        const made = await t.propose(up);
+        expect(made, `grown ${times} times`).toMatchObject({
+          ok: true,
+          output: { status: "awaiting_approval", firstFrameFileId: up },
+        });
+        expect(checks).toHaveBeenCalledTimes(times + 1);
+        checks.mockRestore();
+        expect(t.cards()).toBe(times + 1);
+      }
+      t.unsent();
+    });
+
+    it("C2: grown in all three: no card, why, and the answer's count of videos as it was", async () => {
+      const t = await begin();
+      const { settings } = t.app.media!;
+      settings.set({ ...settings.get(), perRunLimits: { ...settings.get().perRunLimits, video: 1 } });
+      const up = await t.picture();
+      const scope = await t.scopeOf(t.conv);
+      const ask = () => t.app.media!.tools.run("video", scope, { prompt: "x", firstFrameFileId: up });
+      const checks = eachCheck(grow);
+      const refused = await ask();
+      expect(refused).toMatchObject(BUSY);
+      expect((refused as { hint: string }).hint).not.toContain("관리자");
+      expect(checks).toHaveBeenCalledTimes(3);
+      expect(t.cards()).toBe(0);
+      t.unsent();
+      checks.mockRestore();
+      // The same answer's one video is still there, and is the only one.
+      expect(await ask()).toMatchObject({ ok: true });
+      expect(await ask()).toMatchObject({ ok: false, code: "media_quota" });
+      expect(t.cards()).toBe(1);
+    });
+
+    it("C3: what came meanwhile is in the picture or the prompt: refused, in whichever check it is seen", async () => {
+      const t = await begin();
+      for (const at of [1, 2]) {
+        const v = synthetic();
+        const inBytes = await t.picture(png(chunk("tEXt", Buffer.from(`Comment\0${v}`))));
+        const inRequest = await t.picture(grouped(v));
+        const plain = await t.picture();
+        for (const [fileId, prompt] of [
+          [inBytes, "x"],
+          [inRequest, "x"],
+          [plain, `글 ${v}`],
+        ] as const) {
+          const checks = eachCheck((n) => {
+            if (n < at) grow();
+            if (n === at) knownSecrets.add(v, { fresh: true });
+          });
+          const input = { prompt, firstFrameFileId: fileId };
+          const refused = await t.app.media!.tools.run("video", await t.scopeOf(t.conv), input);
+          expect(refused, `${at} ${prompt === "x"}`).toMatchObject(SECRET);
+          expect(JSON.stringify(refused)).not.toContain(v);
+          expect(checks).toHaveBeenCalledTimes(at + 1);
+          checks.mockRestore();
+          knownSecrets.remove(v);
+        }
+      }
+      expect(t.cards()).toBe(0);
+      t.unsent();
+    });
+
+    it("C3: a refusal ends it there, whatever the list is by then: no second check", async () => {
+      const t = await begin();
+      const v = synthetic();
+      const marked = await t.picture(grouped(v));
+      const noisy = await t.picture(png(noise(300_000)));
+      const long = "가".repeat(16_384);
+      for (const [fileId, value, told] of [
+        [marked, v, SECRET],
+        [
+          noisy,
+          long,
+          { code: "media_reference_invalid", hint: expect.stringContaining("끝까지 확인하지 못해") },
+        ],
+      ] as const) {
+        knownSecrets.add(value, { fresh: true });
+        const checks = eachCheck(() => {
+          grow();
+          knownSecrets.remove(value);
+        });
+        try {
+          expect(await t.propose(fileId)).toMatchObject(told);
+        } finally {
+          knownSecrets.remove(value);
+        }
+        expect(checks).toHaveBeenCalledTimes(1);
+        checks.mockRestore();
+      }
+      expect(t.cards()).toBe(0);
+    });
+
+    it("C4: stopped while it is checked: no card, and no check after that", async () => {
+      const t = await begin();
+      const up = await t.picture();
+      for (const at of [1, 2, 3]) {
+        const stop = new AbortController();
+        const checks = eachCheck((n) => {
+          grow();
+          if (n === at) stop.abort();
+        });
+        const input = { prompt: "x", firstFrameFileId: up };
+        const stopped = await t.app.media!.tools.run("video", await t.scopeOf(t.conv), input, {
+          signal: stop.signal,
+        });
+        expect(stopped, `in check ${at}`).toMatchObject({ ok: false, code: "media_cancelled" });
+        expect(checks).toHaveBeenCalledTimes(at);
+        checks.mockRestore();
+      }
+      // In the last check, the list as it was.
+      const stop = new AbortController();
+      eachCheck((n) => (n === 1 ? grow() : stop.abort()));
+      const input = { prompt: "x", firstFrameFileId: up };
+      expect(
+        await t.app.media!.tools.run("video", await t.scopeOf(t.conv), input, { signal: stop.signal }),
+      ).toMatchObject({ ok: false, code: "media_cancelled" });
+      expect(t.cards()).toBe(0);
+    });
+
+    it("C4: the settings, the key or the picture changed in any check: no card, told as before", async () => {
+      const t = await begin();
+      const { settings, keys } = t.app.media!;
+      const mark = keys.mark.bind(keys);
+      let another = false;
+      vi.spyOn(keys, "mark").mockImplementation(() => (another ? "another" : mark()));
+      const ADMIN = { ok: false, code: "media_changed", hint: expect.stringContaining("관리자") };
+      const GONE = { ok: false, code: "media_reference_invalid" };
+      for (const at of [1, 2, 3])
+        for (const [what, told, change] of [
+          ["saved", ADMIN, () => settings.set({ ...settings.get() })],
+          ["another key", ADMIN, () => (another = true)],
+          ["hidden", GONE, (id: string) => t.hide(id)],
+          ["file gone", GONE, (id: string) => t.lose(id)],
+        ] as const) {
+          const up = await t.picture();
+          const scope = await t.scopeOf(t.conv);
+          const checks = eachCheck((n) => {
+            if (n < 3) grow();
+            if (n === at) change(up);
+          });
+          const r = await t.app.media!.tools.run("video", scope, { prompt: "x", firstFrameFileId: up });
+          expect(r, `${what} in check ${at}`).toMatchObject(told);
+          expect(checks).toHaveBeenCalledTimes(3);
+          checks.mockRestore();
+          another = false;
+          t.db.$client.prepare("UPDATE messages SET active = 1").run();
+        }
+      expect(t.cards()).toBe(0);
+      t.unsent();
+    });
   });
 
   it("C4-5: the picture and the card are looked at once more at the approval: nothing is sent", async () => {
