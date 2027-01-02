@@ -70,3 +70,11 @@ export function durationText(job: Pick<ComposeJob, "durationSec" | "status">): s
   if (job.durationSec > 0) return secondsText(job.durationSec);
   return COMPOSE_ENDED.has(job.status) ? "확인할 수 없음" : "계산 중";
 }
+
+/** The card's subtitle line: a track of their own, drawn into the picture (`burned`: to come, done or not), or none. */
+export function subtitlesText(job: Pick<ComposeJob, "subtitles" | "burned" | "status">): string {
+  if (job.subtitles) return "있음 (켜고 끌 수 있어요)";
+  if (!job.burned) return "없음";
+  if (job.status === "done") return "화면에 새김 (끌 수 없어요)";
+  return job.status === "failed" ? "화면에 새기지 못함" : "화면에 새길 예정 (끌 수 없어요)";
+}

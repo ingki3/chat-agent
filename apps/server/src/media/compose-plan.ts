@@ -2,6 +2,7 @@ import path from "node:path";
 import {
   COMPOSE_LIMITS,
   composeFrame,
+  nameKey,
   type ComposeTimeline,
   type FileKind,
   type MediaToolCode,
@@ -241,6 +242,12 @@ export const isPlanError = (p: unknown): p is PlanError =>
 const err = (code: MediaToolCode, hint: string): PlanError => ({ code, hint });
 const frames = (sec: number) => Math.round(sec * FPS);
 
+/** Whether a subtitle's text shows anything. */
+export const seen = (raw: string) => nameKey(cueText(raw)) !== "";
+/** The subtitles that count, by their number: with `burnSubtitles` not those that show nothing. */
+const cuesOf = (t: ComposeTimeline) =>
+  [...(t.subtitles ?? []).entries()].filter(([, s]) => !t.burnSubtitles || seen(s.text));
+
 /**
  * What can be judged from the timeline alone, before any file is touched (the tool's first answer): a transition on
  * the last clip, a trim that ends before it starts, subtitles out of order or overlapping.
@@ -255,16 +262,16 @@ export function checkTimeline(t: ComposeTimeline): PlanError | null {
   for (const [i, c] of t.clips.entries())
     if (c.trim && c.trim.endSec <= c.trim.startSec)
       return err("compose_invalid_timeline", `clips[${i}].trim: endSec must be after startSec`);
-  let prevEnd = 0;
-  for (const [i, s] of (t.subtitles ?? []).entries()) {
+  let [prev, prevEnd] = [0, 0];
+  for (const [i, s] of cuesOf(t)) {
     if (s.endSec <= s.startSec)
       return err("compose_invalid_timeline", `subtitles[${i}]: endSec must be after startSec`);
     if (s.startSec < prevEnd - 1e-9)
       return err(
         "compose_invalid_timeline",
-        `subtitles[${i}]: starts before subtitles[${i - 1}] ends (in order, no overlap)`,
+        `subtitles[${i}]: starts before subtitles[${prev}] ends (in order, no overlap)`,
       );
-    prevEnd = s.endSec;
+    [prev, prevEnd] = [i, s.endSec];
   }
   return null;
 }
@@ -530,8 +537,7 @@ export function planTimeline(t: ComposeTimeline, inputs: ReadonlyMap<string, Inp
     if (Math.round(music.fadeInSec * RATE) + Math.round(music.fadeOutSec * RATE) > total * SPF)
       return err("compose_invalid_timeline", "music: fadeInSec + fadeOutSec are longer than the video");
   }
-  const subs = t.subtitles ?? [];
-  for (const [i, s] of subs.entries())
+  for (const [i, s] of cuesOf(t))
     if (s.endSec > total / FPS + 1e-6)
       return err(
         "compose_invalid_timeline",
@@ -545,7 +551,7 @@ export function planTimeline(t: ComposeTimeline, inputs: ReadonlyMap<string, Inp
     clips,
     narration,
     music,
-    subtitles: subs.length,
+    subtitles: (t.subtitles ?? []).length,
     held,
   };
 }
@@ -747,7 +753,7 @@ export const H264 = [
 ];
 const LOSSLESS = ["-c:v", "ffv1", "-threads", String(FF_THREADS), "-an", "-sn", "-dn", "-f", "nut"];
 const PCM = ["-c:a", "pcm_s16le", "-ar", String(RATE), "-ac", "2", "-vn", "-sn", "-dn", "-f", "s16le"];
-const PROGRESS = ["-progress", "pipe:1"];
+export const PROGRESS = ["-progress", "pipe:1"];
 
 /** The file names of a clip's pieces in `work/`. */
 export const pieces = (i: number) => ({
@@ -1075,18 +1081,18 @@ export function audioArgs(plan: Plan, o: { narration: boolean; music: string | n
 }
 
 /** The file: the picture's pieces copied in order, the AAC, the subtitles as `mov_text` (cwd `work/`). */
-export function muxArgs(o: { subtitles: boolean; out: string; maxBytes: number }): string[] {
+export function muxArgs(o: {
+  subtitles: boolean;
+  burned?: boolean;
+  out: string;
+  maxBytes: number;
+}): string[] {
   return [
     ...FF_COMMON,
     ...PROGRESS,
     "-protocol_whitelist",
     "file,pipe",
-    "-f",
-    "concat",
-    "-safe",
-    "1",
-    "-i",
-    "list.ffconcat",
+    ...(o.burned ? ["-f", "mov", "-i", "burned.mp4"] : ["-f", "concat", "-safe", "1", "-i", "list.ffconcat"]),
     "-protocol_whitelist",
     "file,pipe",
     "-f",

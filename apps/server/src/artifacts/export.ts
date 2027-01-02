@@ -134,7 +134,15 @@ export const RENDER_LIMITS = {
   maxDrawnChars: 4_000_000,
 };
 
-export type RenderJob = { format: ExportFormat; doc: Served; scripts: boolean };
+export type RenderJob = {
+  format: ExportFormat;
+  doc: Served;
+  scripts: boolean;
+  /** A PNG without the white page behind it (#238: subtitles laid over a video). */
+  clear?: boolean;
+  /** #238: the body in place of `doc`'s, asked for just before the page is opened, masked. Undefined: no picture. */
+  lateBody?: () => string | undefined;
+};
 export type RenderResult =
   /** `cut`: a picture that ends at `maxHeight`, with more of the document below it (#706). */
   | { ok: true; body: Buffer; type: string; cut?: boolean }
@@ -591,6 +599,7 @@ export class Renderer {
     // proxy); anything else — the app, loopback, the home network, other hosts, the document navigating itself —
     // fails without leaving the browser.
     let delivered = false;
+    let body = job.doc.body;
     const cdn = new Set([...CDN_ALLOW_LIST.map((c) => c.url), ...(t.allowUrls ?? [])]);
     const off = cdp.on((m) => {
       if (m.method !== "Fetch.requestPaused" || m.sessionId !== sessionId) return;
@@ -610,7 +619,7 @@ export class Renderer {
           requestId: p.requestId,
           responseCode: 200,
           responseHeaders: headers,
-          body: Buffer.from(job.doc.body, "utf8").toString("base64"),
+          body: Buffer.from(body, "utf8").toString("base64"),
         });
       } else if (cdn.has(url) || t.intercept === false) {
         void s.send("Fetch.continueRequest", { requestId: p.requestId });
@@ -633,7 +642,16 @@ export class Renderer {
         deviceScaleFactor: job.format === "png" ? 2 : 1,
         mobile: false,
       });
+      if (job.clear)
+        await s.send("Emulation.setDefaultBackgroundColorOverride", { color: { r: 0, g: 0, b: 0, a: 0 } });
       if (!job.scripts) await s.send("Emulation.setScriptExecutionDisabled", { value: true });
+      if (job.lateBody) {
+        const late = job.lateBody();
+        if (late === undefined) throw new Error("nothing to draw");
+        // The same mask as `doc`'s in `render`, already put on by the caller: a text that changes now is not drawn.
+        if (scrubKnown(late, { tail: false }) !== late) throw new Error("the text changed");
+        body = late;
+      }
       // Both at once: if the browser goes away during the navigation, both reject and both are handled here.
       // The reply is checked as it comes: a bad one fails the render without waiting for a load that may never be.
       const [, { loaderId }] = await Promise.all([

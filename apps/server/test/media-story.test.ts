@@ -5,6 +5,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   COMPOSE_LIMITS,
+  ComposeTimeline,
   CSRF_HEADER,
   DEFAULT_MEDIA_SETTINGS,
   FILE_LIMITS,
@@ -172,6 +173,9 @@ describe("a story made into a video (#238 4-2)", () => {
     expect(story).toContain(`${FILE_LIMITS.perConversation} files, the video included: check there is room`);
     expect(story).toContain(`${COMPOSE_LIMITS.minImageSeconds}-30 seconds`);
     expect(story).toContain(`${COMPOSE_LIMITS.subtitleChars} characters`);
+    // Drawn into the picture only when they want it; a long sentence then goes in parts.
+    expect(story).toContain("one subtitle per sentence (burnSubtitles: in parts if long)");
+    expect(ComposeTimeline.shape.burnSubtitles.description).toMatch(/^true only when the user wants /);
     // "else the hint": the budget's own hint says the way on.
     expect(MEDIA_TOOL_HINTS.media_budget).toMatch(/내일.*관리자에게 한도/);
     // The sentences' times are estimated, never transcribed; no music is made; no price is named.

@@ -150,7 +150,13 @@ export const ComposeTimeline = z
       )
       .max(COMPOSE_LIMITS.maxSubtitles)
       .optional()
-      .describe("In order, not overlapping; a track the viewer can switch on and off (not burned in)."),
+      .describe("In order, not overlapping; a track the viewer can switch on and off, unless burnSubtitles."),
+    burnSubtitles: z
+      .boolean()
+      .optional()
+      .describe(
+        "true only when the user wants the subtitles inside the picture itself (to send it where a track does not show): they cannot be switched off or changed later, and no track is made. Each cue then fits two lines — about 50 Korean characters in all in 16:9, 28 in 9:16 and 1:1. Split a longer sentence into cues in order, its time shared out by characters.",
+      ),
   })
   .strict();
 export type ComposeTimeline = z.infer<typeof ComposeTimeline>;
@@ -180,6 +186,8 @@ export const COMPOSE_JOB_CODES = [
   "compose_too_long",
   /** The inputs' decoded lengths no longer fit the timeline (a trim starting past a source's real end). */
   "compose_timeline_mismatch",
+  /** The subtitles could not be drawn into the picture: the browser busy or failed, a third line, a cue without a frame. */
+  "compose_captions_failed",
 ] as const;
 export const ComposeJobCode = z.enum(COMPOSE_JOB_CODES);
 export type ComposeJobCode = z.infer<typeof ComposeJobCode>;
@@ -201,6 +209,8 @@ export const ComposeJob = z.object({
   clips: z.number().int(),
   /** Whether the result has a subtitle track (`/api/compose-jobs/:id/subtitles.vtt` for the player). */
   subtitles: z.boolean(),
+  /** Its subtitles are drawn into the picture (no track). */
+  burned: z.boolean().optional(),
   version: z.number().int(),
   createdAt: z.number().int(),
   startedAt: z.number().int().nullable(),
@@ -221,6 +231,8 @@ export const COMPOSE_JOB_CODE_TEXT: Record<ComposeJobCode, string> = {
     "입력 파일을 실제로 읽어 보니 결과가 5분을 넘어 합성하지 않았어요. 나레이션이나 클립을 줄여 다시 요청해 주세요.",
   compose_timeline_mismatch:
     "입력 파일을 실제로 읽어 보니 타임라인(트림 위치 등)이 파일 길이와 맞지 않아 합성하지 않았어요.",
+  compose_captions_failed:
+    "자막을 화면에 새기지 못했어요. 서버가 바빴거나 자막이 너무 길거나 촘촘했을 수 있어요. 다시 요청하거나, 켜고 끄는 자막으로 요청해 주세요.",
 };
 
 /** The failure's short reason on a lock screen (fixed words). */
@@ -233,6 +245,7 @@ export const COMPOSE_FAILURE_SHORT: Record<ComposeJobCode, string> = {
   compose_store_failed: "저장하지 못했어요",
   compose_too_long: "5분을 넘어요",
   compose_timeline_mismatch: "타임라인이 파일과 맞지 않아요",
+  compose_captions_failed: "자막을 새기지 못했어요",
 };
 
 /** The card's refused reads. */
