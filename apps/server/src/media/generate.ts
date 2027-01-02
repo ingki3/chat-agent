@@ -815,13 +815,17 @@ export class MediaGenerator {
     return new MediaToolError("media_failed");
   }
 
+  /** A generation id as a row may hold it (null: none); every write that takes one asks here, in the same step. */
+  private writable(id: string | null): string | null {
+    return id && GENERATION_ID.test(id) && !this.secret([id]) ? id : null;
+  }
+
   /**
    * The 2xx headers came: OpenRouter's generation id (validated) is written on the reserving row at once — before
    * the body is read or the cost looked up — so a process that stops now leaves a row the next one can settle.
    */
   private headersCame(ctx: CallCtx, callId: string, res: Response): string | null {
-    const raw = res.headers.get("x-generation-id");
-    const id = raw && GENERATION_ID.test(raw) && !this.secret([raw]) ? raw : null;
+    const id = this.writable(res.headers.get("x-generation-id"));
     if (id)
       this.write(ctx, "settle", () =>
         this.o.usage?.generationMedia(mediaRunKey(ctx.scope.runId, callId), id),
@@ -839,10 +843,7 @@ export class MediaGenerator {
     this.write(ctx, "settle", () =>
       cost !== null
         ? this.o.usage?.settleMedia(key, cost)
-        : this.o.usage?.answeredMedia(
-            key,
-            generationId && GENERATION_ID.test(generationId) ? generationId : null,
-          ),
+        : this.o.usage?.answeredMedia(key, this.writable(generationId)),
     );
   }
 
@@ -1170,7 +1171,11 @@ export class MediaGenerator {
         throw new MediaToolError("media_not_allowed");
       throw e;
     } finally {
-      fs.rmSync(tmp, { force: true });
+      try {
+        fs.rmSync(tmp, { force: true });
+      } catch {
+        // left for the next start (`FileStore.sweep`): what came of the call stays what it was
+      }
     }
   }
 }

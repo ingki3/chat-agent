@@ -59,6 +59,19 @@ import { SettingsStore } from "../src/db/settings-store.js";
 import { OPENROUTER_KEY_SETTING } from "../src/media/keys.js";
 import { newestJob } from "../../web/src/chat/video-card.js";
 
+/** The texts last looked through at length, as they were given. */
+const asked = vi.hoisted(() => ({ texts: [] as readonly unknown[] }));
+vi.mock("../src/secrets/egress.js", async (original) => {
+  const real = await original<typeof import("../src/secrets/egress.js")>();
+  return {
+    ...real,
+    longTextsCarrySecret: (...a: Parameters<typeof real.longTextsCarrySecret>) => {
+      asked.texts = a[0];
+      return real.longTextsCarrySecret(...a);
+    },
+  };
+});
+
 vi.setConfig({ testTimeout: 60_000 });
 
 /**
@@ -103,7 +116,7 @@ const VEO = {
 /** 8 s at 720p: the dearest SKU that may apply ($0.12/s, unsuffixed with sound) × 8 × 1.2. */
 const VEO_8S_MICROS = 1_152_000;
 
-type Req = { url: string; method: string; body: Record<string, unknown> | undefined };
+type Req = { url: string; method: string; body: Record<string, unknown> | undefined; raw?: unknown };
 
 /** A fake job server; every behaviour can be replaced. */
 function fakeServer(
@@ -124,7 +137,7 @@ function fakeServer(
     const url = String(input);
     const body =
       typeof init?.body === "string" ? (JSON.parse(init.body) as Record<string, unknown>) : undefined;
-    requests.push({ url, method: init?.method ?? "GET", body });
+    requests.push({ url, method: init?.method ?? "GET", body, raw: init?.body });
     if (new Headers(init?.headers).get("authorization") !== `Bearer ${KEY}`)
       return Response.json({ error: { code: 401 } }, { status: 401 });
     if (url === MEDIA_CATALOG_URLS.video) return Response.json({ data: (o.catalog ?? (() => [VEO]))() });
@@ -4135,7 +4148,9 @@ describe("video_generate from a picture (#238, the first frame)", () => {
       const looked = t.wholeBody();
       expect((await t.edit(marked, plain)).ok, "not known yet").toBe(true);
       expect(looked).toHaveBeenCalledTimes(1);
-      expect(JSON.stringify(t.edits()[0]!.body)).toBe(JSON.stringify(looked.mock.calls[0]![0]));
+      // The very text, not what it says.
+      expect(asked.texts).toHaveLength(1);
+      expect(t.edits()[0]!.raw === asked.texts[0]).toBe(true);
       expect(t.sentImages()).toEqual([png(grouped(v)), png()]);
       const reserve = vi.spyOn(t.app.usageStore!, "reserveMedia");
       const rows = t.usage();
@@ -4167,8 +4182,8 @@ describe("video_generate from a picture (#238, the first frame)", () => {
           const told = await t.call("image_generate", { prompt: "밝게", referenceFileIds: [id] });
           expect(told, code).toMatchObject(shown);
           knownSecrets.remove(long);
-          const [fields, event] = warned.mock.calls.at(-1)! as unknown as [object, string];
-          expect([event, fields]).toEqual(["media.finished", expect.objectContaining({ mediaCode: code })]);
+          const finished = warned.mock.calls.filter((c) => String(c[1]) === "media.finished");
+          expect(finished.at(-1)![0]).toMatchObject({ mediaCode: code });
           expect(t.errors(), code).toContain(code);
           expect(JSON.stringify([told, warned.mock.calls])).not.toContain(v);
         }
@@ -4214,8 +4229,11 @@ describe("video_generate from a picture (#238, the first frame)", () => {
         signal: stop.signal,
       });
       expect(await stopped).toMatchObject({ code: "media_cancelled" });
+      expect(reserve).not.toHaveBeenCalled();
+      expect(t.usage()).toEqual(rows);
+      expect(t.edits()).toHaveLength(1);
       const gone = await t.picture(png());
-      reserve.mockClear();
+      reserve.mockClear(); // (that picture's own)
       t.whileBody(() => t.lose(gone));
       expect(await t.edit(gone), "its file gone").toMatchObject(INVALID);
       expect(reserve).not.toHaveBeenCalled();
@@ -4238,6 +4256,7 @@ describe("video_generate from a picture (#238, the first frame)", () => {
       const [stored, beside] = [await t.picture(inPixels(v, note(6))), await t.picture(png(grouped(v)))];
       knownSecrets.add(v, { fresh: true });
       t.now.image = undefined;
+      const reserve = vi.spyOn(t.app.usageStore!, "reserveMedia");
       const before = await t.edit(stored);
       expect(before, "the stored one").toMatchObject(SECRET);
       expect(JSON.stringify(before)).not.toContain(v);
@@ -4254,8 +4273,15 @@ describe("video_generate from a picture (#238, the first frame)", () => {
       expect(await t.edit(marked), "registered during the turn").toMatchObject(SECRET);
       t.w.during = () => {};
       t.now.image = undefined;
+      // (`marked` is a picture made here: one reservation of its own.)
+      expect(reserve).toHaveBeenCalledTimes(1);
+      t.unedited();
+      reserve.mockClear();
       t.whileBody(() => knownSecrets.add(synthetic(), { fresh: true }));
       expect((await t.edit(lying)).ok, "registered during the check: once more").toBe(true);
+      expect(reserve).toHaveBeenCalledTimes(1);
+      expect(t.edits()).toHaveLength(1);
+      reserve.mockClear();
       t.server.requests.length = 0;
       // Configured values, too short for the registry.
       for (const [value, out] of [
@@ -4269,6 +4295,7 @@ describe("video_generate from a picture (#238, the first frame)", () => {
       t.configure({});
       t.w.out = clean;
       expect(await t.edit(lying, beside), "the one beside it").toMatchObject(SECRET);
+      expect(reserve).not.toHaveBeenCalled();
       t.unedited();
       expect((await t.edit(lying)).ok).toBe(true);
     });
@@ -4724,7 +4751,7 @@ describe("a finished video is looked through before it is kept (#754)", () => {
       t.now.content = holding(place, data);
       const { jobId, job } = await t.make();
       expect(job, String(n)).toMatchObject({ ...NOT_KEPT, costMicros: 800_000 });
-      expect(warned.mock.calls.at(-1)).toEqual([
+      expect(warned.mock.calls.findLast((c) => String(c[1]) === "video.failed")).toEqual([
         expect.objectContaining({ videoJobId: jobId, videoCode: "video_store_failed" }),
         "video.failed",
       ]);

@@ -2579,6 +2579,7 @@ describe("media tools: review round 6 — background recovery never blocks, only
 });
 
 describe("what a provider sends back is looked through before it is kept (#754)", () => {
+  afterEach(() => void vi.restoreAllMocks());
   const value = () => `skSYNTHETIC${crypto.randomBytes(18).toString("hex")}0`;
   const utf16 = (v: string) => Buffer.from(v, "utf16le");
   const begin = async () => {
@@ -2586,14 +2587,46 @@ describe("what a provider sends back is looked through before it is kept (#754)"
       answer: solidPng(4, 4, [0, 0, 0]) as Buffer,
       usage: { cost: 0.04 } as { cost?: number },
       id: undefined as string | undefined,
+      /** What happens while an answer comes. */
+      between: (() => {}) as () => void,
+      /** A picture's answer cannot be read. */
+      garbled: false,
     };
+    const headers = () => (now.id ? { "x-generation-id": now.id } : undefined);
+    /** An answer whose body comes only when it is read. */
+    const later = (body: () => Uint8Array, init: ResponseInit) =>
+      new Response(
+        new ReadableStream<Uint8Array>(
+          {
+            pull(c) {
+              now.between();
+              c.enqueue(body());
+              c.close();
+            },
+          },
+          { highWaterMark: 0 },
+        ),
+        init,
+      );
     const t = await start({
       fetchImpl: overriding({
         [OPENROUTER_IMAGES_URL]: () =>
-          Response.json(
-            { data: [{ b64_json: now.answer.toString("base64") }], usage: now.usage },
-            { headers: now.id ? { "x-generation-id": now.id } : {} },
+          later(
+            () =>
+              Buffer.from(
+                now.garbled
+                  ? "{"
+                  : JSON.stringify({ data: [{ b64_json: now.answer.toString("base64") }], usage: now.usage }),
+              ),
+            { headers: headers() ?? {} },
           ),
+        [OPENROUTER_SPEECH_URL]: () =>
+          later(() => new Uint8Array(silentMp3()), {
+            headers: {
+              "content-type": "audio/mpeg",
+              ...(headers() ?? { "x-generation-id": FIXTURE_GENERATION_ID }),
+            },
+          }),
       }),
     });
     t.enable(
@@ -2665,7 +2698,7 @@ describe("what a provider sends back is looked through before it is kept (#754)"
     });
     const j = (await res.json()) as { result: { content: { text: string }[] } };
     expect(JSON.parse(j.result.content[0]!.text)).toEqual({ error: "media_failed", hint: NOT_KEPT.hint });
-    expect(warned.mock.calls.at(-1)).toEqual([
+    expect(warned.mock.calls.findLast((c) => String(c[1]) === "media.finished")).toEqual([
       expect.objectContaining({ mediaCode: "media_secret_blocked" }),
       "media.finished",
     ]);
@@ -2703,7 +2736,67 @@ describe("what a provider sends back is looked through before it is kept (#754)"
     expect(t.files()).toEqual([0, 0]);
   });
 
-  it("C6: a generation's number is written down only when it may be; its cost is kept either way", async () => {
+  it("C4, C7: why it was not kept is told even when its temporary file cannot be removed; the next start removes it", async () => {
+    const t = await begin();
+    const v = value();
+    knownSecrets.add(v, { fresh: true });
+    const rm = fs.rmSync.bind(fs);
+    const removing = vi.spyOn(fs, "rmSync").mockImplementation((p, o) => {
+      if (String(p).endsWith(".part")) throw Object.assign(new Error("EBUSY"), { code: "EBUSY" });
+      rm(p, o);
+    });
+    t.now.answer = pngWith([["tEXt", Buffer.from(`Comment\0${v}`)]]);
+    expect(await t.make()).toMatchObject(BLOCKED);
+    vi.spyOn(fs.promises, "open").mockRejectedValueOnce(Object.assign(new Error("EIO"), { code: "EIO" }));
+    expect(await t.make()).toMatchObject({ ...NOT_KEPT, code: "media_failed" });
+    t.now.answer = solidPng(4, 4, [0, 0, 0]);
+    expect((await t.make()).ok).toBe(true);
+    removing.mockRestore();
+    expect(t.costs()).toEqual(Array(3).fill({ s: "settled", g: null }));
+    expect(t.files()).toEqual([1, 2]);
+    t.app.files!.sweep();
+    expect(t.files()).toEqual([1, 0]);
+  });
+
+  it("C6: a cost is kept in every case", async () => {
+    const t = await begin();
+    const store = t.app.usageStore!;
+    const writing = vi.spyOn(store, "generationMedia");
+    const unwritten = () => {
+      for (let n = 0; n < 2; n++)
+        writing.mockImplementationOnce(() => {
+          throw new Error("SQLITE_BUSY");
+        });
+    };
+    const run = async (
+      kind: "image" | "speech",
+      usage: { cost?: number },
+      first: boolean,
+      known: boolean,
+    ) => {
+      const id = `gen-${crypto.randomBytes(24).toString("hex")}`;
+      Object.assign(t.now, { id, usage, between: () => known && knownSecrets.add(id, { fresh: true }) });
+      if (!first) unwritten();
+      writing.mockClear();
+      const r =
+        kind === "image" ? await t.make() : await t.app.media!.tools.run("speech", t.scope, { text: "안녕" });
+      expect(r.ok).toBe(!t.now.garbled);
+      expect(writing).toHaveBeenCalledTimes(first ? 1 : 2);
+      const [row] = (t.costs() as { s: string; g: string | null }[]).slice(-1);
+      return [row!.s, row!.g === id ? "kept" : row!.g];
+    };
+    for (const kind of ["image", "speech"] as const) {
+      expect(await run(kind, {}, false, true), kind).toEqual(["unconfirmed", null]);
+      expect(await run(kind, {}, true, true), kind).toEqual(["unconfirmed", null]);
+      expect(await run(kind, {}, false, false), kind).toEqual(["awaiting_cost", "kept"]);
+    }
+    expect(await run("image", { cost: 0.04 }, false, true)).toEqual(["settled", null]);
+    t.now.garbled = true;
+    expect(await run("image", {}, false, true)).toEqual(["unconfirmed", null]);
+    expect(await run("image", {}, false, false)).toEqual(["awaiting_cost", "kept"]);
+  });
+
+  it("C6: a cost is kept, asked for later or held at its bound", async () => {
     const t = await begin();
     const v = `gen-${crypto.randomBytes(24).toString("hex")}`;
     knownSecrets.add(v, { fresh: true });
