@@ -4,6 +4,7 @@ import {
   DiscussionAsk,
   DiscussionPlan,
   DiscussionTurn,
+  nameKey,
   personName,
   received,
   RESEARCH_ENDED,
@@ -16,7 +17,7 @@ import { ArtifactError, type ArtifactStore } from "../artifacts/store.js";
 import type { ConversationStore } from "../conversations/store.js";
 import type { Db } from "../db/client.js";
 import { seoulDate } from "../instructions/assemble.js";
-import { scrubKnown } from "../secrets/known.js";
+import { KNOWN_PLACEHOLDER, scrubKnown } from "../secrets/known.js";
 import { SecretBlocked, storedJson } from "../secrets/serialized.js";
 import type { Clock } from "./clock.js";
 import { anySignal, pool } from "./concurrency.js";
@@ -73,14 +74,23 @@ export function discussionPlanOf(row: Pick<ResearchJobRow, "plan">): DiscussionP
   const p = DiscussionPlan.safeParse(json(row.plan));
   return p.success ? p.data : null;
 }
-/** The people as they may be named: masked as their names are, and as those are with a number after them. */
-const maskedPeople = (people: DiscussionPlan["people"], opts?: { tail: boolean }) =>
-  people.map((p) => {
-    const name = scrubKnown(p.name, opts);
-    const both = personName({ ...p, name });
-    const masked = scrubKnown(both, opts);
-    return { ...p, name: masked === both ? name : masked };
+type People = DiscussionPlan["people"];
+/**
+ * The people as they are shown, everywhere: their names masked — and one of several whose name, or that with its number,
+ * cannot stand as it is (or was masked as stored) is `참여자 N` by the place, a whole name: nothing is put after it.
+ */
+export function maskedPeople(people: People, opts?: { tail: boolean }): People {
+  const taken = new Set(people.map((p) => nameKey(personName(p))));
+  const stays = (s: string) => !s.includes(KNOWN_PLACEHOLDER) && scrubKnown(s, opts) === s;
+  return people.map(({ no, ...p }, i) => {
+    if (!no) return { ...p, name: scrubKnown(p.name, opts) };
+    if (stays(p.name) && stays(personName({ ...p, no }))) return { ...p, no };
+    let n = i + 1;
+    // Somebody's name: the next that is nobody's, nor can be another place's.
+    while (taken.has(`참여자 ${n}`)) n += people.length;
+    return { ...p, name: `참여자 ${n}` };
   });
+}
 export function discussionStateOf(row: Pick<ResearchJobRow, "state">): DiscussionState {
   const s = json(row.state) as Partial<DiscussionState> | null;
   const turns = DiscussionTurn.array().safeParse(s?.turns);

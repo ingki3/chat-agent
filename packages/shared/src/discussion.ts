@@ -101,8 +101,8 @@ export function cast(ps: DiscussionPeople): (Omit<DiscussionPeople[number], "cou
       all.push({ name, care, against, ...(count > 1 ? { no } : {}) });
   return all;
 }
-/** A name's own part, of one that ends with a number. */
-const unnumbered = (name: string) => /^(.+) \d+$/.exec(nameKey(name))?.[1];
+/** What one is called by with others, without the number: of one of several the name, of any other what is before one. */
+const unnumbered = (p: Named) => (p.no ? nameKey(p.name) : /^(.+) \d+$/.exec(nameKey(p.name))?.[1]);
 
 function refusal(ps: DiscussionPeople): string | undefined {
   const { minPeople, maxPeople, nameChars } = DISCUSSION_LIMITS;
@@ -117,31 +117,28 @@ function refusal(ps: DiscussionPeople): string | undefined {
     if (count > 1 && Array.from(name).length > room)
       return `"${name}": 뒤에 번호가 붙으니 이름을 ${room}자까지로 줄여 주세요.`;
   }
-  const names = cast(ps).map(personName);
-  const at = (key: string | undefined) => names.findIndex((x) => nameKey(x) === key);
+  const all = cast(ps);
+  const names = all.map(personName);
+  const keys = names.map(nameKey);
   for (const [i, name] of names.entries()) {
-    const [same, bare] = [at(nameKey(name)), at(unnumbered(name))];
-    // `@이름:` is all who have it with a number (C13): nobody else has it without.
-    const both = same < i ? [name] : bare >= 0 ? [names[bare]!, name] : undefined;
+    const own = unnumbered(all[i]!);
+    // `@이름:` is all who have it with a number (C13): nobody else has it without — nor, beside several, by hand.
+    const by = all.findIndex((x, j) => keys[j] === own || (x.no && !all[i]!.no && unnumbered(x) === own));
+    const both = keys.indexOf(keys[i]!) < i ? [name] : by >= 0 ? [names[by]!, name] : undefined;
     if (both)
       return `이름이 겹쳐요: ${both.map((x) => `"${x}"`).join(", ")}. 한쪽을 다른 이름으로 적어 주세요.`;
   }
   return undefined;
 }
 
-/**
- * Who is asked by one name together (#721 C13), of everyone in their order: the several of one — told by the numbers
- * kept, which run on from that one's first (`cast`), whatever their names have become — and, of names written with a
- * number, two or more that differ by it alone.
- */
+/** Who is asked by one name together (#721 C13), of everyone as shown: two or more who differ by a number alone. */
 export function groupsOf<P extends Named>(people: readonly P[]): { name: string; of: P[] }[] {
   const keys = people.map((p) => nameKey(personName(p)));
-  const by = people.map((p, i) => (p.no ? i - p.no : unnumbered(keys[i]!)));
+  const by = people.map(unnumbered);
   return [...new Set(by)].flatMap((one) => {
     const of = people.filter((_, i) => by[i] === one);
-    if (typeof one === "number") return [{ name: of[0]!.name, of }];
-    // (Names can become one later, or that of another: then it is nobody's.)
-    const apart = new Set(of.map((p) => nameKey(p.name))).size === of.length;
+    // (Names written with a number can become one later, or that of another: then it is nobody's.)
+    const apart = new Set(of.map((p) => nameKey(personName(p)))).size === of.length;
     return one !== undefined && of.length > 1 && apart && !keys.includes(one) ? [{ name: one, of }] : [];
   });
 }

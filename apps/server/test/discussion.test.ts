@@ -1897,30 +1897,71 @@ describe("토론: one person as several, ten in all (#721 C11–C13)", () => {
         expect(JSON.stringify(view)).not.toContain(valueOf(v));
         expect(saidAll(view)).toBe(true);
         expect(view.asks![count]!.parts.map((p) => p.to)).toEqual([[`p${count}`]]);
-        // Every line with the name in it, its numbers aside.
-        const lines = given.map((x) => x.split("\n").filter((l) => l.includes(M)));
+        // Every line with the name in it, its numbers aside. One of several is told by the place.
+        const named = count === 1 ? M : "참여자";
+        const lines = given.map((x) => x.split("\n").filter((l) => l.includes(named)));
         return {
           kept: (
             JSON.parse(t2.app.research!.get(id)!.plan!) as { people: { name: string; no?: number }[] }
           ).people.slice(0, count),
           card: view.plan!.people.slice(0, count).map((p) => personName(p).replace(nameOf(v), "이름")),
-          lines: [...new Set(lines.flat().map((l) => l.replace(/ ?\d+/g, "")))].sort(),
+          lines: [...new Set(lines.flat().map((l) => l.replaceAll(named, M).replace(/ ?\d+/g, "")))].sort(),
           shown: lines.flat(),
         };
       };
       const [one, two] = [await talked(1), await talked(2)];
       // The card's too, and the number is never a part of what is kept as the name.
-      const bare = one.card[0]!.replace(/ 2$/, "");
-      expect(two.card).toEqual([numbered ? "이름 1" : `${bare} 1`, `${bare} 2`]);
+      const masked = one.card[0] === M;
+      expect(two.card).toEqual([masked && !numbered ? "참여자 1" : "이름 1", masked ? "참여자 2" : "이름 2"]);
       expect(two.kept.map((p) => [/ \d+$/.test(p.name), p.no])).toEqual([
         [false, 1],
         [false, 2],
       ]);
       expect(one.lines.length).toBeGreaterThan(5);
       expect(two.lines).toEqual(one.lines);
-      expect(two.shown).toContain(`### \`${M} 2\``);
+      expect(two.shown).toContain("### `참여자 2`");
     },
   );
+
+  it("one of several is told by the place where the name cannot be: one name everywhere, for everyone, after a restart too", async () => {
+    const [name, value] = [`가나가나${KNOWN_PLACEHOLDER}`, `가나${KNOWN_PLACEHOLDER} 2`];
+    const db = createTestDb();
+    const script = (gate?: string) =>
+      talk((who, n) =>
+        n === "first" && who === AGAINST && gate
+          ? [{ gate }, { text: "첫 글." }]
+          : n === "ask" && who === TIME
+            ? [{ text: "@참여자 2: 물음" }]
+            : undefined,
+      );
+    const t = await start({ db, script: script("d-place") });
+    const { c, id } = await begin(t);
+    await statusIs(t.app, id, "awaiting_approval");
+    const people = DISCUSSION_FIXTURE.people.map((p, i) => (i ? p : { ...p, name, count: 2 }));
+    expect((await t.act(id, "approve", { mode: "analyze", people })).statusCode).toBe(200);
+    await until(() => t.sent("first").length === 5, "the first opinions");
+    register(value);
+    await t.app.storedRescrub!.idle();
+    shareWithShared(t.f, c);
+    const names = ["참여자 1", "참여자 2", TIME, SPACE, AGAINST];
+    const seen = async (x: T) => {
+      for (const who of ["owner", "shared"] as const) {
+        const { plan } = await x.view(id, x.f.cookies[who]);
+        expect(plan!.people.map(personName), who).toEqual(names);
+        expect(plan!.people.filter((p) => p.no)).toEqual([]);
+      }
+    };
+    await seen(t);
+    await t.app.close();
+    const t2 = await start({ db, script: script(), family: t.f });
+    await seen(t2);
+    await statusIs(t2.app, id, "done");
+    await seen(t2);
+    expect((await t2.view(id)).asks![2]!.parts.map((p) => p.to)).toEqual([["p2"]]);
+    expect(t2.sent("ask").map(whose).sort()).toEqual([...names].sort());
+    for (const text of [...t2.counting.turns, docText(t2, c)]) expect(text).not.toContain(value);
+    for (const n of names) expect(docText(t2, c)).toContain(`### \`${n}\``);
+  });
 
   it("looked at as they will be: refused with nothing changed; without a count each is one, as ever", async () => {
     const t = await start({ script: talk(() => [{ gate: "d-count" }]) });
@@ -1934,6 +1975,7 @@ describe("토론: one person as several, ten in all (#721 C11–C13)", () => {
       named(0, { count: "2" }),
       named(1, { name: `${COST} 2` }),
       named(1, { name: COST }),
+      named(1, { name: `${COST} 5` }),
       named(0, { name: "가".repeat(19) }),
       named(1, { against: true }),
     ])

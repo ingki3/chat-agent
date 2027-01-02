@@ -461,10 +461,10 @@ describe("the card", () => {
       expect(new Set(faces.map((m) => m[1])).size).toBe(10);
     },
   );
-  it("two who are several, their names one by now: each still by the number, a question of either one (#721 C13)", () => {
+  it("two who are several, one of them told by the place by now: no number put after it, a question of either one (#721 C12, C13)", () => {
     const people = [1, 2, 3, 4, 5].map((n) => ({
       id: `p${n}`,
-      ...(n < 5 ? { name: "[숨김]", no: n > 2 ? n - 2 : n } : { name: "라온" }),
+      ...(n < 3 ? { name: `참여자 ${n}` } : n < 5 ? { name: "나루", no: n - 2 } : { name: "라온" }),
       care: "값",
       against: n === 5,
     }));
@@ -475,18 +475,18 @@ describe("the card", () => {
         asks: people.map(({ id }) => ({
           person: id,
           status: "done",
-          parts: [{ to: id === "p5" ? ["p1", "p2"] : [], text: "글" }],
+          parts: [{ to: { p4: ["p1", "p2"], p5: ["p3", "p4"] }[id] ?? [], text: "글" }],
         })),
         answers: people.map(({ id }) => ({ person: id, status: "done", parts: [] })),
       }),
     );
-    expect(words(html)).toContain("다섯 사람 · 질문 1개");
+    expect(words(html)).toContain("다섯 사람 · 질문 2개");
     const shown = [...html.matchAll(/class="discussion-face"[^>]*>(.*?)<.*?<strong>(.*?)<\/strong>/gs)];
     expect(shown.slice(0, 5).map((m) => [m[1], m[2]])).toEqual([
-      ["[1", "[숨김] 1"],
-      ["[2", "[숨김] 2"],
-      ["[1", "[숨김] 1"],
-      ["[2", "[숨김] 2"],
+      ["참1", "참여자 1"],
+      ["참2", "참여자 2"],
+      ["나1", "나루 1"],
+      ["나2", "나루 2"],
       ["라", "라온"],
     ]);
   });
@@ -859,6 +859,7 @@ describe("the card as it is used", () => {
     // A name that cannot be, with its number: why, and it is not approved.
     for (const [i, name, why] of [
       [2, "가람 3", '이름이 겹쳐요: "가람 3". 한쪽을 다른 이름으로 적어 주세요.'],
+      [2, "가람 8", '이름이 겹쳐요: "가람 1", "가람 8". 한쪽을 다른 이름으로 적어 주세요.'],
       [2, "가람", '이름이 겹쳐요: "가람", "가람 1". 한쪽을 다른 이름으로 적어 주세요.'],
       [0, "", "1번째 사람: 이름은 20자까지 한 줄로 적어 주세요. @와 콜론(:)은 쓸 수 없어요."],
       [5, " ", "3번째 사람: 중요하게 보는 것은 200자까지 한 줄로 적어 주세요."],
