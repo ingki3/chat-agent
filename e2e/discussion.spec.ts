@@ -274,7 +274,7 @@ test("nothing found: ended before anyone writes, and said so; 주어진 것만�
   await expect(textsOf(none)).toHaveCount(0);
 
   const card = await start(page, "자료 없이 작은 부엌");
-  await card.getByRole("button", { name: "주어진 것만으로" }).click();
+  await pressAtEnd(page, card.getByRole("button", { name: "주어진 것만으로" }));
   await expect(card.getByRole("textbox")).toHaveCount(0);
   for (const s of ["예상 2분 · 최대 15분", "웹이나 파일은 찾지 않아요", "많아야 17번"])
     await expect(card).toContainText(s);
