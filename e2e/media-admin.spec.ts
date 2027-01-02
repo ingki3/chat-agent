@@ -543,6 +543,8 @@ test("stage 3: a video from a picture — approved only with the picture on show
   // The second answer is there before its end is waited for: the last one was the picture's until then.
   await expect(page.getByTestId("assistant")).toHaveCount(2);
   await expect(page.getByTestId("assistant").last()).toHaveAttribute("data-status", "complete");
+  // The answer ends without a card when the tool refused (`media_changed`): that shows here, not as a missing frame.
+  await expect(page.getByTestId("assistant").last().getByTestId("video-card-frame")).toBeVisible();
 
   // The picture cannot be read: why, and no approval — 닫기 stays.
   const picture = `**/api/files/${fileId}/content?inline=1`;

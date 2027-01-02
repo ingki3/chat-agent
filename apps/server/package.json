@@ -13,6 +13,7 @@
     "keygen": "tsx --conditions=development src/cli/keygen.ts",
     "restore": "tsx --conditions=development src/cli/restore.ts",
     "injection-eval": "tsx --conditions=development src/cli/injection-eval.ts",
+    "research-eval": "tsx --conditions=development src/cli/research-eval.ts",
     "skills": "tsx --conditions=development src/cli/skills.ts",
     "workers": "tsx --conditions=development src/cli/workers.ts",
     "audio": "tsx --conditions=development src/cli/audio.ts",
